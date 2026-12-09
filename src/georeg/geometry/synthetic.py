@@ -31,13 +31,13 @@ def scene_model(seed: int = 7, nonlinear: float = 1e-4) -> RpcModel:
             c[k] = v
         return c
 
-    return RpcModel.from_coefficients(
-        line_num=poly({0: 0.001, 1: -0.03, 2: -1.02, 3: 0.005}),
-        line_den=poly({0: 1.0}),
-        samp_num=poly({0: -0.002, 1: 1.01, 2: 0.02, 3: -0.01}),
-        samp_den=poly({0: 1.0}),
-        **SCENE,
-    )
+    coeffs = {
+        "line_num": poly({0: 0.001, 1: -0.03, 2: -1.02, 3: 0.005}),
+        "line_den": poly({0: 1.0}),
+        "samp_num": poly({0: -0.002, 1: 1.01, 2: 0.02, 3: -0.01}),
+        "samp_den": poly({0: 1.0}),
+    }
+    return RpcModel.from_coefficients(coeffs, **SCENE)
 
 
 def ground_points(model: RpcModel, n: int, seed: int = 1) -> tuple[F64, F64, F64]:

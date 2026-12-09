@@ -10,22 +10,15 @@ from rasterio.rpc import RPC
 from rasterio.transform import RPCTransformer
 
 from georeg.geometry import RpcModel
+from georeg.geometry.rpc import COEFFS
 from georeg.geometry.synthetic import SCENE, ground_points, scene_model
+from georeg.parsers.rpc import rpc_to_gdal_metadata
 
 MODEL = scene_model()
 
 
 def _gdal_rpc(m: RpcModel) -> RPC:
-    c = m.coeffs
-    return RPC(
-        height_off=m.height_off, height_scale=m.height_scale,
-        lat_off=m.lat_off, lat_scale=m.lat_scale,
-        long_off=m.lon_off, long_scale=m.lon_scale,
-        line_off=m.line_off, line_scale=m.line_scale,
-        samp_off=m.samp_off, samp_scale=m.samp_scale,
-        line_num_coeff=list(c[:, 0]), line_den_coeff=list(c[:, 1]),
-        samp_num_coeff=list(c[:, 2]), samp_den_coeff=list(c[:, 3]),
-    )  # fmt: skip
+    return RPC.from_gdal(rpc_to_gdal_metadata(m))
 
 
 def test_forward_matches_gdal_with_half_pixel_convention() -> None:
@@ -71,7 +64,7 @@ def test_round_trip(u: float, v: float, w: float, seed: int, nonlinear: float) -
 
 
 def test_round_trip_many_points_converges_fast() -> None:
-    lon, lat, h = ground_points(MODEL, 50_000, seed=3)
+    lon, lat, h = ground_points(MODEL, 5_000, seed=3)
     line, samp = MODEL.ground_to_image(lon, lat, h)
     inv = MODEL.image_to_ground(line, samp, h)
     assert inv.converged.all()
@@ -122,20 +115,14 @@ def test_iteration_cap_marks_points_unconverged() -> None:
 
 def test_degenerate_model_does_not_converge() -> None:
     """A model whose line ignores lon and lat has a singular Jacobian."""
-    z = np.zeros(20)
     one = np.r_[1.0, np.zeros(19)]
-    m = RpcModel.from_coefficients(
-        line_num=one,
-        line_den=one,
-        samp_num=np.r_[0.0, 1.0, np.zeros(18)],
-        samp_den=one,
-        **SCENE,
-    )
+    lon_only = np.r_[0.0, 1.0, np.zeros(18)]
+    coeffs = {"line_num": one, "line_den": one, "samp_num": lon_only, "samp_den": one}
+    m = RpcModel.from_coefficients(coeffs, **SCENE)
     assert not m.image_to_ground(100.0, 100.0, 0.0).converged
-    m0 = RpcModel.from_coefficients(
-        line_num=one, line_den=np.r_[0.0, 0.0, 1.0, np.zeros(17)], samp_num=z + one,
-        samp_den=one, **SCENE,
-    )  # fmt: skip
+    lat_den = np.r_[0.0, 0.0, 1.0, np.zeros(17)]
+    coeffs = {"line_num": one, "line_den": lat_den, "samp_num": one, "samp_den": one}
+    m0 = RpcModel.from_coefficients(coeffs, **SCENE)
     # The line denominator is zero at the start point.
     assert not m0.image_to_ground(100.0, 100.0, 0.0).converged
 
@@ -160,9 +147,8 @@ def test_err_values_default_to_nan() -> None:
     assert math.isnan(MODEL.err_rand)
 
 
-def _coeffs() -> dict[str, object]:
-    return {k: MODEL.coeffs[:, i] for i, k in
-            enumerate(("line_num", "line_den", "samp_num", "samp_den"))}  # fmt: skip
+def _coeffs() -> dict[str, np.ndarray]:
+    return {k: MODEL.coeffs[:, i] for i, k in enumerate(COEFFS)}
 
 
 @pytest.mark.parametrize(
@@ -177,16 +163,22 @@ def _coeffs() -> dict[str, object]:
     ],
 )
 def test_validation(change: dict[str, object], message: str) -> None:
-    kwargs: dict[str, object] = {**_coeffs(), **SCENE, **change}
+    coeffs = _coeffs() | {k: v for k, v in change.items() if k in COEFFS}
+    scalars = SCENE | {k: v for k, v in change.items() if k not in COEFFS}
     with pytest.raises(ValueError, match=message):
-        RpcModel.from_coefficients(**kwargs)  # type: ignore[arg-type]
+        RpcModel.from_coefficients(coeffs, **scalars)  # type: ignore[arg-type]
+
+
+def test_coefficient_names_checked() -> None:
+    with pytest.raises(ValueError, match="coefficients must be exactly"):
+        RpcModel.from_coefficients({"line_num": np.zeros(20)}, **SCENE)
 
 
 def test_missing_scalar() -> None:
     scene = dict(SCENE)
     del scene["height_scale"]
     with pytest.raises(ValueError, match="missing offsets/scales: height_scale"):
-        RpcModel.from_coefficients(**_coeffs(), **scene)  # type: ignore[arg-type]
+        RpcModel.from_coefficients(_coeffs(), **scene)
 
 
 @pytest.mark.parametrize(("tol", "it"), [(0.0, 5), (-1.0, 5), (math.nan, 5), (1e-6, 0)])

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import fnmatch
+import importlib
+import pkgutil
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -57,9 +59,11 @@ def register(
 
 
 def load_suites() -> None:
-    """Import every suite module so its benchmarks register themselves."""
-    import georeg.bench.suites.canary  # noqa: PLC0415
-    import georeg.bench.suites.geometry  # noqa: F401, PLC0415
+    """Import every module in :mod:`georeg.bench.suites` so its benchmarks register."""
+    from georeg.bench import suites  # noqa: PLC0415 (avoid an import cycle)
+
+    for mod in pkgutil.iter_modules(suites.__path__):
+        importlib.import_module(f"{suites.__name__}.{mod.name}")
 
 
 def select(patterns: list[str] | None = None) -> list[Benchmark]:

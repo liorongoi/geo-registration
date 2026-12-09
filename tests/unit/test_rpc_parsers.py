@@ -11,6 +11,7 @@ from rasterio.errors import NotGeoreferencedWarning
 from rasterio.rpc import RPC
 
 from georeg.geometry import RpcModel
+from georeg.geometry.rpc import COEFFS
 from georeg.geometry.synthetic import SCENE, ground_points, scene_model
 from georeg.parsers.rpc import (
     MAX_TEXT_BYTES,
@@ -19,21 +20,14 @@ from georeg.parsers.rpc import (
     read_rpc,
     read_rpc_text,
     rpc_from_gdal_metadata,
+    rpc_to_gdal_metadata,
 )
 
 MODEL = scene_model()
-_COEFF_KEYS = ("LINE_NUM_COEFF", "LINE_DEN_COEFF", "SAMP_NUM_COEFF", "SAMP_DEN_COEFF")
 
 
 def _key(field: str) -> str:
     return field.replace("lon_", "long_").upper()
-
-
-def gdal_metadata(m: RpcModel) -> dict[str, str]:
-    md = {_key(k): repr(getattr(m, k)) for k in SCENE}
-    for i, k in enumerate(_COEFF_KEYS):
-        md[k] = " ".join(repr(float(x)) for x in m.coeffs[:, i])
-    return md
 
 
 def rpc_text(m: RpcModel, *, extra: str = "") -> str:
@@ -42,8 +36,8 @@ def rpc_text(m: RpcModel, *, extra: str = "") -> str:
             "height": "meters"}  # fmt: skip
     lines = ["ERR_BIAS: +001.25 meters", "ERR_RAND:   +000.50 meters"]
     lines += [f"{_key(k)}: {getattr(m, k):+.15E} {unit[k.split('_')[0]]}" for k in SCENE]
-    for i, k in enumerate(_COEFF_KEYS):
-        lines += [f"{k}_{j + 1}: {m.coeffs[j, i]:+.17E}" for j in range(20)]
+    for i, name in enumerate(COEFFS):
+        lines += [f"{name.upper()}_COEFF_{j + 1}: {m.coeffs[j, i]:+.17E}" for j in range(20)]
     return "\n".join(lines) + "\n" + extra
 
 
@@ -58,7 +52,7 @@ def assert_same(a: RpcModel, b: RpcModel) -> None:
 
 
 def test_gdal_metadata_round_trip() -> None:
-    md = gdal_metadata(MODEL) | {"ERR_BIAS": "-1", "ERR_RAND": "0.7"}
+    md = rpc_to_gdal_metadata(MODEL) | {"ERR_BIAS": "-1", "ERR_RAND": "0.7"}
     m = rpc_from_gdal_metadata(md)
     assert_same(m, MODEL)
     assert math.isnan(m.err_bias)  # GDAL's -1 means unknown
@@ -79,7 +73,7 @@ def test_gdal_metadata_round_trip() -> None:
     ],
 )
 def test_gdal_metadata_errors(change: dict[str, str | None], message: str) -> None:
-    md = gdal_metadata(MODEL)
+    md = rpc_to_gdal_metadata(MODEL)
     for k, v in change.items():
         if v is None:
             del md[k]
@@ -92,7 +86,8 @@ def test_gdal_metadata_errors(change: dict[str, str | None], message: str) -> No
 def test_gdal_metadata_with_units() -> None:
     """GDAL keeps the units of ``_RPC.TXT`` values in its RPC metadata."""
     md = {
-        k: f"{v} meters" if k.startswith("HEIGHT") else v for k, v in gdal_metadata(MODEL).items()
+        k: f"{v} meters" if k.startswith("HEIGHT") else v
+        for k, v in rpc_to_gdal_metadata(MODEL).items()
     }
     md |= {"ERR_BIAS": "+001.25 meters", "ERR_RAND": "-1"}
     m = rpc_from_gdal_metadata(md)
@@ -166,25 +161,18 @@ def test_read_text_file_errors(tmp_path: Path) -> None:
 # ---------------------------------------------------------------- image lookup
 
 
-def _write_image(path: Path, rpcs: RPC | None = None) -> None:
+def _write_image(path: Path, model: RpcModel | None = None) -> None:
+    rpcs = RPC.from_gdal(rpc_to_gdal_metadata(model)) if model else None
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        _write(path, rpcs)
-
-
-def _write(path: Path, rpcs: RPC | None) -> None:
-    with rasterio.open(path, "w", driver="GTiff", width=16, height=16, count=1, dtype="uint8",
-                       rpcs=rpcs) as dst:  # fmt: skip
-        dst.write(np.zeros((1, 16, 16), np.uint8))
-
-
-def _to_rasterio(m: RpcModel) -> RPC:
-    return RPC.from_gdal(gdal_metadata(m))
+        with rasterio.open(path, "w", driver="GTiff", width=16, height=16, count=1,
+                           dtype="uint8", rpcs=rpcs) as dst:  # fmt: skip
+            dst.write(np.zeros((1, 16, 16), np.uint8))
 
 
 def test_read_embedded(tmp_path: Path) -> None:
     img = tmp_path / "scene.tif"
-    _write_image(img, _to_rasterio(MODEL))
+    _write_image(img, MODEL)
     assert_same(read_rpc(img), MODEL)
 
 
@@ -224,11 +212,8 @@ def test_shared_band_sidecar_only_for_band_images(tmp_path: Path) -> None:
 
 def test_read_invalid_embedded(tmp_path: Path) -> None:
     img = tmp_path / "bad.tif"
-    _write_image(img)
-    md = gdal_metadata(MODEL) | {"LINE_SCALE": "0"}
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        with rasterio.open(img, "r+") as dst:
-            dst.update_tags(ns="RPC", **md)
+    _write_image(img, MODEL)
+    with rasterio.open(img, "r+") as dst:
+        dst.update_tags(ns="RPC", LINE_SCALE="0")
     with pytest.raises(RpcFormatError, match=r"bad\.tif: line_scale: must be non-zero"):
         read_rpc(img)

@@ -20,7 +20,6 @@ def rpc_forward(ctx: BenchContext) -> Workload:
     model = scene_model()
     n = _size(ctx)
     lon, lat, h = ground_points(model, n)
-    model.ground_to_image(lon[:16], lat[:16], h[:16])  # compile outside the timing
 
     def run() -> object:
         return model.ground_to_image(lon, lat, h)
@@ -34,7 +33,6 @@ def rpc_inverse(ctx: BenchContext) -> Workload:
     n = _size(ctx)
     lon, lat, h = ground_points(model, n)
     line, samp = model.ground_to_image(lon, lat, h)
-    model.image_to_ground(line[:16], samp[:16], h[:16])
 
     def run() -> object:
         return model.image_to_ground(line, samp, h)

@@ -27,20 +27,21 @@ from typing import Final
 import rasterio
 from rasterio.errors import NotGeoreferencedWarning
 
-from georeg.geometry.rpc import N_TERMS, SCALARS, RpcModel
+from georeg.geometry.rpc import COEFFS, N_TERMS, SCALARS, RpcModel
 
 #: Larger sidecars are not RPC files (a real one is about 3 KiB).
 MAX_TEXT_BYTES: Final = 256 * 1024
 
 #: RPC field -> GDAL RPC metadata key, for the ten offsets and scales.
 _GDAL_KEYS: Final = {s: s.replace("lon_", "long_").upper() for s in SCALARS}
-_COEFF_KEYS: Final = {
-    "line_num": "LINE_NUM_COEFF",
-    "line_den": "LINE_DEN_COEFF",
-    "samp_num": "SAMP_NUM_COEFF",
-    "samp_den": "SAMP_DEN_COEFF",
-}
-_LINE_RE: Final = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(\S+)")
+#: Coefficient field -> GDAL key (``line_num`` -> ``LINE_NUM_COEFF``).
+_COEFF_KEYS: Final = {c: f"{c.upper()}_COEFF" for c in COEFFS}
+#: Keys read from ``_RPC.TXT`` text; anything else is ignored.
+_TEXT_KEYS: Final = frozenset(
+    [*_GDAL_KEYS.values(), "ERR_BIAS", "ERR_RAND"]
+    + [f"{k}_{i}" for k in _COEFF_KEYS.values() for i in range(1, N_TERMS + 1)]
+)
+_LINE_RE: Final = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*?)\s*$")
 _BAND_RE: Final = re.compile(r"^band\d+$", re.IGNORECASE)
 #: Units that ``_RPC.TXT`` files put after a value; GDAL keeps them in its metadata.
 _UNITS: Final = frozenset({"pixels", "degrees", "meters", "metres"})
@@ -84,16 +85,20 @@ def rpc_from_gdal_metadata(md: Mapping[str, str]) -> RpcModel:
         if v >= 0:
             errs[f] = v
     try:
-        return RpcModel.from_coefficients(
-            line_num=coeffs["line_num"],
-            line_den=coeffs["line_den"],
-            samp_num=coeffs["samp_num"],
-            samp_den=coeffs["samp_den"],
-            **errs,
-            **scalars,
-        )
+        return RpcModel.from_coefficients(coeffs, **errs, **scalars)
     except ValueError as e:
         raise RpcFormatError(str(e)) from None
+
+
+def rpc_to_gdal_metadata(model: RpcModel) -> dict[str, str]:
+    """The inverse of :func:`rpc_from_gdal_metadata`, with values at full precision."""
+    md = {k: repr(getattr(model, f)) for f, k in _GDAL_KEYS.items()}
+    for i, k in enumerate(_COEFF_KEYS.values()):
+        md[k] = " ".join(repr(float(x)) for x in model.coeffs[:, i])
+    for f in ("err_bias", "err_rand"):
+        v = getattr(model, f)
+        md[f.upper()] = repr(v) if math.isfinite(v) else "-1"
+    return md
 
 
 def parse_rpc_text(text: str) -> RpcModel:
@@ -104,24 +109,20 @@ def parse_rpc_text(text: str) -> RpcModel:
     """
     if len(text) > MAX_TEXT_BYTES:
         raise RpcFormatError(f"RPC text is {len(text)} characters, over {MAX_TEXT_BYTES}")
-    wanted = set(_GDAL_KEYS.values()) | {"ERR_BIAS", "ERR_RAND"}
-    wanted |= {f"{k}_{i}" for k in _COEFF_KEYS.values() for i in range(1, N_TERMS + 1)}
     found: dict[str, str] = {}
     for line in text.splitlines():
         m = _LINE_RE.match(line)
-        if not m:
-            continue
-        key = m.group(1).upper()
-        if key not in wanted:
+        if not m or (key := m.group(1).upper()) not in _TEXT_KEYS:
             continue
         if key in found:
             raise RpcFormatError(f"{key}: repeated")
+        # The whole rest of the line: _number decides which units may follow a value.
         found[key] = m.group(2)
     md = {k: v for k, v in found.items() if "_COEFF_" not in k}
     for k in _COEFF_KEYS.values():
-        md[k] = " ".join(found.get(f"{k}_{i}", "nan") for i in range(1, N_TERMS + 1))
         if missing := [i for i in range(1, N_TERMS + 1) if f"{k}_{i}" not in found]:
             raise RpcFormatError(f"{k}: missing terms {missing}")
+        md[k] = " ".join(found[f"{k}_{i}"] for i in range(1, N_TERMS + 1))
     return rpc_from_gdal_metadata(md)
 
 

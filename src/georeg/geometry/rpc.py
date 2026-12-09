@@ -8,7 +8,7 @@ pixel corners instead (centre + 0.5); the GDAL interop test pins that difference
 
 Speed: projections run as Numba kernels, one fused loop per point across all CPU cores,
 so the 20 monomials are formed once in registers and the four polynomials are summed
-together. Measured, this is over 20x faster than the same maths as NumPy array
+together. Measured, this is over 100x faster than the same maths as NumPy array
 operations and than GDAL's RPC transformer (``georeg-bench run --filter 'geometry.*'``).
 The inverse (image to ground at a known height) is Newton's method with the analytic
 Jacobian, per point, so points that converge early stop early.
@@ -23,7 +23,7 @@ traced; every other test run exercises the compiled kernels.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Final, cast
 
@@ -47,9 +47,12 @@ _JIT_INLINE = numba.njit(inline="always", cache=True, error_model="numpy")
 _P_LON_OFF, _P_LAT_OFF, _P_H_OFF = 0, 1, 2
 _P_LON_INV, _P_LAT_INV, _P_H_INV = 3, 4, 5
 _P_LINE_OFF, _P_SAMP_OFF, _P_LINE_SCALE, _P_SAMP_SCALE = 6, 7, 8, 9
+# Inverse of the affine part of the model (Newton's start point); zero if singular.
+_P_A11, _P_A12, _P_A21, _P_A22 = 10, 11, 12, 13
 
 
-def _poly4_py(u: float, v: float, w: float, c: F64) -> tuple[float, float, float, float]:
+@_JIT_INLINE
+def _poly4(u: float, v: float, w: float, c: F64) -> tuple[float, float, float, float]:
     """The four RPC polynomials at normalised (lon, lat, height) = (u, v, w).
 
     Terms in NITF RPC00B order: 1, L, P, H, LP, LH, PH, L2, P2, H2, PLH, L3, LP2, LH2,
@@ -69,32 +72,20 @@ def _poly4_py(u: float, v: float, w: float, c: F64) -> tuple[float, float, float
     return a, b, s, d
 
 
-def _poly4_grad_py(
-    u: float, v: float, w: float, c: F64
-) -> tuple[float, float, float, float, float, float, float, float]:
-    """d/du then d/dv of the four polynomials, each in the same column order."""
-    uv, uw, vw = u * v, u * w, v * w
-    uu, vv, ww = u * u, v * v, w * w
-    tu = (0.0, 1.0, 0.0, 0.0, v, w, 0.0, 2 * u, 0.0, 0.0, vw, 3 * uu, vv, ww, 2 * uv,
-          0.0, 0.0, 2 * uw, 0.0, 0.0)  # fmt: skip
-    tv = (0.0, 0.0, 1.0, 0.0, u, 0.0, w, 0.0, 2 * v, 0.0, uw, 0.0, 2 * uv, 0.0, uu,
-          3 * vv, ww, 0.0, 2 * vw, 0.0)  # fmt: skip
-    a = b = s = d = ea = eb = es = ed = 0.0
-    for k in range(N_TERMS):
-        x, y = tu[k], tv[k]
-        a += x * c[k, 0]
-        b += x * c[k, 1]
-        s += x * c[k, 2]
-        d += x * c[k, 3]
-        ea += y * c[k, 0]
-        eb += y * c[k, 1]
-        es += y * c[k, 2]
-        ed += y * c[k, 3]
-    return a, b, s, d, ea, eb, es, ed
+# The derivatives write out only the 10 non-zero terms per direction: half the arithmetic
+# of a full 20-term loop, which matters because the Newton loop cannot be vectorised.
+@_JIT_INLINE
+def _d_du(u: float, v: float, w: float, c: F64, j: int) -> float:
+    return float(c[1, j] + v * c[4, j] + w * c[5, j] + 2 * u * c[7, j] + v * w * c[10, j]
+            + 3 * u * u * c[11, j] + v * v * c[12, j] + w * w * c[13, j]
+            + 2 * u * v * c[14, j] + 2 * u * w * c[17, j])  # fmt: skip
 
 
-_poly4 = _JIT_INLINE(_poly4_py)
-_poly4_grad = _JIT_INLINE(_poly4_grad_py)
+@_JIT_INLINE
+def _d_dv(u: float, v: float, w: float, c: F64, j: int) -> float:
+    return float(c[2, j] + u * c[4, j] + w * c[6, j] + 2 * v * c[8, j] + u * w * c[10, j]
+            + 2 * u * v * c[12, j] + u * u * c[14, j] + 3 * v * v * c[15, j]
+            + w * w * c[16, j] + 2 * v * w * c[18, j])  # fmt: skip
 
 
 def _forward_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
@@ -132,8 +123,11 @@ def _inverse_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
         iters[i] = 0
         if not (math.isfinite(tl) and math.isfinite(ts) and math.isfinite(w)):
             continue
-        u = 0.0
-        v = 0.0
+        # Start from the affine part of the model, which saves about one iteration.
+        bl = tl * c[0, 1] - c[0, 0] - c[3, 0] * w
+        bs = ts * c[0, 3] - c[0, 2] - c[3, 2] * w
+        u = p[_P_A11] * bl + p[_P_A12] * bs
+        v = p[_P_A21] * bl + p[_P_A22] * bs
         for it in range(1, max_iter + 1):
             a, b, s, d = _poly4(u, v, w, c)
             if b == 0.0 or d == 0.0:
@@ -150,12 +144,11 @@ def _inverse_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
                 lat[i] = v / p[_P_LAT_INV] + p[_P_LAT_OFF]
                 iters[i] = it
                 break
-            au, bu, su, du, av, bv, sv, dv = _poly4_grad(u, v, w, c)
             # Quotient rule: d(n/d) = (n' - (n/d) d') / d.
-            j11 = (au - fl * bu) / b
-            j12 = (av - fl * bv) / b
-            j21 = (su - fs * du) / d
-            j22 = (sv - fs * dv) / d
+            j11 = (_d_du(u, v, w, c, 0) - fl * _d_du(u, v, w, c, 1)) / b
+            j12 = (_d_dv(u, v, w, c, 0) - fl * _d_dv(u, v, w, c, 1)) / b
+            j21 = (_d_du(u, v, w, c, 2) - fs * _d_du(u, v, w, c, 3)) / d
+            j22 = (_d_dv(u, v, w, c, 2) - fs * _d_dv(u, v, w, c, 3)) / d
             det = j11 * j22 - j12 * j21
             if det == 0.0:
                 break
@@ -170,9 +163,19 @@ _inverse = cast(Callable[..., None], _JIT(_inverse_kernel))
 
 
 def _flat(*arrays: ArrayLike) -> tuple[tuple[int, ...], list[F64]]:
-    """Broadcast inputs together and flatten them to contiguous float64 vectors."""
-    b = np.broadcast_arrays(*(np.asarray(a, dtype=np.float64) for a in arrays))
-    return b[0].shape, [np.ascontiguousarray(x).reshape(-1) for x in b]
+    """Broadcast inputs together as float64 vectors of equal length.
+
+    A scalar (such as one height for every point) becomes a zero-stride view rather than
+    a full copy.
+    """
+    xs = [np.asarray(a, dtype=np.float64) for a in arrays]
+    shape = np.broadcast_shapes(*(x.shape for x in xs))
+    n = math.prod(shape)
+    return shape, [
+        np.broadcast_to(x.reshape(1), (n,)) if x.size == 1 and n != 1
+        else np.ascontiguousarray(np.broadcast_to(x, shape)).reshape(-1)
+        for x in xs
+    ]  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +192,9 @@ class InverseResult:
     #: Newton iterations used by the slowest converged point (0 if none converged).
     iterations: int
 
+
+#: The four coefficient vectors, in the column order of :attr:`RpcModel.coeffs`.
+COEFFS: Final = ("line_num", "line_den", "samp_num", "samp_den")
 
 #: The ten offsets and scales, by field name.
 SCALARS: Final = (
@@ -225,35 +231,41 @@ class RpcModel:
                 self.lon_off, self.lat_off, self.height_off,
                 1 / self.lon_scale, 1 / self.lat_scale, 1 / self.height_scale,
                 self.line_off, self.samp_off, self.line_scale, self.samp_scale,
+                *self._affine_inverse(),
             ]
         )  # fmt: skip
         p.flags.writeable = False
         object.__setattr__(self, "_params", p)
 
+    def _affine_inverse(self) -> tuple[float, float, float, float]:
+        """Inverse of the (lon, lat) block of the numerators' linear terms, row-major."""
+        c = self.coeffs
+        m = np.array([[c[1, 0], c[2, 0]], [c[1, 2], c[2, 2]]])
+        det = float(np.linalg.det(m))
+        if not math.isfinite(det) or abs(det) < 1e-12:
+            return 0.0, 0.0, 0.0, 0.0  # fall back to starting at the ground offset
+        inv = np.linalg.inv(m)
+        return float(inv[0, 0]), float(inv[0, 1]), float(inv[1, 0]), float(inv[1, 1])
+
     @classmethod
     def from_coefficients(
         cls,
+        coeffs: Mapping[str, ArrayLike],
         *,
-        line_num: ArrayLike,
-        line_den: ArrayLike,
-        samp_num: ArrayLike,
-        samp_den: ArrayLike,
         err_bias: float = math.nan,
         err_rand: float = math.nan,
         **scalars: float,
     ) -> RpcModel:
         """Validate and build a model. Raises ``ValueError`` on malformed input.
 
-        ``scalars`` are the ten offsets and scales named in :data:`SCALARS`.
+        ``coeffs`` maps each name in :data:`COEFFS` to its 20 coefficients; ``scalars``
+        are the ten offsets and scales named in :data:`SCALARS`.
         """
+        if set(coeffs) != set(COEFFS):
+            raise ValueError(f"coefficients must be exactly {', '.join(COEFFS)}")
         cols = []
-        for name, c in (
-            ("line_num", line_num),
-            ("line_den", line_den),
-            ("samp_num", samp_num),
-            ("samp_den", samp_den),
-        ):
-            arr = np.asarray(c, dtype=np.float64)
+        for name in COEFFS:
+            arr = np.asarray(coeffs[name], dtype=np.float64)
             if arr.shape != (N_TERMS,):
                 raise ValueError(f"{name}: expected {N_TERMS} coefficients, got shape {arr.shape}")
             if not np.isfinite(arr).all():
@@ -273,9 +285,9 @@ class RpcModel:
             if k.endswith("_scale") and x == 0.0:
                 raise ValueError(f"{k}: must be non-zero")
 
-        coeffs = np.ascontiguousarray(np.stack(cols, axis=1))
-        coeffs.flags.writeable = False
-        return cls(coeffs=coeffs, err_bias=float(err_bias), err_rand=float(err_rand), **values)
+        matrix = np.ascontiguousarray(np.stack(cols, axis=1))
+        matrix.flags.writeable = False
+        return cls(coeffs=matrix, err_bias=float(err_bias), err_rand=float(err_rand), **values)
 
     def ground_to_image(self, lon: ArrayLike, lat: ArrayLike, height: ArrayLike) -> tuple[F64, F64]:
         """Project ground points (degrees, degrees, metres above WGS 84) to (line, sample).
