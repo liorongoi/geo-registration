@@ -130,7 +130,7 @@ def build_parser() -> argparse.ArgumentParser:
             "--retries",
             type=_non_negative_int,
             default=fetch_mod.DEFAULT_RETRIES,
-            help="resume attempts per file after a dropped connection or server error",
+            help="retries in a row without progress after a dropped connection or server error",
         )
         sp.set_defaults(fn=fn)
     sub.choices["fetch"].add_argument("--only", nargs="*", help="item ids to fetch")

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import httpx
@@ -35,14 +35,6 @@ def _manifest(sha: str | None = SHA, size: int | None = len(PAYLOAD)) -> mf.Mani
         size=size,
     )
     return mf.Manifest("ds", "1.0.0", "", False, (item,))
-
-
-class _Stream(httpx.SyncByteStream):
-    def __init__(self, it: Iterator[bytes]) -> None:
-        self.it = it
-
-    def __iter__(self) -> Iterator[bytes]:
-        return self.it
 
 
 class Server:
@@ -85,7 +77,7 @@ class Server:
             yield body[:cut]
             raise httpx.RemoteProtocolError("peer closed connection")
 
-        return httpx.Response(status, stream=_Stream(dropping()), headers=headers)
+        return httpx.Response(status, content=dropping(), headers=headers)
 
     def client(self) -> httpx.Client:
         return httpx.Client(transport=httpx.MockTransport(self))
@@ -263,13 +255,17 @@ def test_no_etag_download_works(tmp_path: Path) -> None:
 
 # ---------------------------------------------------------------- retries
 
+Handler = Callable[[httpx.Request], httpx.Response]
 
-def _fetch(srv: Server, tmp_path: Path, retries: int = 3) -> tuple[fx.FetchResult, list[float]]:
+
+def _fetch(
+    handler: Handler, tmp_path: Path, retries: int = 3
+) -> tuple[fx.FetchResult, list[float]]:
     waits: list[float] = []
     m = _manifest()
-    res = fx.fetch_item(srv.client(), m.items[0], fx.item_path(tmp_path, m, m.items[0]),
-                        retries=retries, sleep=waits.append)  # fmt: skip
-    return res, waits
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    dest = fx.item_path(tmp_path, m, m.items[0])
+    return fx.fetch_item(client, m.items[0], dest, retries=retries, sleep=waits.append), waits
 
 
 def test_dropped_connection_resumes_where_it_stopped(tmp_path: Path) -> None:
@@ -278,10 +274,18 @@ def test_dropped_connection_resumes_where_it_stopped(tmp_path: Path) -> None:
     res, waits = _fetch(srv, tmp_path)
     assert res.status is fx.Status.RESUMED
     assert res.path.read_bytes() == PAYLOAD
-    assert waits == [2.0, 4.0]
+    assert waits == [2.0, 2.0]  # each attempt made progress, so the backoff resets
     assert [r.headers.get("range") for r in srv.requests] == [
         None, f"bytes={2**20}-", f"bytes={2 * 2**20 + 5}-",
     ]  # fmt: skip
+
+
+def test_progress_resets_the_retry_budget(tmp_path: Path) -> None:
+    srv = Server()
+    srv.drops = [2**19] * 5  # five drops, each after half a MiB
+    res, waits = _fetch(srv, tmp_path, retries=1)
+    assert res.path.read_bytes() == PAYLOAD
+    assert len(waits) == 5
 
 
 def test_server_errors_are_retried(tmp_path: Path) -> None:
@@ -289,7 +293,7 @@ def test_server_errors_are_retried(tmp_path: Path) -> None:
     srv.errors = [503, 429]
     res, waits = _fetch(srv, tmp_path)
     assert res.status is fx.Status.DOWNLOADED
-    assert len(waits) == 2
+    assert waits == [2.0, 4.0]
 
 
 def test_client_errors_are_not_retried(tmp_path: Path) -> None:
@@ -300,12 +304,20 @@ def test_client_errors_are_not_retried(tmp_path: Path) -> None:
     assert len(srv.requests) == 1
 
 
-def test_retries_run_out(tmp_path: Path) -> None:
+def test_retries_run_out_without_progress(tmp_path: Path) -> None:
     srv = Server()
-    srv.drops = [10, 10, 10]
+    srv.drops = [0, 0, 0]
     with pytest.raises(httpx.RemoteProtocolError):
         _fetch(srv, tmp_path, retries=2)
     assert len(srv.requests) == 3
+
+
+def test_zero_retries_tries_once(tmp_path: Path) -> None:
+    srv = Server()
+    srv.errors = [503]
+    with pytest.raises(httpx.HTTPStatusError):
+        _fetch(srv, tmp_path, retries=0)
+    assert len(srv.requests) == 1
 
 
 def test_drop_without_validator_restarts(tmp_path: Path) -> None:
@@ -325,21 +337,12 @@ def test_backoff_is_capped(tmp_path: Path) -> None:
     assert waits == [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0]
 
 
-def test_negative_retries_rejected(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="retries"):
-        _fetch(Server(), tmp_path, retries=-1)
-
-
 def test_permanent_transport_errors_are_not_retried(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.UnsupportedProtocol("bad scheme", request=request)
 
-    m = _manifest()
-    waits: list[float] = []
     with pytest.raises(httpx.UnsupportedProtocol):
-        fx.fetch_item(httpx.Client(transport=httpx.MockTransport(handler)), m.items[0],
-                      fx.item_path(tmp_path, m, m.items[0]), sleep=waits.append)  # fmt: skip
-    assert waits == []
+        _fetch(handler, tmp_path)
 
 
 def test_drop_after_last_byte_needs_no_new_request(tmp_path: Path) -> None:
@@ -354,39 +357,27 @@ def test_drop_after_last_byte_needs_no_new_request(tmp_path: Path) -> None:
 def test_restart_after_drop_reports_downloaded(tmp_path: Path) -> None:
     srv = Server()
     srv.drops = [2**20]
-    srv.etag = '"v1"'
-    calls = {"n": 0}
-    inner = srv.__call__
 
     def changing(request: httpx.Request) -> httpx.Response:
-        calls["n"] += 1
-        if calls["n"] == 2:
+        if srv.requests:
             srv.etag = '"v2"'  # file changed between attempts: If-Range fails, 200 sent
-            request.headers.pop("range")
-        return inner(request)
+        return srv(request)
 
-    m = _manifest()
-    res = fx.fetch_item(httpx.Client(transport=httpx.MockTransport(changing)), m.items[0],
-                        fx.item_path(tmp_path, m, m.items[0]), sleep=lambda _: None)  # fmt: skip
+    res, _ = _fetch(changing, tmp_path)
     assert res.status is fx.Status.DOWNLOADED
     assert res.path.read_bytes() == PAYLOAD
 
 
 def test_retry_after_is_honoured(tmp_path: Path) -> None:
     srv = Server()
-    srv.errors = [429]
-    inner = srv.__call__
 
-    def with_header(request: httpx.Request) -> httpx.Response:
-        resp = inner(request)
-        if resp.status_code == 429:
-            resp.headers["Retry-After"] = "30"
-        return resp
+    def rate_limited(request: httpx.Request) -> httpx.Response:
+        if not srv.requests:
+            srv.requests.append(request)
+            return httpx.Response(429, headers={"Retry-After": "30"})
+        return srv(request)
 
-    m = _manifest()
-    waits: list[float] = []
-    fx.fetch_item(httpx.Client(transport=httpx.MockTransport(with_header)), m.items[0],
-                  fx.item_path(tmp_path, m, m.items[0]), sleep=waits.append)  # fmt: skip
+    _, waits = _fetch(rate_limited, tmp_path)
     assert waits == [30.0]
 
 

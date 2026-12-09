@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import httpx
 
@@ -169,7 +169,8 @@ def _stream_into(
     """Download the rest of the file into ``p``; returns how it was obtained."""
     # If-Range: the server sends only the rest when the file is unchanged, otherwise the
     # whole new file with 200, so bytes from two versions can never be spliced together.
-    resuming = p.offset > 0
+    # Without a validator nothing proves the remote file is unchanged, so start over.
+    resuming = p.offset > 0 and p.validator_file.exists()
     # identity: offsets count the bytes on disk, so Range must address the same bytes, not
     # those of a compressed transfer encoding.
     headers = {"Accept-Encoding": "identity"}
@@ -202,48 +203,25 @@ def _stream_into(
     return Status.RESUMED if appending else Status.DOWNLOADED
 
 
-def _transient(exc: Exception) -> bool:
-    """Errors worth retrying: the connection, not the request, went wrong."""
+#: Failures where retrying can help: the connection, not the request, went wrong.
+_TRANSIENT: Final = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
+
+
+def _transient(exc: httpx.HTTPError) -> bool:
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code
         return code >= 500 or code == 429
-    # A bad URL scheme, a malformed request or a proxy refusal fails the same way again.
-    permanent = (httpx.UnsupportedProtocol, httpx.LocalProtocolError, httpx.ProxyError)
-    return isinstance(exc, httpx.TransportError) and not isinstance(exc, permanent)
+    return isinstance(exc, _TRANSIENT)
 
 
-def _backoff(exc: Exception, attempt: int) -> float:
-    """Seconds to wait before retry ``attempt``, honouring a numeric ``Retry-After``."""
-    wait = min(BACKOFF_BASE * 2.0 ** min(attempt, 32), BACKOFF_MAX)  # capped: no overflow
+def _backoff(exc: httpx.HTTPError, failures: int) -> float:
+    """Seconds to wait after ``failures`` failures in a row; honours numeric Retry-After."""
+    wait = min(BACKOFF_BASE * 2.0 ** min(failures - 1, 32), BACKOFF_MAX)  # no overflow
     if isinstance(exc, httpx.HTTPStatusError):
         after = exc.response.headers.get("retry-after", "")
         if after.isdigit():
             wait = max(wait, min(float(after), BACKOFF_MAX))
     return wait
-
-
-def _stream_with_retries(  # noqa: PLR0917 (private helper)
-    client: httpx.Client,
-    item: Item,
-    p: _Partial,
-    progress: Callable[[str, int], None] | None,
-    retries: int,
-    sleep: Callable[[float], None],
-) -> Status:
-    for attempt in range(retries + 1):
-        try:
-            # The last attempt's status: RESUMED only if it appended to bytes kept from
-            # before; a 200 after a drop replaced them, so the file was downloaded anew.
-            return _stream_into(client, item, p, progress)
-        except (httpx.HTTPStatusError, httpx.TransportError) as exc:
-            if attempt == retries or not _transient(exc):
-                raise
-            if not p.validator_file.exists():
-                p.discard()  # no ETag or Last-Modified: resuming could splice two versions
-            elif item.size is not None and p.offset == item.size:
-                return Status.RESUMED  # dropped after the last byte: a Range would get 416
-            sleep(_backoff(exc, attempt))
-    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def fetch_item(
@@ -257,18 +235,33 @@ def fetch_item(
 ) -> FetchResult:
     """Download one item to ``dest`` (resuming, retrying and verifying); idempotent.
 
-    ``retries`` is the number of extra attempts after a transient error (0: try once).
+    ``retries`` bounds the transient failures in a row that made no progress; any attempt
+    that received bytes resets the count, so a long download on a flaky mirror keeps going.
     """
-    if retries < 0:
-        raise ValueError(f"retries must be >= 0, got {retries}")
     if dest.exists() and (cached := _verify_cached(item, dest)):
         return cached
     dest.parent.mkdir(parents=True, exist_ok=True)
     p = _Partial.open(dest, item)
-    if item.size is not None and p.offset == item.size:
-        status = Status.RESUMED  # interrupted after the last byte, before the rename
-    else:
-        status = _stream_with_retries(client, item, p, progress, retries, sleep)
+    failures = 0
+    while True:
+        if item.size is not None and p.offset == item.size:
+            # Every byte is on disk (a Range request would get 416); the hash decides.
+            status = Status.RESUMED
+            break
+        before = p.offset
+        try:
+            # RESUMED only if this attempt appended to bytes kept from before.
+            status = _stream_into(client, item, p, progress)
+            break
+        except httpx.HTTPError as exc:
+            if not _transient(exc):
+                raise
+            if item.size is not None and p.offset == item.size:
+                continue  # dropped after the last byte: nothing to wait for
+            failures = 0 if p.offset > before else failures + 1
+            if failures > retries:
+                raise
+            sleep(_backoff(exc, max(failures, 1)))
     sha = p.hasher.hexdigest()
     try:
         _check(item, sha, p.offset)
