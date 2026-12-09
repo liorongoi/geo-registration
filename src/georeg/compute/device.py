@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import platform
 import subprocess
+import warnings
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
@@ -73,7 +74,11 @@ def _available(kind: DeviceKind) -> bool:
     if kind is DeviceKind.CUDA:
         return torch.cuda.is_available()
     if kind is DeviceKind.MPS:
-        return torch.backends.mps.is_available()
+        # On virtual Macs (CI runners) PyTorch warns that the paravirtual GPU lacks
+        # Metal 2.0 and reports MPS as unavailable. The answer is all we need.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            return torch.backends.mps.is_available()
     return True
 
 

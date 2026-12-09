@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import warnings
+
 import pytest
 import torch
 
@@ -88,3 +90,12 @@ def test_gpu_device_roundtrip() -> None:
 def test_malformed_device_strings(req: str, msg: str) -> None:
     with pytest.raises(ValueError, match=msg):
         select_device(req)
+
+
+def test_mps_probe_swallows_paravirtual_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    def warn_and_fail() -> bool:
+        warnings.warn("Skipping device Apple Paravirtual device", UserWarning, stacklevel=1)
+        return False
+
+    monkeypatch.setattr(torch.backends.mps, "is_available", warn_and_fail)
+    assert device_mod._available(DeviceKind.MPS) is False  # no warning escapes (-W error)
