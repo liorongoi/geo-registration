@@ -2,7 +2,10 @@
 
 Each file streams to ``<name>.part`` while it is hashed, so a finished download needs no
 second pass over the data. An interrupted download resumes with an HTTP Range request.
-A file is moved into place only after its size and SHA-256 match the manifest. A small
+Dropped connections, read timeouts and server errors (5xx, 429) are retried with
+exponential backoff, resuming from the bytes already on disk, so a slow or flaky mirror
+needs no manual re-runs. A file is moved into place only after its size and SHA-256
+match the manifest. A small
 ``.verified`` stamp (size, mtime, hash) lets later runs skip re-hashing large files.
 """
 
@@ -11,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -25,6 +29,13 @@ from georeg.data.manifest import Item, Manifest
 CHUNK = 4 * 2**20  # 4 MiB: large enough to keep syscalls cheap, small enough to stream
 DEFAULT_WORKERS = 4
 USER_AGENT = "georeg-data/0.1"
+#: Seconds without a byte before a read gives up. Some academic mirrors stall for over a
+#: minute mid-file; a stalled read is then resumed (see DEFAULT_RETRIES).
+DEFAULT_READ_TIMEOUT = 180.0
+DEFAULT_RETRIES = 8
+#: Backoff before retry n is min(BACKOFF_BASE * 2**n, BACKOFF_MAX) seconds.
+BACKOFF_BASE = 2.0
+BACKOFF_MAX = 60.0
 
 
 class FetchError(RuntimeError):
@@ -171,8 +182,10 @@ def _stream_into(
             validator = resp.headers.get("etag") or resp.headers.get("last-modified")
             if validator and not validator.startswith("W/"):  # weak ETags are not exact
                 p.validator_file.write_text(validator)
-        with p.part.open("ab" if appending else "wb") as f:
-            for chunk in resp.iter_bytes(CHUNK):
+        # Chunks as they arrive (not re-buffered to CHUNK), so a dropped connection loses
+        # nothing already received; the file object buffers the writes.
+        with p.part.open("ab" if appending else "wb", buffering=CHUNK) as f:
+            for chunk in resp.iter_bytes():
                 f.write(chunk)
                 p.hasher.update(chunk)
                 p.offset += len(chunk)
@@ -185,13 +198,48 @@ def _stream_into(
     return Status.RESUMED if appending else Status.DOWNLOADED
 
 
+def _transient(exc: Exception) -> bool:
+    """Errors worth retrying: the connection, not the request, went wrong."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        return code >= 500 or code == 429
+    return isinstance(exc, httpx.TransportError)
+
+
+def _stream_with_retries(  # noqa: PLR0917 (private helper)
+    client: httpx.Client,
+    item: Item,
+    p: _Partial,
+    progress: Callable[[str, int], None] | None,
+    retries: int,
+    sleep: Callable[[float], None],
+) -> Status:
+    resumed = False
+    for attempt in range(retries + 1):
+        try:
+            status = _stream_into(client, item, p, progress)
+        except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+            if attempt == retries or not _transient(exc):
+                raise
+            if not p.validator_file.exists():
+                p.discard()  # no ETag or Last-Modified: resuming could splice two versions
+            resumed = resumed or p.offset > 0
+            sleep(min(BACKOFF_BASE * 2**attempt, BACKOFF_MAX))
+            continue
+        return Status.RESUMED if resumed else status
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 def fetch_item(
     client: httpx.Client,
     item: Item,
     dest: Path,
     progress: Callable[[str, int], None] | None = None,
+    *,
+    retries: int = DEFAULT_RETRIES,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> FetchResult:
-    """Download one item to ``dest`` (resuming and verifying); idempotent."""
+    """Download one item to ``dest`` (resuming, retrying and verifying); idempotent."""
     if dest.exists() and (cached := _verify_cached(item, dest)):
         return cached
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -199,7 +247,7 @@ def fetch_item(
     if item.size is not None and p.offset == item.size:
         status = Status.RESUMED  # interrupted after the last byte, before the rename
     else:
-        status = _stream_into(client, item, p, progress)
+        status = _stream_with_retries(client, item, p, progress, retries, sleep)
     sha = p.hasher.hexdigest()
     try:
         _check(item, sha, p.offset)
@@ -212,7 +260,7 @@ def fetch_item(
     return FetchResult(item.id, dest, sha, p.offset, status)
 
 
-def make_client(timeout: float = 60.0) -> httpx.Client:
+def make_client(timeout: float = DEFAULT_READ_TIMEOUT) -> httpx.Client:
     """HTTP client tuned for many parallel large downloads."""
     return httpx.Client(
         follow_redirects=True,
@@ -230,6 +278,7 @@ def fetch_manifest(
     workers: int = DEFAULT_WORKERS,
     client: httpx.Client | None = None,
     progress: Callable[[str, int], None] | None = None,
+    retries: int = DEFAULT_RETRIES,
 ) -> list[FetchResult]:
     """Fetch every item (or those in ``only``) concurrently. Raises if any fails."""
     items = [it for it in manifest.items if only is None or it.id in only]
@@ -244,7 +293,9 @@ def fetch_manifest(
     try:
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             futures = {
-                pool.submit(fetch_item, http, it, item_path(root, manifest, it), progress): it
+                pool.submit(
+                    fetch_item, http, it, item_path(root, manifest, it), progress, retries=retries
+                ): it
                 for it in items
             }
             for fut in as_completed(futures):

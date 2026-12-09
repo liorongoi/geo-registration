@@ -55,7 +55,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     progress = _progress_printer()
     only = set(args.only) if args.only else None
     results = fetch_mod.fetch_manifest(
-        m, args.root, only=only, workers=args.workers, progress=progress
+        m, args.root, only=only, workers=args.workers, progress=progress, retries=args.retries
     )
     for r in results:
         print(f"{r.status.value:10s} {r.item_id}  {r.size / 2**20:,.1f} MiB  {r.path}")
@@ -69,7 +69,9 @@ def cmd_freeze(args: argparse.Namespace) -> int:
         print("already frozen at this version; give a new --version", file=sys.stderr)
         return 1
     progress = _progress_printer()
-    results = fetch_mod.fetch_manifest(m, args.root, workers=args.workers, progress=progress)
+    results = fetch_mod.fetch_manifest(
+        m, args.root, workers=args.workers, progress=progress, retries=args.retries
+    )
     frozen = m.with_checksums({r.item_id: (r.sha256, r.size) for r in results}, args.version)
     frozen.validate()
     header = mf.leading_comments(text)
@@ -117,6 +119,12 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("manifest", type=Path)
         sp.add_argument("--root", type=Path, required=True, help="local data directory")
         sp.add_argument("--workers", type=int, default=fetch_mod.DEFAULT_WORKERS)
+        sp.add_argument(
+            "--retries",
+            type=int,
+            default=fetch_mod.DEFAULT_RETRIES,
+            help="resume attempts per file after a dropped connection or server error",
+        )
         sp.set_defaults(fn=fn)
     sub.choices["fetch"].add_argument("--only", nargs="*", help="item ids to fetch")
     sub.choices["freeze"].add_argument("--version", required=True, help="new version")

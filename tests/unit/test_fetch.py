@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import httpx
@@ -36,6 +37,14 @@ def _manifest(sha: str | None = SHA, size: int | None = len(PAYLOAD)) -> mf.Mani
     return mf.Manifest("ds", "1.0.0", "", False, (item,))
 
 
+class _Stream(httpx.SyncByteStream):
+    def __init__(self, it: Iterator[bytes]) -> None:
+        self.it = it
+
+    def __iter__(self) -> Iterator[bytes]:
+        return self.it
+
+
 class Server:
     """Mock HTTP server with Range support and switchable misbehaviour."""
 
@@ -46,9 +55,15 @@ class Server:
         self.status = 200
         self.etag = '"v1"'
         self.send_etag = True
+        #: Per request, in order: drop the connection after this many body bytes.
+        self.drops: list[int] = []
+        #: Per request, in order: answer with this status instead.
+        self.errors: list[int] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if self.errors:
+            return httpx.Response(self.errors.pop(0))
         if self.status != 200:
             return httpx.Response(self.status)
         headers = {"ETag": self.etag} if self.send_etag else {}
@@ -58,8 +73,19 @@ class Server:
             start = int(rng.removeprefix("bytes=").rstrip("-"))
             if start >= len(self.body):
                 return httpx.Response(416, headers={"Content-Range": f"bytes */{len(self.body)}"})
-            return httpx.Response(206, content=self.body[start:], headers=headers)
-        return httpx.Response(200, content=self.body, headers=headers)
+            return self._send(206, self.body[start:], headers)
+        return self._send(200, self.body, headers)
+
+    def _send(self, status: int, body: bytes, headers: dict[str, str]) -> httpx.Response:
+        if not self.drops:
+            return httpx.Response(status, content=body, headers=headers)
+        cut = self.drops.pop(0)
+
+        def dropping() -> Iterator[bytes]:
+            yield body[:cut]
+            raise httpx.RemoteProtocolError("peer closed connection")
+
+        return httpx.Response(status, stream=_Stream(dropping()), headers=headers)
 
     def client(self) -> httpx.Client:
         return httpx.Client(transport=httpx.MockTransport(self))
@@ -233,3 +259,67 @@ def test_no_etag_download_works(tmp_path: Path) -> None:
     srv.send_etag = False
     [res] = fx.fetch_manifest(_manifest(), tmp_path, client=srv.client())
     assert res.status is fx.Status.DOWNLOADED
+
+
+# ---------------------------------------------------------------- retries
+
+
+def _fetch(srv: Server, tmp_path: Path, retries: int = 3) -> tuple[fx.FetchResult, list[float]]:
+    waits: list[float] = []
+    m = _manifest()
+    res = fx.fetch_item(srv.client(), m.items[0], fx.item_path(tmp_path, m, m.items[0]),
+                        retries=retries, sleep=waits.append)  # fmt: skip
+    return res, waits
+
+
+def test_dropped_connection_resumes_where_it_stopped(tmp_path: Path) -> None:
+    srv = Server()
+    srv.drops = [2**20, 2**20 + 5]
+    res, waits = _fetch(srv, tmp_path)
+    assert res.status is fx.Status.RESUMED
+    assert res.path.read_bytes() == PAYLOAD
+    assert waits == [2.0, 4.0]
+    assert [r.headers.get("range") for r in srv.requests] == [
+        None, f"bytes={2**20}-", f"bytes={2 * 2**20 + 5}-",
+    ]  # fmt: skip
+
+
+def test_server_errors_are_retried(tmp_path: Path) -> None:
+    srv = Server()
+    srv.errors = [503, 429]
+    res, waits = _fetch(srv, tmp_path)
+    assert res.status is fx.Status.DOWNLOADED
+    assert len(waits) == 2
+
+
+def test_client_errors_are_not_retried(tmp_path: Path) -> None:
+    srv = Server()
+    srv.errors = [404]
+    with pytest.raises(httpx.HTTPStatusError):
+        _fetch(srv, tmp_path)
+    assert len(srv.requests) == 1
+
+
+def test_retries_run_out(tmp_path: Path) -> None:
+    srv = Server()
+    srv.drops = [10, 10, 10]
+    with pytest.raises(httpx.RemoteProtocolError):
+        _fetch(srv, tmp_path, retries=2)
+    assert len(srv.requests) == 3
+
+
+def test_drop_without_validator_restarts(tmp_path: Path) -> None:
+    srv = Server()
+    srv.send_etag = False
+    srv.drops = [2**20]
+    res, _ = _fetch(srv, tmp_path)
+    assert res.status is fx.Status.DOWNLOADED
+    assert res.path.read_bytes() == PAYLOAD
+    assert all("range" not in r.headers for r in srv.requests)
+
+
+def test_backoff_is_capped(tmp_path: Path) -> None:
+    srv = Server()
+    srv.errors = [500] * 7
+    _, waits = _fetch(srv, tmp_path, retries=7)
+    assert waits == [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0]
