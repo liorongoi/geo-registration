@@ -67,3 +67,20 @@ benchmarking), DFC2019 (WorldView-3 again, IEEE account needed).
 RPC and the products' own georeferencing agree within about 30 m (Cartosat-3) and 800 m
 (Cartosat-1 ortho-kit), as expected before registration. Phase 1's RPC loader must find
 `*_RPC_ORG.TXT` and a shared `BAND_RPC.txt`. The archives carry no licence or readme.
+
+### ZY-3 check (benchmark Mac, 2026-12-09)
+
+`zy3-whu-tlc` is frozen at 1.0.0: one 11.1 GB RAR 5 archive (30.7 GB unpacked, 2,599 entries).
+The download needed 7 resumes from a slow server, which led to the automatic retries in
+`georeg-data fetch`.
+
+| Split | Scenes | Images | RPC | DSM |
+|---|---:|---:|---|---|
+| train | 127 | 381 views of 5120 x 5120, uint16 | `0000/0001/0002.rpc` beside each `.tif`, read by GDAL as is | one 5 m float32 `ground_truth.tif` per scene, `.tfw`, no CRS |
+| test | 46 | 138 | same | same |
+
+**The geolocation is synthetic.** The authors moved every scene to a made-up place (the
+sample scene sits near 30 N, 135 W, in the Pacific), keeping images, RPCs and DSM consistent
+with each other. ZY-3 therefore tests RPC maths, multi-view matching and checks against its
+own DSM, but not registration to real-world references; Cartosat covers that. The archive
+carries no licence or readme.

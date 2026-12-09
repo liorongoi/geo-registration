@@ -5,8 +5,8 @@ second pass over the data. An interrupted download resumes with an HTTP Range re
 Dropped connections, read timeouts and server errors (5xx, 429) are retried with
 exponential backoff, resuming from the bytes already on disk, so a slow or flaky mirror
 needs no manual re-runs. A file is moved into place only after its size and SHA-256
-match the manifest. A small
-``.verified`` stamp (size, mtime, hash) lets later runs skip re-hashing large files.
+match the manifest. A small ``.verified`` stamp (size, mtime, hash) lets later runs skip
+re-hashing large files.
 """
 
 from __future__ import annotations
@@ -170,7 +170,11 @@ def _stream_into(
     # If-Range: the server sends only the rest when the file is unchanged, otherwise the
     # whole new file with 200, so bytes from two versions can never be spliced together.
     resuming = p.offset > 0
-    headers = {"Range": f"bytes={p.offset}-", "If-Range": p.validator} if resuming else {}
+    # identity: offsets count the bytes on disk, so Range must address the same bytes, not
+    # those of a compressed transfer encoding.
+    headers = {"Accept-Encoding": "identity"}
+    if resuming:
+        headers |= {"Range": f"bytes={p.offset}-", "If-Range": p.validator}
     with client.stream("GET", item.url, headers=headers) as resp:
         if resuming and resp.status_code == 416:
             p.discard()  # the server will not resume this file: start over
@@ -203,7 +207,19 @@ def _transient(exc: Exception) -> bool:
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code
         return code >= 500 or code == 429
-    return isinstance(exc, httpx.TransportError)
+    # A bad URL scheme, a malformed request or a proxy refusal fails the same way again.
+    permanent = (httpx.UnsupportedProtocol, httpx.LocalProtocolError, httpx.ProxyError)
+    return isinstance(exc, httpx.TransportError) and not isinstance(exc, permanent)
+
+
+def _backoff(exc: Exception, attempt: int) -> float:
+    """Seconds to wait before retry ``attempt``, honouring a numeric ``Retry-After``."""
+    wait = min(BACKOFF_BASE * 2.0 ** min(attempt, 32), BACKOFF_MAX)  # capped: no overflow
+    if isinstance(exc, httpx.HTTPStatusError):
+        after = exc.response.headers.get("retry-after", "")
+        if after.isdigit():
+            wait = max(wait, min(float(after), BACKOFF_MAX))
+    return wait
 
 
 def _stream_with_retries(  # noqa: PLR0917 (private helper)
@@ -214,19 +230,19 @@ def _stream_with_retries(  # noqa: PLR0917 (private helper)
     retries: int,
     sleep: Callable[[float], None],
 ) -> Status:
-    resumed = False
     for attempt in range(retries + 1):
         try:
-            status = _stream_into(client, item, p, progress)
+            # The last attempt's status: RESUMED only if it appended to bytes kept from
+            # before; a 200 after a drop replaced them, so the file was downloaded anew.
+            return _stream_into(client, item, p, progress)
         except (httpx.HTTPStatusError, httpx.TransportError) as exc:
             if attempt == retries or not _transient(exc):
                 raise
             if not p.validator_file.exists():
                 p.discard()  # no ETag or Last-Modified: resuming could splice two versions
-            resumed = resumed or p.offset > 0
-            sleep(min(BACKOFF_BASE * 2**attempt, BACKOFF_MAX))
-            continue
-        return Status.RESUMED if resumed else status
+            elif item.size is not None and p.offset == item.size:
+                return Status.RESUMED  # dropped after the last byte: a Range would get 416
+            sleep(_backoff(exc, attempt))
     raise AssertionError("unreachable")  # pragma: no cover
 
 
@@ -239,7 +255,12 @@ def fetch_item(
     retries: int = DEFAULT_RETRIES,
     sleep: Callable[[float], None] = time.sleep,
 ) -> FetchResult:
-    """Download one item to ``dest`` (resuming, retrying and verifying); idempotent."""
+    """Download one item to ``dest`` (resuming, retrying and verifying); idempotent.
+
+    ``retries`` is the number of extra attempts after a transient error (0: try once).
+    """
+    if retries < 0:
+        raise ValueError(f"retries must be >= 0, got {retries}")
     if dest.exists() and (cached := _verify_cached(item, dest)):
         return cached
     dest.parent.mkdir(parents=True, exist_ok=True)

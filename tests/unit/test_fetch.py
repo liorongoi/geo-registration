@@ -323,3 +323,74 @@ def test_backoff_is_capped(tmp_path: Path) -> None:
     srv.errors = [500] * 7
     _, waits = _fetch(srv, tmp_path, retries=7)
     assert waits == [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0]
+
+
+def test_negative_retries_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="retries"):
+        _fetch(Server(), tmp_path, retries=-1)
+
+
+def test_permanent_transport_errors_are_not_retried(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.UnsupportedProtocol("bad scheme", request=request)
+
+    m = _manifest()
+    waits: list[float] = []
+    with pytest.raises(httpx.UnsupportedProtocol):
+        fx.fetch_item(httpx.Client(transport=httpx.MockTransport(handler)), m.items[0],
+                      fx.item_path(tmp_path, m, m.items[0]), sleep=waits.append)  # fmt: skip
+    assert waits == []
+
+
+def test_drop_after_last_byte_needs_no_new_request(tmp_path: Path) -> None:
+    srv = Server()
+    srv.drops = [len(PAYLOAD)]
+    res, waits = _fetch(srv, tmp_path)
+    assert res.path.read_bytes() == PAYLOAD
+    assert len(srv.requests) == 1
+    assert waits == []
+
+
+def test_restart_after_drop_reports_downloaded(tmp_path: Path) -> None:
+    srv = Server()
+    srv.drops = [2**20]
+    srv.etag = '"v1"'
+    calls = {"n": 0}
+    inner = srv.__call__
+
+    def changing(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            srv.etag = '"v2"'  # file changed between attempts: If-Range fails, 200 sent
+            request.headers.pop("range")
+        return inner(request)
+
+    m = _manifest()
+    res = fx.fetch_item(httpx.Client(transport=httpx.MockTransport(changing)), m.items[0],
+                        fx.item_path(tmp_path, m, m.items[0]), sleep=lambda _: None)  # fmt: skip
+    assert res.status is fx.Status.DOWNLOADED
+    assert res.path.read_bytes() == PAYLOAD
+
+
+def test_retry_after_is_honoured(tmp_path: Path) -> None:
+    srv = Server()
+    srv.errors = [429]
+    inner = srv.__call__
+
+    def with_header(request: httpx.Request) -> httpx.Response:
+        resp = inner(request)
+        if resp.status_code == 429:
+            resp.headers["Retry-After"] = "30"
+        return resp
+
+    m = _manifest()
+    waits: list[float] = []
+    fx.fetch_item(httpx.Client(transport=httpx.MockTransport(with_header)), m.items[0],
+                  fx.item_path(tmp_path, m, m.items[0]), sleep=waits.append)  # fmt: skip
+    assert waits == [30.0]
+
+
+def test_downloads_ask_for_identity_encoding(tmp_path: Path) -> None:
+    srv = Server()
+    _fetch(srv, tmp_path)
+    assert srv.requests[0].headers["accept-encoding"] == "identity"

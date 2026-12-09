@@ -103,6 +103,13 @@ def cmd_stac_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _non_negative_int(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {value}")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="georeg-data", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -121,7 +128,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--workers", type=int, default=fetch_mod.DEFAULT_WORKERS)
         sp.add_argument(
             "--retries",
-            type=int,
+            type=_non_negative_int,
             default=fetch_mod.DEFAULT_RETRIES,
             help="resume attempts per file after a dropped connection or server error",
         )
