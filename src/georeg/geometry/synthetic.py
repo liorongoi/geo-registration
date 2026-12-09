@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from georeg.geometry.rpc import F64, N_TERMS, RpcModel
+from georeg.geometry._kernels import F64
+from georeg.geometry.rpc import N_TERMS, RpcModel
 
 #: Offsets and scales of a WorldView-like scene, about 35 000 x 36 000 pixels.
 SCENE: dict[str, float] = {

@@ -73,29 +73,6 @@ def test_shape_is_broadcast() -> None:
     assert out.shape == (3, 4)
 
 
-def test_wrapping_grid_interpolates_across_antimeridian() -> None:
-    t = from_origin(-180.0, 90.0, 1.0, 1.0)
-    lon = -180.0 + np.arange(360) + 0.5
-    v = np.tile(np.cos(np.radians(lon)).astype(np.float32), (180, 1))
-    g = Grid(v, t, wrap_lon=True)
-    # 179.9 E lies between the last post (179.5) and the first (-179.5).
-    assert float(g.sample(179.9, 0.0)) == pytest.approx(np.cos(np.radians(179.5)), abs=1e-6)
-    assert float(g.sample(-179.9, 0.0)) == pytest.approx(np.cos(np.radians(179.5)), abs=1e-6)
-    assert float(g.sample(540.2, 0.0)) == pytest.approx(float(g.sample(180.2, 0.0)), abs=1e-6)
-
-
-def test_wrapping_grid_first_post_stays_in_bounds() -> None:
-    # (lon - x0) / dx - 0.5 is a tiny negative here, and fx % cols rounds up to cols.
-    a = 1 / 24
-    t = Affine(a, 0, -180 - a / 2, 0, -a, 90.0)
-    v = np.zeros((3, 8640), np.float32)
-    v[:, 0] = 7.0
-    v[2, :] = 99.0
-    g = Grid(v, t, wrap_lon=True)
-    lon = np.nextafter(-180.0, -np.inf)
-    assert float(g.sample(lon, 90.0 - a / 2)) == pytest.approx(7.0)
-
-
 def test_grid_leaves_callers_array_writable() -> None:
     v = np.zeros((4, 4), np.float32)
     Grid(v, T)
@@ -166,35 +143,42 @@ def test_read_grid_rejects_projected_and_empty(tmp_path: Path) -> None:
         read_grid([], (0, 0, 1, 1))
 
 
-@pytest.mark.parametrize("extra_column", [False, True])
-def test_read_geoid_wraps(tmp_path: Path, extra_column: bool) -> None:
+def _global_geoid(tmp_path: Path, extra_column: bool) -> Path:
+    """A 0.5 degree global grid with values cos(lon) + 0.02 * lat."""
     step = 0.5
     cols = 720 + extra_column
     x0 = -180.0 - (step / 2 if extra_column else 0.0)
     t = from_origin(x0, 90.0, step, step)
-    p = _write(tmp_path / "geoid.tif", np.full((360, cols), 30.0, np.float32), t)
-    g = read_geoid(p)
-    assert g.wrap_lon
-    assert g.values.shape == (360, 720)
-    assert float(g.sample(179.99, 10.0)) == pytest.approx(30.0)
+    lon = x0 + (np.arange(cols) + 0.5) * step
+    lat = 90.0 - (np.arange(360) + 0.5) * step
+    v = np.cos(np.radians(lon))[np.newaxis, :] + 0.02 * lat[:, np.newaxis]
+    return _write(tmp_path / "geoid.tif", v.astype(np.float32), t)
 
 
-@pytest.mark.parametrize(
-    ("bounds", "wraps"), [((10.0, 5.0, 11.0, 6.0), False), ((179.5, 5.0, 180.0, 6.0), True)]
-)
-def test_read_geoid_window(tmp_path: Path, bounds: tuple[float, ...], wraps: bool) -> None:
-    t = from_origin(-180.0, 90.0, 0.5, 0.5)
-    p = _write(tmp_path / "geoid.tif", _plane(t, 360, 720, 30.0, 0.01, 0.02), t)
-    g = read_geoid(p, (bounds[0], bounds[1], bounds[2], bounds[3]))
-    assert g.wrap_lon is wraps
-    assert (g.values.size < 360 * 720) is not wraps
-    lon, lat = bounds[0] + 0.1, bounds[1] + 0.4
-    assert float(g.sample(lon, lat)) == pytest.approx(30.0 + 0.01 * lon + 0.02 * lat, abs=1e-4)
+def _geoid_at(lon: float, lat: float) -> float:
+    return float(np.cos(np.radians(lon)) + 0.02 * lat)
 
 
-def test_read_regional_geoid_does_not_wrap(tmp_path: Path) -> None:
-    p = _write(tmp_path / "regional.tif", np.zeros((10, 10), np.float32), T)
-    assert not read_geoid(p).wrap_lon
+@pytest.mark.parametrize("extra_column", [False, True])
+@pytest.mark.parametrize("bounds", [(10.0, 5.0, 11.0, 6.0), (179.6, 5.0, 180.4, 6.0),
+                                    (-180.3, -6.0, -179.5, -5.0)])  # fmt: skip
+def test_read_geoid_window(
+    tmp_path: Path, extra_column: bool, bounds: tuple[float, float, float, float]
+) -> None:
+    g = read_geoid(_global_geoid(tmp_path, extra_column), bounds)
+    assert g.values.shape[1] < 20  # a window, never the whole grid
+    for lon in np.linspace(bounds[0], bounds[2], 9):
+        lat = bounds[1] + 0.3
+        # Bilinear on cos(lon) at 0.5 degree posts: error below 4e-5.
+        assert float(g.sample(lon, lat)) == pytest.approx(_geoid_at(lon, lat), abs=1e-4)
+
+
+def test_read_regional_geoid_is_clipped(tmp_path: Path) -> None:
+    p = _write(tmp_path / "regional.tif", PLANE.values, T)
+    g = read_geoid(p, (35.0, 31.0, 35.2, 31.2))
+    assert g.transform.c == pytest.approx(35.0)
+    assert g.values.shape[0] <= 23
+    assert g.values.shape[1] <= 23
 
 
 # ---------------------------------------------------------------- HeightService

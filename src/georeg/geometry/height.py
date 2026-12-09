@@ -11,7 +11,9 @@ kernel. The geoid varies over tens of kilometres, so adding it at the 30 m DEM p
 instead of at each query point changes the result by far less than a millimetre.
 
 Grids follow GDAL's convention: the affine transform gives pixel corners, and values sit
-at pixel centres. A point outside the grid, or next to a nodata post, gets NaN.
+at pixel centres. A point outside the grid, or next to a nodata post, gets NaN. A grid
+never wraps: a window of a global geoid grid that crosses the antimeridian is read with
+its longitudes continuing past 180 instead.
 """
 
 from __future__ import annotations
@@ -33,63 +35,64 @@ from rasterio.crs import CRS
 from rasterio.transform import Affine
 from rasterio.windows import Window
 
-from georeg.geometry.rpc import F64, flatten_broadcast
+from georeg.geometry._kernels import F64, JIT, JIT_INLINE, flatten_broadcast
 
 F32 = NDArray[np.float32]
 
-#: EGM2008 undulation grid at 2.5 arc-minutes, as published on the PROJ CDN.
-EGM2008_FILE: Final = "us_nga_egm08_25.tif"
-
-#: Tolerance, in pixels, for points on the outermost posts.
+#: Tolerance, in pixels, for points on the outermost posts (rounding in the transform must
+#: not turn the last post into NaN).
 _EDGE_PX: Final = 1e-6
 
 
-def _bilinear_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
-    grid: F32, x0: float, y0: float, dx: float, dy: float, wrap: bool, lon: F64, lat: F64,
-    out: F64,
-) -> None:  # fmt: skip
-    rows, cols = grid.shape
+@JIT_INLINE
+def _at(  # noqa: PLR0917 (Numba kernels take positional arguments)
+    g: F32, x0: float, y0: float, dx: float, dy: float, lon: float, lat: float
+) -> float:
+    """Bilinear value of grid ``g`` at (lon, lat), or NaN outside it."""
+    rows, cols = g.shape
+    fx = (lon - x0) / dx - 0.5  # fractional pixel-centre coordinates
+    fy = (lat - y0) / dy - 0.5
+    # Written so NaN coordinates fail the test too.
+    if not (-_EDGE_PX <= fx <= cols - 1 + _EDGE_PX and -_EDGE_PX <= fy <= rows - 1 + _EDGE_PX):
+        return math.nan
+    fx = min(max(fx, 0.0), cols - 1.0)
+    fy = min(max(fy, 0.0), rows - 1.0)
+    # The last row/column interpolates from the one before it, with weight 1 on itself.
+    r = min(int(fy), max(rows - 2, 0))
+    c = min(int(fx), max(cols - 2, 0))
+    r1 = min(r + 1, rows - 1)
+    c1 = min(c + 1, cols - 1)
+    tx = fx - c
+    ty = fy - r
+    top = g[r, c] * (1.0 - tx) + g[r, c1] * tx
+    bottom = g[r1, c] * (1.0 - tx) + g[r1, c1] * tx
+    return float(top * (1.0 - ty) + bottom * ty)
+
+
+def _sample_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
+    g: F32, x0: float, y0: float, dx: float, dy: float, lon: F64, lat: F64, out: F64
+) -> None:
     for i in numba.prange(lon.shape[0]):
-        # Fractional pixel-centre coordinates.
-        fx = (lon[i] - x0) / dx - 0.5
-        fy = (lat[i] - y0) / dy - 0.5
-        out[i] = math.nan
-        # Points within _EDGE_PX of the outer posts count as on them (rounding in the
-        # transform must not turn the last post into NaN).
-        if not (math.isfinite(fx) and math.isfinite(fy)):
-            continue
-        if fy < -_EDGE_PX or fy > rows - 1 + _EDGE_PX:
-            continue
-        fy = min(max(fy, 0.0), rows - 1.0)
-        if wrap:
-            fx = fx % cols
-            if fx >= cols:  # a tiny negative fx rounds up to cols itself
-                fx = 0.0
-        elif fx < -_EDGE_PX or fx > cols - 1 + _EDGE_PX:
-            continue
-        else:
-            fx = min(max(fx, 0.0), cols - 1.0)
-        # The last row/column interpolates from the one before it (weight 1 on itself);
-        # a wrapping grid interpolates across the antimeridian instead.
-        r = min(int(fy), rows - 2) if rows > 1 else 0
-        if wrap:
-            c = int(fx)
-            c1 = (c + 1) % cols
-        else:
-            c = min(int(fx), cols - 2) if cols > 1 else 0
-            c1 = min(c + 1, cols - 1)
-        r1 = min(r + 1, rows - 1)
-        ty = fy - r
-        tx = fx - c
-        top = grid[r, c] * (1.0 - tx) + grid[r, c1] * tx
-        bottom = grid[r1, c] * (1.0 - tx) + grid[r1, c1] * tx
-        out[i] = top * (1.0 - ty) + bottom * ty
+        out[i] = _at(g, x0, y0, dx, dy, lon[i], lat[i])
 
 
-_bilinear = cast(
-    Callable[..., None],
-    numba.njit(parallel=True, cache=True, error_model="numpy")(_bilinear_kernel),
-)
+def _add_geoid_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
+    dem: F32, lon: F64, lat: F64, geoid: F32, x0: float, y0: float, dx: float, dy: float,
+    out: F32,
+) -> int:  # fmt: skip
+    """``out = dem + N`` at every DEM post; returns the posts with data but no geoid."""
+    gaps = 0
+    for r in numba.prange(dem.shape[0]):
+        for c in range(dem.shape[1]):
+            n = _at(geoid, x0, y0, dx, dy, lon[c], lat[r])
+            out[r, c] = dem[r, c] + n
+            if math.isnan(n) and not math.isnan(dem[r, c]):
+                gaps += 1
+    return gaps
+
+
+_sample = cast(Callable[..., None], JIT(_sample_kernel))
+_add_geoid = cast(Callable[..., int], JIT(_add_geoid_kernel))
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -98,8 +101,6 @@ class Grid:
 
     values: F32 = field(repr=False)
     transform: Affine
-    #: The grid spans all longitudes and wraps at the antimeridian (global geoid grids).
-    wrap_lon: bool = False
 
     def __post_init__(self) -> None:
         t = self.transform
@@ -107,10 +108,16 @@ class Grid:
             raise ValueError("grid values must be a 2-D float32 array")
         if t.b != 0 or t.d != 0 or t.a <= 0 or t.e >= 0:
             raise ValueError("grid must be north-up with no rotation")
-        # A read-only view, so the caller's own array stays writable.
+        # A read-only view: callers' own arrays stay writable.
         view = np.ascontiguousarray(self.values).view()
         view.flags.writeable = False
         object.__setattr__(self, "values", view)
+
+    def centres(self) -> tuple[F64, F64]:
+        """Longitudes of the post columns and latitudes of the post rows."""
+        t = self.transform
+        rows, cols = self.values.shape
+        return t.c + (np.arange(cols) + 0.5) * t.a, t.f + (np.arange(rows) + 0.5) * t.e
 
     def sample(self, lon: ArrayLike, lat: ArrayLike) -> F64:
         """Bilinear values at (lon, lat) in degrees; inputs broadcast together."""
@@ -118,7 +125,7 @@ class Grid:
         out = np.empty(x.shape[0])
         t = self.transform
         with np.errstate(all="ignore"):  # matches the compiled kernel when JIT is off
-            _bilinear(self.values, t.c, t.f, t.a, t.e, self.wrap_lon, x, y, out)
+            _sample(self.values, t.c, t.f, t.a, t.e, x, y, out)
         return out.reshape(shape)
 
 
@@ -127,12 +134,28 @@ def _check_geographic(crs: CRS | None, name: str) -> None:
         raise ValueError(f"{name}: expected geographic WGS 84 coordinates, got {crs}")
 
 
-def read_grid(paths: Sequence[Path], bounds: tuple[float, float, float, float]) -> Grid:
+Bounds = tuple[float, float, float, float]
+
+
+def _pixel_span(t: Affine, bounds: Bounds, pad: int) -> tuple[int, int, int, int]:
+    """Columns [c0, c1) and rows [r0, r1) of ``t``'s pixels covering ``bounds`` + ``pad``.
+
+    Not clipped to any raster, so the span can run past a grid's edges.
+    """
+    w, s, e, n = bounds
+    c0 = math.floor((w - t.c) / t.a) - pad
+    c1 = math.ceil((e - t.c) / t.a) + pad
+    r0 = math.floor((n - t.f) / t.e) - pad
+    r1 = math.ceil((s - t.f) / t.e) + pad
+    return c0, c1, r0, r1
+
+
+def read_grid(paths: Sequence[Path], bounds: Bounds) -> Grid:
     """Merge the rasters in ``paths`` over ``bounds`` (W, S, E, N degrees) into a grid.
 
-    At least one pixel of margin is added on each side so points on the edge can be
-    interpolated. The merged grid keeps the first raster's pixel grid: its edges are
-    snapped outwards to that raster's pixel edges, so no post is resampled.
+    One pixel of margin is added on each side so points on the edge can be interpolated.
+    The merged grid keeps the first raster's pixel grid (its edges are snapped outwards to
+    that raster's pixel edges), so no post is resampled.
     """
     if not paths:
         raise ValueError("no rasters given")
@@ -141,58 +164,43 @@ def read_grid(paths: Sequence[Path], bounds: tuple[float, float, float, float]) 
         for p, s in zip(paths, srcs, strict=True):
             _check_geographic(s.crs, p.name)
         t0 = srcs[0].transform
-        xres, yres = t0.a, -t0.e
-        w, s_, e, n = bounds
-        margin = (
-            t0.c + math.floor((w - xres - t0.c) / xres) * xres,
-            t0.f - math.ceil((t0.f - s_ + yres) / yres) * yres,
-            t0.c + math.ceil((e + xres - t0.c) / xres) * xres,
-            t0.f - math.floor((t0.f - n - yres) / yres) * yres,
-        )
-        nodata = srcs[0].nodata
+        c0, c1, r0, r1 = _pixel_span(t0, bounds, pad=1)
+        (w, n), (e, s_) = t0 @ (c0, r0), t0 @ (c1, r1)
         arr, transform = rasterio.merge.merge(
-            srcs, bounds=margin, dtype="float32", nodata=nodata, masked=True
+            srcs, bounds=(w, s_, e, n), dtype="float32", nodata=srcs[0].nodata, masked=True
         )
-    values = np.ma.filled(arr[0].astype(np.float32), np.nan)
-    return Grid(values, transform)
+    return Grid(arr[0].filled(np.nan), transform)
 
 
-def read_geoid(path: Path, bounds: tuple[float, float, float, float] | None = None) -> Grid:
-    """An undulation grid (metres), such as :data:`EGM2008_FILE`.
+def read_geoid(path: Path, bounds: Bounds) -> Grid:
+    """The undulation grid (metres) over ``bounds`` plus two pixels of margin.
 
-    With ``bounds`` (W, S, E, N degrees), only a window covering them plus two pixels of
-    margin is read; the whole grid is read only when that window crosses the antimeridian
-    of a global grid, or without ``bounds``.
+    A global grid (360 degrees wide, optionally with a repeated column at +180) is read
+    across the antimeridian as one window whose longitudes continue past 180.
     """
     with rasterio.open(path) as src:
         _check_geographic(src.crs, path.name)
         t = src.transform
-        span = t.a * src.width
-        # Pixel-is-point global grids can carry one duplicated column at +180.
-        wrap = abs(span - 360.0) < 1e-6 or abs(span - 360.0 - t.a) < 1e-6
-        cols = src.width - 1 if wrap and abs(span - 360.0) >= 1e-6 else src.width
-        window = None
-        if bounds is not None:
-            w, s_, e, n = bounds
-            c0, c1 = math.floor((w - t.c) / t.a) - 2, math.ceil((e - t.c) / t.a) + 2
-            r0, r1 = math.floor((n - t.f) / t.e) - 2, math.ceil((s_ - t.f) / t.e) + 2
-            c0, c1 = max(c0, 0), min(c1, cols)
-            r0, r1 = max(r0, 0), min(r1, src.height)
-            inside = not wrap or (c0 > 0 and c1 < cols)
-            if inside and c1 > c0 and r1 > r0:
-                window = Window(c0, r0, c1 - c0, r1 - r0)
-        if window is not None:
-            values = src.read(1, window=window, out_dtype="float32", masked=True)
-            return Grid(values.filled(np.nan), src.window_transform(window))
-        values = src.read(1, out_dtype="float32", masked=True).filled(np.nan)
-    return Grid(values[:, :cols], t, wrap_lon=wrap)
+        cols = round(360.0 / t.a)
+        is_global = src.width in (cols, cols + 1) and abs(cols * t.a - 360.0) < 1e-6
+        c0, c1, r0, r1 = _pixel_span(t, bounds, pad=2)
+        r0, r1 = max(r0, 0), min(r1, src.height)
+        if is_global:
+            band = src.read(1, window=Window(0, r0, cols, r1 - r0), out_dtype="float32",
+                            masked=True)  # fmt: skip
+            values = np.take(band.filled(np.nan), np.arange(c0, c1), axis=1, mode="wrap")
+        else:
+            c0, c1 = max(c0, 0), min(c1, src.width)
+            window = Window(c0, r0, c1 - c0, r1 - r0)
+            values = src.read(1, window=window, out_dtype="float32", masked=True).filled(np.nan)
+    return Grid(values, t @ Affine.translation(c0, r0))
 
 
 @dataclass(frozen=True, slots=True)
 class HeightService:
     """Ellipsoidal terrain heights over one area.
 
-    Build it with :meth:`from_dem`; query with :meth:`heights`.
+    Build it with :meth:`from_dem` or :meth:`from_files`; query with :meth:`heights`.
     """
 
     grid: Grid
@@ -201,26 +209,23 @@ class HeightService:
     def from_dem(cls, dem: Grid, geoid: Grid | None) -> HeightService:
         """``dem`` heights above the geoid plus ``geoid`` undulations at each DEM post.
 
-        Pass ``geoid=None`` only for a DEM that is already ellipsoidal.
+        Pass ``geoid=None`` only for a DEM that is already ellipsoidal. A geoid that does
+        not cover every DEM post with data is a configuration error (``ValueError``).
         """
         if geoid is None:
             return cls(dem)
-        rows, cols = dem.values.shape
-        t = dem.transform
-        lon = t.c + (np.arange(cols) + 0.5) * t.a
-        lat = t.f + (np.arange(rows) + 0.5) * t.e
-        n = geoid.sample(lon[np.newaxis, :], lat[:, np.newaxis]).astype(np.float32)
-        if (gaps := int(np.count_nonzero(np.isnan(n) & np.isfinite(dem.values)))) > 0:
-            # A geoid that misses part of the DEM is a configuration error, not "no data".
+        lon, lat = dem.centres()
+        out = np.empty_like(dem.values)
+        g = geoid.transform
+        with np.errstate(all="ignore"):
+            gaps = _add_geoid(dem.values, lon, lat, geoid.values, g.c, g.f, g.a, g.e, out)
+        if gaps:
             raise ValueError(f"geoid does not cover the DEM: {gaps} posts have no undulation")
-        return cls(Grid(dem.values + n, t, wrap_lon=dem.wrap_lon))
+        return cls(Grid(out, dem.transform))
 
     @classmethod
     def from_files(
-        cls,
-        dem_tiles: Sequence[Path],
-        geoid: Path | None,
-        bounds: tuple[float, float, float, float],
+        cls, dem_tiles: Sequence[Path], geoid: Path | None, bounds: Bounds
     ) -> HeightService:
         """Merge DEM tiles over ``bounds`` and convert them with the geoid file."""
         with warnings.catch_warnings():
