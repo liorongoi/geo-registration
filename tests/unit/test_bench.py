@@ -43,7 +43,6 @@ def test_summarize_basic() -> None:
     s = summarize([3.0, 1.0, 2.0, 4.0, 5.0])
     assert (s.n, s.median, s.min, s.max) == (5, 3.0, 1.0, 5.0)
     assert s.p10 <= s.median <= s.p90
-    assert s.iqr_ratio == pytest.approx((s.p90 - s.p10) / 3.0)
     assert Summary.from_dict(s.to_dict()) == s
 
 
@@ -51,7 +50,6 @@ def test_summarize_single_and_empty() -> None:
     s = summarize([2.0])
     assert s.stdev == 0.0
     assert s.p10 == s.p90 == 2.0
-    assert Summary(1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0).iqr_ratio == 0.0
     with pytest.raises(ValueError, match="no samples"):
         summarize([])
 
@@ -190,8 +188,8 @@ def test_machine_key_is_stable_and_safe() -> None:
 def test_mps_key_uses_chip_model() -> None:
 
     base = machine_info(CPU)
-    m1 = replace(base, device_kind="mps", device_name="Apple arm64", cpu="Apple M1")
-    m4 = replace(m1, cpu="Apple M4 Pro")
+    m1 = replace(base, device_kind="mps", device_name="Apple M1", cpu="Apple M1")
+    m4 = replace(m1, device_name="Apple M4 Pro", cpu="Apple M4 Pro")
     assert m1.key != m4.key
     assert "m4-pro" in m4.key
     cuda = replace(base, device_kind="cuda", device_name="NVIDIA L40S")

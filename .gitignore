@@ -21,7 +21,7 @@ bench-results/
 *.trace.json
 
 # Data: imagery is never committed. Manifests under benchmarks/datasets/ are.
-data/
+/data/
 *.tif
 *.tiff
 *.TIF

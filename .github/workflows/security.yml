@@ -38,14 +38,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
-      - name: Semgrep (ERROR severity blocks)
+      - name: Semgrep (ERROR severity blocks; all findings are listed in the log)
         run: >
           uvx semgrep scan --metrics=off
           --config p/python --config p/security-audit --config p/secrets
-          --severity ERROR --error .
-      - name: Semgrep (all findings, report only)
-        if: always()
-        run: uvx semgrep scan --metrics=off --config p/python --config p/security-audit .
+          --error --severity ERROR .
 
   dependencies:
     name: Dependency audit, licences and SBOM

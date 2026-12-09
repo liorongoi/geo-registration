@@ -20,11 +20,6 @@ class Summary:
     p10: float
     p90: float
 
-    @property
-    def iqr_ratio(self) -> float:
-        """Spread (p90 - p10) relative to the median: a noise indicator."""
-        return (self.p90 - self.p10) / self.median if self.median > 0 else 0.0
-
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 

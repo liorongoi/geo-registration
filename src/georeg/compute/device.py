@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import platform
+import subprocess
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
@@ -45,6 +46,29 @@ class ComputeDevice:
         return f"{self.kind.value}:{self.name}"
 
 
+def cpu_model() -> str:
+    """Marketing name of the CPU (e.g. "Apple M3 Max", "AMD EPYC 9354")."""
+    system = platform.system()
+    try:
+        if system == "Linux":
+            with open("/proc/cpuinfo", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("model name"):
+                        return line.split(":", 1)[1].strip()
+        elif system == "Darwin":
+            out = subprocess.run(
+                ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=5,
+            )
+            return out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return platform.processor() or platform.machine() or "cpu"
+
+
 def _available(kind: DeviceKind) -> bool:
     if kind is DeviceKind.CUDA:
         return torch.cuda.is_available()
@@ -61,11 +85,9 @@ def _build(kind: DeviceKind, index: int) -> ComputeDevice:
         return ComputeDevice(kind, dev, torch.cuda.get_device_name(dev), half)
     if kind is DeviceKind.MPS:
         # FP16 is the fast path on Apple GPUs; BF16 support depends on the macOS version.
-        return ComputeDevice(
-            kind, torch.device("mps"), f"Apple {platform.machine()}", torch.float16
-        )
-    cpu_name = platform.processor() or platform.machine() or "cpu"
-    return ComputeDevice(kind, torch.device("cpu"), cpu_name, torch.float32)
+        # The Apple GPU is part of the chip, so the chip name identifies it.
+        return ComputeDevice(kind, torch.device("mps"), cpu_model(), torch.float16)
+    return ComputeDevice(kind, torch.device("cpu"), cpu_model(), torch.float32)
 
 
 def select_device(prefer: str | None = None) -> ComputeDevice:

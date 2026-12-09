@@ -90,12 +90,13 @@ def test_cached_file_without_stamp_is_rehashed(tmp_path: Path) -> None:
     assert dest.with_name("IMG.NTF.verified").exists()
 
 
-def test_tampered_cached_file_fails(tmp_path: Path) -> None:
+def test_stale_cached_file_is_downloaded_again(tmp_path: Path) -> None:
     m = _manifest()
     [res] = fx.fetch_manifest(m, tmp_path, client=Server().client())
     res.path.write_bytes(b"x" + PAYLOAD[1:])  # same size, new mtime
-    with pytest.raises(fx.FetchError, match="delete it to re-download"):
-        fx.fetch_manifest(m, tmp_path, client=Server().client())
+    [again] = fx.fetch_manifest(m, tmp_path, client=Server().client())
+    assert again.status is fx.Status.DOWNLOADED
+    assert again.path.read_bytes() == PAYLOAD
 
 
 def test_resume_from_partial(tmp_path: Path) -> None:
@@ -120,11 +121,13 @@ def test_resume_when_server_ignores_range(tmp_path: Path) -> None:
     assert dest.read_bytes() == PAYLOAD
 
 
-def test_complete_part_file_finishes_on_416(tmp_path: Path) -> None:
+def test_complete_part_file_needs_no_request(tmp_path: Path) -> None:
     m = _manifest()
     dest = _partial(tmp_path, m, PAYLOAD)
-    res = fx.fetch_item(Server().client(), m.items[0], dest)
+    srv = Server()
+    res = fx.fetch_item(srv.client(), m.items[0], dest)
     assert res.status is fx.Status.RESUMED
+    assert srv.requests == []  # nothing left to download
     assert dest.read_bytes() == PAYLOAD
 
 
@@ -186,21 +189,14 @@ def test_make_client_sets_user_agent() -> None:
         assert c.headers["user-agent"] == fx.USER_AGENT
 
 
-def test_complete_part_without_size_uses_content_range(tmp_path: Path) -> None:
-    m = _manifest(sha=None, size=None)
-    dest = _partial(tmp_path, m, PAYLOAD)
-    res = fx.fetch_item(Server().client(), m.items[0], dest)
-    assert res.status is fx.Status.RESUMED
-    assert res.size == len(PAYLOAD)
-
-
-def test_416_on_bad_part_deletes_it(tmp_path: Path) -> None:
+def test_416_restarts_from_scratch(tmp_path: Path) -> None:
     srv = Server(body=PAYLOAD[:10])  # remote shrank, ETag unchanged
     m = _manifest(sha=None, size=None)
     dest = _partial(tmp_path, m, PAYLOAD[:100])
-    with pytest.raises(httpx.HTTPStatusError):
-        fx.fetch_item(srv.client(), m.items[0], dest)
-    assert not dest.with_name("IMG.NTF.part").exists()
+    res = fx.fetch_item(srv.client(), m.items[0], dest)
+    assert res.status is fx.Status.DOWNLOADED
+    assert dest.read_bytes() == PAYLOAD[:10]
+    assert "range" not in srv.requests[1].headers
 
 
 def test_changed_remote_file_restarts_instead_of_splicing(tmp_path: Path) -> None:

@@ -22,9 +22,9 @@ from georeg.bench.baseline import (
     Baseline,
     Comparison,
     RunRecord,
-    Verdict,
     compare,
     ratchet,
+    regressions,
 )
 from georeg.bench.env import git_sha, machine_info
 from georeg.bench.harness import QUICK_CONFIG, BenchResult, RunConfig, run_one
@@ -79,7 +79,7 @@ def _retry_regressions(
     real slowdown is slow every time.
     """
     for _ in range(retries):
-        suspects = {c.name for c in comps if c.verdict is Verdict.REGRESSION}
+        suspects = set(regressions(comps))
         if not suspects:
             break
         print(f"retry {', '.join(sorted(suspects))}", file=sys.stderr)
@@ -117,7 +117,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     baseline = Baseline.load(args.baselines, run.key)
     comps = compare(run, baseline, args.threshold)
     print(comparison_table(comps, args.threshold))
-    return 1 if any(c.verdict is Verdict.REGRESSION for c in comps) else 0
+    return 1 if regressions(comps) else 0
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -139,7 +139,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     print(results_table(run))
     print()
     print(comparison_table(comps, args.threshold))
-    failed = any(c.verdict is Verdict.REGRESSION for c in comps)
+    failed = bool(regressions(comps))
     if args.update and not failed:
         path = ratchet(run, baseline).save(args.baselines)
         print(f"\nbaseline updated: {path}", file=sys.stderr)
@@ -149,15 +149,13 @@ def cmd_check(args: argparse.Namespace) -> int:
 def cmd_update_baseline(args: argparse.Namespace) -> int:
     run = RunRecord.load(args.results)
     baseline = Baseline.load(args.baselines, run.key)
-    if not args.force and baseline is not None:
-        comps = compare(run, baseline, args.threshold)
-        if any(c.verdict is Verdict.REGRESSION for c in comps):
-            print(
-                "refusing to update: the run has regressions. Pass --force only for a "
-                "slowdown that was approved.",
-                file=sys.stderr,
-            )
-            return 1
+    if not args.force and regressions(compare(run, baseline, args.threshold)):
+        print(
+            "refusing to update: the run has regressions. Pass --force only for a "
+            "slowdown that was approved.",
+            file=sys.stderr,
+        )
+        return 1
     path = ratchet(run, baseline, force=args.force).save(args.baselines)
     print(f"baseline updated: {path}")
     return 0

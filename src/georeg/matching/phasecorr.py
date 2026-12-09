@@ -75,15 +75,17 @@ def phase_correlate(
     if h < 3 or w < 3:
         raise ValueError("tiles must be at least 3 x 3 pixels")
 
+    # Centring makes fresh tensors (the caller's are never modified); everything after
+    # that works in place to avoid full-size temporaries.
     a = a - a.mean(dim=(-2, -1), keepdim=True)
     b = b - b.mean(dim=(-2, -1), keepdim=True)
     if window:
         win = _hann2d(h, w, a.device)
-        a = a * win
-        b = b * win
+        a.mul_(win)
+        b.mul_(win)
 
-    cross = torch.fft.rfft2(b) * torch.fft.rfft2(a).conj()
-    cross = cross / cross.abs().clamp_min(eps)
+    cross = torch.fft.rfft2(b).mul_(torch.fft.rfft2(a).conj())
+    cross.div_(cross.abs().clamp_min_(eps))
     corr = torch.fft.irfft2(cross, s=(h, w))  # (B, H, W), peak at +shift
 
     flat = corr.reshape(bsz, -1)

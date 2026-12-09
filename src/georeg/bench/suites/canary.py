@@ -7,8 +7,8 @@ windowed reads from a tiled GeoTIFF. Engine benchmarks join them from Phase 1.
 
 from __future__ import annotations
 
-import shutil
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -76,13 +76,8 @@ def phasecorr_256(ctx: BenchContext) -> Workload:
     return Workload(run, items=batch, unit="tiles", params={"batch": batch, "tile": 256})
 
 
-@register("io.cog_window_read", "Random 512 x 512 windowed reads from a tiled uint16 GeoTIFF.")
-def cog_window_read(ctx: BenchContext) -> Workload:
-    size = 2048 if ctx.quick else 8192
-    tile, reads = 512, (8 if ctx.quick else 32)
-    tmp = Path(tempfile.mkdtemp(prefix="georeg-bench-"))
-    path = tmp / "synthetic.tif"
-    rng = np.random.default_rng(_SEED)
+def _write_tiled_geotiff(path: Path, size: int, tile: int, rng: np.random.Generator) -> None:
+    """A uint16 tiled, deflate-compressed GeoTIFF that compresses like real imagery."""
     profile = {
         "driver": "GTiff",
         "width": size,
@@ -98,33 +93,38 @@ def cog_window_read(ctx: BenchContext) -> Workload:
         "crs": "EPSG:32636",
         "transform": from_origin(700_000.0, 3_500_000.0, 0.5, 0.5),
     }
+    yy, xx = np.mgrid[0:tile, 0:tile].astype(np.uint16)
+    gradient = yy + xx
     with rasterio.open(path, "w", **profile) as dst:
-        # Smooth gradient plus noise compresses like real imagery, unlike pure noise.
-        yy, xx = np.mgrid[0:tile, 0:tile]
         for row in range(0, size, tile):
             for col in range(0, size, tile):
-                block = (yy + xx + row + col) % 4096 + rng.integers(0, 64, (tile, tile))
-                dst.write(block.astype(np.uint16), 1, window=Window(col, row, tile, tile))
+                noise = rng.integers(0, 64, (tile, tile), dtype=np.uint16)
+                block = (gradient + np.uint16((row + col) % 4096)) % np.uint16(4096) + noise
+                dst.write(block, 1, window=Window(col, row, tile, tile))
 
-    # Block cache off: every read decodes from the file, as a first pass over an image
-    # would. With the cache on, repeated windows would only measure memcpy.
-    env = rasterio.Env(GDAL_CACHEMAX=0)
-    env.__enter__()
-    src = rasterio.open(path)
-    n_blocks = size // tile
-    offsets = rng.integers(0, n_blocks, size=(reads, 2)) * tile
 
-    def run() -> object:
-        total = 0
-        for r, c in offsets:
-            total += int(src.read(1, window=Window(int(c), int(r), tile, tile))[0, 0])
-        return total
+@register("io.cog_window_read", "Random 512 x 512 windowed reads from a tiled uint16 GeoTIFF.")
+def cog_window_read(ctx: BenchContext) -> Workload:
+    size = 2048 if ctx.quick else 8192
+    tile, reads = 512, (8 if ctx.quick else 32)
+    rng = np.random.default_rng(_SEED)
+    with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="georeg-bench-")))
+        path = tmp / "synthetic.tif"
+        _write_tiled_geotiff(path, size, tile, rng)
+        # Block cache off: every read decodes from the file, as a first pass over an image
+        # would. With the cache on, repeated windows would only measure memcpy.
+        stack.enter_context(rasterio.Env(GDAL_CACHEMAX=0))
+        src = stack.enter_context(rasterio.open(path))
+        offsets = rng.integers(0, size // tile, size=(reads, 2)) * tile
 
-    def close() -> None:
-        src.close()
-        env.__exit__(None, None, None)
-        shutil.rmtree(tmp, ignore_errors=True)
+        def run() -> object:
+            total = 0
+            for r, c in offsets:
+                total += int(src.read(1, window=Window(int(c), int(r), tile, tile))[0, 0])
+            return total
 
+        close = stack.pop_all().close  # ownership passes to the Workload
     return Workload(
         run,
         items=reads,

@@ -3,18 +3,20 @@
 Covers what the benchmark tooling needs now and what the vendor connectors (Vantor
 Discovery, UP42, Earth Search, Planetary Computer) share: ``POST /search`` with bbox or
 geometry, datetime, collections, CQL2-JSON filters and ``next``-link paging. Credentials
-go in headers supplied by the caller and are never logged or stored by this module.
+go in headers supplied by the caller; they are sent only to the API's own origin and
+are never logged.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from georeg.data.fetch import make_client
 from georeg.data.manifest import Item as ManifestItem
 from georeg.data.manifest import Role
 
@@ -43,7 +45,6 @@ class StacItem:
     geometry: dict[str, Any] | None
     properties: dict[str, Any]
     assets: dict[str, Asset]
-    raw: dict[str, Any] = field(repr=False)
 
     @classmethod
     def from_json(cls, d: Mapping[str, Any], base_url: str = "") -> StacItem:
@@ -74,7 +75,6 @@ class StacItem:
             geometry=d.get("geometry"),
             properties=dict(d.get("properties") or {}),
             assets=assets,
-            raw=dict(d),
         )
 
     @property
@@ -135,6 +135,11 @@ class SearchQuery:
         return body
 
 
+def _origin(url: str) -> tuple[str, str]:
+    p = urlparse(url)
+    return p.scheme, p.netloc
+
+
 class StacClient:
     """Search a STAC API. Use as a context manager, or pass your own httpx client."""
 
@@ -151,7 +156,8 @@ class StacClient:
             raise ValueError("STAC root URL must be an absolute https URL")
         self.root_url = root_url.rstrip("/") + "/"
         self._own = client is None
-        self._http = client or httpx.Client(timeout=timeout)
+        self._http = client or make_client(timeout)
+        self._origin = _origin(self.root_url)
         self._headers = dict(headers or {})
 
     def __enter__(self) -> StacClient:
@@ -164,29 +170,24 @@ class StacClient:
         if self._own:
             self._http.close()
 
-    def _same_origin(self, url: str) -> bool:
-        a, b = urlparse(url), urlparse(self.root_url)
-        return (a.scheme, a.netloc) == (b.scheme, b.netloc)
-
     def _request(self, method: str, url: str, body: dict[str, Any] | None) -> httpx.Response:
-        """Send a request, following redirects only within the API's own origin.
+        """Send a request, adding the caller's headers only for the API's own origin.
 
-        httpx strips ``Authorization`` on cross-origin redirects but not custom headers
-        such as ``x-api-key``, so redirects are followed here, never by httpx.
+        Redirects are followed here rather than by httpx, because httpx strips only
+        ``Authorization`` on a cross-origin redirect, not custom headers such as
+        ``x-api-key``. This one rule covers redirects and ``next`` links alike.
         """
         for _ in range(MAX_REDIRECTS + 1):
+            headers = self._headers if _origin(url) == self._origin else {}
             resp = self._http.request(
-                method, url, json=body, headers=self._headers, follow_redirects=False
+                method, url, json=body, headers=headers, follow_redirects=False
             )
             if not resp.is_redirect:
                 return resp
-            target = urljoin(url, resp.headers["location"])
-            if not self._same_origin(target):
-                raise StacError(f"refusing to follow redirect to another host: {target}")
+            url = urljoin(url, resp.headers["location"])
             if resp.status_code in (301, 302, 303):
                 method, body = "GET", None
-            url = target
-        raise StacError(f"too many redirects from {url}")
+        raise StacError(f"too many redirects, last to {url}")
 
     def search(self, query: SearchQuery, *, max_items: int | None = None) -> Iterator[StacItem]:
         """Yield items page by page, following ``next`` links."""
@@ -208,15 +209,11 @@ class StacClient:
             nxt = next((ln for ln in page.get("links", []) if ln.get("rel") == "next"), None)
             if nxt is None:
                 return
-            next_url = urljoin(url, nxt["href"])
-            # Never send our credentials to another host via a crafted next link.
-            if not self._same_origin(next_url):
-                raise StacError(f"refusing to follow next link to another host: {next_url}")
-            key = f"{next_url}|{nxt.get('body')}"
+            url = urljoin(url, nxt["href"])
+            key = f"{url}|{nxt.get('body')}"
             if key in seen_pages:
                 raise StacError("STAC paging loop detected")
             seen_pages.add(key)
             method = str(nxt.get("method", "GET")).upper()
             if method == "POST":
                 body = {**body, **nxt["body"]} if nxt.get("merge") else nxt.get("body", body)
-            url = next_url

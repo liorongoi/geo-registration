@@ -84,13 +84,16 @@ def test_search_get_next_and_max_items() -> None:
     assert str(seen[1].url) == f"{ROOT}/search?page=2"
 
 
-def test_refuses_cross_host_next_link() -> None:
-    pages = [{"features": [], "links": [{"rel": "next", "href": "https://evil.test/x"}]}]
-    with (
-        StacClient(ROOT, client=_pager(pages, [])) as c,
-        pytest.raises(StacError, match="another host"),
-    ):
+def test_cross_host_next_link_gets_no_credentials() -> None:
+    seen: list[httpx.Request] = []
+    pages = [
+        {"features": [], "links": [{"rel": "next", "href": "https://other.test/x"}]},
+        {"features": [], "links": []},
+    ]
+    with StacClient(ROOT, headers={"x-api-key": "k"}, client=_pager(pages, seen)) as c:
         list(c.search(SearchQuery()))
+    assert seen[0].headers["x-api-key"] == "k"
+    assert "x-api-key" not in seen[1].headers
 
 
 def test_detects_paging_loop() -> None:
@@ -159,26 +162,21 @@ def _redirecting(location: str, status: int = 307) -> tuple[httpx.Client, list[h
     return httpx.Client(transport=httpx.MockTransport(handler)), seen
 
 
-def test_cross_origin_redirect_is_refused_and_keys_not_sent() -> None:
+def test_cross_origin_redirect_does_not_leak_keys() -> None:
     client, seen = _redirecting("https://evil.test/search")
-    with (
-        StacClient(ROOT, headers={"x-api-key": "k"}, client=client) as c,
-        pytest.raises(StacError, match="redirect to another host"),
-    ):
+    with StacClient(ROOT, headers={"x-api-key": "k"}, client=client) as c:
         list(c.search(SearchQuery()))
-    assert len(seen) == 1
+    assert seen[0].headers["x-api-key"] == "k"
+    assert str(seen[1].url) == "https://evil.test/search"
+    assert "x-api-key" not in seen[1].headers
 
 
-def test_same_origin_redirect_is_followed() -> None:
+def test_same_origin_redirect_keeps_keys() -> None:
     client, seen = _redirecting("/v2/search", status=308)
-    with StacClient(ROOT, client=client) as c:
+    with StacClient(ROOT, headers={"x-api-key": "k"}, client=client) as c:
         assert [i.id for i in c.search(SearchQuery())] == ["Item_1"]
     assert str(seen[1].url) == "https://stac.test/v2/search"
-    assert seen[1].method == "POST"
-    client, seen = _redirecting("/v2/search", status=303)
-    with StacClient(ROOT, client=client) as c:
-        list(c.search(SearchQuery()))
-    assert seen[1].method == "GET"
+    assert seen[1].headers["x-api-key"] == "k"
 
 
 def test_redirect_loop_is_bounded() -> None:
@@ -189,6 +187,13 @@ def test_redirect_loop_is_bounded() -> None:
     )
     with StacClient(ROOT, client=client) as c, pytest.raises(StacError, match="too many"):
         list(c.search(SearchQuery()))
+
+
+def test_see_other_redirect_switches_to_get() -> None:
+    client, seen = _redirecting("/v2/search", status=303)
+    with StacClient(ROOT, client=client) as c:
+        list(c.search(SearchQuery()))
+    assert seen[1].method == "GET"
 
 
 def test_relative_asset_resolves_against_self_link() -> None:

@@ -8,34 +8,13 @@ import re
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 
 from georeg.compute import ComputeDevice
-
-
-def _cpu_model() -> str:
-    system = platform.system()
-    try:
-        if system == "Linux":
-            for line in Path("/proc/cpuinfo").read_text().splitlines():
-                if line.startswith("model name"):
-                    return line.split(":", 1)[1].strip()
-        elif system == "Darwin":
-            out = subprocess.run(
-                ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=5,
-            )
-            return out.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return platform.processor() or platform.machine()
+from georeg.compute.device import cpu_model
 
 
 def git_sha() -> str | None:
@@ -69,10 +48,7 @@ class MachineInfo:
         """Stable baseline key. Library versions are left out on purpose, so that an
         upgrade that slows things down shows up as a regression instead of a new baseline.
         """
-        # Apple GPUs are part of the chip, and MPS reports no chip name of its own, so
-        # the CPU model (e.g. "Apple M3 Max") identifies the GPU there.
-        hw = self.device_name if self.device_kind == "cuda" else self.cpu
-        raw = f"{self.os}-{self.arch}-{self.device_kind}-{hw}"
+        raw = f"{self.os}-{self.arch}-{self.device_kind}-{self.device_name}"
         return re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
 
     def to_dict(self) -> dict[str, Any]:
@@ -83,7 +59,7 @@ def machine_info(device: ComputeDevice) -> MachineInfo:
     return MachineInfo(
         os=platform.system(),
         arch=platform.machine(),
-        cpu=_cpu_model(),
+        cpu=cpu_model(),
         cpu_count=os.cpu_count() or 1,
         device_kind=device.kind.value,
         device_name=device.name,

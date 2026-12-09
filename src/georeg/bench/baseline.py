@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -103,17 +103,7 @@ class Baseline:
         body = {
             "schema": SCHEMA,
             "machine": self.machine,
-            "benchmarks": {
-                name: {
-                    "median": e.median,
-                    "unit": e.unit,
-                    "items_per_call": e.items_per_call,
-                    "params": e.params,
-                    "git_sha": e.git_sha,
-                    "recorded_at": e.recorded_at,
-                }
-                for name, e in sorted(self.entries.items())
-            },
+            "benchmarks": {name: asdict(e) for name, e in sorted(self.entries.items())},
         }
         path.write_text(json.dumps(body, indent=2) + "\n")
         return path
@@ -155,6 +145,10 @@ def _same_problem(result: BenchResult, entry: BaselineEntry) -> bool:
 def compare(
     run: RunRecord, baseline: Baseline | None, threshold: float = DEFAULT_THRESHOLD
 ) -> list[Comparison]:
+    """Compare each result's median (seconds) with the baseline's best.
+
+    ``threshold`` is a fraction: 0.10 fails a benchmark more than 10% slower.
+    """
     if run.quick:
         raise ValueError("quick runs use reduced problem sizes and cannot be compared")
     if not 0 < threshold < 1:
@@ -164,17 +158,23 @@ def compare(
         entry = baseline.entries.get(r.name) if baseline else None
         new = r.summary.median
         if entry is None:
-            verdict, base = Verdict.NEW, None
+            verdict = Verdict.NEW
         elif not _same_problem(r, entry):
-            verdict, base = Verdict.CHANGED, entry.median
+            verdict = Verdict.CHANGED
         elif new > entry.median * (1 + threshold):
-            verdict, base = Verdict.REGRESSION, entry.median
+            verdict = Verdict.REGRESSION
         elif new < entry.median * (1 - IMPROVEMENT_MARGIN):
-            verdict, base = Verdict.FASTER, entry.median
+            verdict = Verdict.FASTER
         else:
-            verdict, base = Verdict.SAME, entry.median
+            verdict = Verdict.SAME
+        base = entry.median if entry else None
         out.append(Comparison(r.name, verdict, new, base, r.unit, r.throughput))
     return out
+
+
+def regressions(comps: list[Comparison]) -> list[str]:
+    """Names of the benchmarks that fail the gate."""
+    return [c.name for c in comps if c.verdict is Verdict.REGRESSION]
 
 
 def ratchet(run: RunRecord, baseline: Baseline | None, *, force: bool = False) -> Baseline:

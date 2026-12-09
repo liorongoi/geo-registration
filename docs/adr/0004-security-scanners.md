@@ -12,7 +12,7 @@ build, with high and critical findings blocking. The plan named Trivy. In March 
 
 - Secrets: gitleaks over the full history.
 - SAST: Semgrep (`p/python`, `p/security-audit`, `p/secrets`); ERROR severity blocks, the rest
-  is reported.
+  is not run, to keep the scan to one pass.
 - Dependencies: pip-audit against OSV on the exported runtime requirements. It blocks on any
   known vulnerability, which is stricter than the SRS.
 - Licences: `tools/check_licenses.py` allow-lists runtime licences and blocks GPL, AGPL and
