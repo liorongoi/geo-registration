@@ -17,6 +17,7 @@ and anything missing or repeated is an error rather than a default.
 
 from __future__ import annotations
 
+import math
 import re
 import warnings
 from collections.abc import Mapping
@@ -41,6 +42,8 @@ _COEFF_KEYS: Final = {
 }
 _LINE_RE: Final = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(\S+)")
 _BAND_RE: Final = re.compile(r"^band\d+$", re.IGNORECASE)
+#: Units that ``_RPC.TXT`` files put after a value; GDAL keeps them in its metadata.
+_UNITS: Final = frozenset({"pixels", "degrees", "meters", "metres"})
 
 
 class RpcFormatError(ValueError):
@@ -48,6 +51,10 @@ class RpcFormatError(ValueError):
 
 
 def _number(key: str, raw: str) -> float:
+    """A float from ``raw``, which may end in a known unit (``+0500.000 meters``)."""
+    parts = raw.split()
+    if len(parts) == 2 and parts[1].lower() in _UNITS:
+        raw = parts[0]
     try:
         return float(raw)
     except ValueError:
@@ -67,11 +74,15 @@ def rpc_from_gdal_metadata(md: Mapping[str, str]) -> RpcModel:
     except KeyError as e:
         raise RpcFormatError(f"missing RPC key {e.args[0]}") from None
     # GDAL writes -1 for an unknown error estimate.
-    errs = {
-        f: v
-        for f, k in (("err_bias", "ERR_BIAS"), ("err_rand", "ERR_RAND"))
-        if k in md and (v := _number(k, md[k])) >= 0
-    }
+    errs: dict[str, float] = {}
+    for f, k in (("err_bias", "ERR_BIAS"), ("err_rand", "ERR_RAND")):
+        if k not in md:
+            continue
+        v = _number(k, md[k])
+        if not math.isfinite(v):
+            raise RpcFormatError(f"{k}: must be finite, got {v}")
+        if v >= 0:
+            errs[f] = v
     try:
         return RpcModel.from_coefficients(
             line_num=coeffs["line_num"],
@@ -116,11 +127,16 @@ def parse_rpc_text(text: str) -> RpcModel:
 
 def read_rpc_text(path: Path) -> RpcModel:
     """Read and parse an ``_RPC.TXT``-style sidecar."""
+    if not path.is_file():
+        raise RpcFormatError(f"{path.name}: not a regular file")
     size = path.stat().st_size
     if size > MAX_TEXT_BYTES:
         raise RpcFormatError(f"{path.name}: {size} bytes, over {MAX_TEXT_BYTES}")
+    # Read no more than the cap even if the file grew after the size check.
+    with path.open("rb") as f:
+        data = f.read(MAX_TEXT_BYTES + 1)
     try:
-        return parse_rpc_text(path.read_text(encoding="ascii"))
+        return parse_rpc_text(data.decode("ascii"))
     except UnicodeDecodeError:
         raise RpcFormatError(f"{path.name}: not a plain-text RPC file") from None
     except RpcFormatError as e:
@@ -139,7 +155,8 @@ def _sidecar(image: Path) -> Path | None:
 def read_rpc(image: Path) -> RpcModel:
     """The RPC model of an image, from GDAL or a known sidecar.
 
-    Raises :class:`RpcFormatError` if none is found or it is invalid.
+    Raises :class:`RpcFormatError` if none is found or it is invalid. Errors opening the
+    image itself (missing file, unsupported format) come from rasterio unchanged.
     """
     with warnings.catch_warnings():
         # Raw (Level-1) imagery has no geotransform, which is expected here.

@@ -37,9 +37,11 @@ F64 = NDArray[np.float64]
 N_TERMS: Final = 20
 
 # error_model="numpy": division by zero gives inf/NaN as in NumPy instead of raising, and
-# the kernels skip the per-division checks.
-_JIT = numba.njit(parallel=True, cache=True, nogil=True, error_model="numpy")
-_JIT_INLINE = numba.njit(inline="always", cache=True, nogil=True, error_model="numpy")
+# the kernels skip the per-division checks. The GIL stays held (no nogil): the kernels
+# already use every core, and Numba's fallback "workqueue" threading layer (macOS without
+# OpenMP or TBB) aborts the process if two threads enter a parallel kernel at once.
+_JIT = numba.njit(parallel=True, cache=True, error_model="numpy")
+_JIT_INLINE = numba.njit(inline="always", cache=True, error_model="numpy")
 
 # Layout of the parameter vector passed to the kernels.
 _P_LON_OFF, _P_LAT_OFF, _P_H_OFF = 0, 1, 2
@@ -134,13 +136,21 @@ def _inverse_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
         v = 0.0
         for it in range(1, max_iter + 1):
             a, b, s, d = _poly4(u, v, w, c)
-            au, bu, su, du, av, bv, sv, dv = _poly4_grad(u, v, w, c)
             if b == 0.0 or d == 0.0:
                 break
             fl = a / b
             fs = s / d
             rl = fl - tl
             rs = fs - ts
+            # Accept the point whose re-projection was just checked, so the tolerance
+            # holds for what is returned (an unchecked step can overshoot when the
+            # Jacobian is near singular).
+            if abs(rl) < tol_l and abs(rs) < tol_s:
+                lon[i] = u / p[_P_LON_INV] + p[_P_LON_OFF]
+                lat[i] = v / p[_P_LAT_INV] + p[_P_LAT_OFF]
+                iters[i] = it
+                break
+            au, bu, su, du, av, bv, sv, dv = _poly4_grad(u, v, w, c)
             # Quotient rule: d(n/d) = (n' - (n/d) d') / d.
             j11 = (au - fl * bu) / b
             j12 = (av - fl * bv) / b
@@ -152,13 +162,6 @@ def _inverse_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
             u -= (j22 * rl - j12 * rs) / det
             v -= (j11 * rs - j21 * rl) / det
             if not (math.isfinite(u) and math.isfinite(v)):
-                break
-            # The residual before this step was within tolerance, and Newton's step makes
-            # it quadratically smaller still.
-            if abs(rl) < tol_l and abs(rs) < tol_s:
-                lon[i] = u / p[_P_LON_INV] + p[_P_LON_OFF]
-                lat[i] = v / p[_P_LAT_INV] + p[_P_LAT_OFF]
-                iters[i] = it
                 break
 
 

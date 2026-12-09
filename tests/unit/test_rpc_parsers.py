@@ -74,6 +74,8 @@ def test_gdal_metadata_round_trip() -> None:
         ({"LINE_DEN_COEFF": "0 " * 20}, "all coefficients are zero"),
         ({"HEIGHT_SCALE": "0"}, "height_scale: must be non-zero"),
         ({"LAT_OFF": "nan"}, "lat_off: must be finite"),
+        ({"LAT_OFF": "31.7 furlongs"}, "LAT_OFF: not a number"),
+        ({"ERR_BIAS": "inf"}, "ERR_BIAS: must be finite"),
     ],
 )
 def test_gdal_metadata_errors(change: dict[str, str | None], message: str) -> None:
@@ -85,6 +87,17 @@ def test_gdal_metadata_errors(change: dict[str, str | None], message: str) -> No
             md[k] = v
     with pytest.raises(RpcFormatError, match=message):
         rpc_from_gdal_metadata(md)
+
+
+def test_gdal_metadata_with_units() -> None:
+    """GDAL keeps the units of ``_RPC.TXT`` values in its RPC metadata."""
+    md = {
+        k: f"{v} meters" if k.startswith("HEIGHT") else v for k, v in gdal_metadata(MODEL).items()
+    }
+    md |= {"ERR_BIAS": "+001.25 meters", "ERR_RAND": "-1"}
+    m = rpc_from_gdal_metadata(md)
+    assert_same(m, MODEL)
+    assert m.err_bias == 1.25
 
 
 # ---------------------------------------------------------------- _RPC.TXT text
@@ -142,6 +155,8 @@ def test_read_text_file_errors(tmp_path: Path) -> None:
     binary.write_bytes(b"\x89\xff\x00garbage")
     with pytest.raises(RpcFormatError, match=r"enc_RPC\.TXT: not a plain-text RPC file"):
         read_rpc_text(binary)
+    with pytest.raises(RpcFormatError, match="not a regular file"):
+        read_rpc_text(tmp_path)
     partial = tmp_path / "p_RPC.TXT"
     partial.write_text("LINE_OFF: 1 pixels\n")
     with pytest.raises(RpcFormatError, match=r"^p_RPC.TXT: "):
@@ -171,6 +186,16 @@ def test_read_embedded(tmp_path: Path) -> None:
     img = tmp_path / "scene.tif"
     _write_image(img, _to_rasterio(MODEL))
     assert_same(read_rpc(img), MODEL)
+
+
+def test_read_gdal_rpc_txt_sidecar(tmp_path: Path) -> None:
+    """GDAL reads ``<stem>_RPC.TXT`` itself and reports its values with units."""
+    img = tmp_path / "scene.tif"
+    _write_image(img)
+    (tmp_path / "scene_RPC.TXT").write_text(rpc_text(MODEL))
+    m = read_rpc(img)
+    assert_same(m, MODEL)
+    assert m.err_bias == 1.25
 
 
 def test_read_rpc_org_sidecar(tmp_path: Path) -> None:
