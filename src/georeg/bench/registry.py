@@ -58,7 +58,8 @@ def register(
 
 def load_suites() -> None:
     """Import every suite module so its benchmarks register themselves."""
-    import georeg.bench.suites.canary  # noqa: F401, PLC0415
+    import georeg.bench.suites.canary  # noqa: PLC0415
+    import georeg.bench.suites.geometry  # noqa: F401, PLC0415
 
 
 def select(patterns: list[str] | None = None) -> list[Benchmark]:
