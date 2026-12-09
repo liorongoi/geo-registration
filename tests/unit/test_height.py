@@ -84,6 +84,24 @@ def test_wrapping_grid_interpolates_across_antimeridian() -> None:
     assert float(g.sample(540.2, 0.0)) == pytest.approx(float(g.sample(180.2, 0.0)), abs=1e-6)
 
 
+def test_wrapping_grid_first_post_stays_in_bounds() -> None:
+    # (lon - x0) / dx - 0.5 is a tiny negative here, and fx % cols rounds up to cols.
+    a = 1 / 24
+    t = Affine(a, 0, -180 - a / 2, 0, -a, 90.0)
+    v = np.zeros((3, 8640), np.float32)
+    v[:, 0] = 7.0
+    v[2, :] = 99.0
+    g = Grid(v, t, wrap_lon=True)
+    lon = np.nextafter(-180.0, -np.inf)
+    assert float(g.sample(lon, 90.0 - a / 2)) == pytest.approx(7.0)
+
+
+def test_grid_leaves_callers_array_writable() -> None:
+    v = np.zeros((4, 4), np.float32)
+    Grid(v, T)
+    v[0, 0] = 1.0
+
+
 def test_single_row_grid() -> None:
     g = Grid(np.array([[1.0, 3.0]], np.float32), from_origin(0.0, 1.0, 1.0, 1.0))
     assert float(g.sample(1.0, 0.5)) == pytest.approx(2.0)
@@ -123,6 +141,13 @@ def test_read_grid_merges_tiles(tmp_path: Path) -> None:
     np.testing.assert_allclose(g.sample(lon, 31.5), 500 + 20 * lon - 30 * 31.5, atol=2e-4)
 
 
+def test_read_grid_keeps_source_posts_for_unaligned_bounds(tmp_path: Path) -> None:
+    p = _write(tmp_path / "a.tif", _plane(T, 100, 100, 500, 20, -30), T)
+    g = read_grid([p], (35.2037, 31.2041, 35.7963, 31.7959))
+    lon = np.array([35.205, 35.4085, 35.79])
+    np.testing.assert_allclose(g.sample(lon, 31.5), 500 + 20 * lon - 30 * 31.5, atol=2e-4)
+
+
 def test_read_grid_nodata_becomes_nan(tmp_path: Path) -> None:
     v = _plane(T, 100, 100, 1, 0, 0)
     v[40:60, 40:60] = -32767
@@ -154,6 +179,19 @@ def test_read_geoid_wraps(tmp_path: Path, extra_column: bool) -> None:
     assert float(g.sample(179.99, 10.0)) == pytest.approx(30.0)
 
 
+@pytest.mark.parametrize(
+    ("bounds", "wraps"), [((10.0, 5.0, 11.0, 6.0), False), ((179.5, 5.0, 180.0, 6.0), True)]
+)
+def test_read_geoid_window(tmp_path: Path, bounds: tuple[float, ...], wraps: bool) -> None:
+    t = from_origin(-180.0, 90.0, 0.5, 0.5)
+    p = _write(tmp_path / "geoid.tif", _plane(t, 360, 720, 30.0, 0.01, 0.02), t)
+    g = read_geoid(p, (bounds[0], bounds[1], bounds[2], bounds[3]))
+    assert g.wrap_lon is wraps
+    assert (g.values.size < 360 * 720) is not wraps
+    lon, lat = bounds[0] + 0.1, bounds[1] + 0.4
+    assert float(g.sample(lon, lat)) == pytest.approx(30.0 + 0.01 * lon + 0.02 * lat, abs=1e-4)
+
+
 def test_read_regional_geoid_does_not_wrap(tmp_path: Path) -> None:
     p = _write(tmp_path / "regional.tif", np.zeros((10, 10), np.float32), T)
     assert not read_geoid(p).wrap_lon
@@ -181,3 +219,10 @@ def test_height_service_from_ellipsoidal_dem_file(tmp_path: Path) -> None:
     dem = _write(tmp_path / "dem.tif", _plane(T, 100, 100, 500, 20, -30), T)
     hs = HeightService.from_files([dem], None, (35.1, 31.1, 35.9, 31.9))
     assert float(hs.heights(35.5, 31.5)) == pytest.approx(500 + 20 * 35.5 - 30 * 31.5, abs=1e-3)
+
+
+def test_geoid_that_misses_the_dem_is_an_error() -> None:
+    tg = from_origin(0.0, 10.0, 1.0, 1.0)
+    far = Grid(np.zeros((10, 10), np.float32), tg)
+    with pytest.raises(ValueError, match="geoid does not cover the DEM"):
+        HeightService.from_dem(PLANE, far)

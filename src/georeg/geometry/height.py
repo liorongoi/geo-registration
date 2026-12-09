@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 import warnings
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, cast
@@ -30,6 +31,7 @@ import rasterio.merge
 from numpy.typing import ArrayLike, NDArray
 from rasterio.crs import CRS
 from rasterio.transform import Affine
+from rasterio.windows import Window
 
 from georeg.geometry.rpc import F64, flatten_broadcast
 
@@ -61,6 +63,8 @@ def _bilinear_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
         fy = min(max(fy, 0.0), rows - 1.0)
         if wrap:
             fx = fx % cols
+            if fx >= cols:  # a tiny negative fx rounds up to cols itself
+                fx = 0.0
         elif fx < -_EDGE_PX or fx > cols - 1 + _EDGE_PX:
             continue
         else:
@@ -103,9 +107,10 @@ class Grid:
             raise ValueError("grid values must be a 2-D float32 array")
         if t.b != 0 or t.d != 0 or t.a <= 0 or t.e >= 0:
             raise ValueError("grid must be north-up with no rotation")
-        if not self.values.flags.c_contiguous:
-            object.__setattr__(self, "values", np.ascontiguousarray(self.values))
-        self.values.flags.writeable = False
+        # A read-only view, so the caller's own array stays writable.
+        view = np.ascontiguousarray(self.values).view()
+        view.flags.writeable = False
+        object.__setattr__(self, "values", view)
 
     def sample(self, lon: ArrayLike, lat: ArrayLike) -> F64:
         """Bilinear values at (lon, lat) in degrees; inputs broadcast together."""
@@ -125,40 +130,62 @@ def _check_geographic(crs: CRS | None, name: str) -> None:
 def read_grid(paths: Sequence[Path], bounds: tuple[float, float, float, float]) -> Grid:
     """Merge the rasters in ``paths`` over ``bounds`` (W, S, E, N degrees) into a grid.
 
-    One pixel of margin is added on each side so points on the edge can be interpolated.
+    At least one pixel of margin is added on each side so points on the edge can be
+    interpolated. The merged grid keeps the first raster's pixel grid: its edges are
+    snapped outwards to that raster's pixel edges, so no post is resampled.
     """
     if not paths:
         raise ValueError("no rasters given")
-    srcs = [rasterio.open(p) for p in paths]
-    try:
+    with ExitStack() as stack:
+        srcs = [stack.enter_context(rasterio.open(p)) for p in paths]
         for p, s in zip(paths, srcs, strict=True):
             _check_geographic(s.crs, p.name)
-        res = srcs[0].res
+        t0 = srcs[0].transform
+        xres, yres = t0.a, -t0.e
         w, s_, e, n = bounds
-        margin = (w - res[0], s_ - res[1], e + res[0], n + res[1])
+        margin = (
+            t0.c + math.floor((w - xres - t0.c) / xres) * xres,
+            t0.f - math.ceil((t0.f - s_ + yres) / yres) * yres,
+            t0.c + math.ceil((e + xres - t0.c) / xres) * xres,
+            t0.f - math.floor((t0.f - n - yres) / yres) * yres,
+        )
         nodata = srcs[0].nodata
         arr, transform = rasterio.merge.merge(
             srcs, bounds=margin, dtype="float32", nodata=nodata, masked=True
         )
-    finally:
-        for s in srcs:
-            s.close()
     values = np.ma.filled(arr[0].astype(np.float32), np.nan)
     return Grid(values, transform)
 
 
-def read_geoid(path: Path) -> Grid:
-    """A global undulation grid (metres), such as :data:`EGM2008_FILE`."""
+def read_geoid(path: Path, bounds: tuple[float, float, float, float] | None = None) -> Grid:
+    """An undulation grid (metres), such as :data:`EGM2008_FILE`.
+
+    With ``bounds`` (W, S, E, N degrees), only a window covering them plus two pixels of
+    margin is read; the whole grid is read only when that window crosses the antimeridian
+    of a global grid, or without ``bounds``.
+    """
     with rasterio.open(path) as src:
         _check_geographic(src.crs, path.name)
+        t = src.transform
+        span = t.a * src.width
+        # Pixel-is-point global grids can carry one duplicated column at +180.
+        wrap = abs(span - 360.0) < 1e-6 or abs(span - 360.0 - t.a) < 1e-6
+        cols = src.width - 1 if wrap and abs(span - 360.0) >= 1e-6 else src.width
+        window = None
+        if bounds is not None:
+            w, s_, e, n = bounds
+            c0, c1 = math.floor((w - t.c) / t.a) - 2, math.ceil((e - t.c) / t.a) + 2
+            r0, r1 = math.floor((n - t.f) / t.e) - 2, math.ceil((s_ - t.f) / t.e) + 2
+            c0, c1 = max(c0, 0), min(c1, cols)
+            r0, r1 = max(r0, 0), min(r1, src.height)
+            inside = not wrap or (c0 > 0 and c1 < cols)
+            if inside and c1 > c0 and r1 > r0:
+                window = Window(c0, r0, c1 - c0, r1 - r0)
+        if window is not None:
+            values = src.read(1, window=window, out_dtype="float32", masked=True)
+            return Grid(values.filled(np.nan), src.window_transform(window))
         values = src.read(1, out_dtype="float32", masked=True).filled(np.nan)
-        transform = src.transform
-    span = transform.a * values.shape[1]
-    # Pixel-is-point global grids can carry one duplicated column at +180.
-    wrap = abs(span - 360.0) < 1e-6 or abs(span - 360.0 - transform.a) < 1e-6
-    if wrap and abs(span - 360.0) >= 1e-6:
-        values = values[:, :-1]
-    return Grid(values, transform, wrap_lon=wrap)
+    return Grid(values[:, :cols], t, wrap_lon=wrap)
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,7 +210,10 @@ class HeightService:
         lon = t.c + (np.arange(cols) + 0.5) * t.a
         lat = t.f + (np.arange(rows) + 0.5) * t.e
         n = geoid.sample(lon[np.newaxis, :], lat[:, np.newaxis]).astype(np.float32)
-        return cls(Grid(dem.values + n, t))
+        if (gaps := int(np.count_nonzero(np.isnan(n) & np.isfinite(dem.values)))) > 0:
+            # A geoid that misses part of the DEM is a configuration error, not "no data".
+            raise ValueError(f"geoid does not cover the DEM: {gaps} posts have no undulation")
+        return cls(Grid(dem.values + n, t, wrap_lon=dem.wrap_lon))
 
     @classmethod
     def from_files(
@@ -196,7 +226,7 @@ class HeightService:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", rasterio.errors.NotGeoreferencedWarning)
             dem = read_grid(dem_tiles, bounds)
-            g = read_geoid(geoid) if geoid else None
+            g = read_geoid(geoid, bounds) if geoid else None
         return cls.from_dem(dem, g)
 
     def heights(self, lon: ArrayLike, lat: ArrayLike) -> F64:

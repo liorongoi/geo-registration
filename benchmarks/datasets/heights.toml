@@ -7,7 +7,7 @@
 #   georeg-data freeze benchmarks/datasets/heights.toml --root <data dir> --version 1.0.0
 #
 # GLO-30 files carry only EPSG:4326; their vertical datum (EGM2008) comes from the product
-# specification, so georeg.geometry.height always applies the geoid to them.
+# specification, so HeightService.from_files must be given the geoid grid for them.
 
 [dataset]
 name = "heights"
