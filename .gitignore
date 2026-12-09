@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml
+coverage.json
+htmlcov/
+
+# Benchmark output (baselines under benchmarks/baselines/ ARE committed)
+bench-results/
+*.prof
+*.trace.json
+
+# Data: imagery is never committed. Manifests under benchmarks/datasets/ are.
+/data/
+*.tif
+*.tiff
+*.TIF
+*.ntf
+*.NTF
+*.jp2
+*.J2P
+*.zip
+*.tar
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

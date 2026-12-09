@@ -1,0 +1,60 @@
+# ISRO Cartosat sample products from Bhoonidhi (NRSC).
+#
+# Source page: https://bhoonidhi.nrsc.gov.in/bhoonidhi/help/sampleProducts.html
+# The page gives no licence terms; the samples are public downloads. Confirm the terms
+# before any release that ships results on this data. All four products carry RPCs (checked on the
+# benchmark Mac, 2026-12-09); each item's notes say where.
+
+[dataset]
+name = "cartosat-samples"
+version = "1.0.0"
+description = "ISRO Cartosat-3 PAN and MX, and Cartosat-1 stereo sample products (Bhoonidhi), for sensor variety."
+frozen = true
+
+[[item]]
+id = "cartosat3-pan"
+role = "image"
+url = "https://bhoonidhi.nrsc.gov.in/bhoonidhi_resources/help/sampleprods/Cartosat-3/C3-PAN.zip"
+licence = "ISRO/NRSC public sample product; no licence terms stated on the source page"
+source = "ISRO NRSC Bhoonidhi sample products"
+sensor = "Cartosat-3"
+sha256 = "f328bc6b3e27ca1ed33c49e9d7f608d7364eff72b2239a0690df9c8f88bb02ad"
+size = 4075799395
+group = "cartosat3"
+notes = "0.28 m PAN, one 72441 x 75258 uint16 image (10.9 GB raw), UTM 44N; BAND_RPC.txt read by GDAL"
+
+[[item]]
+id = "cartosat3-mx"
+role = "image"
+url = "https://bhoonidhi.nrsc.gov.in/bhoonidhi_resources/help/sampleprods/Cartosat-3/C3-MX.zip"
+licence = "ISRO/NRSC public sample product; no licence terms stated on the source page"
+source = "ISRO NRSC Bhoonidhi sample products"
+sensor = "Cartosat-3"
+sha256 = "424b00f21854e033f7e3fa02ab41475ae7ee4db0fc915086ffc9ac759fc387ec"
+size = 921129057
+group = "cartosat3"
+notes = "1.1 m MX, BAND1..4 at 18340 x 18767, UTM 44N; one shared BAND_RPC.txt applies to all four bands"
+
+[[item]]
+id = "cartosat1-stereo-1"
+role = "image"
+url = "https://bhoonidhi.nrsc.gov.in/bhoonidhi_resources/help/sampleprods/Cartosat-1/Stereo/221886521.zip"
+licence = "ISRO/NRSC public sample product; no licence terms stated on the source page"
+source = "ISRO NRSC Bhoonidhi sample products"
+sensor = "Cartosat-1"
+sha256 = "b908880197a55059d63d869bd7e5636f97d256c1a8cf001ea3c1f49f3ca906e6"
+size = 228677144
+group = "cartosat1-stereo"
+notes = "2.5 m ortho-kit stereo pair, A (aft) and F (fore) 12000 x 12000; use *_RPC_ORG.TXT (the *_RPC.TXT files are vendor-encoded)"
+
+[[item]]
+id = "cartosat1-stereo-2"
+role = "image"
+url = "https://bhoonidhi.nrsc.gov.in/bhoonidhi_resources/help/sampleprods/Cartosat-1/Stereo/221886511.zip"
+licence = "ISRO/NRSC public sample product; no licence terms stated on the source page"
+source = "ISRO NRSC Bhoonidhi sample products"
+sensor = "Cartosat-1"
+sha256 = "72d1c5e1e9181731ba0d112a5b7386b1b3b0e72725b9286927df10edeab76a41"
+size = 233492583
+group = "cartosat1-stereo"
+notes = "2.5 m ortho-kit stereo pair, A (aft) and F (fore) 12000 x 12000; use *_RPC_ORG.TXT (the *_RPC.TXT files are vendor-encoded)"
