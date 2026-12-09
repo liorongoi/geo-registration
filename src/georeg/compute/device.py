@@ -88,9 +88,14 @@ def select_device(prefer: str | None = None) -> ComputeDevice:
     except ValueError:
         choices = ", ".join(k.value for k in DeviceKind)
         raise ValueError(f"unknown device {request!r}; expected auto, {choices}") from None
+    if idx and kind is not DeviceKind.CUDA:
+        raise ValueError(f"device {request!r}: only cuda takes an index (cuda:N)")
+    try:
+        index = int(idx) if idx else 0
+    except ValueError:
+        raise ValueError(f"device {request!r}: expected cuda:N with N a number") from None
     if not _available(kind):
         raise RuntimeError(f"device {request!r} was requested but is not available")
-    index = int(idx) if idx else 0
     if kind is DeviceKind.CUDA and not 0 <= index < torch.cuda.device_count():
         raise RuntimeError(f"CUDA device index {index} out of range")
     return _build(kind, index)
@@ -105,6 +110,7 @@ def synchronize(device: ComputeDevice) -> None:
 
 
 def reset_peak_memory(device: ComputeDevice) -> None:
+    """Start a new peak-memory window (CUDA only; a no-op elsewhere)."""
     if device.kind is DeviceKind.CUDA:
         torch.cuda.reset_peak_memory_stats(device.torch_device)
 

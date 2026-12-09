@@ -80,3 +80,11 @@ def test_gpu_device_roundtrip() -> None:
     assert float(y) == 32.0
     assert dev.half_dtype in (torch.float16, torch.bfloat16)
     assert (peak_memory_bytes(dev) or 0) >= 0
+
+
+@pytest.mark.parametrize(
+    ("req", "msg"), [("cuda:first", "cuda:N"), ("mps:1", "only cuda"), ("cpu:3", "only cuda")]
+)
+def test_malformed_device_strings(req: str, msg: str) -> None:
+    with pytest.raises(ValueError, match=msg):
+        select_device(req)

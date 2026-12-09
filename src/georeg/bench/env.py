@@ -69,7 +69,9 @@ class MachineInfo:
         """Stable baseline key. Library versions are left out on purpose, so that an
         upgrade that slows things down shows up as a regression instead of a new baseline.
         """
-        hw = self.device_name if self.device_kind != "cpu" else self.cpu
+        # Apple GPUs are part of the chip, and MPS reports no chip name of its own, so
+        # the CPU model (e.g. "Apple M3 Max") identifies the GPU there.
+        hw = self.device_name if self.device_kind == "cuda" else self.cpu
         raw = f"{self.os}-{self.arch}-{self.device_kind}-{hw}"
         return re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
 

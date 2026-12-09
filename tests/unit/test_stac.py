@@ -145,3 +145,57 @@ def test_item_parsing_and_manifest_conversion() -> None:
     bare = StacItem.from_json({"type": "Feature", "id": "b"})
     assert bare.bbox is None
     assert bare.datetime is None
+
+
+def _redirecting(location: str, status: int = 307) -> tuple[httpx.Client, list[httpx.Request]]:
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        if len(seen) == 1:
+            return httpx.Response(status, headers={"Location": location})
+        return httpx.Response(200, json={"features": [_feature(1)], "links": []})
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), seen
+
+
+def test_cross_origin_redirect_is_refused_and_keys_not_sent() -> None:
+    client, seen = _redirecting("https://evil.test/search")
+    with (
+        StacClient(ROOT, headers={"x-api-key": "k"}, client=client) as c,
+        pytest.raises(StacError, match="redirect to another host"),
+    ):
+        list(c.search(SearchQuery()))
+    assert len(seen) == 1
+
+
+def test_same_origin_redirect_is_followed() -> None:
+    client, seen = _redirecting("/v2/search", status=308)
+    with StacClient(ROOT, client=client) as c:
+        assert [i.id for i in c.search(SearchQuery())] == ["Item_1"]
+    assert str(seen[1].url) == "https://stac.test/v2/search"
+    assert seen[1].method == "POST"
+    client, seen = _redirecting("/v2/search", status=303)
+    with StacClient(ROOT, client=client) as c:
+        list(c.search(SearchQuery()))
+    assert seen[1].method == "GET"
+
+
+def test_redirect_loop_is_bounded() -> None:
+    client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(307, headers={"Location": "/v1/search"})
+        )
+    )
+    with StacClient(ROOT, client=client) as c, pytest.raises(StacError, match="too many"):
+        list(c.search(SearchQuery()))
+
+
+def test_relative_asset_resolves_against_self_link() -> None:
+    feat = {
+        **_feature(1),
+        "links": [{"rel": "self", "href": "https://stac.test/v1/collections/c/items/x"}],
+        "assets": {"b4": {"href": "./x_B04.tif"}},
+    }
+    item = StacItem.from_json(feat, base_url=ROOT + "/")
+    assert item.assets["b4"].href == "https://stac.test/v1/collections/c/items/x_B04.tif"

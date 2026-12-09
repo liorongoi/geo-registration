@@ -19,6 +19,7 @@ from georeg.data.manifest import Item as ManifestItem
 from georeg.data.manifest import Role
 
 MAX_PAGE = 1000
+MAX_REDIRECTS = 5
 
 
 class StacError(RuntimeError):
@@ -46,12 +47,18 @@ class StacItem:
 
     @classmethod
     def from_json(cls, d: Mapping[str, Any], base_url: str = "") -> StacItem:
+        """Parse a STAC item. Relative asset hrefs resolve against the item's ``self``
+        link when it has one, otherwise against ``base_url``."""
         if d.get("type") != "Feature" or "id" not in d:
             raise StacError("not a STAC item (missing type=Feature or id)")
+        self_link = next(
+            (ln.get("href") for ln in d.get("links") or [] if ln.get("rel") == "self"), None
+        )
+        if self_link:
+            base_url = urljoin(base_url, str(self_link))
         assets = {
             k: Asset(
                 key=k,
-                # Relative hrefs resolve against the item's self link or the API root.
                 href=urljoin(base_url, str(a["href"])),
                 media_type=a.get("type"),
                 roles=tuple(a.get("roles", ())),
@@ -144,7 +151,7 @@ class StacClient:
             raise ValueError("STAC root URL must be an absolute https URL")
         self.root_url = root_url.rstrip("/") + "/"
         self._own = client is None
-        self._http = client or httpx.Client(timeout=timeout, follow_redirects=True)
+        self._http = client or httpx.Client(timeout=timeout)
         self._headers = dict(headers or {})
 
     def __enter__(self) -> StacClient:
@@ -161,6 +168,26 @@ class StacClient:
         a, b = urlparse(url), urlparse(self.root_url)
         return (a.scheme, a.netloc) == (b.scheme, b.netloc)
 
+    def _request(self, method: str, url: str, body: dict[str, Any] | None) -> httpx.Response:
+        """Send a request, following redirects only within the API's own origin.
+
+        httpx strips ``Authorization`` on cross-origin redirects but not custom headers
+        such as ``x-api-key``, so redirects are followed here, never by httpx.
+        """
+        for _ in range(MAX_REDIRECTS + 1):
+            resp = self._http.request(
+                method, url, json=body, headers=self._headers, follow_redirects=False
+            )
+            if not resp.is_redirect:
+                return resp
+            target = urljoin(url, resp.headers["location"])
+            if not self._same_origin(target):
+                raise StacError(f"refusing to follow redirect to another host: {target}")
+            if resp.status_code in (301, 302, 303):
+                method, body = "GET", None
+            url = target
+        raise StacError(f"too many redirects from {url}")
+
     def search(self, query: SearchQuery, *, max_items: int | None = None) -> Iterator[StacItem]:
         """Yield items page by page, following ``next`` links."""
         url = urljoin(self.root_url, "search")
@@ -168,15 +195,13 @@ class StacClient:
         yielded = 0
         seen_pages: set[str] = set()
         while True:
-            resp = self._http.request(
-                method, url, json=body if method == "POST" else None, headers=self._headers
-            )
+            resp = self._request(method, url, body if method == "POST" else None)
             if resp.status_code >= 400:
                 # Do not echo response bodies: they can reflect credentials or tokens.
                 raise StacError(f"STAC search failed: HTTP {resp.status_code} from {url}")
             page = resp.json()
             for feature in page.get("features", []):
-                yield StacItem.from_json(feature, base_url=url)
+                yield StacItem.from_json(feature, base_url=self.root_url)
                 yielded += 1
                 if max_items is not None and yielded >= max_items:
                     return

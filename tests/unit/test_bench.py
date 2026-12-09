@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -184,6 +185,17 @@ def test_machine_key_is_stable_and_safe() -> None:
     assert info.key == machine_info(CPU).key
     assert all(ch.isalnum() or ch == "-" for ch in info.key)
     assert info.to_dict()["key"] == info.key
+
+
+def test_mps_key_uses_chip_model() -> None:
+
+    base = machine_info(CPU)
+    m1 = replace(base, device_kind="mps", device_name="Apple arm64", cpu="Apple M1")
+    m4 = replace(m1, cpu="Apple M4 Pro")
+    assert m1.key != m4.key
+    assert "m4-pro" in m4.key
+    cuda = replace(base, device_kind="cuda", device_name="NVIDIA L40S")
+    assert "l40s" in cuda.key
 
 
 def test_reports_render() -> None:

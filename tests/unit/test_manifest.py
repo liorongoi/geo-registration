@@ -66,6 +66,10 @@ def test_dump_escapes_strings() -> None:
         (('sensor = "WorldView-3"', 'sensor = "x"\ncolour = "red"'), "unknown item keys"),
         (('description = "test set"', 'description = "x"\nfrozen = true'), "frozen manifests"),
         (("[dataset]", "[nodataset]"), "cannot parse"),
+        (('licence = "public release"', "licence = 1"), "licence must be a string"),
+        (('sensor = "WorldView-3"', 'sensor = "x"\nsize = "387"'), "size must be an integer"),
+        (('sensor = "WorldView-3"', 'sensor = "x"\nsize = true'), "size must be an integer"),
+        (('version = "0.1.0"', "version = 1"), "version must be a string"),
         (('name = "devbench"', 'name = "devbench'), "cannot parse"),
     ],
 )
@@ -95,3 +99,13 @@ def test_repository_manifests_are_valid() -> None:
     root = Path(__file__).resolve().parents[2] / "benchmarks" / "datasets"
     for path in sorted(root.glob("*.toml")):
         mf.load(path)
+
+
+def test_leading_comments_survive_rewrite() -> None:
+    text = "# header line\n#\n# second\n\n" + GOOD.lstrip()
+    header = mf.leading_comments(text)
+    assert header.startswith("# header line")
+    out = mf.dumps(mf.loads(text), header)
+    assert out.startswith("# header line\n#\n# second\n\n[dataset]")
+    assert mf.loads(out) == mf.loads(text)
+    assert mf.leading_comments(GOOD) == ""

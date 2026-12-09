@@ -17,7 +17,8 @@ BODY = b"hello satellite" * 1000
 
 def _write_manifest(path: Path) -> None:
     path.write_text(
-        """
+        """# Keep this comment.
+
 [dataset]
 name = "tiny"
 version = "0.1.0"
@@ -49,6 +50,9 @@ def test_validate_fetch_freeze(tmp_path: Path, capsys: pytest.CaptureFixture[str
     assert cli.main(["freeze", str(man), "--root", str(root), "--version", "1.0.0"]) == 0
     frozen = mf.load(man)
     assert frozen.frozen
+    assert man.read_text().startswith("# Keep this comment.")
+    assert cli.main(["fetch", str(man), "--root", str(root)]) == 0
+    assert "cached" in capsys.readouterr().out  # freeze reused the draft's files
     assert frozen.items[0].sha256 == hashlib.sha256(BODY).hexdigest()
     assert cli.main(["freeze", str(man), "--root", str(root), "--version", "1.0.0"]) == 1
 

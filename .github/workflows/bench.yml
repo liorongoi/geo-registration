@@ -8,6 +8,10 @@ name: Benchmark gate
 # check is then run by hand on the Mac (see docs/performance.md) and its table pasted
 # into the PR. To enable: register the runner with the labels below and set the
 # repository variable BENCH_RUNNER to "true".
+#
+# Safety, because the repository is public: the job never runs for pull requests from
+# forks (their code would run on Lior's machine), and the baseline is always read from
+# the target branch, so a PR cannot edit its own bar.
 
 on:
   pull_request:
@@ -27,13 +31,22 @@ concurrency:
 
 jobs:
   gate:
-    if: ${{ vars.BENCH_RUNNER == 'true' }}
+    if: >-
+      ${{ vars.BENCH_RUNNER == 'true' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, georeg-bench]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
       - run: uv sync --locked
+      - name: Use the baseline from the target branch, not from the PR
+        run: |
+          base="${{ github.base_ref || 'main' }}"
+          git fetch --depth=1 origin "$base"
+          rm -rf benchmarks/baselines
+          git checkout FETCH_HEAD -- benchmarks/baselines 2>/dev/null || mkdir -p benchmarks/baselines
       - name: Speed gate (retry once on suspected regression)
         run: |
           set -o pipefail
