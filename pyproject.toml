@@ -16,6 +16,7 @@ dependencies = [
     "torch>=2.6",
     "rasterio>=1.4",
     "httpx>=0.28",
+    "numba>=0.61",
 ]
 
 [project.scripts]
