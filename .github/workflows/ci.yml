@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_LOCKED: "1"            # fail if uv.lock is out of date with pyproject.toml
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  lint:
+    name: Lint and types
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync
+      - run: uv run ruff format --check .
+      - run: uv run ruff check --output-format=github .
+      - run: uv run mypy
+
+  test:
+    name: Tests (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Processing nodes run on Linux and Windows; development runs on macOS.
+        include:
+          - { os: ubuntu-latest, python: "3.12", coverage: true }
+          - { os: ubuntu-latest, python: "3.13" }
+          - { os: windows-latest, python: "3.12" }
+          - { os: macos-latest, python: "3.12" }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python }}
+      - run: uv sync
+      - name: Unit tests
+        if: ${{ !matrix.coverage }}
+        run: uv run pytest
+      - name: Unit tests with coverage
+        if: ${{ matrix.coverage }}
+        run: uv run pytest --cov --cov-report=json --cov-report=term
+      - name: Coverage gate (80% overall, 95% core)
+        if: ${{ matrix.coverage }}
+        run: uv run python tools/check_coverage.py coverage.json
+
+  bench-smoke:
+    name: Benchmark smoke run
+    # Shared runners are too noisy to gate on speed. This only proves every benchmark
+    # still runs; the speed gate runs on the benchmark machine (bench.yml).
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync
+      - run: uv run georeg-bench run --quick --out bench-results/smoke.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bench-smoke
+          path: bench-results/smoke.json
+          retention-days: 14
