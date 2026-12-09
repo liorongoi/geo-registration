@@ -1,0 +1,46 @@
+name: Benchmark gate
+
+# The speed gate: no change may make any benchmark more than 10% slower than the best
+# result recorded on the benchmark machine (benchmarks/baselines/<machine>.json).
+#
+# It runs on a self-hosted runner with a GPU: Lior's Apple Silicon Mac now, the L40S
+# later. Until a runner is registered, set nothing and this workflow is skipped; the
+# check is then run by hand on the Mac (see docs/performance.md) and its table pasted
+# into the PR. To enable: register the runner with the labels below and set the
+# repository variable BENCH_RUNNER to "true".
+
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "benchmarks/**"
+      - "pyproject.toml"
+      - "uv.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    if: ${{ vars.BENCH_RUNNER == 'true' }}
+    runs-on: [self-hosted, georeg-bench]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked
+      - name: Speed gate (retry once on suspected regression)
+        run: |
+          set -o pipefail
+          uv run georeg-bench check --retries 1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: bench-results
+          path: bench-results/
+          retention-days: 90

@@ -1,0 +1,270 @@
+# Development benchmark, draft. Phase 0 of the implementation plan.
+#
+# Not frozen yet: sizes come from the S3 listing; SHA-256 checksums are added by
+#   georeg-data freeze benchmarks/datasets/devbench.toml --root <data dir> --version 1.0.0
+# on the benchmark machine, after the first full download.
+#
+# Open items (see docs/benchmark-data.md): Pleiades Neo and EROS C samples, and the
+# reference orthophoto for Buenos Aires, which this set does not include.
+
+[dataset]
+name = "devbench"
+version = "0.1.0"
+description = "WorldView-3 Level-1B panchromatic images over Buenos Aires (IARPA MVS benchmark), 8 dates across one year, with lidar DSM ground truth."
+frozen = false
+
+[[item]]
+id = "wv3-15nov14-pan"
+role = "image"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/WV3/PAN/15NOV14WV031000014NOV15135121-P1BS-500171606160_05_P005_________AAE_0AAAAABAABC0.NTF"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+sensor = "WorldView-3"
+size = 387630606
+group = "wv3-15nov14"
+notes = "Level-1B PAN NITF with embedded RPC00B"
+
+[[item]]
+id = "wv3-15nov14-meta"
+role = "metadata"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/WV3/PAN/15NOV14WV031000014NOV15135121-P1BS-500171606160_05_P005_________AAE_0AAAAABAABC0.tar"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+sensor = "WorldView-3"
+size = 3962880
+group = "wv3-15nov14"
+notes = "Vendor metadata (IMD, RPB, XML)"
+
+[[item]]
+id = "wv3-23jan15-pan"
+role = "image"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/WV3/PAN/23JAN15WV031000015JAN23134652-P1BS-500497282020_01_P001_________AAE_0AAAAABPABQ0.NTF"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+sensor = "WorldView-3"
+size = 913296157
+group = "wv3-23jan15"
+notes = "Level-1B PAN NITF with embedded RPC00B"
+
+[[item]]
+id = "wv3-23jan15-meta"
+role = "metadata"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/WV3/PAN/23JAN15WV031000015JAN23134652-P1BS-500497282020_01_P001_________AAE_0AAAAABPABQ0.tar"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+sensor = "WorldView-3"
+size = 2232320
+group = "wv3-23jan15"
+notes = "Vendor metadata (IMD, RPB, XML)"
+
+[[item]]
+id = "wv3-15mar15-pan"
+role = "image"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/WV3/PAN/15MAR15WV031000015MAR15140133-P1BS-500497284070_01_P001_________AAE_0AAAAABPABQ0.NTF"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+sensor = "WorldView-3"
+size = 902013101
+group = "wv3-15mar15"
+notes = "Level-1B PAN NITF with embedded RPC00B"
+
+[[item]]
+id = "wv3-15mar15-meta"
+role = "metadata"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/WV3/PAN/15MAR15WV031000015MAR15140133-P1BS-500497284070_01_P001_________AAE_0AAAAABPABQ0.tar"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+sensor = "WorldView-3"
+size = 2263040
+group = "wv3-15mar15"
+notes = "Vendor metadata (IMD, RPB, XML)"
+
+[[item]]
+id = "wv3-04may15-pan"
+role = "image"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/WV3/PAN/04MAY15WV031000015MAY04135349-P1BS-500497283060_01_P001_________AAE_0AAAAABPABP0.NTF"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+sensor = "WorldView-3"
+size = 894501210
+group = "wv3-04may15"
+notes = "Level-1B PAN NITF with embedded RPC00B"
+
+[[item]]
+id = "wv3-04may15-meta"
+role = "metadata"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/WV3/PAN/04MAY15WV031000015MAY04135349-P1BS-500497283060_01_P001_________AAE_0AAAAABPABP0.tar"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+sensor = "WorldView-3"
+size = 2263040
+group = "wv3-04may15"
+notes = "Vendor metadata (IMD, RPB, XML)"
+
+[[item]]
+id = "wv3-18jun15-pan"
+role = "image"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/WV3/PAN/18JUN15WV031000015JUN18140207-P1BS-500497285040_01_P001_________AAE_0AAAAABPABR0.NTF"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+sensor = "WorldView-3"
+size = 919331391
+group = "wv3-18jun15"
+notes = "Level-1B PAN NITF with embedded RPC00B"
+
+[[item]]
+id = "wv3-18jun15-meta"
+role = "metadata"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/WV3/PAN/18JUN15WV031000015JUN18140207-P1BS-500497285040_01_P001_________AAE_0AAAAABPABR0.tar"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+sensor = "WorldView-3"
+size = 2242560
+group = "wv3-18jun15"
+notes = "Vendor metadata (IMD, RPB, XML)"
+
+[[item]]
+id = "wv3-27aug15-pan"
+role = "image"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/WV3/PAN/27AUG15WV031000015AUG27141600-P1BS-500497284050_01_P001_________AAE_0AAAAABPABP0.NTF"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+sensor = "WorldView-3"
+size = 884824278
+group = "wv3-27aug15"
+notes = "Level-1B PAN NITF with embedded RPC00B"
+
+[[item]]
+id = "wv3-27aug15-meta"
+role = "metadata"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/WV3/PAN/27AUG15WV031000015AUG27141600-P1BS-500497284050_01_P001_________AAE_0AAAAABPABP0.tar"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+sensor = "WorldView-3"
+size = 2283520
+group = "wv3-27aug15"
+notes = "Vendor metadata (IMD, RPB, XML)"
+
+[[item]]
+id = "wv3-03oct15-pan"
+role = "image"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/WV3/PAN/03OCT15WV031000015OCT03140452-P1BS-500497283050_01_P001_________AAE_0AAAAABPABR0.NTF"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+sensor = "WorldView-3"
+size = 937794136
+group = "wv3-03oct15"
+notes = "Level-1B PAN NITF with embedded RPC00B"
+
+[[item]]
+id = "wv3-03oct15-meta"
+role = "metadata"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/WV3/PAN/03OCT15WV031000015OCT03140452-P1BS-500497283050_01_P001_________AAE_0AAAAABPABR0.tar"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+sensor = "WorldView-3"
+size = 2242560
+group = "wv3-03oct15"
+notes = "Vendor metadata (IMD, RPB, XML)"
+
+[[item]]
+id = "wv3-25dec15-pan"
+role = "image"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/WV3/PAN/25DEC15WV031000015DEC25141655-P1BS-500526006010_01_P001_________AAE_0AAAAABPAAZ0.NTF"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+sensor = "WorldView-3"
+size = 553318692
+group = "wv3-25dec15"
+notes = "Level-1B PAN NITF with embedded RPC00B"
+
+[[item]]
+id = "wv3-25dec15-meta"
+role = "metadata"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/WV3/PAN/25DEC15WV031000015DEC25141655-P1BS-500526006010_01_P001_________AAE_0AAAAABPAAZ0.tar"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+sensor = "WorldView-3"
+size = 2119680
+group = "wv3-25dec15"
+notes = "Vendor metadata (IMD, RPB, XML)"
+
+[[item]]
+id = "lidar-explorer"
+role = "checkpoints"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/Challenge_Data_and_Software/Lidar_gt/Explorer.tif"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+size = 20124938
+group = "lidar-gt"
+notes = "Airborne lidar DSM ground truth for test site Explorer"
+
+[[item]]
+id = "lidar-masterprovisional1"
+role = "checkpoints"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/Challenge_Data_and_Software/Lidar_gt/MasterProvisional1.tif"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+size = 27595518
+group = "lidar-gt"
+notes = "Airborne lidar DSM ground truth for test site MasterProvisional1"
+
+[[item]]
+id = "lidar-masterprovisional2"
+role = "checkpoints"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/Challenge_Data_and_Software/Lidar_gt/MasterProvisional2.tif"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+size = 27677562
+group = "lidar-gt"
+notes = "Airborne lidar DSM ground truth for test site MasterProvisional2"
+
+[[item]]
+id = "lidar-masterprovisional3"
+role = "checkpoints"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/Challenge_Data_and_Software/Lidar_gt/MasterProvisional3.tif"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+size = 20844426
+group = "lidar-gt"
+notes = "Airborne lidar DSM ground truth for test site MasterProvisional3"
+
+[[item]]
+id = "aoi-explorer"
+role = "metadata"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/Challenge_Data_and_Software/kml_polygons/Explorer.kml"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+size = 662
+group = "lidar-gt"
+notes = "AOI polygon of test site Explorer"
+
+[[item]]
+id = "aoi-masterprovisional1"
+role = "metadata"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/Challenge_Data_and_Software/kml_polygons/MasterProvisional1.kml"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+size = 729
+group = "lidar-gt"
+notes = "AOI polygon of test site MasterProvisional1"
+
+[[item]]
+id = "aoi-masterprovisional2"
+role = "metadata"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/Challenge_Data_and_Software/kml_polygons/MasterProvisional2.kml"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+size = 729
+group = "lidar-gt"
+notes = "AOI polygon of test site MasterProvisional2"
+
+[[item]]
+id = "aoi-masterprovisional3"
+role = "metadata"
+url = "https://spacenet-dataset.s3.amazonaws.com/Hosted-Datasets/MVS_dataset/Challenge_Data_and_Software/kml_polygons/MasterProvisional3.kml"
+licence = "Approved for public release; distribution unlimited (JHU/APL IARPA MVS benchmark). Imagery courtesy of DigitalGlobe (now Vantor). Cite: A Multiple View Stereo Benchmark for Satellite Imagery, IEEE AIPR 2016."
+source = "IARPA MVS3DM via SpaceNet on AWS"
+size = 728
+group = "lidar-gt"
+notes = "AOI polygon of test site MasterProvisional3"

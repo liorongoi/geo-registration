@@ -1,0 +1,41 @@
+# Development benchmark data
+
+Phase 0 of the plan builds a development benchmark from public imagery. Lior's in-house
+images are used only inside Lior's network, for the final accuracy gate.
+
+## Rules
+
+- The repository is public: data files are never committed. A manifest in
+  `benchmarks/datasets/` lists each file's https URL, role, licence, source, size and
+  SHA-256.
+- A manifest is a draft until frozen. `georeg-data freeze` downloads everything, records the
+  checksums and sets `frozen = true` with a new version. A frozen manifest is only changed by
+  bumping its version, so every benchmark result names exactly the data it ran on.
+- Only data whose licence allows this use is listed.
+
+## devbench 0.1.0 (draft)
+
+WorldView-3 Level-1B panchromatic images over San Fernando, Buenos Aires, from the IARPA
+Multi-View Stereo 3D Mapping benchmark (Johns Hopkins APL), hosted in the public SpaceNet
+bucket on AWS. Distribution statement: "Approved for public release; distribution is
+unlimited". Imagery courtesy of DigitalGlobe (now Vantor). Cite: *A Multiple View Stereo
+Benchmark for Satellite Imagery*, IEEE AIPR 2016.
+
+| What | Count | Size |
+|---|---|---|
+| WorldView-3 PAN NITF with embedded RPC00B (27648 x 29696, 0.3 m, JPEG 2000) | 8 dates, Nov 2014 to Dec 2015 | about 6.4 GB |
+| Vendor metadata tarballs (IMD, RPB, ATT, EPH) | 8 | 25 MB |
+| Airborne lidar DSM ground truth, UTM 21S, 0.3 m | 4 sites | 96 MB |
+| AOI polygons (KML) of those sites | 4 | 3 KB |
+
+The full set has 50 dates (41 GB); more are added when the matcher work needs them.
+
+### Open items
+
+1. **Reference orthophoto.** The set has no orthophoto. Candidate: build one from the lidar
+   DSM and a well-registered image, with independent check points from the lidar. To be
+   decided at the start of Phase 1.
+2. **Pléiades Neo.** ESA's third-party-missions page lists a Pléiades Neo Primary sample
+   (La Crau, France, 2 GB) with Ortho samples of the same area; download may need a free ESA
+   EO sign-in.
+3. **EROS C.** No public Level-1 sample found yet.

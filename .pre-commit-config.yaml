@@ -1,0 +1,31 @@
+# Local hooks run the exact tool versions pinned in uv.lock, so CI and laptops agree.
+# Install once: uv run pre-commit install
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-format
+        name: ruff format
+        entry: uv run ruff format
+        language: system
+        types: [python]
+      - id: ruff-check
+        name: ruff check
+        entry: uv run ruff check --fix
+        language: system
+        types: [python]
+      - id: mypy
+        name: mypy
+        entry: uv run mypy
+        language: system
+        types: [python]
+        pass_filenames: false
+      - id: manifests
+        name: validate dataset manifests
+        entry: uv run georeg-data validate
+        language: system
+        files: ^benchmarks/datasets/.*\.toml$
+      - id: no-imagery
+        name: block imagery and archives
+        entry: imagery and archives must not be committed (the repository is public)
+        language: fail
+        files: (?i)\.(tif|tiff|ntf|jp2|j2p|zip|tar|las|laz)$

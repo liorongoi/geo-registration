@@ -1,0 +1,59 @@
+# georeg
+
+Geo-registration of Level-1 satellite images (WorldView, Pléiades Neo, EROS C) against a
+trusted orthophoto: the app refines each image's RPC model until it meets 3 m CE90.
+
+This repository is in **Phase 0 (foundations)** of the implementation plan: tooling, quality
+gates, the performance benchmark and the development benchmark data. The engine starts in
+Phase 1.
+
+## Quick start
+
+```bash
+# Python 3.12+ and uv (https://docs.astral.sh/uv/)
+uv sync                       # creates .venv with the locked dependencies
+uv run pre-commit install     # format, lint, type-check and data guards on commit
+uv run pytest                 # unit tests
+```
+
+## Performance benchmark and speed gate
+
+```bash
+uv run georeg-bench list                 # what is measured
+uv run georeg-bench check                # run and compare with this machine's best; exit 1 if >10% slower
+uv run georeg-bench check --update       # same, then record any new best as the baseline
+```
+
+The device is picked automatically (CUDA, then Apple MPS, then CPU) or set with
+`--device` / `GEOREG_DEVICE`. See [docs/performance.md](docs/performance.md).
+
+## Development benchmark data
+
+Imagery is never committed. Manifests in `benchmarks/datasets/` list each file's public URL,
+licence, size and SHA-256; the tool downloads in parallel, resumes, and verifies.
+
+```bash
+uv run georeg-data fetch benchmarks/datasets/devbench.toml --root ~/georeg-data
+```
+
+See [docs/benchmark-data.md](docs/benchmark-data.md).
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/georeg/compute/` | Device selection and precision policy (CUDA, MPS, CPU) |
+| `src/georeg/matching/` | Matching kernels (batched phase correlation so far) |
+| `src/georeg/bench/` | Benchmark harness, baselines, 10% gate, CLI |
+| `src/georeg/data/` | Dataset manifests and verified downloads |
+| `src/georeg/connectors/` | External sources (generic STAC API so far) |
+| `benchmarks/` | Baselines per machine and dataset manifests |
+| `tools/` | CI gate scripts (coverage per path, licences) |
+| `docs/adr/` | Architecture decision records |
+
+## Quality gates
+
+Every pull request needs Lior's approval plus: ruff, mypy (strict), tests on Linux, Windows
+and macOS, coverage (80% overall, 95% per file on the geometry core and parsers), gitleaks,
+Semgrep, pip-audit, a licence gate and an SBOM. Engine changes also need the speed gate.
+See [CONTRIBUTING.md](CONTRIBUTING.md).
