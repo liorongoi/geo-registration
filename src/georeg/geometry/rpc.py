@@ -162,7 +162,7 @@ _forward = cast(Callable[..., None], _JIT(_forward_kernel))
 _inverse = cast(Callable[..., None], _JIT(_inverse_kernel))
 
 
-def _flat(*arrays: ArrayLike) -> tuple[tuple[int, ...], list[F64]]:
+def flatten_broadcast(*arrays: ArrayLike) -> tuple[tuple[int, ...], list[F64]]:
     """Broadcast inputs together as float64 vectors of equal length.
 
     A scalar (such as one height for every point) becomes a zero-stride view rather than
@@ -294,7 +294,7 @@ class RpcModel:
 
         Inputs broadcast together; outputs have the broadcast shape.
         """
-        shape, (x, y, z) = _flat(lon, lat, height)
+        shape, (x, y, z) = flatten_broadcast(lon, lat, height)
         line = np.empty_like(x)
         samp = np.empty_like(x)
         # Points where a denominator is zero come back inf/NaN; the compiled kernel never
@@ -320,7 +320,7 @@ class RpcModel:
         """
         if not tol_px > 0 or max_iter < 1:
             raise ValueError("tol_px must be positive and max_iter at least 1")
-        shape, (li, sa, z) = _flat(line, samp, height)
+        shape, (li, sa, z) = flatten_broadcast(line, samp, height)
         lon = np.empty_like(li)
         lat = np.empty_like(li)
         iters = np.empty(li.shape, dtype=np.int64)

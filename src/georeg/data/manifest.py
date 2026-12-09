@@ -27,6 +27,7 @@ class Role(StrEnum):
     IMAGE = "image"  # Level-1 image with RPC, to be registered
     REFERENCE = "reference"  # orthophoto or other trusted reference
     DSM = "dsm"  # height model
+    GEOID = "geoid"  # geoid undulation grid, to convert DEM heights to ellipsoidal
     CHECKPOINTS = "checkpoints"  # independent check points or truth
     METADATA = "metadata"  # sidecar files (RPC text, XML, tarballs of metadata)
 

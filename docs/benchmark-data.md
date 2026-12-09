@@ -67,3 +67,17 @@ benchmarking), DFC2019 (WorldView-3 again, IEEE account needed).
 RPC and the products' own georeferencing agree within about 30 m (Cartosat-3) and 800 m
 (Cartosat-1 ortho-kit), as expected before registration. Phase 1's RPC loader must find
 `*_RPC_ORG.TXT` and a shared `BAND_RPC.txt`. The archives carry no licence or readme.
+
+## Height references (`heights.toml`, draft)
+
+RPCs take heights above the WGS 84 ellipsoid. Copernicus DEM GLO-30 gives heights above
+the EGM2008 geoid, so `georeg.geometry.height.HeightService` adds the EGM2008 undulation
+(PROJ's `us_nga_egm08_25.tif`) to every DEM post once, then answers each query with one
+bilinear lookup.
+
+| Item | Status |
+|---|---|
+| GLO-30 tile S35 W059 (Buenos Aires devbench sites) | checksummed in the sandbox, 39 MB |
+| EGM2008 2.5' grid | `cdn.proj.org` is blocked in the sandbox; checksum on the benchmark Mac |
+
+Cartosat tiles join once the Cartosat scene footprints are read from their RPCs.
