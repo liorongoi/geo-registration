@@ -53,3 +53,17 @@ sandbox, so the first download and the RPC check run on the benchmark Mac.
 Searched and not used: Pléiades (only ESA's La Crau sample, "all rights reserved"), Satellogic
 (no RPCs, licence forbids sharing results), SPOT World Heritage (non-commercial, excludes
 benchmarking), DFC2019 (WorldView-3 again, IEEE account needed).
+
+### Cartosat check (benchmark Mac, 2026-12-09)
+
+`cartosat-samples` is frozen at 1.0.0 (5.5 GB). Every product has a usable RPC:
+
+| Product | Size | RPC |
+|---|---|---|
+| Cartosat-3 PAN, 0.28 m | 72441 x 75258, 1 band | `BAND_RPC.txt`, read by GDAL as is |
+| Cartosat-3 MX, 1.1 m | 4 bands of 18340 x 18767 | one `BAND_RPC.txt` shared by `BAND1..4.tif` |
+| Cartosat-1 stereo, 2.5 m (two pairs) | 12000 x 12000 per view (A, F) | `*_RPC_ORG.TXT` is plain text; `*_RPC.TXT` is vendor-encoded |
+
+RPC and the products' own georeferencing agree within about 30 m (Cartosat-3) and 800 m
+(Cartosat-1 ortho-kit), as expected before registration. Phase 1's RPC loader must find
+`*_RPC_ORG.TXT` and a shared `BAND_RPC.txt`. The archives carry no licence or readme.
