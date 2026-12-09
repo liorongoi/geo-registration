@@ -39,3 +39,17 @@ The full set has 50 dates (41 GB); more are added when the matcher work needs th
    (La Crau, France, 2 GB) with Ortho samples of the same area; download may need a free ESA
    EO sign-in.
 3. **EROS C.** No public Level-1 sample found yet.
+
+## Extra sensors (drafts, added 2026-12-09)
+
+Lior chose to add these for sensor variety. Neither source could be reached from the cloud
+sandbox, so the first download and the RPC check run on the benchmark Mac.
+
+| Manifest | Sensor | Source | Terms |
+|---|---|---|---|
+| `cartosat-samples.toml` | Cartosat-3 PAN and MX, Cartosat-1 stereo | ISRO NRSC Bhoonidhi sample products | Public samples; no licence terms stated |
+| `zy3-whu-tlc.toml` | ZY-3 three-line camera, refined RPCs, 5 m DSM | WHU-TLC (Wuhan University) | Public research dataset; cite ICCV 2021 paper |
+
+Searched and not used: Pléiades (only ESA's La Crau sample, "all rights reserved"), Satellogic
+(no RPCs, licence forbids sharing results), SPOT World Heritage (non-commercial, excludes
+benchmarking), DFC2019 (WorldView-3 again, IEEE account needed).

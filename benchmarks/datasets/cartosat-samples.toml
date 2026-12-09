@@ -1,0 +1,51 @@
+# ISRO Cartosat sample products from Bhoonidhi (NRSC), draft.
+#
+# Source page: https://bhoonidhi.nrsc.gov.in/bhoonidhi/help/sampleProducts.html
+# The page gives no licence terms; the samples are public downloads. Confirm the terms
+# before any release that ships results on this data. Whether each product carries RPCs
+# is checked after the first download (docs/benchmark-data.md).
+
+[dataset]
+name = "cartosat-samples"
+version = "0.1.0"
+description = "ISRO Cartosat-3 PAN and MX, and Cartosat-1 stereo sample products (Bhoonidhi), for sensor variety."
+frozen = false
+
+[[item]]
+id = "cartosat3-pan"
+role = "image"
+url = "https://bhoonidhi.nrsc.gov.in/bhoonidhi_resources/help/sampleprods/Cartosat-3/C3-PAN.zip"
+licence = "ISRO/NRSC public sample product; no licence terms stated on the source page"
+source = "ISRO NRSC Bhoonidhi sample products"
+sensor = "Cartosat-3"
+group = "cartosat3"
+notes = "Very high resolution panchromatic sample"
+
+[[item]]
+id = "cartosat3-mx"
+role = "image"
+url = "https://bhoonidhi.nrsc.gov.in/bhoonidhi_resources/help/sampleprods/Cartosat-3/C3-MX.zip"
+licence = "ISRO/NRSC public sample product; no licence terms stated on the source page"
+source = "ISRO NRSC Bhoonidhi sample products"
+sensor = "Cartosat-3"
+group = "cartosat3"
+
+[[item]]
+id = "cartosat1-stereo-1"
+role = "image"
+url = "https://bhoonidhi.nrsc.gov.in/bhoonidhi_resources/help/sampleprods/Cartosat-1/Stereo/221886521.zip"
+licence = "ISRO/NRSC public sample product; no licence terms stated on the source page"
+source = "ISRO NRSC Bhoonidhi sample products"
+sensor = "Cartosat-1"
+group = "cartosat1-stereo"
+notes = "Stereo product 1"
+
+[[item]]
+id = "cartosat1-stereo-2"
+role = "image"
+url = "https://bhoonidhi.nrsc.gov.in/bhoonidhi_resources/help/sampleprods/Cartosat-1/Stereo/221886511.zip"
+licence = "ISRO/NRSC public sample product; no licence terms stated on the source page"
+source = "ISRO NRSC Bhoonidhi sample products"
+sensor = "Cartosat-1"
+group = "cartosat1-stereo"
+notes = "Stereo product 2"
