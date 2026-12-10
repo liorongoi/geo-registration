@@ -1,0 +1,101 @@
+name: CPU route speed on Windows
+
+# The Phase 1 gate measures the CPU route on Windows at 8 and 16 threads. Until a Windows
+# VM of the production type is available, GitHub's hosted Windows machines stand in.
+#
+# - Standard hosted runners (windows-latest, 4 vCPUs) run at 1, 2 and 4 threads, which
+#   shows how each step scales with threads.
+# - 8 and 16 threads need GitHub "larger runners" (paid; set up by the repository owner
+#   under Settings > Actions > Runners). To use them, create Windows larger runners and
+#   set the repository variables WINDOWS_8CORE_RUNNER and WINDOWS_16CORE_RUNNER to their
+#   labels. Unset, those jobs are skipped.
+#
+# Shared runners are noisy, so this reports numbers and does not gate on them. The
+# production VM type and the NFS height share remain to be measured on the real VM.
+
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", "pyproject.toml", "uv.lock", ".github/workflows/windows-speed.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-speed-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hosted:
+    name: Windows, ${{ matrix.threads }} thread(s), hosted 4 vCPU
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        threads: [1, 2, 4]
+    env:
+      GEOREG_THREADS: ${{ matrix.threads }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked
+      - name: CPU benchmarks
+        shell: bash
+        run: |
+          echo "### Windows, ${{ matrix.threads }} thread(s)" >> "$GITHUB_STEP_SUMMARY"
+          uv run georeg-bench run --device cpu --min-time 2 \
+            --out "bench-results/windows-t${{ matrix.threads }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows-speed-t${{ matrix.threads }}
+          path: bench-results/
+          retention-days: 90
+
+  # Job-level `if` cannot read the matrix, so 8 and 16 threads are two jobs.
+  larger-8:
+    name: Windows, 8 threads, larger runner
+    if: ${{ vars.WINDOWS_8CORE_RUNNER != '' }}
+    runs-on: ${{ vars.WINDOWS_8CORE_RUNNER }}
+    timeout-minutes: 45
+    env:
+      GEOREG_THREADS: 8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked
+      - name: CPU benchmarks
+        shell: bash
+        run: |
+          echo "### Windows, 8 threads" >> "$GITHUB_STEP_SUMMARY"
+          uv run georeg-bench run --device cpu --min-time 2 \
+            --out bench-results/windows-t8.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows-speed-t8
+          path: bench-results/
+          retention-days: 90
+
+  larger-16:
+    name: Windows, 16 threads, larger runner
+    if: ${{ vars.WINDOWS_16CORE_RUNNER != '' }}
+    runs-on: ${{ vars.WINDOWS_16CORE_RUNNER }}
+    timeout-minutes: 45
+    env:
+      GEOREG_THREADS: 16
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked
+      - name: CPU benchmarks
+        shell: bash
+        run: |
+          echo "### Windows, 16 threads" >> "$GITHUB_STEP_SUMMARY"
+          uv run georeg-bench run --device cpu --min-time 2 \
+            --out bench-results/windows-t16.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows-speed-t16
+          path: bench-results/
+          retention-days: 90
