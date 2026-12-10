@@ -3,7 +3,8 @@
 A worker is one process that runs jobs. Several share a host or a container, so each must
 stay inside its share of the CPUs and memory instead of sizing itself from the whole
 machine. Several libraries run their own thread pools: Numba (masks, geometry kernels),
-PyTorch (FFTs and CPU matchers) and BLAS/OpenMP (NumPy linear algebra). Left alone, each
+PyTorch (FFTs and CPU matchers), OpenCV (classical features) and BLAS/OpenMP (NumPy
+linear algebra). Left alone, each
 starts one thread per host core, so a 4-CPU container on a 64-core node runs hundreds of
 threads that fight over 4 CPUs.
 
@@ -44,6 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Final
 
+import cv2
 import numba
 import threadpoolctl
 import torch
@@ -255,7 +257,7 @@ def limit_this_thread(limits: WorkerLimits) -> None:
 
 
 def apply_limits(limits: WorkerLimits) -> None:
-    """Cap this process's thread pools: PyTorch, BLAS, OpenMP, and Numba in this thread.
+    """Cap this process's thread pools: PyTorch, OpenCV, BLAS, OpenMP, and Numba here.
 
     Call it once at worker start, before any PyTorch work: PyTorch's inter-op pool can be
     sized only before it starts. Other threads that run Numba kernels call
@@ -273,6 +275,7 @@ def apply_limits(limits: WorkerLimits) -> None:
                 "start, before any PyTorch work"
             ) from e
     threadpoolctl.threadpool_limits(limits.threads)  # BLAS and OpenMP loaded so far
+    cv2.setNumThreads(limits.threads)  # classical matchers on the CPU route
     if sys.platform == "win32" and limits.hard_memory and limits.memory_bytes is not None:
         _windows_memory_limit(limits.memory_bytes)
 
