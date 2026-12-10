@@ -13,6 +13,7 @@ from rasterio.crs import CRS
 from rasterio.transform import from_origin
 
 from georeg.bench.registry import BenchContext, Workload, register
+from georeg.geometry.bias import AdjustedRpc, RpcBias, fit_bias
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import Resampling, TargetGrid, orthorectify
 from georeg.geometry.synthetic import SMALL_SCENE, ground_points, open_rpc_image, scene_model
@@ -96,3 +97,21 @@ def ortho_tile(ctx: BenchContext) -> Workload:
 
     return Workload(run, items=size * size / 1e6, unit="Mpx", close=close,
                     params={"tile": size})  # fmt: skip
+
+
+@register("geometry.bias_fit", "Affine RPC bias fit with Huber reweighting, 20 000 tie points.")
+def bias_fit(ctx: BenchContext) -> Workload:
+    n = 2_000 if ctx.quick else 20_000
+    model = scene_model()
+    lon, lat, h = ground_points(model, n, seed=3)
+    truth = RpcBias(line=(12.5, -3.0, 1.5), samp=(-7.25, 0.8, -2.0))
+    line, samp = AdjustedRpc(model, truth).ground_to_image(lon, lat, h)
+    rng = np.random.default_rng(3)
+    line = line + rng.normal(0.0, 0.3, n)
+    samp = samp + rng.normal(0.0, 0.3, n)
+    line[: n // 20] += 40.0  # 5% outliers, so the reweighting has work to do
+
+    def run() -> object:
+        return fit_bias(model, lon, lat, h, line, samp)
+
+    return Workload(run, items=n / 1e3, unit="k points", params={"points": n})
