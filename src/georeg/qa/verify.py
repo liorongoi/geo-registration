@@ -24,7 +24,7 @@ import math
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Protocol
+from typing import Protocol, cast
 
 import cv2
 import numpy as np
@@ -160,53 +160,59 @@ def gdal_ortho(
     model: RpcModel,
     correction: ImageCorrection | None,
     heights: HeightService,
-    grid: TargetGrid,
+    grids: Sequence[TargetGrid],
     *,
     band: int = 1,
-) -> F32:
-    """Orthorectify ``grid`` through GDAL's RPC transformer and OpenCV's bilinear remap.
+) -> list[F32]:
+    """Orthorectify each of ``grids`` through GDAL's RPC transformer and OpenCV's remap.
 
     The verifier's own path: it shares neither the RPC evaluation nor the resampling
-    with ``geometry.ortho``. Returns float32 values, NaN where the image does not cover
-    the pixel or holds no data.
+    with ``geometry.ortho``. Returns float32 arrays, NaN where the image does not cover
+    the pixel or holds no data (bilinear needs all four neighbours).
     """
+    rpc = RPC.from_gdal(rpc_to_gdal_metadata(model))
+    with RPCTransformer(rpc, RPC_PIXEL_ERROR_THRESHOLD=0.001) as tr:
+        return [_ortho_one(src, model, correction, heights, g, tr, band) for g in grids]
+
+
+def _ortho_one(  # noqa: PLR0917 (private helper of gdal_ortho)
+    src: DatasetReader,
+    model: RpcModel,
+    correction: ImageCorrection | None,
+    heights: HeightService,
+    grid: TargetGrid,
+    tr: RPCTransformer,
+    band: int,
+) -> F32:
     # The grid-to-geographic lattice is map projection, not RPC: sharing it costs no
     # independence, and it is exact to far below a pixel.
     lon, lat = ground_coordinates(grid)
     h = heights.heights(lon, lat)
-    with RPCTransformer(RPC.from_gdal(rpc_to_gdal_metadata(model)),
-                        RPC_PIXEL_ERROR_THRESHOLD=0.001) as tr:  # fmt: skip
-        rows, cols = tr.rowcol(
-            lon.ravel(), lat.ravel(), zs=h.ravel(), op=np.positive
-        )  # a no-op ufunc: keep fractions
+    # np.positive is a no-op ufunc, so rowcol keeps the fractions.
+    rows, cols = tr.rowcol(lon.ravel(), lat.ravel(), zs=h.ravel(), op=np.positive)
     # GDAL reports pixel corners; the RPC convention has pixel centres at integers.
     line = np.asarray(rows, dtype=np.float64).reshape(lon.shape) - 0.5
     samp = np.asarray(cols, dtype=np.float64).reshape(lon.shape) - 0.5
     if correction is not None:
         dl, ds = correction.correction(model, line, samp)
         line, samp = line + dl, samp + ds
-    out = np.full(lon.shape, np.nan, np.float32)
     ok = np.isfinite(line) & np.isfinite(samp)
-    if not ok.any():
-        return out
-    r0 = max(math.floor(line[ok].min()) - 1, 0)
-    c0 = max(math.floor(samp[ok].min()) - 1, 0)
-    r1 = min(math.ceil(line[ok].max()) + 2, src.height)
-    c1 = min(math.ceil(samp[ok].max()) + 2, src.width)
+    fl, fs = line[ok], samp[ok]
+    r0 = max(math.floor(fl.min()) - 1, 0) if fl.size else 0
+    c0 = max(math.floor(fs.min()) - 1, 0) if fs.size else 0
+    r1 = min(math.ceil(fl.max()) + 2, src.height) if fl.size else 0
+    c1 = min(math.ceil(fs.max()) + 2, src.width) if fs.size else 0
     if r1 <= r0 or c1 <= c0:
-        return out
-    win = Window(c0, r0, c1 - c0, r1 - r0)
-    img = src.read(band, window=win, out_dtype="float32", masked=True).filled(np.nan)
-    # Maps relative to the window keep float32 precision far below 0.01 px.
+        return np.full(lon.shape, np.nan, np.float32)
+    img = src.read(band, window=Window(c0, r0, c1 - c0, r1 - r0), out_dtype="float32",
+                   masked=True).filled(np.nan)  # fmt: skip
+    # Maps relative to the window keep float32 precision far below 0.01 px. Past the
+    # outer pixel centres the NaN border enters the interpolation, so those are NaN.
     mx = np.where(ok, samp - c0, -1.0).astype(np.float32)
     my = np.where(ok, line - r0, -1.0).astype(np.float32)
-    vals = cv2.remap(img, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
-                     borderValue=math.nan)  # fmt: skip
-    # Outside the image: positions more than half a pixel past the outer pixel centres.
-    inside = (line >= -0.5) & (line <= src.height - 0.5) & (samp >= -0.5)
-    inside &= samp <= src.width - 0.5
-    out[inside] = vals[inside]
-    return out
+    out = cv2.remap(img, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+                         borderValue=math.nan)  # fmt: skip
+    return cast(F32, out)
 
 
 # ---------------------------------------------------------------- block displacement
@@ -375,11 +381,11 @@ def verify(
     grid = blocks.grid
     if ref.transform != grid.transform or ref.crs != grid.crs:
         raise ValueError("the check blocks must lie on the orthophoto's grid")
-    eo, rf = [], []
-    for w in blocks.windows:
-        sub = TargetGrid(grid.crs, window_transform(w, grid.transform), w.width, w.height)
-        eo.append(gdal_ortho(src, model, correction, heights, sub))
-        rf.append(ref.read(1, window=w, out_dtype="float32", masked=True).filled(np.nan))
+    windows = blocks.windows
+    subs = [TargetGrid(grid.crs, window_transform(w, grid.transform), w.width, w.height)
+            for w in windows]  # fmt: skip
+    eo = gdal_ortho(src, model, correction, heights, subs)
+    rf = [ref.read(1, window=w, out_dtype="float32", masked=True).filled(np.nan) for w in windows]
     shifts = block_shifts(eo, rf, family, params, device)
     t = grid.transform
     # Pixels to metres on a north-up grid: t.a > 0 east per column, t.e < 0 north per row.

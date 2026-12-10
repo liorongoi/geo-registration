@@ -6,8 +6,6 @@ of tie points, so it must stay a small fraction of the solve.
 
 from __future__ import annotations
 
-import uuid
-
 import numpy as np
 import rasterio.shutil
 
@@ -66,7 +64,7 @@ def verify_blocks(ctx: BenchContext) -> Workload:
     dem_t = from_origin(35.20, 31.78, 0.0005, 0.0005)
     heights = HeightService.from_dem(Grid(np.full((40, 40), 400.0, np.float32), dem_t), None)
     data = (1000.0 + 400.0 * texture((1000, 1000), seed=3)).astype(np.float32)
-    path = f"/vsimem/bench_verify_{uuid.uuid4().hex}.tif"
+    path = "/vsimem/georeg-bench/verify_eo.tif"
     src = open_rpc_image(path, model, data[np.newaxis])
     utm = CRS.from_epsg(32636)
     x, y = transform(CRS.from_epsg(4326), utm, [35.21], [31.77])

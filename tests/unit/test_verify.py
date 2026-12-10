@@ -149,7 +149,7 @@ def test_gdal_ortho_agrees_with_main_path(scene: tuple[Path, Path, TargetGrid]) 
     with _open(img) as src, _open(ref) as r:
         sub = TargetGrid(grid.crs, grid.transform, 200, 200)
         ours = r.read(1, window=((0, 200), (0, 200)))
-        gdal = gdal_ortho(src, MODEL, None, HEIGHTS, sub)
+        (gdal,) = gdal_ortho(src, MODEL, None, HEIGHTS, [sub])
     both = np.isfinite(ours) & np.isfinite(gdal)
     assert both.mean() > 0.99
     # Texture spans 400 DN; a 0.05 px offset shows as about 1 DN.
@@ -161,8 +161,8 @@ def test_gdal_ortho_outside_the_image(scene: tuple[Path, Path, TargetGrid]) -> N
     far = TargetGrid(grid.crs, grid.transform @ Affine.translation(5000, 0), 50, 50)
     edge = TargetGrid(grid.crs, grid.transform @ Affine.translation(-250, 0), 100, 20)
     with _open(img) as src:
-        assert np.isnan(gdal_ortho(src, MODEL, None, HEIGHTS, far)).all()
-        part = gdal_ortho(src, MODEL, None, HEIGHTS, edge)
+        out_far, part = gdal_ortho(src, MODEL, None, HEIGHTS, [far, edge])
+    assert np.isnan(out_far).all()
     assert np.isnan(part).any()
     assert np.isfinite(part).any()
 
