@@ -2,9 +2,10 @@
 
 The CPU route (plan, Phase 1) runs phase correlation and classical features first and
 learned matchers only on hard tiles, chosen per job. This module is the classical part:
-OpenCV SIFT keypoints on the harmonised EO and orthophoto tiles, Lowe's ratio test, a
-search-radius check (both tiles are already orthorectified onto one grid, so true matches
-lie within the RPC's error of each other), and MAGSAC++ fitting a local affine per tile,
+OpenCV SIFT keypoints on the harmonised EO and orthophoto tiles, guided matching (both
+tiles are already orthorectified onto one grid, so true matches lie within the RPC's error
+of each other, and each EO keypoint is compared only with orthophoto keypoints that
+close), Lowe's ratio test among those candidates, and MAGSAC++ fitting a local affine per tile,
 the second of the four outlier layers (SRS FR-ENG-008).
 
 Inputs are harmonised tiles (float32 in [0, 1], NaN for no-data) and their validity
@@ -15,14 +16,17 @@ Parameter defaults are provisional (see ``SiftParams``).
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
 import cv2
+import numba
 import numpy as np
 from numpy.typing import NDArray
 
-from georeg.geometry._kernels import F32, F64
+from georeg.geometry._kernels import F32, F64, JIT
 
 _MIN_FIT = 3  # an affine needs three point pairs
 #: Keypoints closer than this many ``KeyPoint.size`` to an invalid pixel are dropped: their
@@ -39,12 +43,18 @@ class SiftParams:
 
     #: Most keypoints kept per tile, strongest first (0 = no limit).
     max_features: int = 4000
-    #: Lowe's ratio: best match distance below this fraction of the second best.
+    #: Lowe's ratio: best match distance below this fraction of the second best among the
+    #: orthophoto keypoints within ``max_shift_px``. A keypoint with fewer than two
+    #: candidates there is not matched, since its uniqueness cannot be tested.
     ratio: float = 0.8
-    #: Largest offset in pixels between matched points; the expected RPC error plus margin.
+    #: Search radius in pixels: the expected RPC error plus margin.
     max_shift_px: float = 32.0
     #: MAGSAC++ residual threshold for a local affine, in pixels.
     ransac_px: float = 1.5
+    #: Fewest MAGSAC++ inliers for a tile's affine to count. Guided matching compares each
+    #: keypoint with only a few candidates, so chance matches pass the ratio test more
+    #: often; on unrelated synthetic tiles MAGSAC++ found 3 to 6 chance inliers.
+    min_inliers: int = 8
     #: Pixels whose validity weight is below this are not searched for keypoints.
     min_weight: float = 0.5
 
@@ -55,6 +65,8 @@ class SiftParams:
             raise ValueError("max_shift_px must be > 0")
         if self.ransac_px <= 0:
             raise ValueError("ransac_px must be > 0")
+        if self.min_inliers < _MIN_FIT:
+            raise ValueError(f"min_inliers must be >= {_MIN_FIT} (an affine needs three pairs)")
         if self.max_features < 0:
             raise ValueError("max_features must be >= 0 (0 = no limit)")
         if not 0.0 <= self.min_weight <= 1.0:
@@ -143,6 +155,98 @@ def _unique_pairs(pa: F64, pb: F64, score: F64) -> tuple[F64, F64, F64]:
     return pa, pb, score
 
 
+def _guided_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
+    xa: F64,
+    da: F32,
+    xb: F64,
+    db: F32,
+    start: NDArray[np.intp],
+    ncx: int,
+    ncy: int,
+    cell: float,
+    radius: float,
+    ratio: float,
+    best: NDArray[np.intp],
+    score: F64,
+) -> None:
+    """For each EO keypoint, the best and second-best orthophoto descriptors within
+    ``radius`` pixels; ``best`` is -1 where the ratio test fails or fewer than two
+    candidates lie within the radius.
+
+    ``xb``/``db`` are sorted by grid cell (``cell`` px squares, row-major) and the
+    orthophoto keypoints of cell ``c`` are ``start[c]:start[c + 1]``; with ``cell >= radius``
+    the 3 x 3 cells around a point hold every candidate.
+    """
+    r2 = radius * radius
+    ndim = da.shape[1]
+    for i in numba.prange(xa.shape[0]):
+        cx = int(xa[i, 0] // cell)
+        cy = int(xa[i, 1] // cell)
+        d1 = np.inf
+        d2 = np.inf
+        j1 = -1
+        for gy in range(max(cy - 1, 0), min(cy + 2, ncy)):
+            for gx in range(max(cx - 1, 0), min(cx + 2, ncx)):
+                c = gy * ncx + gx
+                for j in range(start[c], start[c + 1]):
+                    ox = xb[j, 0] - xa[i, 0]
+                    oy = xb[j, 1] - xa[i, 1]
+                    if ox * ox + oy * oy > r2:
+                        continue
+                    d = 0.0
+                    for k in range(ndim):
+                        t = da[i, k] - db[j, k]
+                        d += t * t
+                    if d < d1:
+                        d2 = d1
+                        d1 = d
+                        j1 = j
+                    elif d < d2:
+                        d2 = d
+        if j1 >= 0 and d2 < np.inf and d1 < ratio * ratio * d2:
+            best[i] = j1
+            score[i] = 1.0 - math.sqrt(d1 / d2)
+        else:
+            best[i] = -1
+            score[i] = 0.0
+
+
+_guided = cast(Callable[..., None], JIT(_guided_kernel))
+
+
+def _guided_match(
+    xa: F64, da: NDArray[np.float32], xb: F64, db: NDArray[np.float32], params: SiftParams
+) -> tuple[F64, F64, F64]:
+    """Ratio-test matches where each EO keypoint is compared only with the orthophoto
+    keypoints within ``max_shift_px`` of it (both tiles are on one grid)."""
+    cell = params.max_shift_px
+    cxy = (xb // cell).astype(np.intp)
+    ncx = int(cxy[:, 0].max()) + 1
+    ncy = int(cxy[:, 1].max()) + 1
+    key = cxy[:, 1] * ncx + cxy[:, 0]
+    order = np.argsort(key, kind="stable")
+    start = np.searchsorted(key[order], np.arange(ncx * ncy + 1)).astype(np.intp)
+    xb_s = np.ascontiguousarray(xb[order])
+    best = np.empty(len(xa), np.intp)
+    score = np.empty(len(xa))
+    _guided(
+        np.ascontiguousarray(xa),
+        np.ascontiguousarray(da),
+        xb_s,
+        np.ascontiguousarray(db[order]),
+        start,
+        ncx,
+        ncy,
+        cell,
+        params.max_shift_px,
+        params.ratio,
+        best,
+        score,
+    )
+    ok = best >= 0
+    return xa[ok], xb_s[best[ok]], score[ok]
+
+
 def sift_match(
     eo: F32,
     ref: F32,
@@ -164,19 +268,8 @@ def sift_match(
     xb, db = _detect(sift, b, mb)
     if da is None or db is None or len(xa) < 2 or len(xb) < 2:
         return _empty()
-    pairs = cv2.BFMatcher(cv2.NORM_L2).knnMatch(da, db, k=2)
-    good = [
-        (m.queryIdx, m.trainIdx, 1.0 - m.distance / max(n.distance, 1e-12))
-        for m, n in (p for p in pairs if len(p) == 2)
-        if m.distance < params.ratio * n.distance
-    ]
-    if len(good) < _MIN_FIT:
-        return _empty()
-    qi, ti, score = (np.array(v) for v in zip(*good, strict=True))
-    pa, pb = xa[qi], xb[ti]
-    near = np.hypot(*(pb - pa).T) <= params.max_shift_px
-    pa, pb, score = _unique_pairs(pa[near], pb[near], score[near])
-    if len(pa) < _MIN_FIT:
+    pa, pb, score = _unique_pairs(*_guided_match(xa, da, xb, db, params))
+    if len(pa) < params.min_inliers:
         return _empty()
     fit, inl = cv2.estimateAffine2D(
         pa, pb, method=cv2.USAC_MAGSAC, ransacReprojThreshold=params.ransac_px
@@ -185,4 +278,6 @@ def sift_match(
     if affine is None:
         return _empty()
     keep = inl.ravel().astype(bool)
+    if keep.sum() < params.min_inliers:
+        return _empty()
     return TileMatches(pa[keep], pb[keep], score[keep], affine)

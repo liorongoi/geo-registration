@@ -7,7 +7,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from georeg.geometry.synthetic import texture
-from georeg.matching.classical import SiftParams, sift_match
+from georeg.matching.classical import SiftParams, _guided_match, sift_match
 
 
 def _scene(size: int, seed: int) -> np.ndarray:
@@ -75,6 +75,8 @@ def test_argument_checks() -> None:
         SiftParams(max_features=-1)
     with pytest.raises(ValueError, match="min_weight"):
         SiftParams(min_weight=1.5)
+    with pytest.raises(ValueError, match="min_inliers"):
+        SiftParams(min_inliers=2)
     with pytest.raises(ValueError, match="2-D"):
         sift_match(np.zeros((10, 10, 3), np.float32), np.zeros((10, 10, 3), np.float32))
 
@@ -116,3 +118,40 @@ def test_recovers_any_shift_within_radius(dy: int, dx: int, seed: int) -> None:
     assert m.affine is not None
     np.testing.assert_allclose(m.affine[:, 2], [dx, dy], atol=0.2)
     np.testing.assert_allclose(m.affine[:, :2], np.eye(2), atol=2e-3)
+
+
+def _guided_reference(
+    xa: np.ndarray, da: np.ndarray, xb: np.ndarray, db: np.ndarray, p: SiftParams
+) -> list[tuple[int, int]]:
+    out = []
+    for i in range(len(xa)):
+        near = np.flatnonzero(np.hypot(*(xb - xa[i]).T) <= p.max_shift_px)
+        if len(near) < 2:
+            continue
+        d = ((db[near] - da[i]) ** 2).sum(axis=1)
+        first, second = np.argsort(d, kind="stable")[:2]
+        if d[first] < p.ratio**2 * d[second]:
+            out.append((i, int(near[first])))
+    return out
+
+
+@settings(max_examples=25, deadline=None)
+@given(st.integers(0, 10_000), st.floats(5.0, 80.0))
+def test_guided_match_matches_brute_force(seed: int, radius: float) -> None:
+    rng = np.random.default_rng(seed)
+    p = SiftParams(max_shift_px=radius)
+    xa, xb = rng.uniform(0, 256, (60, 2)), rng.uniform(0, 256, (80, 2))
+    da, db = (rng.random((n, 8), dtype=np.float32) for n in (60, 80))
+    pa, pb, score = _guided_match(xa, da, xb, db, p)
+    ref = _guided_reference(xa, da, xb, db, p)
+    np.testing.assert_array_equal(pa, xa[[i for i, _ in ref]])
+    np.testing.assert_array_equal(pb, xb[[j for _, j in ref]])
+    assert np.all((score > 0) & (score <= 1))
+
+
+def test_guided_match_needs_two_candidates() -> None:
+    xa = np.array([[10.0, 10.0]])
+    da = np.ones((1, 4), np.float32)
+    xb = np.array([[12.0, 10.0], [200.0, 200.0]])  # the second is far outside the radius
+    db = np.ones((2, 4), np.float32)
+    assert len(_guided_match(xa, da, xb, db, SiftParams())[0]) == 0
