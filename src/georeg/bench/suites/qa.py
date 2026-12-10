@@ -31,7 +31,7 @@ def grade_scene(ctx: BenchContext) -> Workload:
                 solved=True,
                 verifier_ce90_m=err.ce90,
                 estimated_ce90_m=err.ce90,
-                coverage_cells=cov.cells,
+                coverage=cov,
                 shift_only=False,
                 correction_m=6.0,
                 vendor_ce90_m=5.0,

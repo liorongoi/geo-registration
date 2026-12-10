@@ -3,13 +3,14 @@ from __future__ import annotations
 import dataclasses
 import math
 
+import cv2
 import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from georeg.qa.grade import Action, Grade, GradeInputs, GradeParams, grade
-from georeg.qa.metrics import check_error, coverage, residual_pattern
+from georeg.qa.grade import Action, Grade, GradeInputs, GradeParams, GradeResult, grade
+from georeg.qa.metrics import Coverage, _hull_area, check_error, coverage, residual_pattern
 
 # ---------------------------------------------------------------- metrics
 
@@ -122,11 +123,16 @@ def test_residual_pattern_degenerate() -> None:
 
 # ---------------------------------------------------------------- grades
 
+
+def _cov(cells: int) -> Coverage:
+    return Coverage(cells, 16, 0.9)
+
+
 GOOD = GradeInputs(
     solved=True,
     verifier_ce90_m=2.0,
     estimated_ce90_m=1.8,
-    coverage_cells=14,
+    coverage=_cov(14),
     shift_only=False,
     correction_m=8.0,
     vendor_ce90_m=5.0,
@@ -134,9 +140,9 @@ GOOD = GradeInputs(
 )
 
 
-def _g(**changes: object) -> tuple[Grade, tuple[str, ...]]:
-    r = grade(dataclasses.replace(GOOD, **changes))  # type: ignore[arg-type]
-    return r.grade, r.reasons
+def _r(params: GradeParams | None = None, **changes: object) -> GradeResult:
+    m = dataclasses.replace(GOOD, **changes)  # type: ignore[arg-type]
+    return grade(m, params or GradeParams())
 
 
 def test_grade_a() -> None:
@@ -153,10 +159,11 @@ def test_grade_a() -> None:
         ({"verifier_ce90_m": 3.0, "estimated_ce90_m": 3.0}, Grade.A, None),
         ({"verifier_ce90_m": 4.5, "estimated_ce90_m": 4.0}, Grade.B, "CE90 above target"),
         ({"verifier_ce90_m": 6.5, "estimated_ce90_m": 6.0}, Grade.D, "check points fail"),
-        ({"coverage_cells": 12}, Grade.A, None),
-        ({"coverage_cells": 11}, Grade.B, "coverage below grade A"),
-        ({"coverage_cells": 8}, Grade.B, "coverage below grade A"),
-        ({"coverage_cells": 7}, Grade.C, "coverage under minimum"),
+        ({"coverage": _cov(12)}, Grade.A, None),
+        ({"coverage": _cov(11)}, Grade.B, "coverage below grade A"),
+        ({"coverage": _cov(8)}, Grade.B, "coverage below grade A"),
+        ({"coverage": _cov(7)}, Grade.C, "coverage under minimum"),
+        ({"coverage": Coverage(48, 64, 0.9)}, Grade.A, None),
         ({"shift_only": True}, Grade.C, "shift-only model"),
         ({"pattern_z": 3.0}, Grade.B, "residual pattern"),
         ({"correction_m": 15.0}, Grade.A, None),
@@ -165,19 +172,19 @@ def test_grade_a() -> None:
     ],
 )
 def test_grade_criteria(changes: dict[str, object], expected: Grade, reason: str | None) -> None:
-    g, reasons = _g(**changes)
-    assert g == expected
-    assert reasons == ((reason,) if reason else ())
+    r = _r(**changes)
+    assert r.grade == expected
+    assert r.reasons == ((reason,) if reason else ())
 
 
 def test_grade_takes_the_worst_and_lists_every_reason() -> None:
-    g, reasons = _g(coverage_cells=9, shift_only=True, pattern_z=9.0)
-    assert g == Grade.C
-    assert reasons == ("coverage below grade A", "shift-only model", "residual pattern")
+    r = _r(coverage=_cov(9), shift_only=True, pattern_z=9.0)
+    assert r.grade == Grade.C
+    assert r.reasons == ("coverage below grade A", "shift-only model", "residual pattern")
 
 
 def test_unverified_grades_on_the_estimate() -> None:
-    r = grade(dataclasses.replace(GOOD, verifier_ce90_m=None, estimated_ce90_m=7.0))
+    r = _r(verifier_ce90_m=None, estimated_ce90_m=7.0)
     assert r.grade == Grade.D
     assert r.ce90_m == 7.0
     assert not r.verified
@@ -186,57 +193,54 @@ def test_unverified_grades_on_the_estimate() -> None:
 
 
 def test_verifier_decides_and_disagreement_is_flagged() -> None:
-    r = grade(dataclasses.replace(GOOD, verifier_ce90_m=2.9, estimated_ce90_m=1.5))
+    r = _r(verifier_ce90_m=2.9, estimated_ce90_m=1.5)
     assert r.grade == Grade.A
     assert r.review
     assert r.reasons == ("verifier and estimate disagree",)
     # The verifier's CE90 decides even when the estimate is within target.
-    assert _g(verifier_ce90_m=6.1, estimated_ce90_m=1.0)[0] == Grade.D
+    assert _r(verifier_ce90_m=6.1, estimated_ce90_m=1.0).grade == Grade.D
 
 
 def test_unsolved_is_f() -> None:
-    r = grade(dataclasses.replace(GOOD, solved=False))
+    r = _r(solved=False)
     assert (r.grade, r.action, r.review) == (Grade.F, Action.RAW_RPC, True)
-    eros = grade(dataclasses.replace(GOOD, solved=False, eros_c=True))
+    eros = _r(solved=False, eros_c=True)
     assert eros.action == Action.NOT_REGISTERED
     assert math.isnan(eros.ce90_m)
 
 
 def test_grade_actions() -> None:
-    assert grade(dataclasses.replace(GOOD, coverage_cells=9)).action == (
-        Action.PUBLISH_WITH_ERROR_MAP
-    )
-    assert grade(dataclasses.replace(GOOD, shift_only=True)).action == Action.PUBLISH_SHIFT_ONLY
-    assert grade(dataclasses.replace(GOOD, correction_m=99.0)).action == Action.RETRY
+    assert _r(coverage=_cov(9)).action == Action.PUBLISH_WITH_ERROR_MAP
+    assert _r(shift_only=True).action == Action.PUBLISH_SHIFT_ONLY
+    assert _r(correction_m=99.0).action == Action.RETRY
 
 
 def test_params_are_configurable() -> None:
-    strict = GradeParams(target_m=1.5, a_cells=16)
-    assert grade(GOOD, strict).grade == Grade.B
-    assert grade(GOOD, strict).reasons == ("CE90 above target", "coverage below grade A")
+    r = _r(GradeParams(target_m=1.5, a_coverage=1.0))
+    assert r.grade == Grade.B
+    assert r.reasons == ("CE90 above target", "coverage below grade A")
 
 
-@pytest.mark.parametrize(
-    "field", ["estimated_ce90_m", "correction_m", "vendor_ce90_m", "verifier_ce90_m"]
-)
-@pytest.mark.parametrize("value", [math.nan, math.inf, -1.0])
-def test_grade_rejects_bad_numbers(field: str, value: float) -> None:
-    with pytest.raises(ValueError, match=field):
-        grade(dataclasses.replace(GOOD, **{field: value}))  # type: ignore[arg-type]
+_BAD_NUMBERS = [
+    ({field: value}, field)
+    for field in ("estimated_ce90_m", "correction_m", "vendor_ce90_m", "verifier_ce90_m")
+    for value in (math.nan, math.inf, -1.0)
+]
 
 
 @pytest.mark.parametrize(
     ("changes", "match"),
     [
+        *_BAD_NUMBERS,
         ({"vendor_ce90_m": 0.0}, "vendor_ce90_m"),
         ({"pattern_z": math.nan}, "pattern_z"),
-        ({"coverage_cells": 17}, "coverage_cells"),
-        ({"coverage_cells": -1}, "coverage_cells"),
+        ({"coverage": _cov(17)}, "coverage"),
+        ({"coverage": _cov(-1)}, "coverage"),
     ],
 )
 def test_grade_rejects_bad_inputs(changes: dict[str, object], match: str) -> None:
     with pytest.raises(ValueError, match=match):
-        grade(dataclasses.replace(GOOD, **changes))  # type: ignore[arg-type]
+        _r(**changes)
 
 
 @settings(max_examples=200, deadline=None)
@@ -255,19 +259,30 @@ def test_grade_is_monotone(
         GOOD,
         verifier_ce90_m=ce90 if verified else None,
         estimated_ce90_m=ce90,
-        coverage_cells=cells,
+        coverage=_cov(cells),
         shift_only=shift_only,
         pattern_z=z,
     )
     g = grade(base).grade
     worse = [
-        dataclasses.replace(base, estimated_ce90_m=ce90 + 1.0, verifier_ce90_m=None)
-        if not verified
-        else dataclasses.replace(base, verifier_ce90_m=ce90 + 1.0, estimated_ce90_m=ce90 + 1.0),
-        dataclasses.replace(base, coverage_cells=max(cells - 1, 0)),
+        dataclasses.replace(
+            base, estimated_ce90_m=ce90 + 1.0, verifier_ce90_m=ce90 + 1.0 if verified else None
+        ),
+        dataclasses.replace(base, coverage=_cov(max(cells - 1, 0))),
         dataclasses.replace(base, shift_only=True),
         dataclasses.replace(base, pattern_z=z + 1.0),
         dataclasses.replace(base, verifier_ce90_m=None),
     ]
     for w in worse:
         assert grade(w).grade >= g
+
+
+@settings(max_examples=60, deadline=None)
+@given(st.integers(0, 2**32 - 1), st.integers(3, 2000), st.booleans())
+def test_hull_prefilter_matches_full_hull(seed: int, n: int, snapped: bool) -> None:
+    rng = np.random.default_rng(seed)
+    x, y = rng.uniform(0, 1e4, (2, n))
+    if snapped:  # many collinear and repeated points
+        x = np.round(x / 1000) * 1000
+    pts = np.column_stack((x, y)).astype(np.float32)
+    assert _hull_area(x, y) == pytest.approx(cv2.contourArea(cv2.convexHull(pts)), rel=1e-9)

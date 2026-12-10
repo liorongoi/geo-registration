@@ -27,8 +27,7 @@ import math
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 
-#: Cells of the architecture's 4 x 4 coverage grid.
-COVERAGE_CELLS = 16
+from georeg.qa.metrics import Coverage
 
 
 class Grade(IntEnum):
@@ -58,9 +57,10 @@ class GradeParams:
     target_m: float = 3.0
     #: Grade B allows CE90 up to this multiple of the target; beyond it check points fail.
     b_factor: float = 2.0
-    #: Coverage cells (of 16) for grade A, and the least for grade B.
-    a_cells: int = 12
-    b_cells: int = 8
+    #: Share of coverage cells for grade A, and the least for grade B (12 and 8 of the
+    #: architecture's 4 x 4 grid).
+    a_coverage: float = 0.75
+    b_coverage: float = 0.5
     #: A solved shift above this multiple of the vendor CE90 is a likely wrong lock.
     max_correction_factor: float = 3.0
     #: Verifier and main-run CE90 further apart than this are flagged for review.
@@ -80,8 +80,8 @@ class GradeInputs:
     verifier_ce90_m: float | None
     #: The main run's own CE90 estimate in metres (residuals and covariance).
     estimated_ce90_m: float
-    #: Coverage cells holding enough inliers, out of 16.
-    coverage_cells: int
+    #: Grid coverage of the inliers (``metrics.coverage``).
+    coverage: Coverage
     #: The solved model is shift-only (the affine terms were not estimable).
     shift_only: bool
     #: Size of the solved correction on the ground, in metres.
@@ -124,18 +124,19 @@ def _check(m: GradeInputs) -> None:
         raise ValueError("vendor_ce90_m must be finite and positive")
     if not math.isfinite(m.pattern_z):
         raise ValueError("pattern_z must be finite")
-    if not 0 <= m.coverage_cells <= COVERAGE_CELLS:
-        raise ValueError(f"coverage_cells must be 0 to {COVERAGE_CELLS} (a 4 x 4 grid)")
+    if not 0 <= m.coverage.cells <= m.coverage.total:
+        raise ValueError("coverage cells must be 0 to the grid total")
 
 
 def grade(m: GradeInputs, p: GradeParams = GradeParams()) -> GradeResult:
     """Grade one image result."""
-    fail = Action.NOT_REGISTERED if m.eros_c else Action.RAW_RPC
     if not m.solved:
+        fail = Action.NOT_REGISTERED if m.eros_c else Action.RAW_RPC
         return GradeResult(Grade.F, fail, ("no solution",), math.nan, False, True)
     _check(m)
     verified = m.verifier_ce90_m is not None
-    ce90 = m.estimated_ce90_m if m.verifier_ce90_m is None else m.verifier_ce90_m
+    ce90 = m.verifier_ce90_m if m.verifier_ce90_m is not None else m.estimated_ce90_m
+    share = m.coverage.cells / m.coverage.total
 
     found: list[tuple[Grade, str]] = []
     if m.correction_m > p.max_correction_factor * m.vendor_ce90_m:
@@ -146,9 +147,9 @@ def grade(m: GradeInputs, p: GradeParams = GradeParams()) -> GradeResult:
         )
     elif ce90 > p.target_m:
         found.append((Grade.B, "CE90 above target"))
-    if m.coverage_cells < p.b_cells:
+    if share < p.b_coverage:
         found.append((Grade.C, "coverage under minimum"))
-    elif m.coverage_cells < p.a_cells:
+    elif share < p.a_coverage:
         found.append((Grade.B, "coverage below grade A"))
     if m.shift_only:
         found.append((Grade.C, "shift-only model"))
