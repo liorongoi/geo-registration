@@ -128,7 +128,8 @@ def _guided_reference(
         near = np.flatnonzero(np.hypot(*(xb - xa[i]).T) <= p.max_shift_px)
         if len(near) < 2:
             continue
-        d = ((db[near] - da[i]) ** 2).sum(axis=1)
+        # As the kernel does: float32 differences and squares, summed in order in float64.
+        d = np.cumsum(((db[near] - da[i]) ** 2).astype(np.float64), axis=1)[:, -1]
         first, second = np.argsort(d, kind="stable")[:2]
         if d[first] < p.ratio**2 * d[second]:
             out.append((i, int(near[first])))

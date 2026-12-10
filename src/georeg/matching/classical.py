@@ -5,8 +5,8 @@ learned matchers only on hard tiles, chosen per job. This module is the classica
 OpenCV SIFT keypoints on the harmonised EO and orthophoto tiles, guided matching (both
 tiles are already orthorectified onto one grid, so true matches lie within the RPC's error
 of each other, and each EO keypoint is compared only with orthophoto keypoints that
-close), Lowe's ratio test among those candidates, and MAGSAC++ fitting a local affine per tile,
-the second of the four outlier layers (SRS FR-ENG-008).
+close to it), Lowe's ratio test among those candidates, and MAGSAC++ fitting a local
+affine per tile, the second of the four outlier layers (SRS FR-ENG-008).
 
 Inputs are harmonised tiles (float32 in [0, 1], NaN for no-data) and their validity
 rasters. Coordinates are (x, y) = (column, row) pixel centres of the tile grid.
@@ -29,6 +29,9 @@ from numpy.typing import NDArray
 from georeg.geometry._kernels import F32, F64, JIT
 
 _MIN_FIT = 3  # an affine needs three point pairs
+#: Most grid cells per side in guided matching. Cells are at least ``max_shift_px`` wide;
+#: this cap keeps the cell index small when the search radius is tiny next to the tile.
+_MAX_CELLS = 1024
 #: Keypoints closer than this many ``KeyPoint.size`` to an invalid pixel are dropped: their
 #: Gaussian-weighted orientation and descriptor windows would encode the no-data edge, and
 #: tiles on one grid share that edge, so such keypoints match each other at zero shift.
@@ -219,20 +222,25 @@ def _guided_match(
 ) -> tuple[F64, F64, F64]:
     """Ratio-test matches where each EO keypoint is compared only with the orthophoto
     keypoints within ``max_shift_px`` of it (both tiles are on one grid)."""
-    cell = params.max_shift_px
-    cxy = (xb // cell).astype(np.intp)
+    if len(xa) == 0 or len(xb) == 0:
+        return np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0)
+    # Grid from the orthophoto keypoints' corner, so that no cell index is negative; the
+    # kernel only uses coordinate differences, so shifting both sets changes nothing else.
+    lo = xb.min(axis=0)
+    xa_g, xb_g = xa - lo, xb - lo
+    cell = max(params.max_shift_px, float(xb_g.max()) / _MAX_CELLS)
+    cxy = (xb_g // cell).astype(np.intp)
     ncx = int(cxy[:, 0].max()) + 1
     ncy = int(cxy[:, 1].max()) + 1
     key = cxy[:, 1] * ncx + cxy[:, 0]
     order = np.argsort(key, kind="stable")
     start = np.searchsorted(key[order], np.arange(ncx * ncy + 1)).astype(np.intp)
-    xb_s = np.ascontiguousarray(xb[order])
     best = np.empty(len(xa), np.intp)
     score = np.empty(len(xa))
     _guided(
-        np.ascontiguousarray(xa),
+        np.ascontiguousarray(xa_g),
         np.ascontiguousarray(da),
-        xb_s,
+        np.ascontiguousarray(xb_g[order]),
         np.ascontiguousarray(db[order]),
         start,
         ncx,
@@ -244,7 +252,7 @@ def _guided_match(
         score,
     )
     ok = best >= 0
-    return xa[ok], xb_s[best[ok]], score[ok]
+    return xa[ok], xb[order][best[ok]], score[ok]
 
 
 def sift_match(
