@@ -44,7 +44,7 @@ from georeg.geometry.rpc import RpcModel
 from georeg.matching.classical import SiftParams, sift_match
 from georeg.matching.phasecorr import phase_correlate
 from georeg.parsers.rpc import rpc_to_gdal_metadata
-from georeg.preprocess.radiometry import percentile_stretch
+from georeg.preprocess.radiometry import luminance, percentile_stretch
 from georeg.qa.metrics import CheckError, check_error
 
 
@@ -150,6 +150,39 @@ class CheckBlocks:
         with np.errstate(invalid="ignore"):
             out: Bool = np.hypot(dx, dy) <= buffer_m
         return out
+
+
+# ---------------------------------------------------------------- reference reads
+
+
+def reference_window(ref: DatasetReader, grid: TargetGrid) -> Window:
+    """The window of ``ref`` covering ``grid``, which must lie on ``ref``'s pixel grid."""
+    t, g = ref.transform, grid.transform
+    if ref.crs != grid.crs or (g.a, g.b, g.d, g.e) != (t.a, t.b, t.d, t.e):
+        raise ValueError("the grid must lie on the orthophoto's pixel grid")
+    col, row = ~t @ (g.c, g.f)
+    c, r = round(col), round(row)
+    if abs(col - c) > 1e-6 or abs(row - r) > 1e-6:
+        raise ValueError("the grid must lie on the orthophoto's pixel grid")
+    return Window(c, r, grid.width, grid.height)
+
+
+def read_reference(ref: DatasetReader, grid: TargetGrid) -> F32:
+    """The orthophoto over ``grid`` as one float32 band, NaN outside or where masked.
+
+    An RGB orthophoto is read as its pan-like luminance, so it compares with a pan image.
+    """
+    win = reference_window(ref, grid)
+    # Boundless reads go through a VRT and are slower: only for windows past the edge.
+    edge = (win.col_off < 0 or win.row_off < 0 or win.col_off + win.width > ref.width
+            or win.row_off + win.height > ref.height)  # fmt: skip
+    if ref.count >= 3:
+        rgb = ref.read((1, 2, 3), window=win, out_dtype="float32", masked=True, boundless=edge)
+        out = luminance(rgb.filled(0.0))
+        out[np.ma.getmaskarray(rgb).any(axis=0)] = np.nan
+        return out
+    band: F32 = ref.read(1, window=win, out_dtype="float32", masked=True, boundless=edge)
+    return np.ma.filled(band, np.nan)
 
 
 # ---------------------------------------------------------------- second ortho path
@@ -375,17 +408,16 @@ def verify(
 ) -> VerifyResult:
     """Measure the corrected RPC's error on the held-out check blocks.
 
-    ``ref`` is the orthophoto; ``blocks`` lie on its grid. Each block is orthorectified
+    ``ref`` is the orthophoto; ``blocks`` lie on its grid or on a pixel-aligned window of
+    it (such as the image footprint). Each block is orthorectified
     by ``gdal_ortho`` and its displacement against the orthophoto measured by ``family``.
     """
     grid = blocks.grid
-    if ref.transform != grid.transform or ref.crs != grid.crs:
-        raise ValueError("the check blocks must lie on the orthophoto's grid")
     windows = blocks.windows
     subs = [TargetGrid(grid.crs, window_transform(w, grid.transform), w.width, w.height)
             for w in windows]  # fmt: skip
+    rf = [read_reference(ref, s) for s in subs]
     eo = gdal_ortho(src, model, correction, heights, subs)
-    rf = [ref.read(1, window=w, out_dtype="float32", masked=True).filled(np.nan) for w in windows]
     shifts = block_shifts(eo, rf, family, params, device)
     t = grid.transform
     # Pixels to metres on a north-up grid: t.a > 0 east per column, t.e < 0 north per row.

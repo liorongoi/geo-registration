@@ -24,6 +24,7 @@ from georeg.pipeline import (
     RegisterResult,
     TiePoints,
     _fit,
+    _tiles,
     footprint_grid,
     gsd_m,
     register,
@@ -223,3 +224,13 @@ def test_cli_prints_the_report(
             "--rpc", str(rpc), "--tile-px", "512"]  # fmt: skip
     assert cli.main(args) == 2  # a 3 px correction is implausible for a 1 mm vendor CE90
     assert json.loads(capsys.readouterr().out)["grade"] == "D"
+
+
+@pytest.mark.parametrize(("n", "size"), [(100, 512), (512, 512), (1100, 512), (2108, 1024)])
+def test_tiles_cover_the_grid_once(n: int, size: int) -> None:
+    owner = np.zeros((n, n), np.int32)
+    for win, new_c, new_r in _tiles(n, n, size):
+        r0, c0 = int(win.row_off), int(win.col_off)
+        assert win.width == win.height == min(size, n)
+        owner[r0 + new_r : r0 + win.height, c0 + new_c : c0 + win.width] += 1
+    assert (owner == 1).all()

@@ -25,6 +25,7 @@ from georeg.qa.verify import (
     VerifyParams,
     block_shifts,
     gdal_ortho,
+    read_reference,
     verifier_family,
     verify,
 )
@@ -287,6 +288,32 @@ def test_verify_not_possible_when_few_blocks_measure(
 
 def test_verify_needs_the_orthophoto_grid(scene: tuple[Path, Path, TargetGrid]) -> None:
     img, ref, _ = scene
-    other = CheckBlocks.regular(_grid(500), size=64, spacing=128)
-    with _open(img) as src, _open(ref) as r, pytest.raises(ValueError, match="grid"):
-        verify(src, MODEL, HEIGHTS, r, other, correction=None, family=Family.AREA)
+    g = _grid(500)
+    half = TargetGrid(g.crs, g.transform @ Affine.translation(0.5, 0.0), 500, 500)
+    with _open(img) as src, _open(ref) as r:
+        # A pixel-aligned window of the orthophoto's grid (the image footprint) works.
+        sub = verify(src, MODEL, HEIGHTS, r, CheckBlocks.regular(g, size=64, spacing=128),
+                     correction=None, family=Family.AREA)  # fmt: skip
+        assert sub.possible
+        assert sub.ce90_m is not None
+        assert sub.ce90_m < 0.3
+        for bad in (half, TargetGrid(CRS.from_epsg(32637), g.transform, 500, 500)):
+            with pytest.raises(ValueError, match="pixel grid"):
+                verify(src, MODEL, HEIGHTS, r, CheckBlocks.regular(bad, size=64, spacing=128),
+                       correction=None, family=Family.AREA)  # fmt: skip
+
+
+def test_read_reference_rgb(scene: tuple[Path, Path, TargetGrid], tmp_path: Path) -> None:
+    _, ref, grid = scene
+    with _open(ref) as r:
+        pan = r.read(1)
+        profile = r.profile | {"count": 3}
+    rgb_path = tmp_path / "rgb.tif"
+    with rasterio.open(rgb_path, "w", **profile) as dst:
+        dst.write(np.stack([pan, pan * 0.5, pan * 2.0]))
+    with _open(rgb_path) as r:
+        lum = read_reference(r, grid)
+    w = np.array([0.4, 0.4, 0.2])
+    expect = pan * (w @ [1.0, 0.5, 2.0]) / w.sum()
+    np.testing.assert_allclose(lum, expect, rtol=1e-5, equal_nan=True)
+    assert np.isnan(lum).any() == np.isnan(pan).any()

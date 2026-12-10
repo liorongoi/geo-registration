@@ -20,6 +20,7 @@ import warnings
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
+import cv2
 import numpy as np
 import rasterio
 import rasterio.warp
@@ -50,6 +51,7 @@ from georeg.qa.verify import (
     Family,
     VerifyParams,
     VerifyResult,
+    read_reference,
     verifier_family,
     verify,
 )
@@ -116,6 +118,8 @@ def gsd_m(model: RpcModel, height: float) -> float:
     """Mean ground size of one image pixel at the scene centre, in metres."""
     lc, sc = model.line_off, model.samp_off
     g = model.image_to_ground([lc, lc + 1.0, lc], [sc, sc, sc + 1.0], [height] * 3)
+    if not g.converged.all():
+        raise ValueError("the scene centre does not project to the ground")
     k = 111_320.0  # metres per degree of latitude (and of longitude at the equator)
     coslat = math.cos(math.radians(float(g.lat[0])))
     d = [math.hypot((g.lon[i] - g.lon[0]) * k * coslat, (g.lat[i] - g.lat[0]) * k) for i in (1, 2)]
@@ -145,6 +149,24 @@ def footprint_grid(
     )
 
 
+def _tiles(width: int, height: int, size: int) -> list[tuple[Window, int, int]]:
+    """Tiles of at most ``size`` covering the grid, each with its first new column and row.
+
+    The last row and column end at the grid's edge, so a remainder narrower than a tile
+    overlaps the previous tile rather than being dropped; matches in the overlap were
+    already found by the previous tile and are skipped, so no point counts twice.
+    """
+
+    def starts(n: int) -> list[tuple[int, int]]:
+        if n <= size:
+            return [(0, 0)]
+        first = list(range(0, n - size, size))
+        return [(s, 0) for s in first] + [(n - size, first[-1] + size - (n - size))]
+
+    return [(Window(c, r, min(size, width), min(size, height)), new_c, new_r)
+            for r, new_r in starts(height) for c, new_c in starts(width)]  # fmt: skip
+
+
 def _sample(a: F64, x: F64, y: F64) -> F64:
     """Bilinear sample of ``a`` at pixel-centre coordinates (x, y)."""
     h, w = a.shape
@@ -168,37 +190,29 @@ def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
 ) -> TiePoints:
     """Orthorectify, harmonise and match every tile of ``grid``; return the tie points."""
     parts: list[tuple[F64, ...]] = []
-    t = params.tile_px
-    for r0 in range(0, grid.height, t):
-        for c0 in range(0, grid.width, t):
-            win = Window(c0, r0, min(t, grid.width - c0), min(t, grid.height - r0))
-            if min(win.width, win.height) < 64:
-                continue
-            tt = window_transform(win, grid.transform)
-            tile = TargetGrid(grid.crs, tt, int(win.width), int(win.height))
-            ortho = orthorectify(src, model, heights, tile)
-            if ortho.valid.mean() < 0.1:
-                continue
-            ref_win = Window(  # the same pixels on the orthophoto's own grid
-                round((tt.c - ref.transform.c) / ref.transform.a),
-                round((tt.f - ref.transform.f) / ref.transform.e),
-                win.width,
-                win.height,
-            )
-            rt = ref.read(1, window=ref_win, out_dtype="float32", masked=True).filled(np.nan)
-            ew = nodata_weight(ortho.values, nodata=params.nodata)
-            rw = nodata_weight(rt)
-            e, o = harmonise(ortho.values, rt, ew, rw)
-            m = route.match_tile(e, o, ew, rw)
-            if not m.count:
-                continue
-            ex, ey = m.eo_xy[:, 0], m.eo_xy[:, 1]
-            rx, ry = m.ref_xy[:, 0], m.ref_xy[:, 1]
-            line = _sample(ortho.line, ex, ey)
-            samp = _sample(ortho.samp, ex, ey)
-            mx = tt.c + (rx + 0.5) * tt.a
-            my = tt.f + (ry + 0.5) * tt.e
-            parts.append((line, samp, mx, my, m.score))
+    for win, new_c, new_r in _tiles(grid.width, grid.height, params.tile_px):
+        tt = window_transform(win, grid.transform)
+        tile = TargetGrid(grid.crs, tt, int(win.width), int(win.height))
+        ortho = orthorectify(src, model, heights, tile)
+        if ortho.valid.mean() < 0.1:
+            continue
+        rt = read_reference(ref, tile)
+        ew = nodata_weight(ortho.values, nodata=params.nodata)
+        if params.nodata is not None:  # bilinear pixels next to no-data blend with it
+            ew = np.asarray(cv2.erode(ew, np.ones((3, 3), np.uint8)), np.float32)
+        rw = nodata_weight(rt)
+        e, o = harmonise(ortho.values, rt, ew, rw)
+        m = route.match_tile(e, o, ew, rw)
+        rx, ry = m.ref_xy[:, 0], m.ref_xy[:, 1]
+        new = (rx >= new_c - 0.5) & (ry >= new_r - 0.5)
+        if not new.any():
+            continue
+        ex, ey, rx, ry = m.eo_xy[new, 0], m.eo_xy[new, 1], rx[new], ry[new]
+        line = _sample(ortho.line, ex, ey)
+        samp = _sample(ortho.samp, ex, ey)
+        mx = tt.c + (rx + 0.5) * tt.a
+        my = tt.f + (ry + 0.5) * tt.e
+        parts.append((line, samp, mx, my, m.score[new]))
     if not parts:
         empty = np.zeros(0)
         return TiePoints(*([empty] * 8))
@@ -246,8 +260,7 @@ def register(
         grid = footprint_grid(src, model, ref, h0)
         gsd = gsd_m(model, h0)
         tp = collect_tie_points(src, model, heights, ref, grid, job, params)
-        ref_grid = TargetGrid(ref.crs, ref.transform, ref.width, ref.height)
-        blocks = CheckBlocks.regular(ref_grid, size=params.block_px,
+        blocks = CheckBlocks.regular(grid, size=params.block_px,
                                      spacing=params.block_spacing_px)  # fmt: skip
         held = blocks.held_out(tp.map_x, tp.map_y, buffer_m=params.buffer_m)
         train = tp.subset(~held)
@@ -293,7 +306,7 @@ def _inputs(  # noqa: PLR0917 (gathers the grade's inputs)
     own = check_error(res[inlier, 1] * gsd, res[inlier, 0] * gsd)
     est = own.ce90 if own.n else math.inf
     if math.isfinite(fit.rmse_px):
-        est = max(est, CE90_PER_SIGMA * fit.rmse_px * gsd / math.sqrt(2.0))
+        est = max(est, CE90_PER_SIGMA * fit.rmse_px * gsd)  # rmse_px is per axis
     # Correction size at the scene centre, where the normalised image coordinates are 0.
     correction = math.hypot(fit.bias.line[0], fit.bias.samp[0]) * gsd
     return GradeInputs(
