@@ -25,8 +25,10 @@ Memory has two modes, set by ``$GEOREG_MEMORY_MODE``:
   from the figure. On the cluster the pod's memory limit (set in the Helm values) is the
   hard limit, enforced by the kernel, so the worker only has to stay under it.
 - ``hard`` (default on Windows): ``apply_limits`` also puts the process in a Windows Job
-  Object with that process memory limit. An allocation past it fails, and the task stops
-  with ``MemoryError`` instead of pushing the VM into paging. Committed memory is
+  Object with that memory limit for the whole worker (child processes included). An
+  allocation past it fails, and the task stops with ``MemoryError`` instead of pushing
+  the VM into paging. Callers sizing batches must leave headroom under the figure for the
+  interpreter and libraries, since in this mode it is also the ceiling. Committed memory is
   counted, not reserved address space, so CUDA and Numba reservations do not trip it.
   Windows has no cgroups, so the figure comes from ``$GEOREG_MEMORY_MB``; without it
   there is nothing to enforce. Hard mode is Windows only: a Linux ``RLIMIT_AS`` would
@@ -302,10 +304,11 @@ if sys.platform == "win32":  # pragma: no cover (run by the Windows CI job)
         )
 
     _EXTENDED_LIMIT_INFORMATION = 9  # JobObjectExtendedLimitInformation
-    _LIMIT_PROCESS_MEMORY = 0x100  # JOB_OBJECT_LIMIT_PROCESS_MEMORY
+    _LIMIT_JOB_MEMORY = 0x200  # JOB_OBJECT_LIMIT_JOB_MEMORY
 
     def _windows_memory_limit(nbytes: int) -> None:
-        """Put this process in a new Job Object that caps its committed memory."""
+        """Put this process in a new Job Object that caps the committed memory of the
+        worker: this process and any child it starts (children inherit the job)."""
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateJobObjectW.restype = wintypes.HANDLE
         k32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
@@ -317,17 +320,21 @@ if sys.platform == "win32":  # pragma: no cover (run by the Windows CI job)
         )
         k32.GetCurrentProcess.restype = wintypes.HANDLE
         k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
         job = k32.CreateJobObjectW(None, None)
         if not job:
             raise ctypes.WinError(ctypes.get_last_error())
         info = _ExtendedLimits()
-        info.BasicLimitInformation.LimitFlags = _LIMIT_PROCESS_MEMORY
-        info.ProcessMemoryLimit = nbytes
+        info.BasicLimitInformation.LimitFlags = _LIMIT_JOB_MEMORY
+        info.JobMemoryLimit = nbytes
         size = ctypes.sizeof(info)
         if not k32.SetInformationJobObject(
             job, _EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), size
-        ):
-            raise ctypes.WinError(ctypes.get_last_error())
+        ) or not k32.AssignProcessToJobObject(job, k32.GetCurrentProcess()):
+            error = ctypes.WinError(ctypes.get_last_error())
+            k32.CloseHandle(job)
+            raise OSError(
+                f"cannot set the hard memory limit ({error}); the worker may already be in "
+                f"a job that does not allow nesting. Set ${MODE_VAR}=budget to run without it"
+            ) from error
         # The job handle stays open for the life of the process, which keeps the limit.
-        if not k32.AssignProcessToJobObject(job, k32.GetCurrentProcess()):
-            raise ctypes.WinError(ctypes.get_last_error())

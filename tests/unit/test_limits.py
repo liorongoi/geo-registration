@@ -25,7 +25,8 @@ from georeg.compute.limits import (
 def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(limits_mod.THREADS_VAR, raising=False)
     monkeypatch.delenv(limits_mod.MEMORY_VAR, raising=False)
-    monkeypatch.delenv(limits_mod.MODE_VAR, raising=False)
+    # Pin the mode: its default is "hard" on Windows, which the cgroup tests do not expect.
+    monkeypatch.setenv(limits_mod.MODE_VAR, "budget")
     monkeypatch.setattr(limits_mod, "_affinity_cpus", lambda: 64)
 
 
@@ -217,6 +218,7 @@ def test_limit_this_thread_is_per_thread(pools: Pools) -> None:
 
 
 def test_memory_mode_defaults_by_platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(limits_mod.MODE_VAR)
     monkeypatch.setattr(limits_mod.sys, "platform", "linux")
     assert not detect(tmp_path).hard_memory
     monkeypatch.setattr(limits_mod.sys, "platform", "win32")
@@ -239,15 +241,28 @@ def test_hard_memory_is_windows_only(tmp_path: Path, monkeypatch: pytest.MonkeyP
         detect(tmp_path)
 
 
+def test_apply_sets_windows_limit_only_in_hard_mode(
+    pools: Pools, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+    monkeypatch.setattr(limits_mod, "_windows_memory_limit", calls.append, raising=False)
+    monkeypatch.setattr(limits_mod.sys, "platform", "win32")
+    apply_limits(WorkerLimits(1, 1 << 30))
+    apply_limits(WorkerLimits(1, hard_memory=True))  # nothing to enforce
+    assert calls == []
+    apply_limits(WorkerLimits(1, 1 << 30, hard_memory=True))
+    assert calls == [1 << 30]
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Objects")
 def test_windows_hard_limit_stops_allocation_cleanly() -> None:
     # In a child process: the job's limit lasts for the life of the process.
     code = (
         "from georeg.compute.limits import WorkerLimits, apply_limits\n"
-        "apply_limits(WorkerLimits(1, 1 << 30, hard_memory=True))\n"
+        "apply_limits(WorkerLimits(1, 2 << 30, hard_memory=True))\n"
         "small = bytearray(64 << 20)\n"
         "try:\n"
-        "    big = bytearray(2 << 30)\n"
+        "    big = bytearray(4 << 30)\n"
         "except MemoryError:\n"
         "    print('stopped')\n"
     )
