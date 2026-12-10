@@ -30,14 +30,12 @@ import numba
 import numpy as np
 import rasterio
 import rasterio.merge
-from numpy.typing import ArrayLike, NDArray
+from numpy.typing import ArrayLike
 from rasterio.crs import CRS
 from rasterio.transform import Affine
 from rasterio.windows import Window
 
-from georeg.geometry._kernels import F64, JIT, JIT_INLINE, flatten_broadcast
-
-F32 = NDArray[np.float32]
+from georeg.geometry._kernels import F32, F64, JIT, JIT_INLINE, flatten_broadcast
 
 #: Tolerance, in pixels, for points on the outermost posts (rounding in the transform must
 #: not turn the last post into NaN).

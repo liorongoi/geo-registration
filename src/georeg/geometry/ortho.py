@@ -32,11 +32,10 @@ from rasterio.io import DatasetReader
 from rasterio.transform import Affine
 from rasterio.windows import Window
 
-from georeg.geometry._kernels import F64, JIT, JIT_INLINE
+from georeg.geometry._kernels import F32, F64, JIT, JIT_INLINE
 from georeg.geometry.height import HeightService
 from georeg.geometry.rpc import RpcModel
 
-F32 = NDArray[np.float32]
 WGS84: CRS = CRS.from_epsg(4326)
 
 
