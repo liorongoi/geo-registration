@@ -31,17 +31,11 @@ import numba
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-F64 = NDArray[np.float64]
+from georeg.geometry._kernels import F64, JIT, JIT_INLINE, flatten_broadcast
 
 #: Number of terms in each RPC00B cubic polynomial.
 N_TERMS: Final = 20
 
-# error_model="numpy": division by zero gives inf/NaN as in NumPy instead of raising, and
-# the kernels skip the per-division checks. The GIL stays held (no nogil): the kernels
-# already use every core, and Numba's fallback "workqueue" threading layer (macOS without
-# OpenMP or TBB) aborts the process if two threads enter a parallel kernel at once.
-_JIT = numba.njit(parallel=True, cache=True, error_model="numpy")
-_JIT_INLINE = numba.njit(inline="always", cache=True, error_model="numpy")
 
 # Layout of the parameter vector passed to the kernels.
 _P_LON_OFF, _P_LAT_OFF, _P_H_OFF = 0, 1, 2
@@ -51,7 +45,7 @@ _P_LINE_OFF, _P_SAMP_OFF, _P_LINE_SCALE, _P_SAMP_SCALE = 6, 7, 8, 9
 _P_A11, _P_A12, _P_A21, _P_A22 = 10, 11, 12, 13
 
 
-@_JIT_INLINE
+@JIT_INLINE
 def _poly4(u: float, v: float, w: float, c: F64) -> tuple[float, float, float, float]:
     """The four RPC polynomials at normalised (lon, lat, height) = (u, v, w).
 
@@ -74,14 +68,14 @@ def _poly4(u: float, v: float, w: float, c: F64) -> tuple[float, float, float, f
 
 # The derivatives write out only the 10 non-zero terms per direction: half the arithmetic
 # of a full 20-term loop, which matters because the Newton loop cannot be vectorised.
-@_JIT_INLINE
+@JIT_INLINE
 def _d_du(u: float, v: float, w: float, c: F64, j: int) -> float:
     return float(c[1, j] + v * c[4, j] + w * c[5, j] + 2 * u * c[7, j] + v * w * c[10, j]
             + 3 * u * u * c[11, j] + v * v * c[12, j] + w * w * c[13, j]
             + 2 * u * v * c[14, j] + 2 * u * w * c[17, j])  # fmt: skip
 
 
-@_JIT_INLINE
+@JIT_INLINE
 def _d_dv(u: float, v: float, w: float, c: F64, j: int) -> float:
     return float(c[2, j] + u * c[4, j] + w * c[6, j] + 2 * v * c[8, j] + u * w * c[10, j]
             + 2 * u * v * c[12, j] + u * u * c[14, j] + 3 * v * v * c[15, j]
@@ -158,24 +152,8 @@ def _inverse_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
                 break
 
 
-_forward = cast(Callable[..., None], _JIT(_forward_kernel))
-_inverse = cast(Callable[..., None], _JIT(_inverse_kernel))
-
-
-def _flat(*arrays: ArrayLike) -> tuple[tuple[int, ...], list[F64]]:
-    """Broadcast inputs together as float64 vectors of equal length.
-
-    A scalar (such as one height for every point) becomes a zero-stride view rather than
-    a full copy.
-    """
-    xs = [np.asarray(a, dtype=np.float64) for a in arrays]
-    shape = np.broadcast_shapes(*(x.shape for x in xs))
-    n = math.prod(shape)
-    return shape, [
-        np.broadcast_to(x.reshape(1), (n,)) if x.size == 1 and n != 1
-        else np.ascontiguousarray(np.broadcast_to(x, shape)).reshape(-1)
-        for x in xs
-    ]  # fmt: skip
+_forward = cast(Callable[..., None], JIT(_forward_kernel))
+_inverse = cast(Callable[..., None], JIT(_inverse_kernel))
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,7 +272,7 @@ class RpcModel:
 
         Inputs broadcast together; outputs have the broadcast shape.
         """
-        shape, (x, y, z) = _flat(lon, lat, height)
+        shape, (x, y, z) = flatten_broadcast(lon, lat, height)
         line = np.empty_like(x)
         samp = np.empty_like(x)
         # Points where a denominator is zero come back inf/NaN; the compiled kernel never
@@ -320,7 +298,7 @@ class RpcModel:
         """
         if not tol_px > 0 or max_iter < 1:
             raise ValueError("tol_px must be positive and max_iter at least 1")
-        shape, (li, sa, z) = _flat(line, samp, height)
+        shape, (li, sa, z) = flatten_broadcast(line, samp, height)
         lon = np.empty_like(li)
         lat = np.empty_like(li)
         iters = np.empty(li.shape, dtype=np.int64)

@@ -84,3 +84,17 @@ sample scene sits near 30 N, 135 W, in the Pacific), keeping images, RPCs and DS
 with each other. ZY-3 therefore tests RPC maths, multi-view matching and checks against its
 own DSM, but not registration to real-world references; Cartosat covers that. The archive
 carries no licence or readme.
+
+## Height references (`heights.toml`)
+
+RPCs take heights above the WGS 84 ellipsoid. Copernicus DEM GLO-30 gives heights above
+the EGM2008 geoid, so `georeg.geometry.height.HeightService` adds the EGM2008 undulation
+(PROJ's `us_nga_egm08_25.tif`) to every DEM post once, then answers each query with one
+bilinear lookup.
+
+| Item | Status |
+|---|---|
+| GLO-30 tile S35 W059 (Buenos Aires devbench sites) | checksummed in the sandbox, 39 MB |
+| EGM2008 2.5' grid | checksummed on the benchmark Mac, 81 MB; undulation at the Buenos Aires sites about +16 m |
+
+Cartosat tiles join once the Cartosat scene footprints are read from their RPCs.

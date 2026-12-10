@@ -1,0 +1,34 @@
+# Height references for the geometry core: Copernicus DEM tiles (heights above the EGM2008
+# geoid) and the EGM2008 geoid grid that converts them to WGS 84 ellipsoidal heights.
+#
+# The DEM tile was checksummed in the cloud sandbox on 2026-12-09 and again on the
+# development Mac on 2026-12-10, where the geoid grid was also fetched and checksummed.
+#
+# GLO-30 files carry only EPSG:4326; their vertical datum (EGM2008) comes from the product
+# specification, so HeightService.from_files must be given the geoid grid for them.
+
+[dataset]
+name = "heights"
+version = "1.0.0"
+description = "Copernicus DEM GLO-30 tiles for the benchmark sites and the EGM2008 geoid grid."
+frozen = true
+
+[[item]]
+id = "egm2008-25"
+role = "geoid"
+url = "https://cdn.proj.org/us_nga_egm08_25.tif"
+licence = "EGM2008 by the US National Geospatial-Intelligence Agency; public domain"
+source = "PROJ-data CDN"
+sha256 = "4191d471eefebf24091b56dbc604353cb3b8cf8cc70e448bb9ae56a272bef17a"
+size = 80585622
+notes = "Global 2.5 arc-minute undulation grid (GeoTIFF)"
+
+[[item]]
+id = "glo30-s35-w059"
+role = "dsm"
+url = "https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_S35_00_W059_00_DEM/Copernicus_DSM_COG_10_S35_00_W059_00_DEM.tif"
+licence = "Copernicus DEM GLO-30, free licence; credit: produced using Copernicus WorldDEM-30 (c) DLR e.V. 2010-2014 and (c) Airbus Defence and Space GmbH 2014-2018, provided under COPERNICUS by the European Union and ESA"
+source = "Copernicus DEM on AWS Open Data"
+sha256 = "41b15a62d546705dd94c31961410fc974cfc23ab5fa896f850befef361f31302"
+size = 39102736
+notes = "1 x 1 degree tile, 34-35 S, 58-59 W: covers the devbench Buenos Aires sites"
