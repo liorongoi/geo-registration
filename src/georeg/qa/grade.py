@@ -27,6 +27,9 @@ import math
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 
+#: Cells of the architecture's 4 x 4 coverage grid.
+COVERAGE_CELLS = 16
+
 
 class Grade(IntEnum):
     """Higher is worse, so the worst of several grades is ``max``."""
@@ -62,7 +65,8 @@ class GradeParams:
     max_correction_factor: float = 3.0
     #: Verifier and main-run CE90 further apart than this are flagged for review.
     review_gap_m: float = 1.0
-    #: Residual pattern: Moran's I z-score at or above this counts as a pattern.
+    #: Residual pattern: Moran's I z-score (the higher of the two axes) at or above this
+    #: counts as a pattern.
     pattern_z: float = 3.0
 
 
@@ -111,9 +115,17 @@ _ACTIONS = {
 }
 
 
-def _finite(name: str, value: float) -> None:
-    if not math.isfinite(value) or value < 0.0:
-        raise ValueError(f"{name} must be finite and non-negative")
+def _check(m: GradeInputs) -> None:
+    for name in ("estimated_ce90_m", "correction_m", "verifier_ce90_m"):
+        value = getattr(m, name)
+        if value is not None and not (math.isfinite(value) and value >= 0.0):
+            raise ValueError(f"{name} must be finite and non-negative")
+    if not (math.isfinite(m.vendor_ce90_m) and m.vendor_ce90_m > 0.0):
+        raise ValueError("vendor_ce90_m must be finite and positive")
+    if not math.isfinite(m.pattern_z):
+        raise ValueError("pattern_z must be finite")
+    if not 0 <= m.coverage_cells <= COVERAGE_CELLS:
+        raise ValueError(f"coverage_cells must be 0 to {COVERAGE_CELLS} (a 4 x 4 grid)")
 
 
 def grade(m: GradeInputs, p: GradeParams = GradeParams()) -> GradeResult:
@@ -121,19 +133,17 @@ def grade(m: GradeInputs, p: GradeParams = GradeParams()) -> GradeResult:
     fail = Action.NOT_REGISTERED if m.eros_c else Action.RAW_RPC
     if not m.solved:
         return GradeResult(Grade.F, fail, ("no solution",), math.nan, False, True)
-    _finite("estimated_ce90_m", m.estimated_ce90_m)
-    _finite("correction_m", m.correction_m)
-    _finite("vendor_ce90_m", m.vendor_ce90_m)
+    _check(m)
     verified = m.verifier_ce90_m is not None
-    if m.verifier_ce90_m is not None:
-        _finite("verifier_ce90_m", m.verifier_ce90_m)
     ce90 = m.estimated_ce90_m if m.verifier_ce90_m is None else m.verifier_ce90_m
 
     found: list[tuple[Grade, str]] = []
     if m.correction_m > p.max_correction_factor * m.vendor_ce90_m:
         found.append((Grade.D, "correction implausible"))
     if ce90 > p.b_factor * p.target_m:
-        found.append((Grade.D, "check points fail"))
+        found.append(
+            (Grade.D, "check points fail" if verified else "estimated CE90 over 2 x target")
+        )
     elif ce90 > p.target_m:
         found.append((Grade.B, "CE90 above target"))
     if m.coverage_cells < p.b_cells:

@@ -22,6 +22,8 @@ def test_check_error() -> None:
     r = np.array([5.0, 1.0] + [0.0] * 7)
     assert e.ce90 == pytest.approx(np.percentile(r, 90))
     assert e.rmse == pytest.approx(math.sqrt(26 / 9))
+    with pytest.raises(ValueError, match="same size"):
+        check_error([1.0, 2.0], [1.0])
     empty = check_error([np.nan], [1.0])
     assert empty.n == 0
     assert math.isnan(empty.ce90)
@@ -88,6 +90,20 @@ def test_residual_pattern_finds_coherent_error() -> None:
     p = residual_pattern(line, samp, dx, dy, (10_000, 10_000))
     assert p.z > 5.0
     assert p.moran_i > 0.5
+
+
+def test_points_on_the_last_row_and_column() -> None:
+    # One ulp inside the scene: rounding must not put them in a cell past the grid.
+    edge = np.nextafter(105.0, 0.0)
+    p = residual_pattern([edge, 1.0], [edge, edge], [0.0, 1.0], [0.0, 0.0], (105, 105))
+    assert p.cells == 2
+    c = coverage([edge, edge, 1.0], [edge, 1.0, edge], (105, 105))
+    assert c.cells == 3
+
+
+def test_metrics_on_empty_input() -> None:
+    assert residual_pattern([], [], [], [], (100, 100)).cells == 0
+    assert coverage([], [], (100, 100)).cells == 0
 
 
 def test_residual_pattern_degenerate() -> None:
@@ -160,12 +176,13 @@ def test_grade_takes_the_worst_and_lists_every_reason() -> None:
     assert reasons == ("coverage below grade A", "shift-only model", "residual pattern")
 
 
-def test_unverified_uses_the_estimate_and_is_capped_at_b() -> None:
+def test_unverified_grades_on_the_estimate() -> None:
     r = grade(dataclasses.replace(GOOD, verifier_ce90_m=None, estimated_ce90_m=7.0))
     assert r.grade == Grade.D
     assert r.ce90_m == 7.0
     assert not r.verified
     assert r.review
+    assert "estimated CE90 over 2 x target" in r.reasons
 
 
 def test_verifier_decides_and_disagreement_is_flagged() -> None:
@@ -206,6 +223,20 @@ def test_params_are_configurable() -> None:
 def test_grade_rejects_bad_numbers(field: str, value: float) -> None:
     with pytest.raises(ValueError, match=field):
         grade(dataclasses.replace(GOOD, **{field: value}))  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("changes", "match"),
+    [
+        ({"vendor_ce90_m": 0.0}, "vendor_ce90_m"),
+        ({"pattern_z": math.nan}, "pattern_z"),
+        ({"coverage_cells": 17}, "coverage_cells"),
+        ({"coverage_cells": -1}, "coverage_cells"),
+    ],
+)
+def test_grade_rejects_bad_inputs(changes: dict[str, object], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        grade(dataclasses.replace(GOOD, **changes))  # type: ignore[arg-type]
 
 
 @settings(max_examples=200, deadline=None)
