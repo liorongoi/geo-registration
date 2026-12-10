@@ -25,11 +25,21 @@ def test_auto_takes_cpu_without_a_gpu_matcher() -> None:
 
 
 def test_auto_takes_gpu_when_both_are_there(monkeypatch: pytest.MonkeyPatch) -> None:
-    def gpu(*_: object) -> TileMatches:
-        raise AssertionError("not called")
+    built_for: list[object] = []
 
-    monkeypatch.setitem(route_mod.MATCHERS, Route.GPU, gpu)
-    assert choose_route(FAKE_GPU).route is Route.GPU
+    def build(device: object) -> route_mod.TileMatcher:
+        built_for.append(device)
+
+        def gpu(*_: object) -> TileMatches:
+            raise AssertionError("not called")
+
+        return gpu
+
+    monkeypatch.setitem(route_mod.MATCHERS, Route.GPU, route_mod.RouteMatcher("learned", build))
+    job = choose_route(FAKE_GPU)
+    assert job.route is Route.GPU
+    assert job.family == "learned"
+    assert built_for == [FAKE_GPU]  # the matcher is built for the job's own device
     assert choose_route(CPU).route is Route.CPU
     assert choose_route(FAKE_GPU, "cpu").route is Route.CPU  # asked for explicitly
 
@@ -49,6 +59,7 @@ def test_requests_that_cannot_run_are_errors(monkeypatch: pytest.MonkeyPatch) ->
 
 def test_job_route_matches_tiles_on_its_route() -> None:
     job = choose_route(CPU)
+    assert job.family == "classical"
     eo, ref = shifted_pair(256, 20, -10, seed=4)
     m = job.match_tile(eo, ref)
     assert m.count > 20

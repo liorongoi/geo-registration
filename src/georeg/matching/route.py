@@ -37,12 +37,26 @@ class Route(StrEnum):
 TileMatcher = Callable[[F32, F32, F32 | None, F32 | None], TileMatches]
 
 
-def _cpu(eo: F32, ref: F32, eo_weight: F32 | None, ref_weight: F32 | None) -> TileMatches:
-    return match_tile_cpu(eo, ref, eo_weight, ref_weight).matches
+@dataclass(frozen=True, slots=True)
+class RouteMatcher:
+    """How a route matches tiles."""
+
+    #: Matcher family of the route's tie points (the verifier must use another one).
+    family: str
+    #: Builds the tile matcher for the job's device, so a GPU matcher runs where the job
+    #: runs (``cuda:1`` stays ``cuda:1``).
+    build: Callable[[ComputeDevice], TileMatcher]
+
+
+def _cpu_matcher(_: ComputeDevice) -> TileMatcher:
+    def match(eo: F32, ref: F32, eo_weight: F32 | None, ref_weight: F32 | None) -> TileMatches:
+        return match_tile_cpu(eo, ref, eo_weight, ref_weight).matches
+
+    return match
 
 
 #: Matchers by route. The GPU route registers itself when the learned matchers land.
-MATCHERS: dict[Route, TileMatcher] = {Route.CPU: _cpu}
+MATCHERS: dict[Route, RouteMatcher] = {Route.CPU: RouteMatcher("classical", _cpu_matcher)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +65,8 @@ class JobRoute:
 
     route: Route
     device: ComputeDevice
+    #: Matcher family of this job's tie points.
+    family: str
     match: TileMatcher
 
     def match_tile(
@@ -74,4 +90,5 @@ def choose_route(device: ComputeDevice, requested: str | None = None) -> JobRout
             raise ValueError(f"the GPU route needs a GPU, but the job runs on {device}")
         if route not in MATCHERS:
             raise ValueError(f"the {route.value} route has no matcher yet")
-    return JobRoute(route, device, MATCHERS[route])
+    m = MATCHERS[route]
+    return JobRoute(route, device, m.family, m.build(device))
