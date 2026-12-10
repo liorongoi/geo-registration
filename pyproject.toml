@@ -129,4 +129,5 @@ core_paths = [
     "src/georeg/matching/cpu_route.py",
     "src/georeg/preprocess/*",
     "src/georeg/compute/limits.py",
+    "src/georeg/qa/*",
 ]
