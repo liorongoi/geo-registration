@@ -27,4 +27,9 @@ def sift_tile(ctx: BenchContext) -> Workload:
     def run() -> object:
         return sift_match(eo, ref)
 
-    return Workload(run, items=size * size / 1e6, unit="Mpx", params={"tile": size})
+    return Workload(
+        run,
+        items=size * size / 1e6,
+        unit="Mpx",
+        params={"tile": size, "threads": cv2.getNumThreads()},
+    )

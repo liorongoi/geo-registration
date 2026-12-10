@@ -3,6 +3,8 @@ from __future__ import annotations
 import cv2
 import numpy as np
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from georeg.matching.classical import SiftParams, sift_match
 
@@ -72,4 +74,51 @@ def test_argument_checks() -> None:
     with pytest.raises(ValueError, match="ratio"):
         SiftParams(ratio=0.0)
     with pytest.raises(ValueError, match="max_shift_px"):
+        SiftParams(max_shift_px=0.0)
+    with pytest.raises(ValueError, match="ransac_px"):
         SiftParams(ransac_px=0.0)
+    with pytest.raises(ValueError, match="max_features"):
+        SiftParams(max_features=-1)
+    with pytest.raises(ValueError, match="min_weight"):
+        SiftParams(min_weight=1.5)
+    with pytest.raises(ValueError, match="2-D"):
+        sift_match(np.zeros((10, 10, 3), np.float32), np.zeros((10, 10, 3), np.float32))
+
+
+def test_tie_points_are_one_to_one() -> None:
+    big = _scene(512, 2)
+    m = sift_match(big, np.roll(big, (3, 2), axis=(0, 1)))
+    assert m.count > 50
+    assert len(np.unique(m.eo_xy, axis=0)) == m.count
+    assert len(np.unique(m.ref_xy, axis=0)) == m.count
+
+
+def test_low_contrast_tile_is_stretched() -> None:
+    low = 0.45 + 0.03 * _scene(512, 2)
+    m = sift_match(low, np.roll(low, (3, 2), axis=(0, 1)))
+    assert m.count > 50
+    assert m.affine is not None
+    np.testing.assert_allclose(m.affine[:, 2], [2, 3], atol=0.1)
+
+
+def test_shared_nodata_edge_gives_no_matches() -> None:
+    # Unrelated content inside one jagged no-data footprint: the only thing the tiles share
+    # is the edge, which must not produce tie points.
+    footprint = _scene(512, 9) > 0.5
+    for seed in range(3):
+        a, b = _scene(512, 10 + seed), _scene(512, 30 + seed)
+        a[~footprint] = np.nan
+        b[~footprint] = np.nan
+        assert sift_match(a, b).count == 0
+
+
+@settings(max_examples=10, deadline=None)
+@given(dy=st.integers(-20, 20), dx=st.integers(-20, 20), seed=st.integers(0, 1000))
+def test_recovers_any_shift_within_radius(dy: int, dx: int, seed: int) -> None:
+    big = _scene(320, seed)
+    eo = big[32:288, 32:288]
+    ref = big[32 - dy : 288 - dy, 32 - dx : 288 - dx]
+    m = sift_match(eo, ref)
+    assert m.affine is not None
+    np.testing.assert_allclose(m.affine[:, 2], [dx, dy], atol=0.2)
+    np.testing.assert_allclose(m.affine[:, :2], np.eye(2), atol=2e-3)
