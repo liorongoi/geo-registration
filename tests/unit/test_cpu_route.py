@@ -4,8 +4,9 @@ import numpy as np
 import pytest
 
 from georeg.geometry.synthetic import texture
+from georeg.matching import cpu_route
 from georeg.matching.cpu_route import CpuRouteParams, match_tile_cpu
-from georeg.matching.prealign import prealign
+from georeg.matching.prealign import PreAlign, prealign
 
 
 def _pair(dx: int, dy: int, size: int = 512, seed: int = 3) -> tuple[np.ndarray, np.ndarray]:
@@ -57,6 +58,8 @@ def test_prealign_argument_checks() -> None:
         prealign(np.zeros((8, 8, 3)), np.zeros((8, 8, 3)))
     with pytest.raises(ValueError, match="min_peak"):
         CpuRouteParams(min_peak=1.5)
+    with pytest.raises(ValueError, match="downsample"):
+        CpuRouteParams(downsample=0)
 
 
 def test_cpu_route_matches_beyond_the_search_radius() -> None:
@@ -77,3 +80,21 @@ def test_cpu_route_without_a_clear_peak_searches_around_zero() -> None:
     r = match_tile_cpu(eo, ref, params=CpuRouteParams(min_peak=1.0))
     assert not r.used_offset
     assert r.matches.count > 50  # the offset is within the search radius anyway
+
+
+def test_cpu_route_falls_back_to_zero_when_the_offset_finds_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    eo, ref = _pair(5, -4)
+    # A confident but wrong offset, as an aliased peak on repetitive texture would give.
+    monkeypatch.setattr(cpu_route, "prealign", lambda *a, **k: PreAlign((180.0, 0.0), 0.5))
+    r = match_tile_cpu(eo, ref)
+    assert not r.used_offset
+    assert r.matches.count > 50
+
+
+def test_prealign_uses_the_weight_threshold() -> None:
+    eo, ref = _pair(40, -25)
+    faint = np.full_like(ref, 0.3)  # below SIFT's min_weight 0.5: left out
+    assert prealign(eo, ref, ref_weight=faint).peak < 0.1
+    assert prealign(eo, ref, ref_weight=faint, min_weight=0.2).peak > 0.2

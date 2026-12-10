@@ -36,10 +36,10 @@ class PreAlign:
 
 
 def _block_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
-    t: F32, w: F32, use_w: bool, k: int, s: F64, n: F64
+    t: F32, w: F32, min_w: float, k: int, s: F64, n: F64
 ) -> None:
     """Per block of ``k`` x ``k`` pixels: sum and count of the valid ones (finite, and
-    weight > 0 when ``use_w``)."""
+    weight >= ``min_w``; pass -inf to ignore the weight)."""
     bh, bw = s.shape
     for bi in numba.prange(bh):
         for bj in range(bw):
@@ -48,7 +48,7 @@ def _block_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
             for i in range(bi * k, bi * k + k):
                 for j in range(bj * k, bj * k + k):
                     v = t[i, j]
-                    if math.isfinite(v) and (not use_w or w[i, j] > 0.0):
+                    if math.isfinite(v) and w[i, j] >= min_w:
                         acc += v
                         cnt += 1.0
             s[bi, bj] = acc
@@ -58,7 +58,7 @@ def _block_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
 _block = cast(Callable[..., None], JIT(_block_kernel))
 
 
-def _reduce(tile: F32, weight: F32 | None, factor: int) -> torch.Tensor:
+def _reduce(tile: F32, weight: F32 | None, factor: int, min_weight: float) -> torch.Tensor:
     """Block mean of the valid pixels; empty blocks get the mean of the valid pixels, so
     that they add no structure to the correlation."""
     t = np.ascontiguousarray(tile, dtype=np.float32)
@@ -67,7 +67,7 @@ def _reduce(tile: F32, weight: F32 | None, factor: int) -> torch.Tensor:
     w = t if weight is None else np.ascontiguousarray(weight, dtype=np.float32)
     shape = (t.shape[0] // factor, t.shape[1] // factor)
     s, n = np.empty(shape), np.empty(shape)
-    _block(t, w, weight is not None, factor, s, n)
+    _block(t, w, -math.inf if weight is None else min_weight, factor, s, n)
     total = n.sum()
     fill = s.sum() / total if total > 0 else 0.0
     out = np.where(n > 0, s / np.maximum(n, 1.0), fill).astype(np.float32)
@@ -81,8 +81,12 @@ def prealign(
     ref_weight: F32 | None = None,
     *,
     downsample: int = 4,
+    min_weight: float = 0.5,
 ) -> PreAlign:
-    """The bulk offset between two tiles on one grid, from phase correlation."""
+    """The bulk offset between two tiles on one grid, from phase correlation.
+
+    Pixels whose weight is below ``min_weight`` are left out, as in ``sift_match``.
+    """
     if np.shape(eo) != np.shape(ref):
         raise ValueError("eo and ref tiles must have the same shape")
     for wt in (eo_weight, ref_weight):
@@ -90,8 +94,8 @@ def prealign(
             raise ValueError("tile and weight must have the same shape")
     if downsample < 1:
         raise ValueError("downsample must be >= 1")
-    a = _reduce(eo, eo_weight, downsample)
-    b = _reduce(ref, ref_weight, downsample)
+    a = _reduce(eo, eo_weight, downsample, min_weight)
+    b = _reduce(ref, ref_weight, downsample, min_weight)
     if min(a.shape) < 3:
         raise ValueError("tile too small for this downsample factor")
     res = phase_correlate(a, b)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import cv2
 
 from georeg.bench.registry import BenchContext, Workload, register
+from georeg.geometry._kernels import F32
 from georeg.geometry.synthetic import texture
 from georeg.matching.classical import sift_match
 from georeg.matching.cpu_route import match_tile_cpu
@@ -34,12 +35,21 @@ def sift_tile(ctx: BenchContext) -> Workload:
     )
 
 
+def _offset_pair(size: int) -> tuple[F32, F32]:
+    """EO and orthophoto tiles with orthophoto position = EO position + offset, beyond
+    SIFT's 32 px search radius: (141, -57) px on a full tile and (45, -38) px on a quick
+    one, whose pre-alignment finds shifts only up to 128 px (half of 256 / 4, times 4)."""
+    dx, dy = (141, -57) if size >= 1024 else (45, -38)
+    big = texture((size + 320, size + 320), seed=7)
+    eo = big[160 : 160 + size, 160 : 160 + size]
+    ref = big[160 - dy : 160 - dy + size, 160 - dx : 160 - dx + size]
+    return eo, ref
+
+
 @register("matching.prealign_tile", "Phase-correlation pre-alignment of one tile pair (CPU).")
 def prealign_tile(ctx: BenchContext) -> Workload:
     size = 256 if ctx.quick else 1024
-    big = texture((size + 320, size + 320), seed=7)
-    eo = big[160 : 160 + size, 160 : 160 + size]
-    ref = big[217 : 217 + size, 19 : 19 + size]  # a (-141, 57) px offset
+    eo, ref = _offset_pair(size)
 
     def run() -> object:
         return prealign(eo, ref)
@@ -50,9 +60,7 @@ def prealign_tile(ctx: BenchContext) -> Workload:
 @register("matching.cpu_route_tile", "CPU route for one tile pair: pre-alignment and SIFT.")
 def cpu_route_tile(ctx: BenchContext) -> Workload:
     size = 256 if ctx.quick else 1024
-    big = texture((size + 320, size + 320), seed=7)
-    eo = big[160 : 160 + size, 160 : 160 + size]
-    ref = big[217 : 217 + size, 19 : 19 + size]  # beyond SIFT's 32 px search radius
+    eo, ref = _offset_pair(size)
 
     def run() -> object:
         return match_tile_cpu(eo, ref)

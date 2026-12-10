@@ -216,7 +216,7 @@ def _guided_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
 _guided = cast(Callable[..., None], JIT(_guided_kernel))
 
 
-def _guided_match(  # noqa: PLR0917 (internal helper, called in one place)
+def _guided_match(  # noqa: PLR0917 (internal helper)
     xa: F64,
     da: NDArray[np.float32],
     xb: F64,
@@ -228,8 +228,10 @@ def _guided_match(  # noqa: PLR0917 (internal helper, called in one place)
     keypoints within ``max_shift_px`` of its expected position, ``xa + prior``."""
     if len(xa) == 0 or len(xb) == 0:
         return np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0)
-    # Grid from the orthophoto keypoints' corner, so that no cell index is negative; the
-    # kernel only uses coordinate differences, so shifting both sets changes nothing else.
+    # Grid from the orthophoto keypoints' corner, so that no orthophoto cell index is
+    # negative; the kernel only uses coordinate differences, so shifting both sets changes
+    # nothing else. Shifted EO points may fall outside the grid: the kernel clips the 3 x 3
+    # cell window to the grid, so they simply find no candidates.
     lo = xb.min(axis=0)
     xa_g, xb_g = xa + np.asarray(prior) - lo, xb - lo
     cell = max(params.max_shift_px, float(xb_g.max()) / _MAX_CELLS)
