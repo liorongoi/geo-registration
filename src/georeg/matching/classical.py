@@ -86,8 +86,8 @@ def _empty() -> TileMatches:
 
 def _to_u8(
     tile: F32, weight: F32 | None, min_weight: float
-) -> tuple[NDArray[np.uint8], NDArray[np.uint8], NDArray[np.bool_]]:
-    """8-bit image, the detection mask (255 where valid) and the validity raster.
+) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]:
+    """8-bit image and the detection mask (nonzero where valid).
 
     The valid pixels are stretched to the full 8-bit range so that low-contrast tiles keep
     their texture; invalid pixels are 0.
@@ -100,17 +100,16 @@ def _to_u8(
         if np.shape(weight) != t.shape:
             raise ValueError("tile and weight must have the same shape")
         valid &= np.asarray(weight) >= min_weight
-    with np.errstate(invalid="ignore"):
-        x = np.clip(t, 0.0, 1.0)
+    x = np.clip(t, 0.0, 1.0)
     lo = float(np.min(x, where=valid, initial=1.0))
     hi = float(np.max(x, where=valid, initial=0.0))
     gain = 255.0 / (hi - lo) if hi > lo else 0.0
     img = np.where(valid, (x - lo) * gain + 0.5, 0.0).astype(np.uint8)
-    return img, valid.astype(np.uint8) * 255, valid
+    return img, valid.view(np.uint8)
 
 
 def _detect(
-    sift: cv2.SIFT, img: NDArray[np.uint8], mask: NDArray[np.uint8], valid: NDArray[np.bool_]
+    sift: cv2.SIFT, img: NDArray[np.uint8], mask: NDArray[np.uint8]
 ) -> tuple[F64, NDArray[np.float32] | None]:
     """Keypoint positions (n, 2) and descriptors, dropping keypoints whose descriptor
     support reaches invalid pixels (their descriptors would encode the no-data edge)."""
@@ -118,9 +117,9 @@ def _detect(
     desc = cast("NDArray[np.float32] | None", found)
     if desc is None or not kps:
         return np.zeros((0, 2)), None
-    xy = np.array([k.pt for k in kps], dtype=np.float64)
-    if not valid.all():
-        dist = cv2.distanceTransform(mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    xy = np.asarray(cv2.KeyPoint.convert(kps), dtype=np.float64)
+    if not mask.all():
+        dist = cv2.distanceTransform(mask, cv2.DIST_L2, cv2.DIST_MASK_5)
         r = np.array([k.size for k in kps]) * _SUPPORT
         col, row = np.rint(xy).astype(np.intp).T
         ok = dist[row, col] > r
@@ -158,11 +157,11 @@ def sift_match(
     """
     if np.shape(eo) != np.shape(ref):
         raise ValueError("eo and ref tiles must have the same shape")
-    a, ma, va = _to_u8(eo, eo_weight, params.min_weight)
-    b, mb, vb = _to_u8(ref, ref_weight, params.min_weight)
+    a, ma = _to_u8(eo, eo_weight, params.min_weight)
+    b, mb = _to_u8(ref, ref_weight, params.min_weight)
     sift = cv2.SIFT.create(nfeatures=params.max_features)
-    xa, da = _detect(sift, a, ma, va)
-    xb, db = _detect(sift, b, mb, vb)
+    xa, da = _detect(sift, a, ma)
+    xb, db = _detect(sift, b, mb)
     if da is None or db is None or len(xa) < 2 or len(xb) < 2:
         return _empty()
     pairs = cv2.BFMatcher(cv2.NORM_L2).knnMatch(da, db, k=2)
@@ -176,7 +175,7 @@ def sift_match(
     qi, ti, score = (np.array(v) for v in zip(*good, strict=True))
     pa, pb = xa[qi], xb[ti]
     near = np.hypot(*(pb - pa).T) <= params.max_shift_px
-    pa, pb, score = _unique_pairs(pa[near], pb[near], score[near].astype(np.float64))
+    pa, pb, score = _unique_pairs(pa[near], pb[near], score[near])
     if len(pa) < _MIN_FIT:
         return _empty()
     fit, inl = cv2.estimateAffine2D(

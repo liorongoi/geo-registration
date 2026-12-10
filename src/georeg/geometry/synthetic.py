@@ -11,7 +11,7 @@ from numpy.typing import NDArray
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.rpc import RPC
 
-from georeg.geometry._kernels import F64
+from georeg.geometry._kernels import F32, F64
 from georeg.geometry.rpc import N_TERMS, RpcModel
 from georeg.parsers.rpc import rpc_to_gdal_metadata
 
@@ -87,3 +87,16 @@ def open_rpc_image(
                            rpcs=RPC.from_gdal(rpc_to_gdal_metadata(model))) as dst:  # fmt: skip
             dst.write(data)
         return rasterio.open(path)
+
+
+def texture(shape: tuple[int, int], seed: int = 0) -> F32:
+    """Blobby texture in [0, 1], like terrain at about 1 m: features at 3, 9 and 27 px."""
+    import cv2  # noqa: PLC0415 (only tests and benchmarks need it)
+
+    rng = np.random.default_rng(seed)
+    img = np.zeros(shape, np.float32)
+    for s in (3, 9, 27):
+        img += cv2.GaussianBlur(rng.normal(0, 1, shape).astype(np.float32), (0, 0), s) * s
+    img -= img.min()
+    out: F32 = img / img.max()
+    return out

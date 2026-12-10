@@ -6,18 +6,12 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from georeg.geometry.synthetic import texture
 from georeg.matching.classical import SiftParams, sift_match
 
 
 def _scene(size: int, seed: int) -> np.ndarray:
-    """Blobby texture in [0, 1], like terrain at 1 m: features at several scales."""
-    rng = np.random.default_rng(seed)
-    img = np.zeros((size, size), np.float32)
-    for s in (3, 9, 27):
-        n = rng.normal(0, 1, (size, size)).astype(np.float32)
-        img += cv2.GaussianBlur(n, (0, 0), s) * s
-    img -= img.min()
-    return img / img.max()
+    return texture((size, size), seed)
 
 
 def _warp(img: np.ndarray, a: np.ndarray) -> np.ndarray:
