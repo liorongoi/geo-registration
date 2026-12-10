@@ -33,6 +33,20 @@ end-to-end per-image time.
 Each result records the median, p10 and p90, throughput, peak device memory and the problem
 size. Results go to `bench-results/latest.json`.
 
+## Thread counts and Windows
+
+`GEOREG_THREADS=N uv run georeg-bench run --device cpu` runs the benchmarks under a worker's
+thread caps (Numba, PyTorch, OpenCV, BLAS). A capped run is recorded under its own baseline
+key (`...-tN`), so it never mixes with the uncapped benchmark-machine baseline.
+
+Until a Windows VM of the production type is available, the workflow
+`windows-speed.yml` measures the CPU route on GitHub's hosted Windows machines at 1, 2 and 4
+threads (4 vCPUs). The 8- and 16-thread runs need GitHub larger runners, which the
+repository owner sets up and names in the `WINDOWS_8CORE_RUNNER` and
+`WINDOWS_16CORE_RUNNER` variables; those jobs are skipped until then. Shared runners are
+noisy, so these numbers are reported, not gated. The production VM type and the NFS height
+share still need a run on the real VM.
+
 ## Profiling
 
 - CPU and Python: `uv run --with py-spy py-spy record -o profile.svg -- python -m georeg.bench.cli run --filter <name>`

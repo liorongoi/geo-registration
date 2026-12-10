@@ -12,6 +12,7 @@ which only proves that every benchmark still works.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -31,6 +32,7 @@ from georeg.bench.harness import QUICK_CONFIG, BenchResult, RunConfig, run_one
 from georeg.bench.registry import BenchContext, Benchmark, select
 from georeg.bench.report import comparison_table, results_table
 from georeg.compute import ComputeDevice, select_device
+from georeg.compute.limits import THREADS_VAR, apply_limits, detect_limits
 
 DEFAULT_BASELINES = Path("benchmarks/baselines")
 DEFAULT_OUT = Path("bench-results/latest.json")
@@ -205,6 +207,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # With $GEOREG_THREADS set, benchmarks run under the same thread caps as a worker, so
+    # 8- and 16-thread runs measure what a capped worker gets. Without it the libraries
+    # keep their own defaults, so the benchmark machine's baseline is unchanged.
+    if os.environ.get(THREADS_VAR):
+        apply_limits(detect_limits())
     return int(args.fn(args))
 
 
