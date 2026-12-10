@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import warnings
+from pathlib import Path
+
 import numpy as np
+import rasterio
+from numpy.typing import NDArray
+from rasterio.errors import NotGeoreferencedWarning
+from rasterio.rpc import RPC
 
 from georeg.geometry._kernels import F64
 from georeg.geometry.rpc import N_TERMS, RpcModel
+from georeg.parsers.rpc import rpc_to_gdal_metadata
 
 #: Offsets and scales of a WorldView-like scene, about 35 000 x 36 000 pixels.
 SCENE: dict[str, float] = {
@@ -22,7 +30,21 @@ SCENE: dict[str, float] = {
 }
 
 
-def scene_model(seed: int = 7, nonlinear: float = 1e-4) -> RpcModel:
+#: A small 1000 x 1000 pixel scene of about 1 m pixels, for end-to-end tests.
+SMALL_SCENE: dict[str, float] = SCENE | {
+    "line_off": 500.0,
+    "samp_off": 500.0,
+    "line_scale": 500.0,
+    "samp_scale": 500.0,
+    "lat_scale": 0.0045,
+    "lon_scale": 0.0053,
+    "height_scale": 500.0,
+}
+
+
+def scene_model(
+    seed: int = 7, nonlinear: float = 1e-4, scene: dict[str, float] | None = None
+) -> RpcModel:
     """A near-affine pushbroom-like model with random higher-order terms of ``nonlinear``."""
     rng = np.random.default_rng(seed)
 
@@ -38,7 +60,7 @@ def scene_model(seed: int = 7, nonlinear: float = 1e-4) -> RpcModel:
         "samp_num": poly({0: -0.002, 1: 1.01, 2: 0.02, 3: -0.01}),
         "samp_den": poly({0: 1.0}),
     }
-    return RpcModel.from_coefficients(coeffs, **SCENE)
+    return RpcModel.from_coefficients(coeffs, **(SCENE if scene is None else scene))
 
 
 def ground_points(model: RpcModel, n: int, seed: int = 1) -> tuple[F64, F64, F64]:
@@ -49,3 +71,19 @@ def ground_points(model: RpcModel, n: int, seed: int = 1) -> tuple[F64, F64, F64
         model.lat_off + u[1] * model.lat_scale,
         model.height_off + u[2] * model.height_scale,
     )
+
+
+def open_rpc_image(
+    path: str | Path, model: RpcModel, data: NDArray[np.generic]
+) -> rasterio.DatasetReader:
+    """Write ``data`` (bands, rows, cols) as a GeoTIFF with ``model`` as its RPC; open it.
+
+    ``path`` may be a GDAL ``/vsimem/`` path for an in-memory image.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(path, "w", driver="GTiff", width=data.shape[2],
+                           height=data.shape[1], count=data.shape[0], dtype=data.dtype,
+                           rpcs=RPC.from_gdal(rpc_to_gdal_metadata(model))) as dst:  # fmt: skip
+            dst.write(data)
+        return rasterio.open(path)

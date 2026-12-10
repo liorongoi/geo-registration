@@ -1,0 +1,275 @@
+"""Orthorectification: resample a Level-1 image onto a map grid through its RPC.
+
+For every target pixel the ground position comes from the grid's CRS, its height from
+the :class:`~georeg.geometry.height.HeightService`, and its image position from the RPC.
+The image is then resampled there. Only the image window that the target grid touches is
+read, so a 70 000-line scene costs no more than the tile being made.
+
+Map-to-geographic conversion goes through PROJ on a coarse lattice of nodes (every
+``step`` pixels) and is interpolated in between: the map projection is smooth, so at
+32-pixel steps the error is far below a millimetre. Heights and the RPC are evaluated at
+every pixel, because terrain is not smooth.
+
+The verifier must orthorectify with different code (plan, "RPC and orthorectification"),
+so this module is tested against GDAL's warper, which the verifier uses.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import cast
+
+import numba
+import numpy as np
+import rasterio
+import rasterio.warp
+from numpy.typing import NDArray
+from rasterio.crs import CRS
+from rasterio.io import DatasetReader
+from rasterio.transform import Affine
+from rasterio.windows import Window
+
+from georeg.geometry._kernels import F64, JIT, JIT_INLINE
+from georeg.geometry.height import HeightService
+from georeg.geometry.rpc import RpcModel
+
+F32 = NDArray[np.float32]
+WGS84: CRS = CRS.from_epsg(4326)
+
+
+class Resampling(StrEnum):
+    BILINEAR = "bilinear"
+    #: Keys cubic convolution (a = -0.5), as GDAL's "cubic".
+    CUBIC = "cubic"
+
+
+@dataclass(frozen=True, slots=True)
+class TargetGrid:
+    """The output pixels: usually the reference orthophoto's own grid."""
+
+    crs: CRS
+    transform: Affine
+    width: int
+    height: int
+
+    def __post_init__(self) -> None:
+        if self.width < 1 or self.height < 1:
+            raise ValueError("target grid must have at least one pixel")
+
+
+@dataclass(frozen=True, slots=True)
+class OrthoResult:
+    #: Resampled values; NaN where ``valid`` is False.
+    values: F32
+    #: True where the image covered the pixel and every input was finite.
+    valid: NDArray[np.bool_]
+    #: Image coordinates (RPC convention) of every target pixel centre.
+    line: F64
+    samp: F64
+
+
+# ---------------------------------------------------------------- kernels
+
+
+def _upsample_kernel(coarse: F64, step: int, out: F64) -> None:
+    """Bilinear upsampling of node values every ``step`` pixels (2+ nodes per axis)."""
+    rows, cols = out.shape
+    nr, nc = coarse.shape
+    for r in numba.prange(rows):
+        r0 = min(r // step, nr - 2)
+        ty = r / step - r0
+        for c in range(cols):
+            c0 = min(c // step, nc - 2)
+            tx = c / step - c0
+            top = coarse[r0, c0] * (1.0 - tx) + coarse[r0, c0 + 1] * tx
+            bottom = coarse[r0 + 1, c0] * (1.0 - tx) + coarse[r0 + 1, c0 + 1] * tx
+            out[r, c] = top * (1.0 - ty) + bottom * ty
+
+
+def _finite_bounds_kernel(line: F64, samp: F64, out: F64) -> None:
+    """Per row of (line, samp): min line, max line, min samp, max samp of finite pairs."""
+    h, w = line.shape
+    for i in numba.prange(h):
+        lo_l = lo_s = math.inf
+        hi_l = hi_s = -math.inf
+        for j in range(w):
+            y = line[i, j]
+            x = samp[i, j]
+            if math.isfinite(y) and math.isfinite(x):
+                lo_l = min(lo_l, y)
+                hi_l = max(hi_l, y)
+                lo_s = min(lo_s, x)
+                hi_s = max(hi_s, x)
+        out[i, 0] = lo_l
+        out[i, 1] = hi_l
+        out[i, 2] = lo_s
+        out[i, 3] = hi_s
+
+
+@JIT_INLINE
+def _keys(t: float) -> float:
+    """Keys cubic convolution weight, a = -0.5."""
+    t = abs(t)
+    if t < 1.0:
+        return (1.5 * t - 2.5) * t * t + 1.0
+    if t < 2.0:
+        return ((-0.5 * t + 2.5) * t - 4.0) * t + 2.0
+    return 0.0
+
+
+@JIT_INLINE
+def _lerp(a: float, b: float, t: float) -> float:
+    """``a + t (b - a)`` that ignores the end with zero weight, so a NaN there is not spread."""
+    if t == 0.0:
+        return a
+    if t == 1.0:
+        return b
+    return a * (1.0 - t) + b * t
+
+
+def _resample_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
+    img: F32, row0: int, col0: int, line: F64, samp: F64, cubic: bool, out: F32,
+    valid: NDArray[np.bool_],
+) -> None:  # fmt: skip
+    rows, cols = img.shape
+    h, w = line.shape
+    for i in numba.prange(h):
+        for j in range(w):
+            y = line[i, j] - row0
+            x = samp[i, j] - col0
+            v = math.nan
+            # Pixel centres sit at integer coordinates; outside the image is invalid.
+            if not (0.0 <= y <= rows - 1.0 and 0.0 <= x <= cols - 1.0):
+                out[i, j] = v
+                valid[i, j] = False
+                continue
+            r = min(int(y), max(rows - 2, 0))
+            c = min(int(x), max(cols - 2, 0))
+            ty = y - r
+            tx = x - c
+            if cubic:
+                # Keys weights sum to 1, also with the edge replicated, so no normalising.
+                wx = (_keys(tx + 1.0), _keys(tx), _keys(tx - 1.0), _keys(tx - 2.0))
+                v = 0.0
+                for dr in range(-1, 3):
+                    wy = _keys(ty - dr)
+                    if wy == 0.0:  # 0 * NaN would void a defined value
+                        continue
+                    rr = min(max(r + dr, 0), rows - 1)  # replicate the edge
+                    for dc in range(-1, 3):
+                        wgt = wy * wx[dc + 1]
+                        if wgt != 0.0:
+                            v += wgt * img[rr, min(max(c + dc, 0), cols - 1)]
+            else:
+                r1 = min(r + 1, rows - 1)
+                c1 = min(c + 1, cols - 1)
+                top = _lerp(img[r, c], img[r, c1], tx)
+                bottom = _lerp(img[r1, c], img[r1, c1], tx)
+                v = _lerp(top, bottom, ty)
+            ok = math.isfinite(v)
+            out[i, j] = v if ok else math.nan
+            valid[i, j] = ok
+
+
+_upsample = cast(Callable[..., None], JIT(_upsample_kernel))
+_resample = cast(Callable[..., None], JIT(_resample_kernel))
+_finite_bounds = cast(Callable[..., None], JIT(_finite_bounds_kernel))
+
+
+# ---------------------------------------------------------------- steps
+
+
+def ground_coordinates(grid: TargetGrid, step: int = 32) -> tuple[F64, F64]:
+    """Longitude and latitude (degrees, WGS 84) of every target pixel centre."""
+    if step < 1:
+        raise ValueError("step must be at least 1")
+    t = grid.transform
+    # Nodes every `step` pixels, projected exactly. The last node may lie past the grid
+    # edge (the projection is smooth there too), so every cell is `step` pixels wide.
+    nr = step * np.arange(max(-(-(grid.height - 1) // step), 1) + 1)
+    nc = step * np.arange(max(-(-(grid.width - 1) // step), 1) + 1)
+    cc, rr = np.meshgrid(nc + 0.5, nr + 0.5)
+    x = t.c + cc * t.a + rr * t.b
+    y = t.f + cc * t.d + rr * t.e
+    lon_n, lat_n = rasterio.warp.transform(grid.crs, WGS84, x.ravel(), y.ravel())
+    lon_n = np.asarray(lon_n).reshape(cc.shape)
+    # Make longitudes continuous across the antimeridian before interpolating them.
+    ref = lon_n.flat[0]
+    lon_n = ref + (lon_n - ref + 180.0) % 360.0 - 180.0
+    shape = (grid.height, grid.width)
+    lon = np.empty(shape)
+    lat = np.empty(shape)
+    _upsample(lon_n, step, lon)
+    _upsample(np.asarray(lat_n).reshape(cc.shape), step, lat)
+    if np.abs(lon_n).max() > 180.0:
+        lon = (lon + 180.0) % 360.0 - 180.0
+    return lon, lat
+
+
+def resample(
+    src: DatasetReader,
+    line: F64,
+    samp: F64,
+    *,
+    band: int = 1,
+    method: Resampling | str = Resampling.BILINEAR,
+) -> tuple[F32, NDArray[np.bool_]]:
+    """Resample one band of ``src`` at image positions (line, samp).
+
+    ``line`` and ``samp`` are image pixels in the RPC convention (pixel centres at integer
+    coordinates) and have the same shape, which is also the shape of both outputs. Only
+    the image window under the finite positions is read. Returns float32 values, NaN where
+    invalid, and a mask that is True where the position lies inside the image and every
+    input pixel with a non-zero weight is valid. ``method`` may also be given by name.
+    """
+    cubic = Resampling(method) == Resampling.CUBIC
+    if line.ndim != 2 or line.shape != samp.shape:
+        raise ValueError("line and samp must be 2-D arrays of the same shape")
+    rows = np.empty((line.shape[0], 4))
+    _finite_bounds(line, samp, rows)
+    lo_l, lo_s = rows[:, 0].min(), rows[:, 2].min()
+    hi_l, hi_s = rows[:, 1].max(), rows[:, 3].max()
+    if not (math.isfinite(lo_l) and math.isfinite(lo_s)):
+        return _nothing(line.shape)
+    pad = 2 if cubic else 1
+    r0 = max(math.floor(lo_l) - pad, 0)
+    c0 = max(math.floor(lo_s) - pad, 0)
+    r1 = min(math.ceil(hi_l) + pad + 1, src.height)
+    c1 = min(math.ceil(hi_s) + pad + 1, src.width)
+    if r1 <= r0 or c1 <= c0:
+        return _nothing(line.shape)
+    out = np.empty(line.shape, dtype=np.float32)
+    valid = np.empty(line.shape, dtype=bool)
+    window = Window(c0, r0, c1 - c0, r1 - r0)
+    img = src.read(band, window=window, out_dtype="float32", masked=True).filled(np.nan)
+    with np.errstate(all="ignore"):
+        _resample(img, r0, c0, line, samp, cubic, out, valid)
+    return out, valid
+
+
+def _nothing(shape: tuple[int, ...]) -> tuple[F32, NDArray[np.bool_]]:
+    return np.full(shape, np.nan, dtype=np.float32), np.zeros(shape, dtype=bool)
+
+
+def orthorectify(
+    src: DatasetReader,
+    model: RpcModel,
+    heights: HeightService,
+    grid: TargetGrid,
+    *,
+    band: int = 1,
+    method: Resampling | str = Resampling.BILINEAR,
+) -> OrthoResult:
+    """Orthorectify one band of ``src`` onto ``grid``.
+
+    Every output array has the grid's shape (height, width). ``values`` are float32, NaN
+    where ``valid`` is False; ``line`` and ``samp`` are the image positions (RPC
+    convention, pixel centres at integer coordinates) of the target pixel centres.
+    """
+    lon, lat = ground_coordinates(grid)
+    line, samp = model.ground_to_image(lon, lat, heights.heights(lon, lat))
+    values, valid = resample(src, line, samp, band=band, method=method)
+    return OrthoResult(values, valid, line, samp)

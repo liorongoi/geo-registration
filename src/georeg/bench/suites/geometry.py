@@ -1,4 +1,4 @@
-"""Geometry core benchmarks: RPC projection in both directions and DEM height lookups.
+"""Geometry core benchmarks: RPC projection, DEM height lookups and orthorectification.
 
 Orthorectification and every match check project grids of points through the RPC, so
 these kernels sit on the hot path of every job. They run on the CPU in float64.
@@ -7,11 +7,15 @@ these kernels sit on the hot path of every job. They run on the CPU in float64.
 from __future__ import annotations
 
 import numpy as np
+import rasterio.shutil
+import rasterio.warp
+from rasterio.crs import CRS
 from rasterio.transform import from_origin
 
 from georeg.bench.registry import BenchContext, Workload, register
-from georeg.geometry.height import Grid
-from georeg.geometry.synthetic import ground_points, scene_model
+from georeg.geometry.height import Grid, HeightService
+from georeg.geometry.ortho import Resampling, TargetGrid, orthorectify
+from georeg.geometry.synthetic import SMALL_SCENE, ground_points, open_rpc_image, scene_model
 
 
 def _size(ctx: BenchContext) -> int:
@@ -62,3 +66,33 @@ def height_sample(ctx: BenchContext) -> Workload:
         return grid.sample(lon, lat)
 
     return Workload(run, items=n / 1e6, unit="Mpt", params={"points": n, "grid": size})
+
+
+@register(
+    "geometry.ortho_tile",
+    "Orthorectify a 1 m image onto a UTM grid: coordinates, heights, RPC and cubic resampling.",
+)
+def ortho_tile(ctx: BenchContext) -> Workload:
+    size = 256 if ctx.quick else 1024  # output tile side, pixels
+    model = scene_model(scene=SMALL_SCENE)
+    rng = np.random.default_rng(4)
+    image = rng.integers(0, 4096, (1, 1100, 1100), dtype=np.uint16)
+    path = "/vsimem/georeg-bench/ortho_tile.tif"
+    src = open_rpc_image(path, model, image)
+    dem_t = from_origin(35.20, 31.78, 0.0005, 0.0005)
+    dem = rng.normal(400.0, 20.0, (40, 40)).astype(np.float32)
+    heights = HeightService.from_dem(Grid(dem, dem_t), None)
+    utm = CRS.from_epsg(32636)
+    res = 900.0 / size  # the tile spans ~900 m of the ~1 km scene
+    x, y = rasterio.warp.transform(CRS.from_epsg(4326), utm, [35.2055], [31.7745])
+    grid = TargetGrid(utm, from_origin(x[0], y[0], res, res), size, size)
+
+    def run() -> object:
+        return orthorectify(src, model, heights, grid, method=Resampling.CUBIC)
+
+    def close() -> None:
+        src.close()
+        rasterio.shutil.delete(path)
+
+    return Workload(run, items=size * size / 1e6, unit="Mpx", close=close,
+                    params={"tile": size})  # fmt: skip
