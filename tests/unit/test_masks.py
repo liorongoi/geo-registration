@@ -43,6 +43,9 @@ def test_nodata_weight() -> None:
         nodata_weight(img, nodata=0.0, saturation=4095.0), [[1, 0, 0], [0, 1, 0]]
     )
     np.testing.assert_array_equal(nodata_weight(img), [[1, 0, 1], [1, 1, 0]])
+    # A float64 nodata value that is not exactly representable in float32 still matches.
+    low = np.array([[-3.4e38, 1.0]], np.float32)
+    np.testing.assert_array_equal(nodata_weight(low, nodata=-3.4e38), [[0, 1]])
 
 
 def test_cloud_weight_buffers() -> None:
@@ -83,6 +86,10 @@ def test_shadow_weight_ignores_invalid() -> None:
     w = shadow_weight(lum, valid)
     np.testing.assert_array_equal(w[:, 3 + MaskParams().shadow_edge_px :], 1.0)
     np.testing.assert_array_equal(shadow_weight(lum, np.zeros_like(valid)), 1.0)
+    # A float weight works as a validity mask; a mismatched shape is rejected.
+    np.testing.assert_array_equal(shadow_weight(lum, valid.astype(np.float32)), w)
+    with pytest.raises(ValueError, match="same shape"):
+        shadow_weight(lum, valid[:3])
 
 
 def test_validity_is_the_product() -> None:
@@ -112,6 +119,16 @@ def test_texture_strength() -> None:
     assert texture_strength(half, weight) == 0.0
     with pytest.raises(ValueError, match="same shape"):
         texture_strength(noise, weight[:10])
+    # No-data filled with 0 next to a flat valid area adds no texture.
+    corner = np.full((64, 64), 800.0, np.float32)
+    corner[:32] = 0.0
+    corner[:, :32] = 0.0
+    valid = (corner > 0).astype(np.float32)
+    assert texture_strength(corner, valid) == 0.0
+    # NaN pixels are skipped.
+    nan = noise.copy()
+    nan[10, 10] = np.nan
+    assert 30.0 < texture_strength(nan) < 60.0
 
 
 def test_side_peak_ratio() -> None:
@@ -126,3 +143,13 @@ def test_side_peak_ratio() -> None:
     assert side_peak_ratio(nan) > 0.8
     assert side_peak_ratio(np.full((8, 8), np.nan)) == 0.0
     assert side_peak_ratio(np.ones((8, 8))) == 0.0
+    # Smooth, non-repeating imagery: the main peak's slow fall-off is not a side peak.
+    ramp = np.tile(np.arange(64, dtype=np.float32), (64, 1))
+    assert side_peak_ratio(ramp + ramp.T) < 0.3
+    # Flipped (negative-stride) and read-only arrays are accepted.
+    assert side_peak_ratio(grid[::-1]) > 0.9
+    ro = grid.copy()
+    ro.flags.writeable = False
+    assert side_peak_ratio(ro) > 0.9
+    with pytest.raises(ValueError, match="non-negative"):
+        side_peak_ratio(grid, exclude_px=-1)
