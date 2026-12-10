@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import subprocess
+import sys
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -23,6 +25,7 @@ from georeg.compute.limits import (
 def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(limits_mod.THREADS_VAR, raising=False)
     monkeypatch.delenv(limits_mod.MEMORY_VAR, raising=False)
+    monkeypatch.delenv(limits_mod.MODE_VAR, raising=False)
     monkeypatch.setattr(limits_mod, "_affinity_cpus", lambda: 64)
 
 
@@ -188,6 +191,7 @@ def test_thread_env() -> None:
     assert all(env[name] == "4" for name in limits_mod.POOL_VARS)
     assert env[limits_mod.THREADS_VAR] == "4"
     assert env[limits_mod.MEMORY_VAR] == "3"
+    assert env[limits_mod.MODE_VAR] == "budget"
     assert limits_mod.MEMORY_VAR not in thread_env(WorkerLimits(2))
 
 
@@ -210,3 +214,44 @@ def test_limit_this_thread_is_per_thread(pools: Pools) -> None:
     t.start()
     t.join()
     assert seen == [1]
+
+
+def test_memory_mode_defaults_by_platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(limits_mod.sys, "platform", "linux")
+    assert not detect(tmp_path).hard_memory
+    monkeypatch.setattr(limits_mod.sys, "platform", "win32")
+    monkeypatch.setenv(limits_mod.MEMORY_VAR, "2048")
+    hard = detect(tmp_path)
+    assert hard.hard_memory
+    assert hard.memory_bytes == 2048 << 20
+    assert thread_env(hard)[limits_mod.MODE_VAR] == "hard"
+    monkeypatch.setenv(limits_mod.MODE_VAR, "budget")
+    assert not detect(tmp_path).hard_memory
+
+
+def test_hard_memory_is_windows_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(limits_mod.sys, "platform", "linux")
+    monkeypatch.setenv(limits_mod.MODE_VAR, "hard")
+    with pytest.raises(ValueError, match="Windows only"):
+        detect(tmp_path)
+    monkeypatch.setenv(limits_mod.MODE_VAR, "strict")
+    with pytest.raises(ValueError, match=limits_mod.MODE_VAR):
+        detect(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Objects")
+def test_windows_hard_limit_stops_allocation_cleanly() -> None:
+    # In a child process: the job's limit lasts for the life of the process.
+    code = (
+        "from georeg.compute.limits import WorkerLimits, apply_limits\n"
+        "apply_limits(WorkerLimits(1, 1 << 30, hard_memory=True))\n"
+        "small = bytearray(64 << 20)\n"
+        "try:\n"
+        "    big = bytearray(2 << 30)\n"
+        "except MemoryError:\n"
+        "    print('stopped')\n"
+    )
+    out = subprocess.run(  # noqa: S603 (fixed code, this interpreter)
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=300, check=True
+    )
+    assert out.stdout.strip() == "stopped"

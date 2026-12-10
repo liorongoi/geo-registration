@@ -19,15 +19,26 @@ Two ways to apply it, best first:
   ``limit_this_thread`` in every other thread that runs Numba kernels (Numba's setting is
   per thread).
 
-The memory figure is a budget, not an enforced limit: callers size tile batches and
-prefetch queues from it. A hard limit (``RLIMIT_AS``) would break CUDA and Numba, which
-reserve far more address space than they use.
+Memory has two modes, set by ``$GEOREG_MEMORY_MODE``:
+
+- ``budget`` (default on Linux and macOS): callers size tile batches and prefetch queues
+  from the figure. On the cluster the pod's memory limit (set in the Helm values) is the
+  hard limit, enforced by the kernel, so the worker only has to stay under it.
+- ``hard`` (default on Windows): ``apply_limits`` also puts the process in a Windows Job
+  Object with that process memory limit. An allocation past it fails, and the task stops
+  with ``MemoryError`` instead of pushing the VM into paging. Committed memory is
+  counted, not reserved address space, so CUDA and Numba reservations do not trip it.
+  Windows has no cgroups, so the figure comes from ``$GEOREG_MEMORY_MB``; without it
+  there is nothing to enforce. Hard mode is Windows only: a Linux ``RLIMIT_AS`` would
+  count reserved address space and break CUDA and Numba.
 """
 
 from __future__ import annotations
 
+import ctypes
 import math
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Final
@@ -38,6 +49,7 @@ import torch
 
 THREADS_VAR: Final = "GEOREG_THREADS"
 MEMORY_VAR: Final = "GEOREG_MEMORY_MB"
+MODE_VAR: Final = "GEOREG_MEMORY_MODE"
 CGROUP_ROOT: Final = Path("/sys/fs/cgroup")
 PROC_CGROUP: Final = Path("/proc/self/cgroup")
 
@@ -61,12 +73,19 @@ class WorkerLimits:
     threads: int
     #: Memory budget in bytes, or ``None`` when nothing limits it.
     memory_bytes: int | None = None
+    #: Enforce ``memory_bytes`` as a hard limit (Windows only) instead of a budget.
+    hard_memory: bool = False
 
     def __post_init__(self) -> None:
         if self.threads < 1:
             raise ValueError("threads must be at least 1")
         if self.memory_bytes is not None and self.memory_bytes < 1:
             raise ValueError("memory_bytes must be positive")
+        if self.hard_memory and sys.platform != "win32":
+            raise ValueError(
+                "hard memory limits are enforced on Windows only; on the cluster the pod's "
+                "memory limit is the hard limit"
+            )
 
 
 # ---------------------------------------------------------------- cgroups
@@ -176,6 +195,13 @@ def _positive_int(name: str, value: str) -> int:
     return n
 
 
+def _hard_memory_mode() -> bool:
+    mode = os.environ.get(MODE_VAR) or ("hard" if sys.platform == "win32" else "budget")
+    if mode not in {"budget", "hard"}:
+        raise ValueError(f"${MODE_VAR} must be 'budget' or 'hard', got {mode!r}")
+    return mode == "hard"
+
+
 def detect_limits(cgroup_root: Path = CGROUP_ROOT, proc_cgroup: Path = PROC_CGROUP) -> WorkerLimits:
     """This worker's share of CPUs and memory.
 
@@ -196,7 +222,7 @@ def detect_limits(cgroup_root: Path = CGROUP_ROOT, proc_cgroup: Path = PROC_CGRO
         memory: int | None = _positive_int(MEMORY_VAR, env_mem) << 20
     else:
         memory = _cgroup_memory(cgroup_root, own)
-    return WorkerLimits(threads, memory)
+    return WorkerLimits(threads, memory, _hard_memory_mode())
 
 
 # ---------------------------------------------------------------- applying
@@ -212,6 +238,7 @@ def thread_env(limits: WorkerLimits) -> dict[str, str]:
     env[THREADS_VAR] = str(limits.threads)
     if limits.memory_bytes is not None:
         env[MEMORY_VAR] = str(max(1, limits.memory_bytes >> 20))
+    env[MODE_VAR] = "hard" if limits.hard_memory else "budget"
     return env
 
 
@@ -244,3 +271,63 @@ def apply_limits(limits: WorkerLimits) -> None:
                 "start, before any PyTorch work"
             ) from e
     threadpoolctl.threadpool_limits(limits.threads)  # BLAS and OpenMP loaded so far
+    if sys.platform == "win32" and limits.hard_memory and limits.memory_bytes is not None:
+        _windows_memory_limit(limits.memory_bytes)
+
+
+if sys.platform == "win32":  # pragma: no cover (run by the Windows CI job)
+    from ctypes import wintypes
+
+    class _BasicLimits(ctypes.Structure):
+        _fields_ = (
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        )
+
+    class _ExtendedLimits(ctypes.Structure):
+        _fields_ = (
+            ("BasicLimitInformation", _BasicLimits),
+            ("IoInfo", ctypes.c_uint64 * 6),  # IO_COUNTERS, unused
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        )
+
+    _EXTENDED_LIMIT_INFORMATION = 9  # JobObjectExtendedLimitInformation
+    _LIMIT_PROCESS_MEMORY = 0x100  # JOB_OBJECT_LIMIT_PROCESS_MEMORY
+
+    def _windows_memory_limit(nbytes: int) -> None:
+        """Put this process in a new Job Object that caps its committed memory."""
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+        k32.SetInformationJobObject.argtypes = (
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        )
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            raise ctypes.WinError(ctypes.get_last_error())
+        info = _ExtendedLimits()
+        info.BasicLimitInformation.LimitFlags = _LIMIT_PROCESS_MEMORY
+        info.ProcessMemoryLimit = nbytes
+        size = ctypes.sizeof(info)
+        if not k32.SetInformationJobObject(
+            job, _EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), size
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        # The job handle stays open for the life of the process, which keeps the limit.
+        if not k32.AssignProcessToJobObject(job, k32.GetCurrentProcess()):
+            raise ctypes.WinError(ctypes.get_last_error())
