@@ -1,0 +1,292 @@
+from __future__ import annotations
+
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+import rasterio
+import rasterio.warp
+from affine import Affine
+from rasterio.crs import CRS
+from rasterio.errors import NotGeoreferencedWarning
+from rasterio.transform import from_origin
+
+from georeg.geometry._kernels import F64
+from georeg.geometry.height import Grid, HeightService
+from georeg.geometry.ortho import TargetGrid, orthorectify
+from georeg.geometry.rpc import RpcModel
+from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model, texture
+from georeg.qa.verify import (
+    CheckBlocks,
+    Family,
+    VerifyParams,
+    block_shifts,
+    gdal_ortho,
+    verifier_family,
+    verify,
+)
+
+MODEL = scene_model(scene=SMALL_SCENE)
+UTM36N = CRS.from_epsg(32636)
+DEM_T = from_origin(35.20, 31.78, 0.0005, 0.0005)
+_lon = DEM_T.c + (np.arange(40) + 0.5) * DEM_T.a
+_lat = DEM_T.f + (np.arange(40) + 0.5) * DEM_T.e
+DEM = 400.0 + 10000.0 * (_lon[np.newaxis, :] - 35.21) + 5000.0 * (_lat[:, np.newaxis] - 31.77)
+HEIGHTS = HeightService.from_dem(Grid(DEM.astype(np.float32), DEM_T), None)
+
+
+def _grid(size: int = 600) -> TargetGrid:
+    x, y = rasterio.warp.transform(CRS.from_epsg(4326), UTM36N, [35.21], [31.77])
+    half = size / 2
+    return TargetGrid(UTM36N, from_origin(x[0] - half, y[0] + half, 1.0, 1.0), size, size)
+
+
+@dataclass(frozen=True)
+class Shift:
+    """An image-space correction: a constant (line, samp) offset."""
+
+    dl: float
+    ds: float
+
+    def correction(self, model: RpcModel, line: F64, samp: F64) -> tuple[F64, F64]:
+        return np.full_like(line, self.dl), np.full_like(samp, self.ds)
+
+
+@pytest.fixture(scope="module")
+def scene(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, TargetGrid]:
+    d = tmp_path_factory.mktemp("verify")
+    img = d / "eo.tif"
+    data = (1000.0 + 400.0 * texture((1000, 1000), seed=3)).astype(np.float32)
+    open_rpc_image(img, MODEL, data[np.newaxis]).close()
+    grid = _grid()
+    with _open(img) as src:
+        ortho = orthorectify(src, MODEL, HEIGHTS, grid)
+    ref = d / "ref.tif"
+    with rasterio.open(ref, "w", driver="GTiff", width=grid.width, height=grid.height,
+                       count=1, dtype="float32", crs=grid.crs, transform=grid.transform,
+                       nodata=np.nan) as dst:  # fmt: skip
+        dst.write(ortho.values, 1)
+    return img, ref, grid
+
+
+def _open(path: Path) -> rasterio.io.DatasetReader:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        return rasterio.open(path)
+
+
+# ---------------------------------------------------------------- families
+
+
+def test_verifier_family_differs_from_the_run() -> None:
+    assert verifier_family([Family.CLASSICAL]) == Family.AREA
+    assert verifier_family(["learned"]) == Family.AREA
+    assert verifier_family([Family.AREA]) == Family.CLASSICAL
+    assert verifier_family([Family.AREA, Family.CLASSICAL]) is None
+    with pytest.raises(ValueError, match="magic"):
+        verifier_family(["magic"])
+
+
+# ---------------------------------------------------------------- check blocks
+
+
+def test_regular_blocks_are_centred() -> None:
+    b = CheckBlocks.regular(_grid(1000), size=100, spacing=350)
+    assert (b.rows, b.cols) == (3, 3)
+    w = b.windows
+    assert len(w) == 9
+    # 1000 - (2 * 350 + 100) = 200 spare pixels, half on each side.
+    assert (w[0].row_off, w[0].col_off) == (100, 100)
+    assert (w[-1].row_off + 100, w[-1].col_off + 100) == (900, 900)
+    assert CheckBlocks.regular(_grid(1000), size=100, spacing=300).rows == 4  # exact fit
+    assert CheckBlocks.regular(_grid(50), size=100, spacing=300).windows == []
+    with pytest.raises(ValueError, match="size"):
+        CheckBlocks.regular(_grid(), size=4)
+    with pytest.raises(ValueError, match="spacing"):
+        CheckBlocks.regular(_grid(), size=64, spacing=32)
+
+
+def test_held_out_matches_brute_force() -> None:
+    grid = _grid(1000)
+    b = CheckBlocks.regular(grid, size=100, spacing=300)
+    rng = np.random.default_rng(0)
+    t = grid.transform
+    col, row = rng.uniform(-50, 1050, (2, 20_000))
+    x, y = t.c + col * t.a, t.f + row * t.e
+    got = b.held_out(x, y, buffer_m=40.0)
+    want = np.zeros_like(got)
+    for w in b.windows:
+        dx = np.maximum(np.maximum(w.col_off - col, col - (w.col_off + w.width)), 0)
+        dy = np.maximum(np.maximum(w.row_off - row, row - (w.row_off + w.height)), 0)
+        want |= np.hypot(dx, dy) <= 40.0
+    np.testing.assert_array_equal(got, want)
+    assert 0.1 < got.mean() < 0.9
+    # NaN points are never held out; a grid with no blocks holds nothing out.
+    assert not b.held_out([np.nan], [y[0]]).any()
+    assert not CheckBlocks.regular(_grid(50), size=100).held_out(x, y).any()
+
+
+def test_held_out_rejects() -> None:
+    b = CheckBlocks.regular(_grid(1000), size=100, spacing=300)
+    with pytest.raises(ValueError, match="non-negative"):
+        b.held_out([0.0], [0.0], buffer_m=-1.0)
+    with pytest.raises(ValueError, match="same size"):
+        b.held_out([0.0, 1.0], [0.0])
+    g = _grid(1000)
+    rot = TargetGrid(g.crs, g.transform @ Affine.rotation(10), 1000, 1000)
+    with pytest.raises(ValueError, match="north-up"):
+        CheckBlocks.regular(rot, size=100, spacing=300)
+
+
+# ---------------------------------------------------------------- second ortho path
+
+
+def test_gdal_ortho_agrees_with_main_path(scene: tuple[Path, Path, TargetGrid]) -> None:
+    img, ref, grid = scene
+    with _open(img) as src, _open(ref) as r:
+        sub = TargetGrid(grid.crs, grid.transform, 200, 200)
+        ours = r.read(1, window=((0, 200), (0, 200)))
+        (gdal,) = gdal_ortho(src, MODEL, None, HEIGHTS, [sub])
+    both = np.isfinite(ours) & np.isfinite(gdal)
+    assert both.mean() > 0.99
+    # Texture spans 400 DN; a 0.05 px offset shows as about 1 DN.
+    assert np.median(np.abs(ours[both] - gdal[both])) < 0.5
+
+
+def test_gdal_ortho_outside_the_image(scene: tuple[Path, Path, TargetGrid]) -> None:
+    img, _, grid = scene
+    far = TargetGrid(grid.crs, grid.transform @ Affine.translation(5000, 0), 50, 50)
+    edge = TargetGrid(grid.crs, grid.transform @ Affine.translation(-250, 0), 100, 20)
+    with _open(img) as src:
+        out_far, part = gdal_ortho(src, MODEL, None, HEIGHTS, [far, edge])
+    assert np.isnan(out_far).all()
+    assert np.isnan(part).any()
+    assert np.isfinite(part).any()
+
+
+# ---------------------------------------------------------------- block shifts
+
+
+@pytest.mark.parametrize("family", [Family.AREA, Family.CLASSICAL])
+def test_block_shifts_recover_a_known_offset(family: Family) -> None:
+    tex = (1000.0 + 400.0 * texture((300, 300), seed=1)).astype(np.float32)
+    ref = tex[20:276, 20:276]
+    eo = tex[17:273, 22:278]  # eo[y, x] = ref[y - 3, x + 2]: dx = -2, dy = 3
+    holes = ref.copy()
+    holes[:64] = np.nan  # too few valid pixels
+    got = block_shifts([eo, eo, eo], [ref, holes, ref[:128]], family)
+    np.testing.assert_allclose(got[0], [-2.0, 3.0], atol=0.1)
+    assert np.isnan(got[1:]).all()
+
+
+@pytest.mark.parametrize("family", [Family.AREA, Family.CLASSICAL])
+def test_block_shifts_are_subpixel(family: Family) -> None:
+    """Fractional shifts up to 6 px come back within 0.1 px (phase correlation alone
+    was up to 0.5 px off on this smooth, resampled texture)."""
+    tex = (1000.0 + 400.0 * texture((400, 400), seed=1)).astype(np.float32)
+    ref = tex[100:228, 100:228]
+    rng = np.random.default_rng(0)
+    for dx, dy in rng.uniform(-6, 6, (10, 2)):
+        m = np.float32([[1, 0, dx], [0, 1, dy]])
+        eo = cv2.warpAffine(tex, m, (400, 400), flags=cv2.INTER_LINEAR)[100:228, 100:228]
+        np.testing.assert_allclose(block_shifts([eo], [ref], family)[0], [dx, dy], atol=0.1)
+
+
+def test_block_shifts_reject() -> None:
+    a = np.zeros((32, 32), np.float32)
+    with pytest.raises(ValueError, match="same number"):
+        block_shifts([a], [], Family.AREA)
+    with pytest.raises(ValueError, match="cannot run"):
+        block_shifts([a], [a], Family.LEARNED)
+    # Flat blocks: no peak, no features.
+    flat = np.ones((64, 64), np.float32)
+    for fam in (Family.AREA, Family.CLASSICAL):
+        assert np.isnan(block_shifts([flat], [flat], fam, VerifyParams())).all()
+    assert np.isnan(block_shifts([], [], Family.AREA)).size == 0
+    small = np.ones((8, 8), np.float32)
+    assert np.isnan(block_shifts([small], [small], Family.AREA)).all()
+    with pytest.raises(ValueError, match="refine_px"):
+        VerifyParams(refine_px=0)
+    with pytest.raises(ValueError, match="min_measured"):
+        VerifyParams(min_measured=0.0)
+
+
+# ---------------------------------------------------------------- verify
+
+
+@pytest.mark.parametrize("family", [Family.AREA, Family.CLASSICAL])
+def test_verify_correct_rpc_is_accurate(
+    scene: tuple[Path, Path, TargetGrid], family: Family
+) -> None:
+    img, ref, grid = scene
+    blocks = CheckBlocks.regular(grid, size=128, spacing=192)
+    with _open(img) as src, _open(ref) as r:
+        res = verify(src, MODEL, HEIGHTS, r, blocks, correction=None, family=family)
+    assert res.family == family
+    assert res.residuals_m.shape == (9, 2)
+    assert res.error.n == 9
+    assert res.error.ce90 < 0.2
+
+
+def test_verify_sees_an_uncorrected_bias(scene: tuple[Path, Path, TargetGrid]) -> None:
+    img, ref, grid = scene
+    blocks = CheckBlocks.regular(grid, size=128, spacing=192)
+    with _open(img) as src, _open(ref) as r:
+        res = verify(src, MODEL, HEIGHTS, r, blocks, correction=Shift(3.0, 0.0), family=Family.AREA)
+    # 3 image lines of about 1 m each, the same in every block. Image lines run south,
+    # so sampling 3 lines further down puts the ground about 3 m north.
+    assert 2.5 < res.error.ce90 < 3.5
+    assert np.std(np.hypot(*res.residuals_m.T)) < 0.05
+    assert (res.residuals_m[:, 1] > 2.5).all()
+    assert res.possible
+    assert res.ce90_m == res.error.ce90
+
+
+def test_verify_measures_errors_beyond_the_ncc_range(
+    scene: tuple[Path, Path, TargetGrid],
+) -> None:
+    img, ref, grid = scene
+    blocks = CheckBlocks.regular(grid, size=128, spacing=192)
+    with _open(img) as src, _open(ref) as r:
+        res = verify(
+            src, MODEL, HEIGHTS, r, blocks, correction=Shift(0.0, 40.0), family=Family.AREA
+        )
+    assert res.possible
+    assert 35.0 < res.error.ce90 < 50.0
+
+
+def test_verify_not_possible_when_few_blocks_measure(
+    scene: tuple[Path, Path, TargetGrid],
+) -> None:
+    img, ref, grid = scene
+    # Blocks over the whole grid: those past the image edge are not measured.
+    wide = TargetGrid(grid.crs, grid.transform @ Affine.translation(-450, -450), 1500, 1500)
+    blocks = CheckBlocks.regular(wide, size=128, spacing=192)
+    mem = rasterio.io.MemoryFile()
+    with _open(ref) as r, mem.open(driver="GTiff", width=1500, height=1500, count=1,
+                                   dtype="float32", crs=wide.crs, transform=wide.transform,
+                                   nodata=np.nan) as dst:  # fmt: skip
+        big = np.full((1500, 1500), np.nan, np.float32)
+        big[450:1050, 450:1050] = r.read(1)
+        dst.write(big, 1)
+    with _open(img) as src, mem.open() as r2:
+        res = verify(src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA)
+        strict = verify(
+            src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA,
+            params=VerifyParams(min_measured=0.05),
+        )  # fmt: skip
+    mem.close()
+    assert 0 < res.error.n < 0.5 * len(blocks.windows)
+    assert not res.possible
+    assert res.ce90_m is None
+    assert strict.possible
+
+
+def test_verify_needs_the_orthophoto_grid(scene: tuple[Path, Path, TargetGrid]) -> None:
+    img, ref, _ = scene
+    other = CheckBlocks.regular(_grid(500), size=64, spacing=128)
+    with _open(img) as src, _open(ref) as r, pytest.raises(ValueError, match="grid"):
+        verify(src, MODEL, HEIGHTS, r, other, correction=None, family=Family.AREA)
