@@ -1,0 +1,225 @@
+from __future__ import annotations
+
+import dataclasses
+import json
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pytest
+import rasterio
+import rasterio.warp
+from rasterio.crs import CRS
+from rasterio.errors import NotGeoreferencedWarning
+from rasterio.transform import from_origin
+
+from georeg import cli
+from georeg.geometry.height import Grid, HeightService
+from georeg.geometry.ortho import TargetGrid, orthorectify
+from georeg.geometry.rpc import RpcModel
+from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model, texture
+from georeg.parsers.rpc import rpc_to_gdal_metadata
+from georeg.pipeline import (
+    RegisterParams,
+    RegisterResult,
+    TiePoints,
+    _fit,
+    footprint_grid,
+    gsd_m,
+    register,
+)
+from georeg.qa.grade import Action, Grade, GradeInputs, grade
+from georeg.qa.metrics import Coverage
+
+MODEL = scene_model(scene=SMALL_SCENE)
+#: The vendor RPC is off by +3 lines and -2 samples: the run must find (-3, +2).
+BIASED = dataclasses.replace(MODEL, line_off=MODEL.line_off + 3.0, samp_off=MODEL.samp_off - 2.0)
+UTM36N = CRS.from_epsg(32636)
+DEM_T = from_origin(35.20, 31.78, 0.0005, 0.0005)
+_lon = DEM_T.c + (np.arange(40) + 0.5) * DEM_T.a
+_lat = DEM_T.f + (np.arange(40) + 0.5) * DEM_T.e
+DEM = 400.0 + 10000.0 * (_lon[np.newaxis, :] - 35.21) + 5000.0 * (_lat[:, np.newaxis] - 31.77)
+HEIGHTS = HeightService.from_dem(Grid(DEM.astype(np.float32), DEM_T), None)
+PARAMS = RegisterParams(tile_px=512, block_px=128, block_spacing_px=400, buffer_m=20.0)
+
+
+def _grid(size: int) -> TargetGrid:
+    x, y = rasterio.warp.transform(CRS.from_epsg(4326), UTM36N, [35.21], [31.77])
+    half = size / 2
+    return TargetGrid(UTM36N, from_origin(x[0] - half, y[0] + half, 1.0, 1.0), size, size)
+
+
+def _open(path: Path) -> rasterio.io.DatasetReader:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        return rasterio.open(path)
+
+
+@pytest.fixture(scope="module")
+def scene(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """An EO image carrying the biased RPC and an orthophoto made with the true one."""
+    d = tmp_path_factory.mktemp("pipeline")
+    data = (1000.0 + 400.0 * texture((1000, 1000), seed=5)).astype(np.float32)
+    true_img, img = d / "true.tif", d / "eo.tif"
+    open_rpc_image(true_img, MODEL, data[np.newaxis]).close()
+    open_rpc_image(img, BIASED, data[np.newaxis]).close()
+    grid = _grid(1200)
+    with _open(true_img) as src:
+        ortho = orthorectify(src, MODEL, HEIGHTS, grid)
+    ref = d / "ref.tif"
+    with rasterio.open(ref, "w", driver="GTiff", width=grid.width, height=grid.height,
+                       count=1, dtype="float32", crs=grid.crs, transform=grid.transform,
+                       nodata=np.nan) as dst:  # fmt: skip
+        dst.write(ortho.values, 1)
+    return img, ref
+
+
+def test_gsd_and_footprint(scene: tuple[Path, Path]) -> None:
+    assert gsd_m(MODEL, 500.0) == pytest.approx(1.0, rel=0.1)
+    img, ref = scene
+    with _open(img) as src, rasterio.open(ref) as r:
+        g = footprint_grid(src, MODEL, r, 500.0)
+    assert g.crs == UTM36N
+    assert 900 <= g.width <= 1200
+    assert 900 <= g.height <= 1200
+
+
+def test_register_recovers_the_bias(scene: tuple[Path, Path]) -> None:
+    img, ref = scene
+    r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS)
+    assert r.bias is not None
+    assert not r.shift_only
+    assert r.bias.line[0] == pytest.approx(-3.0, abs=0.05)
+    assert r.bias.samp[0] == pytest.approx(2.0, abs=0.05)
+    assert r.tie_points > 100
+    assert r.held_out > 0
+    assert r.verify is not None
+    assert r.verify.possible
+    assert r.grade.verified
+    assert r.grade.ce90_m < 1.0
+    assert r.grade.grade == Grade.A, r.grade.reasons
+
+
+def test_register_with_the_true_model_finds_nothing_to_fix(scene: tuple[Path, Path]) -> None:
+    img, ref = scene
+    r = register(img, ref, HEIGHTS, MODEL, vendor_ce90_m=10.0, params=PARAMS)
+    assert r.bias is not None
+    # Tie points at pixel centres: a half-pixel slip in the map conversion would show here.
+    assert abs(r.bias.line[0]) < 0.05
+    assert abs(r.bias.samp[0]) < 0.05
+
+
+# ---------------------------------------------------------------- failures
+
+
+def test_featureless_image_is_f(scene: tuple[Path, Path], tmp_path: Path) -> None:
+    _, ref = scene
+    flat = tmp_path / "flat.tif"
+    open_rpc_image(flat, BIASED, np.full((1, 1000, 1000), 900.0, np.float32)).close()
+    r = register(flat, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, eros_c=True, params=PARAMS)
+    assert r.bias is None
+    assert r.verify is None
+    assert (r.grade.grade, r.grade.action) == (Grade.F, Action.NOT_REGISTERED)
+
+
+def test_image_off_the_orthophoto(scene: tuple[Path, Path]) -> None:
+    img, ref = scene
+    far = dataclasses.replace(BIASED, lon_off=BIASED.lon_off + 0.1)
+    with pytest.raises(ValueError, match="overlap"):
+        register(img, ref, HEIGHTS, far, vendor_ce90_m=10.0, params=PARAMS)
+
+
+def test_tile_px_minimum() -> None:
+    with pytest.raises(ValueError, match="tile_px"):
+        RegisterParams(tile_px=32)
+
+
+# ---------------------------------------------------------------- command line
+
+
+@pytest.fixture(scope="module")
+def dem_file(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp("dem") / "dem.tif"
+    with rasterio.open(path, "w", driver="GTiff", width=40, height=40, count=1,
+                       dtype="float32", crs="EPSG:4326", transform=DEM_T) as dst:  # fmt: skip
+        dst.write(DEM.astype(np.float32), 1)
+    return path
+
+
+def test_cli_register(
+    scene: tuple[Path, Path], dem_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    img, ref = scene
+    rpc = tmp_path / "eo_rpc.txt"
+    rpc.write_text(_rpc_text(BIASED))
+    out = tmp_path / "report.json"
+    monkeypatch.setattr("georeg.cli.RegisterParams", lambda **kw: dataclasses.replace(PARAMS, **kw))
+    code = cli.main([
+        "register", str(img), str(ref), "--dem", str(dem_file), "--vendor-ce90", "10",
+        "--rpc", str(rpc), "--tile-px", "512", "--route", "cpu", "--out", str(out),
+    ])  # fmt: skip
+    assert code == 0
+    rep = json.loads(out.read_text())
+    assert rep["grade"] == "A"
+    assert rep["verified"]
+    assert rep["route"] == "cpu"
+    assert rep["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
+    assert rep["verifier"]["family"] == "area"
+    assert rep["ce90_m"] < 1.0
+
+
+def test_cli_errors(
+    scene: tuple[Path, Path], dem_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    img, ref = scene
+    base = ["register", str(img), str(ref), "--dem", str(dem_file), "--vendor-ce90", "10"]
+    assert cli.main([*base, "--rpc", str(img.parent / "missing.txt")]) == 1
+    assert "not a regular file" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args([*base[:-1], "-1"])
+
+
+def test_report_without_a_fit() -> None:
+    unsolved = GradeInputs(False, None, 0.0, Coverage(0, 16, 0.0), False, 0.0, 5.0, 0.0)
+    r = RegisterResult(grade(unsolved), None, False, 0, 0, None, 1.0, "cpu")
+    rep = cli.report(Path("x.tif"), r)
+    assert (rep["grade"], rep["bias"], rep["verifier"], rep["ce90_m"]) == ("F", None, None, None)
+    json.dumps(rep, allow_nan=False)
+
+
+def _rpc_text(m: RpcModel) -> str:
+    lines = []
+    for k, v in rpc_to_gdal_metadata(m).items():
+        terms = v.split()
+        if len(terms) == 1:
+            lines.append(f"{k}: {v}")
+        else:
+            lines += [f"{k}_{i}: {t}" for i, t in enumerate(terms, 1)]
+    return "\n".join(lines) + "\n"
+
+
+def test_fit_falls_back_to_shift_only() -> None:
+    lon, lat = np.array([35.209, 35.21, 35.211]), np.array([31.769, 31.77, 31.771])
+    h = np.full(3, 500.0)
+    line, samp = MODEL.ground_to_image(lon, lat, h)
+    tp = TiePoints(lon, lat, h, line + 1.5, samp, lon, lat, np.ones(3))
+    fitted = _fit(MODEL, tp, 1.0)
+    assert fitted is not None
+    fit, shift_only = fitted
+    assert shift_only
+    assert fit.bias.line[0] == pytest.approx(1.5, abs=1e-6)
+    assert _fit(MODEL, tp.subset(np.array([True, False, False])), 1.0) is None
+
+
+def test_cli_prints_the_report(
+    scene: tuple[Path, Path], dem_file: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    img, ref = scene
+    rpc = tmp_path / "eo_rpc.txt"
+    rpc.write_text(_rpc_text(BIASED))
+    monkeypatch.setattr("georeg.cli.RegisterParams", lambda **kw: dataclasses.replace(PARAMS, **kw))
+    args = ["register", str(img), str(ref), "--dem", str(dem_file), "--vendor-ce90", "0.001",
+            "--rpc", str(rpc), "--tile-px", "512"]  # fmt: skip
+    assert cli.main(args) == 2  # a 3 px correction is implausible for a 1 mm vendor CE90
+    assert json.loads(capsys.readouterr().out)["grade"] == "D"

@@ -1,0 +1,63 @@
+"""Pipeline benchmark: one image registered end to end (ortho, match, fit, verify, grade).
+
+This is the per-image cost the cluster pays, so it bounds the throughput target; each
+stage has its own benchmark to find where a slowdown comes from.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from pathlib import Path
+
+import numpy as np
+import rasterio
+import rasterio.shutil
+
+from georeg.bench.registry import BenchContext, Workload, register
+
+
+@register("pipeline.register_scene", "georeg register: one synthetic 1 Mpx image end to end.")
+def register_scene(ctx: BenchContext) -> Workload:
+    from rasterio.crs import CRS  # noqa: PLC0415 (keep suite import light)
+    from rasterio.transform import from_origin  # noqa: PLC0415
+    from rasterio.warp import transform  # noqa: PLC0415
+
+    from georeg.geometry.height import Grid, HeightService  # noqa: PLC0415
+    from georeg.geometry.ortho import TargetGrid, orthorectify  # noqa: PLC0415
+    from georeg.geometry.synthetic import (  # noqa: PLC0415
+        SMALL_SCENE,
+        open_rpc_image,
+        scene_model,
+        texture,
+    )
+    from georeg.pipeline import RegisterParams  # noqa: PLC0415
+    from georeg.pipeline import register as register_image  # noqa: PLC0415
+
+    model = scene_model(scene=SMALL_SCENE)
+    biased = dataclasses.replace(model, line_off=model.line_off + 3.0)
+    dem_t = from_origin(35.20, 31.78, 0.0005, 0.0005)
+    heights = HeightService.from_dem(Grid(np.full((40, 40), 400.0, np.float32), dem_t), None)
+    data = (1000.0 + 400.0 * texture((1000, 1000), seed=3)).astype(np.float32)
+    img = "/vsimem/georeg-bench/register_eo.tif"
+    ref = "/vsimem/georeg-bench/register_ref.tif"
+    utm = CRS.from_epsg(32636)
+    x, y = transform(CRS.from_epsg(4326), utm, [35.21], [31.77])
+    grid = TargetGrid(utm, from_origin(x[0] - 600, y[0] + 600, 1.0, 1.0), 1200, 1200)
+    with open_rpc_image(img, model, data[np.newaxis]) as src:
+        ortho = orthorectify(src, model, heights, grid).values
+    profile = {"driver": "GTiff", "count": 1, "dtype": "float32", "crs": utm}
+    with rasterio.open(ref, "w", width=grid.width, height=grid.height,
+                       transform=grid.transform, **profile) as dst:  # fmt: skip
+        dst.write(ortho, 1)
+    tile = 512 if ctx.quick else 1024
+    params = RegisterParams(tile_px=tile, block_px=128, block_spacing_px=400, buffer_m=20.0)
+
+    def run() -> object:
+        return register_image(Path(img), Path(ref), heights, biased, vendor_ce90_m=10.0,
+                              params=params, device=ctx.device)  # fmt: skip
+
+    def close() -> None:
+        rasterio.shutil.delete(img)
+        rasterio.shutil.delete(ref)
+
+    return Workload(run, items=1.0, unit="images", close=close, params={"mpx": 1.0, "tile": tile})
