@@ -1,19 +1,17 @@
 # Height references for the geometry core: Copernicus DEM tiles (heights above the EGM2008
 # geoid) and the EGM2008 geoid grid that converts them to WGS 84 ellipsoidal heights.
 #
-# Draft. The DEM tile was downloaded and checksummed in the cloud sandbox on 2026-12-09.
-# The geoid grid's host (cdn.proj.org) is not reachable from there, so its checksum is
-# added on the benchmark machine with
-#   georeg-data freeze benchmarks/datasets/heights.toml --root <data dir> --version 1.0.0
+# The DEM tile was checksummed in the cloud sandbox on 2026-12-09 and again on the
+# development Mac on 2026-12-10, where the geoid grid was also fetched and checksummed.
 #
 # GLO-30 files carry only EPSG:4326; their vertical datum (EGM2008) comes from the product
 # specification, so HeightService.from_files must be given the geoid grid for them.
 
 [dataset]
 name = "heights"
-version = "0.1.0"
+version = "1.0.0"
 description = "Copernicus DEM GLO-30 tiles for the benchmark sites and the EGM2008 geoid grid."
-frozen = false
+frozen = true
 
 [[item]]
 id = "egm2008-25"
@@ -21,6 +19,8 @@ role = "geoid"
 url = "https://cdn.proj.org/us_nga_egm08_25.tif"
 licence = "EGM2008 by the US National Geospatial-Intelligence Agency; public domain"
 source = "PROJ-data CDN"
+sha256 = "4191d471eefebf24091b56dbc604353cb3b8cf8cc70e448bb9ae56a272bef17a"
+size = 80585622
 notes = "Global 2.5 arc-minute undulation grid (GeoTIFF)"
 
 [[item]]

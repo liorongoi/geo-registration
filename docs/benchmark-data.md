@@ -68,7 +68,24 @@ RPC and the products' own georeferencing agree within about 30 m (Cartosat-3) an
 (Cartosat-1 ortho-kit), as expected before registration. Phase 1's RPC loader must find
 `*_RPC_ORG.TXT` and a shared `BAND_RPC.txt`. The archives carry no licence or readme.
 
-## Height references (`heights.toml`, draft)
+### ZY-3 check (benchmark Mac, 2026-12-09)
+
+`zy3-whu-tlc` is frozen at 1.0.0: one 11.1 GB RAR 5 archive (30.7 GB unpacked, 2,599 entries).
+The download needed 7 resumes from a slow server, which led to the automatic retries in
+`georeg-data fetch`.
+
+| Split | Scenes | Images | RPC | DSM |
+|---|---:|---:|---|---|
+| train | 127 | 381 views of 5120 x 5120, uint16 | `0000/0001/0002.rpc` beside each `.tif`, read by GDAL as is | one 5 m float32 `ground_truth.tif` per scene, `.tfw`, no CRS |
+| test | 46 | 138 | same | same |
+
+**The geolocation is synthetic.** The authors moved every scene to a made-up place (the
+sample scene sits near 30 N, 135 W, in the Pacific), keeping images, RPCs and DSM consistent
+with each other. ZY-3 therefore tests RPC maths, multi-view matching and checks against its
+own DSM, but not registration to real-world references; Cartosat covers that. The archive
+carries no licence or readme.
+
+## Height references (`heights.toml`)
 
 RPCs take heights above the WGS 84 ellipsoid. Copernicus DEM GLO-30 gives heights above
 the EGM2008 geoid, so `georeg.geometry.height.HeightService` adds the EGM2008 undulation
@@ -78,6 +95,6 @@ bilinear lookup.
 | Item | Status |
 |---|---|
 | GLO-30 tile S35 W059 (Buenos Aires devbench sites) | checksummed in the sandbox, 39 MB |
-| EGM2008 2.5' grid | `cdn.proj.org` is blocked in the sandbox; checksum on the benchmark Mac |
+| EGM2008 2.5' grid | checksummed on the benchmark Mac, 81 MB; undulation at the Buenos Aires sites about +16 m |
 
 Cartosat tiles join once the Cartosat scene footprints are read from their RPCs.

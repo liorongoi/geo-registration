@@ -1,15 +1,26 @@
-# WHU-TLC: ZY-3 three-line-camera images with refined RPCs and a DSM, draft.
+# WHU-TLC: ZY-3 three-line-camera images with refined RPCs and a DSM.
 #
 # Source page: https://gpcv.whu.edu.cn/data/whu_tlc.html
 # Public research dataset; cite Gao et al., "Rational Polynomial Camera Model Warping for
 # Deep Learning Based Satellite Multi-View Stereo Matching", ICCV 2021. No formal licence
 # is named; confirm the terms before any release that ships results on this data.
+#
+# Checked 2026-12-09 on the development Mac: 173 scenes (127 train, 46 test), each three
+# 5120 x 5120 uint16 views (nadir, forward, backward) with a plain-text .rpc sidecar that
+# GDAL reads, and a 5 m float32 DSM (ground_truth.tif + .tfw, no CRS). All 519 images
+# have RPCs. 30.7 GB unpacked.
+#
+# THE COORDINATES ARE NOT REAL. The authors moved every scene to a synthetic location
+# (the RPCs put the sample scene near 30 N, 135 W, in the Pacific; the DSM world file is
+# consistent with UTM zone 8N), keeping the geometry self-consistent. Use this set for
+# RPC maths, multi-view matching and checks against its own DSM, never for registration
+# against real-world references (Sentinel-2, Copernicus DEM, orthophotos).
 
 [dataset]
 name = "zy3-whu-tlc"
-version = "0.1.0"
+version = "1.0.0"
 description = "ZY-3 nadir and side-looking 5120 x 5120 images (2.1 to 2.5 m) with refined RPCs and a 5 m DSM."
-frozen = false
+frozen = true
 
 [[item]]
 id = "zy3-open-full"
@@ -18,4 +29,6 @@ url = "https://gpcv.whu.edu.cn/data/WHU_TLC/Open.rar"
 licence = "Public research dataset (WHU GPCV); cite Gao et al. ICCV 2021; no formal licence named"
 source = "WHU-TLC, Wuhan University"
 sensor = "ZY-3 TLC"
-notes = "Full images with RPCs and DSM, RAR archive"
+notes = "Full images with RPCs and DSM, RAR archive (RAR 5); synthetic geolocation"
+sha256 = "14261bb5073b0c2525638daae5836c8ad9c09c480a14f0e9a9201fc0e6120e43"
+size = 11133763538

@@ -166,8 +166,11 @@ def read_grid(paths: Sequence[Path], bounds: Bounds) -> Grid:
         t0 = srcs[0].transform
         c0, c1, r0, r1 = _pixel_span(t0, bounds, pad=1)
         (w, n), (e, s_) = t0 @ (c0, r0), t0 @ (c1, r1)
+        # GLO-30 tiles carry no nodata tag. Given nodata=None, merge treats 0 as nodata,
+        # which would void every sea-level post; NaN marks only the uncovered area.
+        nodata = np.nan if srcs[0].nodata is None else srcs[0].nodata
         arr, transform = rasterio.merge.merge(
-            srcs, bounds=(w, s_, e, n), dtype="float32", nodata=srcs[0].nodata, masked=True
+            srcs, bounds=(w, s_, e, n), dtype="float32", nodata=nodata, masked=True
         )
     return Grid(arr[0].filled(np.nan), transform)
 

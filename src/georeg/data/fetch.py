@@ -2,8 +2,11 @@
 
 Each file streams to ``<name>.part`` while it is hashed, so a finished download needs no
 second pass over the data. An interrupted download resumes with an HTTP Range request.
-A file is moved into place only after its size and SHA-256 match the manifest. A small
-``.verified`` stamp (size, mtime, hash) lets later runs skip re-hashing large files.
+Dropped connections, read timeouts and server errors (5xx, 429) are retried with
+exponential backoff, resuming from the bytes already on disk, so a slow or flaky mirror
+needs no manual re-runs. A file is moved into place only after its size and SHA-256
+match the manifest. A small ``.verified`` stamp (size, mtime, hash) lets later runs skip
+re-hashing large files.
 """
 
 from __future__ import annotations
@@ -11,12 +14,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import httpx
 
@@ -25,6 +29,13 @@ from georeg.data.manifest import Item, Manifest
 CHUNK = 4 * 2**20  # 4 MiB: large enough to keep syscalls cheap, small enough to stream
 DEFAULT_WORKERS = 4
 USER_AGENT = "georeg-data/0.1"
+#: Seconds without a byte before a read gives up. Some academic mirrors stall for over a
+#: minute mid-file; a stalled read is then resumed (see DEFAULT_RETRIES).
+DEFAULT_READ_TIMEOUT = 180.0
+DEFAULT_RETRIES = 8
+#: Backoff before retry n is min(BACKOFF_BASE * 2**n, BACKOFF_MAX) seconds.
+BACKOFF_BASE = 2.0
+BACKOFF_MAX = 60.0
 
 
 class FetchError(RuntimeError):
@@ -158,8 +169,13 @@ def _stream_into(
     """Download the rest of the file into ``p``; returns how it was obtained."""
     # If-Range: the server sends only the rest when the file is unchanged, otherwise the
     # whole new file with 200, so bytes from two versions can never be spliced together.
-    resuming = p.offset > 0
-    headers = {"Range": f"bytes={p.offset}-", "If-Range": p.validator} if resuming else {}
+    # Without a validator nothing proves the remote file is unchanged, so start over.
+    resuming = p.offset > 0 and p.validator_file.exists()
+    # identity: offsets count the bytes on disk, so Range must address the same bytes, not
+    # those of a compressed transfer encoding.
+    headers = {"Accept-Encoding": "identity"}
+    if resuming:
+        headers |= {"Range": f"bytes={p.offset}-", "If-Range": p.validator}
     with client.stream("GET", item.url, headers=headers) as resp:
         if resuming and resp.status_code == 416:
             p.discard()  # the server will not resume this file: start over
@@ -171,8 +187,10 @@ def _stream_into(
             validator = resp.headers.get("etag") or resp.headers.get("last-modified")
             if validator and not validator.startswith("W/"):  # weak ETags are not exact
                 p.validator_file.write_text(validator)
-        with p.part.open("ab" if appending else "wb") as f:
-            for chunk in resp.iter_bytes(CHUNK):
+        # Chunks as they arrive (not re-buffered to CHUNK), so a dropped connection loses
+        # nothing already received; the file object buffers the writes.
+        with p.part.open("ab" if appending else "wb", buffering=CHUNK) as f:
+            for chunk in resp.iter_bytes():
                 f.write(chunk)
                 p.hasher.update(chunk)
                 p.offset += len(chunk)
@@ -185,21 +203,65 @@ def _stream_into(
     return Status.RESUMED if appending else Status.DOWNLOADED
 
 
+#: Failures where retrying can help: the connection, not the request, went wrong.
+_TRANSIENT: Final = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
+
+
+def _transient(exc: httpx.HTTPError) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        return code >= 500 or code == 429
+    return isinstance(exc, _TRANSIENT)
+
+
+def _backoff(exc: httpx.HTTPError, failures: int) -> float:
+    """Seconds to wait after ``failures`` failures in a row; honours numeric Retry-After."""
+    wait = min(BACKOFF_BASE * 2.0 ** min(failures - 1, 32), BACKOFF_MAX)  # no overflow
+    if isinstance(exc, httpx.HTTPStatusError):
+        after = exc.response.headers.get("retry-after", "")
+        if after.isdigit():
+            wait = max(wait, min(float(after), BACKOFF_MAX))
+    return wait
+
+
 def fetch_item(
     client: httpx.Client,
     item: Item,
     dest: Path,
     progress: Callable[[str, int], None] | None = None,
+    *,
+    retries: int = DEFAULT_RETRIES,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> FetchResult:
-    """Download one item to ``dest`` (resuming and verifying); idempotent."""
+    """Download one item to ``dest`` (resuming, retrying and verifying); idempotent.
+
+    ``retries`` bounds the transient failures in a row that made no progress; any attempt
+    that received bytes resets the count, so a long download on a flaky mirror keeps going.
+    """
     if dest.exists() and (cached := _verify_cached(item, dest)):
         return cached
     dest.parent.mkdir(parents=True, exist_ok=True)
     p = _Partial.open(dest, item)
-    if item.size is not None and p.offset == item.size:
-        status = Status.RESUMED  # interrupted after the last byte, before the rename
-    else:
-        status = _stream_into(client, item, p, progress)
+    failures = 0
+    while True:
+        if item.size is not None and p.offset == item.size:
+            # Every byte is on disk (a Range request would get 416); the hash decides.
+            status = Status.RESUMED
+            break
+        before = p.offset
+        try:
+            # RESUMED only if this attempt appended to bytes kept from before.
+            status = _stream_into(client, item, p, progress)
+            break
+        except httpx.HTTPError as exc:
+            if not _transient(exc):
+                raise
+            if item.size is not None and p.offset == item.size:
+                continue  # dropped after the last byte: nothing to wait for
+            failures = 0 if p.offset > before else failures + 1
+            if failures > retries:
+                raise
+            sleep(_backoff(exc, max(failures, 1)))
     sha = p.hasher.hexdigest()
     try:
         _check(item, sha, p.offset)
@@ -212,7 +274,7 @@ def fetch_item(
     return FetchResult(item.id, dest, sha, p.offset, status)
 
 
-def make_client(timeout: float = 60.0) -> httpx.Client:
+def make_client(timeout: float = DEFAULT_READ_TIMEOUT) -> httpx.Client:
     """HTTP client tuned for many parallel large downloads."""
     return httpx.Client(
         follow_redirects=True,
@@ -230,6 +292,7 @@ def fetch_manifest(
     workers: int = DEFAULT_WORKERS,
     client: httpx.Client | None = None,
     progress: Callable[[str, int], None] | None = None,
+    retries: int = DEFAULT_RETRIES,
 ) -> list[FetchResult]:
     """Fetch every item (or those in ``only``) concurrently. Raises if any fails."""
     items = [it for it in manifest.items if only is None or it.id in only]
@@ -244,7 +307,9 @@ def fetch_manifest(
     try:
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             futures = {
-                pool.submit(fetch_item, http, it, item_path(root, manifest, it), progress): it
+                pool.submit(
+                    fetch_item, http, it, item_path(root, manifest, it), progress, retries=retries
+                ): it
                 for it in items
             }
             for fut in as_completed(futures):
