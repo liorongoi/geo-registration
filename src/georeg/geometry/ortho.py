@@ -75,22 +75,38 @@ class OrthoResult:
 
 
 def _upsample_kernel(coarse: F64, step: int, out: F64) -> None:
-    """Bilinear upsampling of node values every ``step`` pixels (last node at the edge)."""
+    """Bilinear upsampling of node values every ``step`` pixels (2+ nodes per axis)."""
     rows, cols = out.shape
     nr, nc = coarse.shape
     for r in numba.prange(rows):
-        fr = min(r / step, nr - 1.0)
-        r0 = min(int(fr), max(nr - 2, 0))
-        r1 = min(r0 + 1, nr - 1)
-        ty = fr - r0
+        r0 = min(r // step, nr - 2)
+        ty = r / step - r0
         for c in range(cols):
-            fc = min(c / step, nc - 1.0)
-            c0 = min(int(fc), max(nc - 2, 0))
-            c1 = min(c0 + 1, nc - 1)
-            tx = fc - c0
-            top = coarse[r0, c0] * (1.0 - tx) + coarse[r0, c1] * tx
-            bottom = coarse[r1, c0] * (1.0 - tx) + coarse[r1, c1] * tx
+            c0 = min(c // step, nc - 2)
+            tx = c / step - c0
+            top = coarse[r0, c0] * (1.0 - tx) + coarse[r0, c0 + 1] * tx
+            bottom = coarse[r0 + 1, c0] * (1.0 - tx) + coarse[r0 + 1, c0 + 1] * tx
             out[r, c] = top * (1.0 - ty) + bottom * ty
+
+
+def _finite_bounds_kernel(line: F64, samp: F64, out: F64) -> None:
+    """Per row of (line, samp): min line, max line, min samp, max samp of finite pairs."""
+    h, w = line.shape
+    for i in numba.prange(h):
+        lo_l = lo_s = math.inf
+        hi_l = hi_s = -math.inf
+        for j in range(w):
+            y = line[i, j]
+            x = samp[i, j]
+            if math.isfinite(y) and math.isfinite(x):
+                lo_l = min(lo_l, y)
+                hi_l = max(hi_l, y)
+                lo_s = min(lo_s, x)
+                hi_s = max(hi_s, x)
+        out[i, 0] = lo_l
+        out[i, 1] = hi_l
+        out[i, 2] = lo_s
+        out[i, 3] = hi_s
 
 
 @JIT_INLINE
@@ -124,42 +140,43 @@ def _resample_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
         for j in range(w):
             y = line[i, j] - row0
             x = samp[i, j] - col0
-            out[i, j] = math.nan
-            valid[i, j] = False
+            v = math.nan
             # Pixel centres sit at integer coordinates; outside the image is invalid.
             if not (0.0 <= y <= rows - 1.0 and 0.0 <= x <= cols - 1.0):
+                out[i, j] = v
+                valid[i, j] = False
                 continue
             r = min(int(y), max(rows - 2, 0))
             c = min(int(x), max(cols - 2, 0))
             ty = y - r
             tx = x - c
             if cubic:
-                acc = 0.0
-                wsum = 0.0
+                # Keys weights sum to 1, also with the edge replicated, so no normalising.
+                wx = (_keys(tx + 1.0), _keys(tx), _keys(tx - 1.0), _keys(tx - 2.0))
+                v = 0.0
                 for dr in range(-1, 3):
-                    rr = min(max(r + dr, 0), rows - 1)  # replicate the edge
                     wy = _keys(ty - dr)
+                    if wy == 0.0:  # 0 * NaN would void a defined value
+                        continue
+                    rr = min(max(r + dr, 0), rows - 1)  # replicate the edge
                     for dc in range(-1, 3):
-                        cc = min(max(c + dc, 0), cols - 1)
-                        wgt = wy * _keys(tx - dc)
-                        if wgt == 0.0:  # 0 * NaN would void a defined value
-                            continue
-                        acc += wgt * img[rr, cc]
-                        wsum += wgt
-                v = acc / wsum
+                        wgt = wy * wx[dc + 1]
+                        if wgt != 0.0:
+                            v += wgt * img[rr, min(max(c + dc, 0), cols - 1)]
             else:
                 r1 = min(r + 1, rows - 1)
                 c1 = min(c + 1, cols - 1)
                 top = _lerp(img[r, c], img[r, c1], tx)
                 bottom = _lerp(img[r1, c], img[r1, c1], tx)
                 v = _lerp(top, bottom, ty)
-            if math.isfinite(v):
-                out[i, j] = v
-                valid[i, j] = True
+            ok = math.isfinite(v)
+            out[i, j] = v if ok else math.nan
+            valid[i, j] = ok
 
 
 _upsample = cast(Callable[..., None], JIT(_upsample_kernel))
 _resample = cast(Callable[..., None], JIT(_resample_kernel))
+_finite_bounds = cast(Callable[..., None], JIT(_finite_bounds_kernel))
 
 
 # ---------------------------------------------------------------- steps
@@ -170,15 +187,10 @@ def ground_coordinates(grid: TargetGrid, step: int = 32) -> tuple[F64, F64]:
     if step < 1:
         raise ValueError("step must be at least 1")
     t = grid.transform
-    if grid.crs == WGS84 or grid.crs.to_epsg() == 4326:
-        cols = t.c + (np.arange(grid.width) + 0.5) * t.a
-        rows = t.f + (np.arange(grid.height) + 0.5) * t.e
-        if t.b == 0 and t.d == 0:
-            lon, lat = np.meshgrid(cols, rows)
-            return lon, lat
-    # Coarse nodes every `step` pixels plus the last pixel, projected exactly.
-    nr = np.unique(np.r_[np.arange(0, grid.height, step), grid.height - 1])
-    nc = np.unique(np.r_[np.arange(0, grid.width, step), grid.width - 1])
+    # Nodes every `step` pixels, projected exactly. The last node may lie past the grid
+    # edge (the projection is smooth there too), so every cell is `step` pixels wide.
+    nr = step * np.arange(max(-(-(grid.height - 1) // step), 1) + 1)
+    nc = step * np.arange(max(-(-(grid.width - 1) // step), 1) + 1)
     cc, rr = np.meshgrid(nc + 0.5, nr + 0.5)
     x = t.c + cc * t.a + rr * t.b
     y = t.f + cc * t.d + rr * t.e
@@ -190,33 +202,11 @@ def ground_coordinates(grid: TargetGrid, step: int = 32) -> tuple[F64, F64]:
     shape = (grid.height, grid.width)
     lon = np.empty(shape)
     lat = np.empty(shape)
-    _upsample(_stretch(lon_n, nr, nc, step), step, lon)
-    _upsample(_stretch(np.asarray(lat_n).reshape(cc.shape), nr, nc, step), step, lat)
+    _upsample(lon_n, step, lon)
+    _upsample(np.asarray(lat_n).reshape(cc.shape), step, lat)
     if np.abs(lon_n).max() > 180.0:
         lon = (lon + 180.0) % 360.0 - 180.0
     return lon, lat
-
-
-def _stretch(nodes: F64, nr: NDArray[np.int64], nc: NDArray[np.int64], step: int) -> F64:
-    """Extrapolate the last, shorter cell so every cell is ``step`` pixels wide.
-
-    The last node sits on the last pixel, which may be closer than ``step`` to the node
-    before it; the upsampler assumes uniform spacing, so the last node is moved linearly
-    to where a full step would put it.
-    """
-    out = nodes.copy()
-    if len(nr) > 1 and (gap := nr[-1] - nr[-2]) != step:
-        out[-1] = nodes[-2] + (nodes[-1] - nodes[-2]) * step / gap
-    if len(nc) > 1 and (gap := nc[-1] - nc[-2]) != step:
-        out[:, -1] = out[:, -2] + (out[:, -1] - out[:, -2]) * step / gap
-    return out
-
-
-def image_coordinates(
-    model: RpcModel, heights: HeightService, lon: F64, lat: F64
-) -> tuple[F64, F64]:
-    """Image (line, sample) of ground points at the terrain height there."""
-    return model.ground_to_image(lon, lat, heights.heights(lon, lat))
 
 
 def resample(
@@ -225,7 +215,7 @@ def resample(
     samp: F64,
     *,
     band: int = 1,
-    method: Resampling = Resampling.BILINEAR,
+    method: Resampling | str = Resampling.BILINEAR,
 ) -> tuple[F32, NDArray[np.bool_]]:
     """Resample one band of ``src`` at image positions (line, samp).
 
@@ -235,25 +225,33 @@ def resample(
     invalid, and a mask that is True where the position lies inside the image and every
     input pixel with a non-zero weight is valid. ``method`` may also be given by name.
     """
-    method = Resampling(method)
-    cubic = method == Resampling.CUBIC
-    out = np.full(line.shape, np.nan, dtype=np.float32)
-    valid = np.zeros(line.shape, dtype=bool)
-    finite = np.isfinite(line) & np.isfinite(samp)
-    if not finite.any():
-        return out, valid
+    cubic = Resampling(method) == Resampling.CUBIC
+    if line.ndim != 2 or line.shape != samp.shape:
+        raise ValueError("line and samp must be 2-D arrays of the same shape")
+    rows = np.empty((line.shape[0], 4))
+    _finite_bounds(line, samp, rows)
+    lo_l, lo_s = rows[:, 0].min(), rows[:, 2].min()
+    hi_l, hi_s = rows[:, 1].max(), rows[:, 3].max()
+    if not (math.isfinite(lo_l) and math.isfinite(lo_s)):
+        return _nothing(line.shape)
     pad = 2 if cubic else 1
-    r0 = max(math.floor(float(line[finite].min())) - pad, 0)
-    c0 = max(math.floor(float(samp[finite].min())) - pad, 0)
-    r1 = min(math.ceil(float(line[finite].max())) + pad + 1, src.height)
-    c1 = min(math.ceil(float(samp[finite].max())) + pad + 1, src.width)
+    r0 = max(math.floor(lo_l) - pad, 0)
+    c0 = max(math.floor(lo_s) - pad, 0)
+    r1 = min(math.ceil(hi_l) + pad + 1, src.height)
+    c1 = min(math.ceil(hi_s) + pad + 1, src.width)
     if r1 <= r0 or c1 <= c0:
-        return out, valid
+        return _nothing(line.shape)
+    out = np.empty(line.shape, dtype=np.float32)
+    valid = np.empty(line.shape, dtype=bool)
     window = Window(c0, r0, c1 - c0, r1 - r0)
     img = src.read(band, window=window, out_dtype="float32", masked=True).filled(np.nan)
     with np.errstate(all="ignore"):
         _resample(img, r0, c0, line, samp, cubic, out, valid)
     return out, valid
+
+
+def _nothing(shape: tuple[int, ...]) -> tuple[F32, NDArray[np.bool_]]:
+    return np.full(shape, np.nan, dtype=np.float32), np.zeros(shape, dtype=bool)
 
 
 def orthorectify(
@@ -263,7 +261,7 @@ def orthorectify(
     grid: TargetGrid,
     *,
     band: int = 1,
-    method: Resampling = Resampling.BILINEAR,
+    method: Resampling | str = Resampling.BILINEAR,
 ) -> OrthoResult:
     """Orthorectify one band of ``src`` onto ``grid``.
 
@@ -272,6 +270,6 @@ def orthorectify(
     convention, pixel centres at integer coordinates) of the target pixel centres.
     """
     lon, lat = ground_coordinates(grid)
-    line, samp = image_coordinates(model, heights, lon, lat)
+    line, samp = model.ground_to_image(lon, lat, heights.heights(lon, lat))
     values, valid = resample(src, line, samp, band=band, method=method)
     return OrthoResult(values, valid, line, samp)

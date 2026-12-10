@@ -6,21 +6,16 @@ these kernels sit on the hot path of every job. They run on the CPU in float64.
 
 from __future__ import annotations
 
-import warnings
-
 import numpy as np
+import rasterio.shutil
 import rasterio.warp
 from rasterio.crs import CRS
-from rasterio.errors import NotGeoreferencedWarning
-from rasterio.io import MemoryFile
-from rasterio.rpc import RPC
 from rasterio.transform import from_origin
 
 from georeg.bench.registry import BenchContext, Workload, register
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import Resampling, TargetGrid, orthorectify
-from georeg.geometry.synthetic import SMALL_SCENE, ground_points, scene_model
-from georeg.parsers.rpc import rpc_to_gdal_metadata
+from georeg.geometry.synthetic import SMALL_SCENE, ground_points, open_rpc_image, scene_model
 
 
 def _size(ctx: BenchContext) -> int:
@@ -82,13 +77,8 @@ def ortho_tile(ctx: BenchContext) -> Workload:
     model = scene_model(scene=SMALL_SCENE)
     rng = np.random.default_rng(4)
     image = rng.integers(0, 4096, (1, 1100, 1100), dtype=np.uint16)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        mem = MemoryFile()
-        with mem.open(driver="GTiff", width=1100, height=1100, count=1, dtype="uint16",
-                      rpcs=RPC.from_gdal(rpc_to_gdal_metadata(model))) as dst:  # fmt: skip
-            dst.write(image)
-        src = mem.open()
+    path = "/vsimem/georeg-bench/ortho_tile.tif"
+    src = open_rpc_image(path, model, image)
     dem_t = from_origin(35.20, 31.78, 0.0005, 0.0005)
     dem = rng.normal(400.0, 20.0, (40, 40)).astype(np.float32)
     heights = HeightService.from_dem(Grid(dem, dem_t), None)
@@ -102,7 +92,7 @@ def ortho_tile(ctx: BenchContext) -> Workload:
 
     def close() -> None:
         src.close()
-        mem.close()
+        rasterio.shutil.delete(path)
 
     return Workload(run, items=size * size / 1e6, unit="Mpx", close=close,
                     params={"tile": size})  # fmt: skip

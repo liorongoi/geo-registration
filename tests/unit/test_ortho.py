@@ -22,8 +22,7 @@ from georeg.geometry.ortho import (
     orthorectify,
     resample,
 )
-from georeg.geometry.synthetic import SMALL_SCENE, scene_model
-from georeg.parsers.rpc import rpc_to_gdal_metadata
+from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model
 
 MODEL = scene_model(scene=SMALL_SCENE)
 UTM36N = CRS.from_epsg(32636)
@@ -43,13 +42,7 @@ def _utm_grid(width: int = 300, height: int = 280, res: float = 1.0) -> TargetGr
 
 
 def _image(path: Path, data: np.ndarray) -> Path:
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        with rasterio.open(path, "w", driver="GTiff", width=SIZE, height=SIZE,
-                           count=data.shape[0], dtype=data.dtype,
-                           rpcs=rasterio.rpc.RPC.from_gdal(rpc_to_gdal_metadata(MODEL))
-                           ) as dst:  # fmt: skip
-            dst.write(data)
+    open_rpc_image(path, MODEL, data).close()
     return path
 
 
@@ -210,11 +203,11 @@ def test_method_by_name(ramps: Path) -> None:
     line = np.array([[10.25]])
     samp = np.array([[10.75]])
     with _open(ramps) as src:
-        by_name = resample(src, line, samp, method="cubic")  # type: ignore[arg-type]
+        by_name = resample(src, line, samp, method="cubic")
         by_enum = resample(src, line, samp, method=Resampling.CUBIC)
         np.testing.assert_array_equal(by_name[0], by_enum[0])
         with pytest.raises(ValueError, match="nearest"):
-            resample(src, line, samp, method="nearest")  # type: ignore[arg-type]
+            resample(src, line, samp, method="nearest")
 
 
 @pytest.mark.parametrize("method", list(Resampling))
