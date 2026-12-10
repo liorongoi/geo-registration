@@ -7,7 +7,6 @@ stage has its own benchmark to find where a slowdown comes from.
 from __future__ import annotations
 
 import dataclasses
-from pathlib import Path
 
 import numpy as np
 import rasterio
@@ -53,7 +52,7 @@ def register_scene(ctx: BenchContext) -> Workload:
     params = RegisterParams(tile_px=tile, block_px=128, block_spacing_px=400, buffer_m=20.0)
 
     def run() -> object:
-        return register_image(Path(img), Path(ref), heights, biased, vendor_ce90_m=10.0,
+        return register_image(img, ref, heights, biased, vendor_ce90_m=10.0,
                               params=params, device=ctx.device)  # fmt: skip
 
     def close() -> None:

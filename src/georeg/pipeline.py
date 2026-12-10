@@ -113,7 +113,7 @@ class RegisterResult:
     route: str
 
 
-def open_image(path: Path) -> DatasetReader:
+def open_image(path: str | Path) -> DatasetReader:
     """Open a raw image: it has an RPC, not a geotransform, so GDAL's warning is expected."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", NotGeoreferencedWarning)
@@ -257,8 +257,8 @@ def _fit(model: RpcModel, tp: TiePoints, huber_px: float) -> tuple[BiasFit, bool
 
 
 def register(
-    image: Path,
-    ortho: Path,
+    image: str | Path,
+    ortho: str | Path,
     heights: HeightService,
     model: RpcModel,
     *,
@@ -271,6 +271,8 @@ def register(
     """Register ``image`` (with RPC ``model``) against the orthophoto ``ortho``.
 
     ``route`` is "auto" (the default), "cpu" or "gpu"; see ``georeg.matching.route``.
+    Paths may be strings, for GDAL virtual paths such as ``/vsimem/`` (a ``Path`` would
+    turn their slashes into backslashes on Windows).
     """
     dev = device or select_device()
     job = choose_route(dev, route)
