@@ -15,12 +15,13 @@
 
 from __future__ import annotations
 
+import dataclasses
+import itertools
 import math
 import warnings
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
-import cv2
 import numpy as np
 import rasterio
 import rasterio.warp
@@ -33,7 +34,7 @@ from georeg.compute.device import ComputeDevice, select_device
 from georeg.geometry._kernels import F64
 from georeg.geometry.bias import BiasFit, BiasOrder, RpcBias, fit_bias
 from georeg.geometry.height import HeightService
-from georeg.geometry.ortho import WGS84, TargetGrid, orthorectify
+from georeg.geometry.ortho import WGS84, TargetGrid, orthorectify, read_reference
 from georeg.geometry.rpc import RpcModel
 from georeg.matching.route import JobRoute, choose_route
 from georeg.preprocess.masks import nodata_weight
@@ -41,7 +42,6 @@ from georeg.preprocess.radiometry import harmonise
 from georeg.qa.grade import GradeInputs, GradeParams, GradeResult, grade
 from georeg.qa.metrics import (
     CE90_PER_SIGMA,
-    Coverage,
     check_error,
     coverage,
     residual_pattern,
@@ -51,7 +51,6 @@ from georeg.qa.verify import (
     Family,
     VerifyParams,
     VerifyResult,
-    read_reference,
     verifier_family,
     verify,
 )
@@ -114,6 +113,13 @@ class RegisterResult:
     route: str
 
 
+def open_image(path: Path) -> DatasetReader:
+    """Open a raw image: it has an RPC, not a geotransform, so GDAL's warning is expected."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        return rasterio.open(path)
+
+
 def gsd_m(model: RpcModel, height: float) -> float:
     """Mean ground size of one image pixel at the scene centre, in metres."""
     lc, sc = model.line_off, model.samp_off
@@ -126,17 +132,38 @@ def gsd_m(model: RpcModel, height: float) -> float:
     return 0.5 * (d[0] + d[1])
 
 
+def _corners(src: DatasetReader, model: RpcModel, heights: list[float]) -> tuple[F64, F64]:
+    """Longitude and latitude of the image corners and centre at each of ``heights``."""
+    h, w = src.height - 1.0, src.width - 1.0
+    line = np.tile([0.0, 0.0, h, h, h / 2], len(heights))
+    samp = np.tile([0.0, w, 0.0, w, w / 2], len(heights))
+    g = model.image_to_ground(line, samp, np.repeat(heights, 5))
+    if not g.converged.all():
+        raise ValueError("the image corners do not project to the ground")
+    return g.lon, g.lat
+
+
+def footprint_bounds(
+    src: DatasetReader, model: RpcModel, *, margin: float = 0.05
+) -> tuple[float, float, float, float]:
+    """(W, S, E, N) degrees the image can see over the RPC's height range, plus ``margin``.
+
+    The DEM is read over this box: the footprint at the lowest and highest heights the
+    RPC is valid for, widened by ``margin`` of its size on each side.
+    """
+    lo, hi = model.height_off - model.height_scale, model.height_off + model.height_scale
+    lon, lat = _corners(src, model, [lo, hi])
+    pad_x, pad_y = margin * np.ptp(lon), margin * np.ptp(lat)
+    return (float(lon.min() - pad_x), float(lat.min() - pad_y),
+            float(lon.max() + pad_x), float(lat.max() + pad_y))  # fmt: skip
+
+
 def footprint_grid(
     src: DatasetReader, model: RpcModel, ref: DatasetReader, height: float
 ) -> TargetGrid:
     """The window of the orthophoto grid under the image, at ``height``."""
-    h, w = src.height, src.width
-    line = np.array([0.0, 0.0, h - 1.0, h - 1.0, (h - 1) / 2])
-    samp = np.array([0.0, w - 1.0, 0.0, w - 1.0, (w - 1) / 2])
-    g = model.image_to_ground(line, samp, np.full(5, height))
-    if not g.converged.all():
-        raise ValueError("the image corners do not project to the ground")
-    x, y = rasterio.warp.transform(WGS84, ref.crs, g.lon, g.lat)
+    lon, lat = _corners(src, model, [height])
+    x, y = rasterio.warp.transform(WGS84, ref.crs, lon, lat)
     f = from_bounds(min(x), min(y), max(x), max(y), ref.transform)
     c0, r0 = max(math.floor(f.col_off), 0), max(math.floor(f.row_off), 0)
     c1 = min(math.ceil(f.col_off + f.width), ref.width)
@@ -149,22 +176,20 @@ def footprint_grid(
     )
 
 
-def _tiles(width: int, height: int, size: int) -> list[tuple[Window, int, int]]:
-    """Tiles of at most ``size`` covering the grid, each with its first new column and row.
+def _tiles(width: int, height: int, size: int) -> list[Window]:
+    """Non-overlapping tiles of at most ``size`` covering the grid, nearly equal in size.
 
-    The last row and column end at the grid's edge, so a remainder narrower than a tile
-    overlaps the previous tile rather than being dropped; matches in the overlap were
-    already found by the previous tile and are skipped, so no point counts twice.
+    Each axis is split into as few tiles as fit, so there is no thin remainder strip.
     """
 
-    def starts(n: int) -> list[tuple[int, int]]:
-        if n <= size:
-            return [(0, 0)]
-        first = list(range(0, n - size, size))
-        return [(s, 0) for s in first] + [(n - size, first[-1] + size - (n - size))]
+    def edges(n: int) -> list[int]:
+        k = -(-n // size)
+        return [round(i * n / k) for i in range(k + 1)]
 
-    return [(Window(c, r, min(size, width), min(size, height)), new_c, new_r)
-            for r, new_r in starts(height) for c, new_c in starts(width)]  # fmt: skip
+    rows, cols = edges(height), edges(width)
+    return [Window(c0, r0, c1 - c0, r1 - r0)
+            for r0, r1 in itertools.pairwise(rows)
+            for c0, c1 in itertools.pairwise(cols)]  # fmt: skip
 
 
 def _sample(a: F64, x: F64, y: F64) -> F64:
@@ -190,29 +215,26 @@ def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
 ) -> TiePoints:
     """Orthorectify, harmonise and match every tile of ``grid``; return the tie points."""
     parts: list[tuple[F64, ...]] = []
-    for win, new_c, new_r in _tiles(grid.width, grid.height, params.tile_px):
+    for win in _tiles(grid.width, grid.height, params.tile_px):
         tt = window_transform(win, grid.transform)
         tile = TargetGrid(grid.crs, tt, int(win.width), int(win.height))
-        ortho = orthorectify(src, model, heights, tile)
+        ortho = orthorectify(src, model, heights, tile, nodata=params.nodata)
         if ortho.valid.mean() < 0.1:
             continue
         rt = read_reference(ref, tile)
-        ew = nodata_weight(ortho.values, nodata=params.nodata)
-        if params.nodata is not None:  # bilinear pixels next to no-data blend with it
-            ew = np.asarray(cv2.erode(ew, np.ones((3, 3), np.uint8)), np.float32)
+        ew = ortho.valid.astype(np.float32)
         rw = nodata_weight(rt)
         e, o = harmonise(ortho.values, rt, ew, rw)
         m = route.match_tile(e, o, ew, rw)
-        rx, ry = m.ref_xy[:, 0], m.ref_xy[:, 1]
-        new = (rx >= new_c - 0.5) & (ry >= new_r - 0.5)
-        if not new.any():
+        if not m.count:
             continue
-        ex, ey, rx, ry = m.eo_xy[new, 0], m.eo_xy[new, 1], rx[new], ry[new]
+        ex, ey = m.eo_xy[:, 0], m.eo_xy[:, 1]
+        rx, ry = m.ref_xy[:, 0], m.ref_xy[:, 1]
         line = _sample(ortho.line, ex, ey)
         samp = _sample(ortho.samp, ex, ey)
         mx = tt.c + (rx + 0.5) * tt.a
         my = tt.f + (ry + 0.5) * tt.e
-        parts.append((line, samp, mx, my, m.score[new]))
+        parts.append((line, samp, mx, my, m.score))
     if not parts:
         empty = np.zeros(0)
         return TiePoints(*([empty] * 8))
@@ -252,10 +274,7 @@ def register(
     """
     dev = device or select_device()
     job = choose_route(dev, route)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        src = rasterio.open(image)
-    with src, rasterio.open(ortho) as ref:
+    with open_image(image) as src, rasterio.open(ortho) as ref:
         h0 = model.height_off
         grid = footprint_grid(src, model, ref, h0)
         gsd = gsd_m(model, h0)
@@ -265,58 +284,46 @@ def register(
         held = blocks.held_out(tp.map_x, tp.map_y, buffer_m=params.buffer_m)
         train = tp.subset(~held)
         fitted = _fit(model, train, params.huber_px) if train.count else None
-        if fitted is None:
-            g = grade(_unsolved(vendor_ce90_m, eros_c), params.grade)
-            return RegisterResult(g, None, False, train.count, int(held.sum()), None, gsd,
-                                  job.route.value)  # fmt: skip
-        fit, shift_only = fitted
-        family = verifier_family([Family(job.family)])
-        ver = None
-        if family is not None:
-            ver = verify(src, model, heights, ref, blocks, correction=fit.bias, family=family,
-                         params=params.verify, device=dev)  # fmt: skip
-        g = grade(_inputs(fit, shift_only, train, src, gsd, ver, vendor_ce90_m, eros_c, params),
-                  params.grade)  # fmt: skip
-        return RegisterResult(g, fit.bias, shift_only, train.count, int(held.sum()), ver, gsd,
+        fit = ver = None
+        shift_only = False
+        inputs = GradeInputs.unsolved(vendor_ce90_m, eros_c=eros_c)
+        if fitted is not None:
+            fit, shift_only = fitted
+            family = verifier_family([Family(job.family)])
+            if family is not None:
+                ver = verify(src, model, heights, ref, blocks, correction=fit.bias,
+                             family=family, params=params.verify, device=dev,
+                             nodata=params.nodata)  # fmt: skip
+            measured = _measure(fit, train, (src.height, src.width), gsd, params.huber_px)
+            inputs = dataclasses.replace(
+                measured, shift_only=shift_only, vendor_ce90_m=vendor_ce90_m, eros_c=eros_c,
+                verifier_ce90_m=ver.ce90_m if ver is not None else None,
+            )  # fmt: skip
+        return RegisterResult(grade(inputs, params.grade), fit.bias if fit else None,
+                              shift_only, train.count, int(held.sum()), ver, gsd,
                               job.route.value)  # fmt: skip
 
 
-def _unsolved(vendor_ce90_m: float, eros_c: bool) -> GradeInputs:
-    return GradeInputs(False, None, 0.0, Coverage(0, 16, 0.0), False, 0.0, vendor_ce90_m, 0.0,
-                       eros_c)  # fmt: skip
-
-
-def _inputs(  # noqa: PLR0917 (gathers the grade's inputs)
-    fit: BiasFit,
-    shift_only: bool,
-    tp: TiePoints,
-    src: DatasetReader,
-    gsd: float,
-    ver: VerifyResult | None,
-    vendor_ce90_m: float,
-    eros_c: bool,
-    params: RegisterParams,
+def _measure(
+    fit: BiasFit, tp: TiePoints, shape: tuple[int, int], gsd: float, huber_px: float
 ) -> GradeInputs:
+    """The grade inputs the run measures itself; the caller fills in the rest."""
     res = fit.residuals
-    inlier = np.isfinite(res).all(axis=1) & (np.hypot(*res.T) <= 3.0 * params.huber_px)
-    shape = (src.height, src.width)
-    cov = coverage(tp.line[inlier], tp.samp[inlier], shape)
-    pat = residual_pattern(tp.line[inlier], tp.samp[inlier], res[inlier, 1], res[inlier, 0], shape)
+    inlier = np.isfinite(res).all(axis=1) & (np.hypot(*res.T) <= 3.0 * huber_px)
+    line, samp, dl, ds = tp.line[inlier], tp.samp[inlier], res[inlier, 0], res[inlier, 1]
     # The run's own estimate: inlier residual CE90, at least the fit's RMSE as CE90.
-    own = check_error(res[inlier, 1] * gsd, res[inlier, 0] * gsd)
+    own = check_error(ds * gsd, dl * gsd)
     est = own.ce90 if own.n else math.inf
     if math.isfinite(fit.rmse_px):
         est = max(est, CE90_PER_SIGMA * fit.rmse_px * gsd)  # rmse_px is per axis
-    # Correction size at the scene centre, where the normalised image coordinates are 0.
-    correction = math.hypot(fit.bias.line[0], fit.bias.samp[0]) * gsd
     return GradeInputs(
         solved=True,
-        verifier_ce90_m=ver.ce90_m if ver is not None else None,
+        verifier_ce90_m=None,
         estimated_ce90_m=est if math.isfinite(est) else 1e9,
-        coverage=cov,
-        shift_only=shift_only,
-        correction_m=correction,
-        vendor_ce90_m=vendor_ce90_m,
-        pattern_z=pat.z,
-        eros_c=eros_c,
+        coverage=coverage(line, samp, shape),
+        shift_only=False,
+        # Correction size at the scene centre, where the normalised coordinates are 0.
+        correction_m=math.hypot(fit.bias.line[0], fit.bias.samp[0]) * gsd,
+        vendor_ce90_m=1.0,  # set by the caller
+        pattern_z=residual_pattern(line, samp, ds, dl, shape).z,
     )

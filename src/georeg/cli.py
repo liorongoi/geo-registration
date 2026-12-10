@@ -18,9 +18,14 @@ from typing import Any
 from rasterio.errors import RasterioError
 
 from georeg.geometry.height import HeightService
-from georeg.geometry.rpc import RpcModel
 from georeg.parsers.rpc import RpcFormatError, read_rpc, read_rpc_text
-from georeg.pipeline import RegisterParams, RegisterResult, register
+from georeg.pipeline import (
+    RegisterParams,
+    RegisterResult,
+    footprint_bounds,
+    open_image,
+    register,
+)
 from georeg.qa.grade import Grade
 
 
@@ -59,16 +64,6 @@ def report(image: Path, result: RegisterResult) -> dict[str, Any]:
     }
 
 
-def _bounds(model: RpcModel) -> tuple[float, float, float, float]:
-    """The RPC's validity box (W, S, E, N), which covers the image footprint."""
-    return (
-        model.lon_off - model.lon_scale,
-        model.lat_off - model.lat_scale,
-        model.lon_off + model.lon_scale,
-        model.lat_off + model.lat_scale,
-    )
-
-
 def _positive(text: str) -> float:
     value = float(text)
     if not (math.isfinite(value) and value > 0):
@@ -78,7 +73,9 @@ def _positive(text: str) -> float:
 
 def cmd_register(args: argparse.Namespace) -> int:
     model = read_rpc_text(args.rpc) if args.rpc else read_rpc(args.image)
-    heights = HeightService.from_files(args.dem, args.geoid, _bounds(model))
+    with open_image(args.image) as src:
+        bounds = footprint_bounds(src, model)
+    heights = HeightService.from_files(args.dem, args.geoid, bounds)
     params = RegisterParams(tile_px=args.tile_px, nodata=args.nodata)
     result = register(args.image, args.ortho, heights, model, vendor_ce90_m=args.vendor_ce90,
                       eros_c=args.eros_c, params=params, route=args.route)  # fmt: skip

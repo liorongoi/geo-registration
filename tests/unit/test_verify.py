@@ -16,7 +16,7 @@ from rasterio.transform import from_origin
 
 from georeg.geometry._kernels import F64
 from georeg.geometry.height import Grid, HeightService
-from georeg.geometry.ortho import TargetGrid, orthorectify
+from georeg.geometry.ortho import TargetGrid, orthorectify, read_reference
 from georeg.geometry.rpc import RpcModel
 from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model, texture
 from georeg.qa.verify import (
@@ -25,7 +25,6 @@ from georeg.qa.verify import (
     VerifyParams,
     block_shifts,
     gdal_ortho,
-    read_reference,
     verifier_family,
     verify,
 )

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import warnings
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +9,6 @@ import pytest
 import rasterio
 import rasterio.warp
 from rasterio.crs import CRS
-from rasterio.errors import NotGeoreferencedWarning
 from rasterio.transform import from_origin
 
 from georeg import cli
@@ -25,12 +23,13 @@ from georeg.pipeline import (
     TiePoints,
     _fit,
     _tiles,
+    footprint_bounds,
     footprint_grid,
     gsd_m,
+    open_image,
     register,
 )
 from georeg.qa.grade import Action, Grade, GradeInputs, grade
-from georeg.qa.metrics import Coverage
 
 MODEL = scene_model(scene=SMALL_SCENE)
 #: The vendor RPC is off by +3 lines and -2 samples: the run must find (-3, +2).
@@ -50,12 +49,6 @@ def _grid(size: int) -> TargetGrid:
     return TargetGrid(UTM36N, from_origin(x[0] - half, y[0] + half, 1.0, 1.0), size, size)
 
 
-def _open(path: Path) -> rasterio.io.DatasetReader:
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        return rasterio.open(path)
-
-
 @pytest.fixture(scope="module")
 def scene(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
     """An EO image carrying the biased RPC and an orthophoto made with the true one."""
@@ -65,7 +58,7 @@ def scene(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
     open_rpc_image(true_img, MODEL, data[np.newaxis]).close()
     open_rpc_image(img, BIASED, data[np.newaxis]).close()
     grid = _grid(1200)
-    with _open(true_img) as src:
+    with open_image(true_img) as src:
         ortho = orthorectify(src, MODEL, HEIGHTS, grid)
     ref = d / "ref.tif"
     with rasterio.open(ref, "w", driver="GTiff", width=grid.width, height=grid.height,
@@ -78,7 +71,7 @@ def scene(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
 def test_gsd_and_footprint(scene: tuple[Path, Path]) -> None:
     assert gsd_m(MODEL, 500.0) == pytest.approx(1.0, rel=0.1)
     img, ref = scene
-    with _open(img) as src, rasterio.open(ref) as r:
+    with open_image(img) as src, rasterio.open(ref) as r:
         g = footprint_grid(src, MODEL, r, 500.0)
     assert g.crs == UTM36N
     assert 900 <= g.width <= 1200
@@ -147,18 +140,22 @@ def dem_file(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return path
 
 
-def test_cli_register(
+@pytest.fixture
+def cli_args(
     scene: tuple[Path, Path], dem_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+) -> list[str]:
+    """``georeg register`` arguments for the test scene, with the test's block layout."""
     img, ref = scene
     rpc = tmp_path / "eo_rpc.txt"
     rpc.write_text(_rpc_text(BIASED))
-    out = tmp_path / "report.json"
     monkeypatch.setattr("georeg.cli.RegisterParams", lambda **kw: dataclasses.replace(PARAMS, **kw))
-    code = cli.main([
-        "register", str(img), str(ref), "--dem", str(dem_file), "--vendor-ce90", "10",
-        "--rpc", str(rpc), "--tile-px", "512", "--route", "cpu", "--out", str(out),
-    ])  # fmt: skip
+    return ["register", str(img), str(ref), "--dem", str(dem_file), "--rpc", str(rpc),
+            "--tile-px", "512"]  # fmt: skip
+
+
+def test_cli_register(cli_args: list[str], tmp_path: Path) -> None:
+    out = tmp_path / "report.json"
+    code = cli.main([*cli_args, "--vendor-ce90", "10", "--route", "cpu", "--out", str(out)])
     assert code == 0
     rep = json.loads(out.read_text())
     assert rep["grade"] == "A"
@@ -181,8 +178,7 @@ def test_cli_errors(
 
 
 def test_report_without_a_fit() -> None:
-    unsolved = GradeInputs(False, None, 0.0, Coverage(0, 16, 0.0), False, 0.0, 5.0, 0.0)
-    r = RegisterResult(grade(unsolved), None, False, 0, 0, None, 1.0, "cpu")
+    r = RegisterResult(grade(GradeInputs.unsolved(5.0)), None, False, 0, 0, None, 1.0, "cpu")
     rep = cli.report(Path("x.tif"), r)
     assert (rep["grade"], rep["bias"], rep["verifier"], rep["ce90_m"]) == ("F", None, None, None)
     json.dumps(rep, allow_nan=False)
@@ -212,25 +208,46 @@ def test_fit_falls_back_to_shift_only() -> None:
     assert _fit(MODEL, tp.subset(np.array([True, False, False])), 1.0) is None
 
 
-def test_cli_prints_the_report(
-    scene: tuple[Path, Path], dem_file: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:  # fmt: skip
-    img, ref = scene
-    rpc = tmp_path / "eo_rpc.txt"
-    rpc.write_text(_rpc_text(BIASED))
-    monkeypatch.setattr("georeg.cli.RegisterParams", lambda **kw: dataclasses.replace(PARAMS, **kw))
-    args = ["register", str(img), str(ref), "--dem", str(dem_file), "--vendor-ce90", "0.001",
-            "--rpc", str(rpc), "--tile-px", "512"]  # fmt: skip
-    assert cli.main(args) == 2  # a 3 px correction is implausible for a 1 mm vendor CE90
+def test_cli_prints_the_report(cli_args: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    # A 3 px correction is implausible for a 1 mm vendor CE90: grade D, exit status 2.
+    assert cli.main([*cli_args, "--vendor-ce90", "0.001"]) == 2
     assert json.loads(capsys.readouterr().out)["grade"] == "D"
 
 
 @pytest.mark.parametrize(("n", "size"), [(100, 512), (512, 512), (1100, 512), (2108, 1024)])
 def test_tiles_cover_the_grid_once(n: int, size: int) -> None:
     owner = np.zeros((n, n), np.int32)
-    for win, new_c, new_r in _tiles(n, n, size):
-        r0, c0 = int(win.row_off), int(win.col_off)
-        assert win.width == win.height == min(size, n)
-        owner[r0 + new_r : r0 + win.height, c0 + new_c : c0 + win.width] += 1
+    tiles = _tiles(n, n, size)
+    for win in tiles:
+        assert max(win.width, win.height) <= size
+        owner[win.row_off : win.row_off + win.height, win.col_off : win.col_off + win.width] += 1
     assert (owner == 1).all()
+    assert len(tiles) == (-(-n // size)) ** 2
+
+
+def test_footprint_bounds_cover_the_height_range(scene: tuple[Path, Path]) -> None:
+    img, _ = scene
+    with open_image(img) as src:
+        w, s_, e, n = footprint_bounds(src, MODEL)
+    lon, lat, h = MODEL.lon_off, MODEL.lat_off, MODEL.height_off
+    assert w < lon < e
+    assert s_ < lat < n
+    # Every image pixel at any valid height lies inside.
+    rng = np.random.default_rng(0)
+    line, samp = rng.uniform(0, 999, (2, 200))
+    g = MODEL.image_to_ground(line, samp, rng.uniform(h - 500, h + 500, 200))
+    assert ((g.lon > w) & (g.lon < e) & (g.lat > s_) & (g.lat < n)).all()
+
+
+def test_register_with_a_nodata_collar(scene: tuple[Path, Path], tmp_path: Path) -> None:
+    """A no-data collar the file does not declare is masked at the read, not matched."""
+    _, ref = scene
+    data = (1000.0 + 400.0 * texture((1000, 1000), seed=5)).astype(np.float32)
+    data[:, :150] = 0.0
+    img = tmp_path / "collar.tif"
+    open_rpc_image(img, BIASED, data[np.newaxis]).close()
+    params = dataclasses.replace(PARAMS, nodata=0.0)
+    r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=params)
+    assert r.bias is not None
+    assert r.bias.line[0] == pytest.approx(-3.0, abs=0.05)
+    assert r.bias.samp[0] == pytest.approx(2.0, abs=0.05)
