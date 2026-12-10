@@ -9,6 +9,8 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 F64 = NDArray[np.float64]
+F32 = NDArray[np.float32]
+Bool = NDArray[np.bool_]
 
 # error_model="numpy": division by zero gives inf/NaN as in NumPy instead of raising, and
 # the kernels skip the per-division checks. The GIL stays held (no nogil): the kernels

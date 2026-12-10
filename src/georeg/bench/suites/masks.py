@@ -16,7 +16,7 @@ from georeg.preprocess.masks import (
     side_peak_ratio,
     texture_strength,
     validity,
-    water_mask,
+    water_weight,
 )
 
 
@@ -36,8 +36,9 @@ def validity_tile(ctx: BenchContext) -> Workload:
     def run() -> object:
         nd = nodata_weight(pan, nodata=0.0, saturation=4095.0)
         valid = nd > 0
-        water = (~water_mask(green, nir)).astype(np.float32)
-        return validity(nd, cloud_weight(cloud), water, shadow_weight(pan, valid))
+        return validity(
+            nd, cloud_weight(cloud), water_weight(green, nir), shadow_weight(pan, valid)
+        )
 
     return Workload(run, items=size * size / 1e6, unit="Mpx", params={"tile": size})
 
@@ -46,7 +47,7 @@ def validity_tile(ctx: BenchContext) -> Workload:
 def tile_measures(ctx: BenchContext) -> Workload:
     size, rng = _tile(ctx)
     pan = rng.normal(800.0, 200.0, (size, size)).astype(np.float32)
-    weight = np.ones_like(pan)
+    weight = (rng.random((size, size)) > 0.05).astype(np.float32)  # a validity raster
 
     def run() -> object:
         return texture_strength(pan, weight), side_peak_ratio(pan)

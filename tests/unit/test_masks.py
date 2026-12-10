@@ -15,7 +15,7 @@ from georeg.preprocess.masks import (
     side_peak_ratio,
     texture_strength,
     validity,
-    water_mask,
+    water_weight,
 )
 
 
@@ -57,13 +57,13 @@ def test_cloud_weight_buffers() -> None:
     assert w.sum() == 81 - 25
 
 
-def test_water_mask() -> None:
+def test_water_weight() -> None:
     green = np.array([[100.0, 100.0, 0.0]], np.float32)
     nir = np.array([[20.0, 300.0, 0.0]], np.float32)
-    np.testing.assert_array_equal(water_mask(green, nir), [[True, False, False]])
-    assert not water_mask(green, nir, MaskParams(ndwi_water=0.9)).any()
+    np.testing.assert_array_equal(water_weight(green, nir), [[0.0, 1.0, 1.0]])
+    assert water_weight(green, nir, MaskParams(ndwi_water=0.9)).all()
     with pytest.raises(ValueError, match="same shape"):
-        water_mask(green, nir[:, :2])
+        water_weight(green, nir[:, :2])
 
 
 def test_shadow_weight() -> None:
