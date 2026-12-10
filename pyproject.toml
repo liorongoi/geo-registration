@@ -14,7 +14,9 @@ classifiers = [
 dependencies = [
     "numpy>=2.1",
     "torch>=2.6",
-    "rasterio>=1.4",
+    # Exact pin: the wheel bundles GDAL and PROJ, so one pin fixes them on every platform
+    # (ADR 0002); tests/unit/test_rpc.py checks GDAL's RPC results on each platform.
+    "rasterio==1.5.2",
     "httpx>=0.28",
     "numba>=0.61",
 ]
