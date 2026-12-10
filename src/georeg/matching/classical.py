@@ -216,17 +216,22 @@ def _guided_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
 _guided = cast(Callable[..., None], JIT(_guided_kernel))
 
 
-def _guided_match(
-    xa: F64, da: NDArray[np.float32], xb: F64, db: NDArray[np.float32], params: SiftParams
+def _guided_match(  # noqa: PLR0917 (internal helper, called in one place)
+    xa: F64,
+    da: NDArray[np.float32],
+    xb: F64,
+    db: NDArray[np.float32],
+    params: SiftParams,
+    prior: tuple[float, float] = (0.0, 0.0),
 ) -> tuple[F64, F64, F64]:
     """Ratio-test matches where each EO keypoint is compared only with the orthophoto
-    keypoints within ``max_shift_px`` of it (both tiles are on one grid)."""
+    keypoints within ``max_shift_px`` of its expected position, ``xa + prior``."""
     if len(xa) == 0 or len(xb) == 0:
         return np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0)
     # Grid from the orthophoto keypoints' corner, so that no cell index is negative; the
     # kernel only uses coordinate differences, so shifting both sets changes nothing else.
     lo = xb.min(axis=0)
-    xa_g, xb_g = xa - lo, xb - lo
+    xa_g, xb_g = xa + np.asarray(prior) - lo, xb - lo
     cell = max(params.max_shift_px, float(xb_g.max()) / _MAX_CELLS)
     cxy = (xb_g // cell).astype(np.intp)
     ncx = int(cxy[:, 0].max()) + 1
@@ -260,12 +265,16 @@ def sift_match(
     ref: F32,
     eo_weight: F32 | None = None,
     ref_weight: F32 | None = None,
+    *,
     params: SiftParams = SiftParams(),
+    prior: tuple[float, float] = (0.0, 0.0),
 ) -> TileMatches:
     """Match an EO tile to its orthophoto tile with SIFT and keep the MAGSAC++ inliers.
 
     ``eo`` and ``ref`` are 2-D tiles of the same shape; the weights, if given, are their
-    validity rasters in [0, 1]. Tie points are one-to-one.
+    validity rasters in [0, 1]. ``prior`` is the expected (dx, dy) offset from EO to
+    orthophoto, for example from phase correlation; the search radius is centred on it.
+    Tie points are one-to-one.
     """
     if np.shape(eo) != np.shape(ref):
         raise ValueError("eo and ref tiles must have the same shape")
@@ -276,7 +285,7 @@ def sift_match(
     xb, db = _detect(sift, b, mb)
     if da is None or db is None:
         return _empty()
-    pa, pb, score = _unique_pairs(*_guided_match(xa, da, xb, db, params))
+    pa, pb, score = _unique_pairs(*_guided_match(xa, da, xb, db, params, prior))
     if len(pa) < params.min_inliers:
         return _empty()
     fit, inl = cv2.estimateAffine2D(

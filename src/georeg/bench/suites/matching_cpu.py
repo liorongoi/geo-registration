@@ -1,4 +1,5 @@
-"""CPU-route matcher benchmark: SIFT plus per-tile MAGSAC++ on one 1024 x 1024 tile pair.
+"""CPU-route matcher benchmarks on one 1024 x 1024 tile pair: SIFT with MAGSAC++,
+phase-correlation pre-alignment, and the two together.
 
 The CPU route (plan, Phase 1) is measured on the Windows VMs with 8 and 16 threads; this is
 the classical step of it.
@@ -11,6 +12,8 @@ import cv2
 from georeg.bench.registry import BenchContext, Workload, register
 from georeg.geometry.synthetic import texture
 from georeg.matching.classical import sift_match
+from georeg.matching.cpu_route import match_tile_cpu
+from georeg.matching.prealign import prealign
 
 
 @register("matching.sift_tile", "SIFT, ratio test and MAGSAC++ affine for one tile pair (CPU).")
@@ -22,6 +25,37 @@ def sift_tile(ctx: BenchContext) -> Workload:
 
     def run() -> object:
         return sift_match(eo, ref)
+
+    return Workload(
+        run,
+        items=size * size / 1e6,
+        unit="Mpx",
+        params={"tile": size, "threads": cv2.getNumThreads()},
+    )
+
+
+@register("matching.prealign_tile", "Phase-correlation pre-alignment of one tile pair (CPU).")
+def prealign_tile(ctx: BenchContext) -> Workload:
+    size = 256 if ctx.quick else 1024
+    big = texture((size + 320, size + 320), seed=7)
+    eo = big[160 : 160 + size, 160 : 160 + size]
+    ref = big[217 : 217 + size, 19 : 19 + size]  # a (-141, 57) px offset
+
+    def run() -> object:
+        return prealign(eo, ref)
+
+    return Workload(run, items=size * size / 1e6, unit="Mpx", params={"tile": size})
+
+
+@register("matching.cpu_route_tile", "CPU route for one tile pair: pre-alignment and SIFT.")
+def cpu_route_tile(ctx: BenchContext) -> Workload:
+    size = 256 if ctx.quick else 1024
+    big = texture((size + 320, size + 320), seed=7)
+    eo = big[160 : 160 + size, 160 : 160 + size]
+    ref = big[217 : 217 + size, 19 : 19 + size]  # beyond SIFT's 32 px search radius
+
+    def run() -> object:
+        return match_tile_cpu(eo, ref)
 
     return Workload(
         run,
