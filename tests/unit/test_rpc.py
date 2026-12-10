@@ -32,6 +32,12 @@ def test_forward_matches_gdal_with_half_pixel_convention() -> None:
 
 
 def test_inverse_agrees_with_gdal() -> None:
+    """Also the cross-platform check (plan: Linux and Windows within 0.05 px).
+
+    CI runs this on Linux, Windows and macOS with the same pinned rasterio wheel. Our model
+    is pure float64 arithmetic, so agreeing with it on every platform means GDAL agrees
+    with itself across platforms.
+    """
     lon, lat, h = ground_points(MODEL, 200, seed=2)
     line, samp = MODEL.ground_to_image(lon, lat, h)
     with RPCTransformer(_gdal_rpc(MODEL)) as t:
@@ -40,6 +46,10 @@ def test_inverse_agrees_with_gdal() -> None:
     # GDAL's own inverse stops at a looser tolerance (a few cm); ours is exact here.
     np.testing.assert_allclose(np.asarray(gx), inv.lon, atol=1e-5)
     np.testing.assert_allclose(np.asarray(gy), inv.lat, atol=1e-5)
+    # The same in image pixels, the unit of the 0.05 px requirement.
+    gl, gs = MODEL.ground_to_image(np.asarray(gx), np.asarray(gy), h)
+    np.testing.assert_allclose(gl, line, atol=0.05, rtol=0)
+    np.testing.assert_allclose(gs, samp, atol=0.05, rtol=0)
 
 
 @settings(max_examples=60, deadline=None)

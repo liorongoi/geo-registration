@@ -19,9 +19,9 @@ available. Processing nodes run Linux or Windows.
 - FFTs and anything precision-sensitive run in FP32 even on GPU; adjustment stays on CPU.
 - GDAL and PROJ come bundled in the rasterio wheels, not from conda-forge (decided by Lior,
   2026-12-10). rasterio is pinned exactly, so Linux, Windows and macOS run the same GDAL and
-  PROJ. `tests/unit/test_gdal_golden.py` checks on every CI platform that GDAL's RPC results
-  match a golden file within 0.05 px; a rasterio bump regenerates it with
-  `tools/make_rpc_golden.py`.
+  PROJ. `tests/unit/test_rpc.py` checks GDAL's forward and inverse RPC against our
+  float64 model on every CI platform (Linux, Windows, macOS): 1e-6 px forward, 0.05 px
+  inverse, so the platforms agree with each other within 0.05 px.
 
 ## Consequences
 
