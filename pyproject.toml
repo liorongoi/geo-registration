@@ -17,6 +17,7 @@ dependencies = [
     "rasterio>=1.4",
     "httpx>=0.28",
     "numba>=0.61",
+    "threadpoolctl>=3.8.0",
 ]
 
 [project.scripts]
@@ -77,7 +78,7 @@ warn_unreachable = true
 files = ["src", "tools"]
 
 [[tool.mypy.overrides]]
-module = ["rasterio.*"]
+module = ["rasterio.*", "threadpoolctl"]
 ignore_missing_imports = true
 
 # ---------------------------------------------------------------- pytest
