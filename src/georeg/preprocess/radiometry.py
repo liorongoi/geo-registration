@@ -28,6 +28,8 @@ from numpy.typing import NDArray
 
 from georeg.geometry._kernels import F32, F64, JIT
 
+I64 = NDArray[np.int64]
+
 #: Subsample size for percentiles and quantiles: ample for a 1-in-1000 tail.
 _SAMPLE = 65_536
 
@@ -58,11 +60,17 @@ class RadiometryParams:
 def _valid_sample(img: F32, weight: F32 | None, min_weight: float) -> F32:
     """Finite pixels with ``weight >= min_weight``, from a regular subsample of the tile."""
     k = max(1, math.isqrt(img.size // _SAMPLE))
-    x = img[::k, ::k]
-    ok = np.isfinite(x)
-    if weight is not None:
-        ok &= weight[::k, ::k] >= min_weight
-    return np.asarray(x[ok], dtype=np.float32)
+    while True:
+        x = img[::k, ::k]
+        ok = np.isfinite(x)
+        if weight is not None:
+            ok &= weight[::k, ::k] >= min_weight
+        sample = np.asarray(x[ok], dtype=np.float32)
+        # A small or thin valid area can fall between the subsample's rows and columns:
+        # then read every pixel rather than report too few (or no) valid ones.
+        if k == 1 or sample.size >= _SAMPLE // 16:
+            return sample
+        k = 1
 
 
 def _check_weight(img: F32, weight: F32 | None) -> None:
@@ -79,6 +87,8 @@ def luminance(rgb: NDArray[np.generic], params: RadiometryParams = RadiometryPar
     if rgb.ndim != 3 or rgb.shape[0] != 3:
         raise ValueError("rgb must have shape (3, rows, cols)")
     w = np.asarray(params.rgb_weights, dtype=np.float32)
+    if np.any(w < 0) or not w.sum() > 0:
+        raise ValueError("rgb_weights must be non-negative with a positive sum")
     w = w / w.sum()
     out: F32 = rgb[0].astype(np.float32) * w[0]
     out += rgb[1].astype(np.float32) * w[1]
@@ -96,13 +106,14 @@ def percentile_stretch(
     valid pixels, or a flat one, comes back as all 0 (NaN where NaN).
     """
     _check_weight(img, weight)
+    if not 0.0 <= params.low_pct < params.high_pct <= 100.0:
+        raise ValueError("0 <= low_pct < high_pct <= 100 is required")
     img = np.asarray(img, dtype=np.float32)
     sample = _valid_sample(img, weight, params.min_weight)
-    if not sample.size:
+    lo, hi = np.percentile(sample, [params.low_pct, params.high_pct]) if sample.size else (0, 0)
+    if not hi > lo:
         return np.where(np.isnan(img), np.float32(np.nan), np.float32(0.0))
-    lo, hi = np.percentile(sample, [params.low_pct, params.high_pct])
-    scale = np.float32(1.0 / (hi - lo)) if hi > lo else np.float32(0.0)
-    out = (img - np.float32(lo)) * scale
+    out = (img - np.float32(lo)) * np.float32(1.0 / (hi - lo))
     return np.clip(out, 0.0, 1.0, out=out)
 
 
@@ -116,7 +127,9 @@ def match_histogram(
     """Map ``src`` values so their distribution over valid pixels matches ``ref``'s.
 
     Quantile mapping at 1024 levels, linear between them; values outside
-    the source's range map to the reference's extremes. NaN stays NaN.
+    the source's range map to the reference's extremes. A run of equal source levels (a
+    flat area) maps to the mean of the reference levels it spans. NaN stays NaN; other
+    non-finite values become NaN.
     """
     _check_weight(src, src_weight)
     _check_weight(ref, ref_weight)
@@ -124,42 +137,70 @@ def match_histogram(
     r = _valid_sample(np.asarray(ref, np.float32), ref_weight, params.min_weight)
     if not (s.size and r.size):
         return np.array(src, dtype=np.float32)
-    q = np.linspace(0.0, 1.0, 1024)
-    sq = np.quantile(s, q)
-    rq = np.quantile(r, q)
-    # np.interp needs increasing x: flat runs in the source keep their first level.
-    sq, first = np.unique(sq, return_index=True)
+    sq = _quantiles(s, 1024)
+    rq = _quantiles(r, 1024)
+    # Interpolation needs increasing x: a flat run in the source becomes one level, mapped
+    # to the mean of the reference levels it spans (not its first, which biases it low).
+    sq, first, counts = np.unique(sq, return_index=True, return_counts=True)
+    rq_run: F64 = np.add.reduceat(rq, first) / counts
     src = np.ascontiguousarray(src, dtype=np.float32)
     out = np.empty_like(src)
     if sq.size == 1:
-        out[:] = rq[first[0]]
-        out[np.isnan(src)] = np.nan
+        out[:] = rq_run[0]
+        out[~np.isfinite(src)] = np.nan
         return out
-    # The quantile map sampled densely (65 536 steps) so each pixel is one table lookup;
-    # the table's own error is far below the 1024 quantile levels it samples.
-    grid = np.linspace(sq[0], sq[-1], 65_536)
-    lut = np.interp(grid, sq, rq[first])
-    _lut(src, float(grid[0]), float(grid[1] - grid[0]), lut, out)
+    # A dense table (65 536 steps) gives each pixel the quantile interval to start from,
+    # so the lookup is O(1) however unevenly the levels are spaced (a heavy tail packs
+    # most of them into a few table steps); the result is exact piecewise-linear.
+    cells = 65_536
+    step = (sq[-1] - sq[0]) / (cells - 1)
+    cell = np.minimum(((sq - sq[0]) / step).astype(np.int64), cells - 1)
+    start = np.cumsum(np.bincount(cell, minlength=cells)) - 1
+    np.clip(start, 0, sq.size - 2, out=start)
+    slope = np.diff(rq_run) / np.diff(sq)
+    _quantile_map(src, float(sq[0]), float(step), start, sq, rq_run, slope, out)
     return out
 
 
-def _lut_kernel(x: F32, x0: float, step: float, lut: F64, out: F32) -> None:
-    """Linear interpolation in a lookup table sampled every ``step`` from ``x0``."""
+def _quantiles(x: F32, n: int) -> F64:
+    """``n`` evenly spaced quantiles of ``x`` (NumPy's default linear method), one sort."""
+    xs = np.sort(x).astype(np.float64)
+    pos = np.linspace(0.0, xs.size - 1.0, n)
+    lo = pos.astype(np.int64)
+    hi = np.minimum(lo + 1, xs.size - 1)
+    out: F64 = xs[lo] + (xs[hi] - xs[lo]) * (pos - lo)
+    return out
+
+
+def _quantile_map_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
+    x: F32, x0: float, step: float, start: I64, sq: F64, rq: F64, slope: F64, out: F32
+) -> None:
+    """Piecewise-linear map from levels ``sq`` to ``rq``, clamped at both ends.
+
+    ``start[c]`` is about the interval holding ``x0 + c * step``; each pixel starts there
+    and walks to its own interval. ``slope`` is each interval's gradient.
+    """
     h, w = x.shape
-    last = lut.size - 1
+    last = start.size - 1
+    top = sq.size - 2
+    lo = sq[0]
+    hi = sq[top + 1]
     for i in numba.prange(h):
         for j in range(w):
             v = x[i, j]
             if not math.isfinite(v):
                 out[i, j] = math.nan
                 continue
-            f = min(max((v - x0) / step, 0.0), float(last))
-            k = min(int(f), last - 1)
-            t = f - k
-            out[i, j] = lut[k] * (1.0 - t) + lut[k + 1] * t
+            u = min(max(float(v), lo), hi)
+            k = start[min(int((u - x0) / step), last)]
+            while k < top and sq[k + 1] <= u:
+                k += 1
+            while k > 0 and sq[k] > u:
+                k -= 1
+            out[i, j] = rq[k] + (u - sq[k]) * slope[k]
 
 
-_lut = cast(Callable[..., None], JIT(_lut_kernel))
+_quantile_map = cast(Callable[..., None], JIT(_quantile_map_kernel))
 
 
 def _clahe_hist_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
@@ -238,8 +279,13 @@ def clahe(img: F32, params: RadiometryParams = RadiometryParams()) -> F32:
     if params.clahe_tiles < 1 or params.bins < 2 or params.clahe_clip <= 0:
         raise ValueError("clahe_tiles >= 1, bins >= 2 and clahe_clip > 0 are required")
     img = np.ascontiguousarray(img, dtype=np.float32)
+    if img.ndim != 2 or not img.size:
+        raise ValueError("img must be a non-empty 2-D array")
     h, w = img.shape
-    ty, tx = min(params.clahe_tiles, h), min(params.clahe_tiles, w)
+    # Tiles are ceil(h / n) rows tall; drop the trailing ones that would hold no rows
+    # (such as 8 tiles over 10 rows), so no pixel blends with an empty tile's table.
+    ty = -(-h // -(-h // min(params.clahe_tiles, h)))
+    tx = -(-w // -(-w // min(params.clahe_tiles, w)))
     luts = np.empty((ty, tx, params.bins), dtype=np.float32)
     _clahe_hist(img, ty, tx, params.bins, params.clahe_clip, luts)
     out = np.empty_like(img)
@@ -260,6 +306,8 @@ def harmonise(
     rasters. Returns both tiles as float32 in [0, 1], ready for matching.
     """
     band = luminance(ortho, params) if ortho.ndim == 3 else ortho.astype(np.float32)
+    if band.shape != np.shape(eo):
+        raise ValueError("eo and ortho must cover the same grid (same rows and cols)")
     e = percentile_stretch(eo, eo_weight, params)
     o = percentile_stretch(band, ortho_weight, params)
     e = match_histogram(e, o, eo_weight, ortho_weight, params)

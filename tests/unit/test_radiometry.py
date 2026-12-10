@@ -40,7 +40,7 @@ def test_percentile_stretch_uses_only_valid_pixels() -> None:
     a = percentile_stretch(cloudy, weight)[20:]
     b = percentile_stretch(img[20:])
     np.testing.assert_allclose(a, b, atol=1e-3)
-    np.testing.assert_array_equal(a[a > 0][:1] > 0, [True])
+    assert a.max() == pytest.approx(1.0)
 
 
 def test_percentile_stretch_degenerate() -> None:
@@ -133,3 +133,46 @@ def test_harmonise_brings_tiles_together() -> None:
     # One-band orthophoto works too.
     e1, _ = harmonise(eo, rgb[0].astype(np.float32))
     np.testing.assert_allclose(e1, e, atol=1e-6)
+
+
+def test_percentile_stretch_finds_thin_valid_area() -> None:
+    # A one-pixel-wide valid column that the regular subsample steps over.
+    img = np.random.default_rng(3).uniform(0, 1000, (2048, 2048)).astype(np.float32)
+    weight = np.zeros_like(img)
+    weight[:, 5] = 1.0
+    out = percentile_stretch(img, weight)
+    assert out[:, 5].max() == 1.0
+
+
+def test_bad_params_are_rejected() -> None:
+    img = np.ones((4, 4), np.float32)
+    with pytest.raises(ValueError, match="low_pct"):
+        percentile_stretch(img, params=RadiometryParams(low_pct=98.0, high_pct=2.0))
+    with pytest.raises(ValueError, match="rgb_weights"):
+        luminance(np.ones((3, 2, 2)), RadiometryParams(rgb_weights=(0.0, 0.0, 0.0)))
+    with pytest.raises(ValueError, match="2-D"):
+        clahe(np.ones((0, 4), np.float32))
+    with pytest.raises(ValueError, match="same grid"):
+        harmonise(img, np.ones((5, 5), np.float32))
+
+
+def test_match_histogram_heavy_tail_and_flat_run() -> None:
+    src = RNG.uniform(0, 1, (200, 200)).astype(np.float32)
+    src[0, 0] = 1e6  # one outlier must not collapse the rest of the map
+    ref = RNG.normal(0.5, 0.1, (200, 200)).astype(np.float32)
+    out = match_histogram(src, ref)
+    q = [5, 50, 95]
+    np.testing.assert_allclose(np.percentile(out, q), np.percentile(ref, q), atol=5e-3)
+    # Half the source is one value: it maps to the middle of the lower half of ref.
+    flat = np.zeros((100, 100), np.float32)
+    flat[:, 50:] = np.linspace(0, 1, 5000).reshape(100, 50)
+    lin = np.linspace(0, 1, 10_000, dtype=np.float32).reshape(100, 100)
+    assert match_histogram(flat, lin)[0, 0] == pytest.approx(0.25, abs=0.01)
+
+
+def test_clahe_no_empty_tiles_on_ragged_sizes() -> None:
+    # 8 tiles over 10 rows: 2-row tiles, so only 5 hold rows. With a constant image every
+    # table agrees, so the output must be uniform (no blend with an empty tile's identity).
+    img = np.full((10, 10), 0.3, np.float32)
+    out = clahe(img, RadiometryParams(clahe_tiles=8))
+    assert np.ptp(out) == 0.0
