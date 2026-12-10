@@ -208,6 +208,49 @@ def ground_coordinates(grid: TargetGrid, step: int = 32) -> tuple[F64, F64]:
     return lon, lat
 
 
+def read_band(src: DatasetReader, band: int, window: Window, *, nodata: float | None = None) -> F32:
+    """One band of ``src`` over ``window`` as float32, NaN where masked or equal to ``nodata``.
+
+    NaN at the read, before any resampling, so every interpolation that touches a no-data
+    pixel is invalid too. ``nodata`` is for products whose files do not declare theirs.
+    """
+    img: F32 = src.read(band, window=window, out_dtype="float32", masked=True).filled(np.nan)
+    if nodata is not None:
+        img[img == np.float32(nodata)] = np.nan
+    return img
+
+
+def reference_window(ref: DatasetReader, grid: TargetGrid) -> Window:
+    """The window of ``ref`` covering ``grid``, which must lie on ``ref``'s pixel grid."""
+    t, g = ref.transform, grid.transform
+    col, row = ~t @ (g.c, g.f)
+    c, r = round(col), round(row)
+    same = ref.crs == grid.crs and (g.a, g.b, g.d, g.e) == (t.a, t.b, t.d, t.e)
+    if not same or abs(col - c) > 1e-6 or abs(row - r) > 1e-6:
+        raise ValueError("the grid must lie on the orthophoto's pixel grid")
+    return Window(c, r, grid.width, grid.height)
+
+
+def read_reference(ref: DatasetReader, grid: TargetGrid) -> F32:
+    """The orthophoto over ``grid`` as one float32 band, NaN outside or where masked.
+
+    An RGB orthophoto is read as its pan-like luminance, so it compares with a pan image.
+    """
+    from georeg.preprocess.radiometry import luminance  # noqa: PLC0415 (layering)
+
+    win = reference_window(ref, grid)
+    # Boundless reads go through a VRT and are slower: only for windows past the edge.
+    edge = (win.col_off < 0 or win.row_off < 0 or win.col_off + win.width > ref.width
+            or win.row_off + win.height > ref.height)  # fmt: skip
+    if ref.count >= 3:
+        rgb = ref.read((1, 2, 3), window=win, out_dtype="float32", masked=True, boundless=edge)
+        out = luminance(rgb.filled(0.0))
+        out[np.ma.getmaskarray(rgb).any(axis=0)] = np.nan
+        return out
+    band: F32 = ref.read(1, window=win, out_dtype="float32", masked=True, boundless=edge)
+    return np.ma.filled(band, np.nan)
+
+
 def resample(
     src: DatasetReader,
     line: F64,
@@ -215,6 +258,7 @@ def resample(
     *,
     band: int = 1,
     method: Resampling | str = Resampling.BILINEAR,
+    nodata: float | None = None,
 ) -> tuple[F32, NDArray[np.bool_]]:
     """Resample one band of ``src`` at image positions (line, samp).
 
@@ -222,7 +266,8 @@ def resample(
     coordinates) and have the same shape, which is also the shape of both outputs. Only
     the image window under the finite positions is read. Returns float32 values, NaN where
     invalid, and a mask that is True where the position lies inside the image and every
-    input pixel with a non-zero weight is valid. ``method`` may also be given by name.
+    input pixel with a non-zero weight is valid (not masked and not ``nodata``).
+    ``method`` may also be given by name.
     """
     cubic = Resampling(method) == Resampling.CUBIC
     if line.ndim != 2 or line.shape != samp.shape:
@@ -243,7 +288,7 @@ def resample(
     out = np.empty(line.shape, dtype=np.float32)
     valid = np.empty(line.shape, dtype=bool)
     window = Window(c0, r0, c1 - c0, r1 - r0)
-    img = src.read(band, window=window, out_dtype="float32", masked=True).filled(np.nan)
+    img = read_band(src, band, window, nodata=nodata)
     with np.errstate(all="ignore"):
         _resample(img, r0, c0, line, samp, cubic, out, valid)
     return out, valid
@@ -261,6 +306,7 @@ def orthorectify(
     *,
     band: int = 1,
     method: Resampling | str = Resampling.BILINEAR,
+    nodata: float | None = None,
 ) -> OrthoResult:
     """Orthorectify one band of ``src`` onto ``grid``.
 
@@ -270,5 +316,5 @@ def orthorectify(
     """
     lon, lat = ground_coordinates(grid)
     line, samp = model.ground_to_image(lon, lat, heights.heights(lon, lat))
-    values, valid = resample(src, line, samp, band=band, method=method)
+    values, valid = resample(src, line, samp, band=band, method=method, nodata=nodata)
     return OrthoResult(values, valid, line, samp)

@@ -26,6 +26,7 @@ dependencies = [
 [project.scripts]
 georeg-bench = "georeg.bench.cli:main"
 georeg-data = "georeg.data.cli:main"
+georeg = "georeg.cli:main"
 
 [dependency-groups]
 dev = [
@@ -131,4 +132,5 @@ core_paths = [
     "src/georeg/preprocess/*",
     "src/georeg/compute/limits.py",
     "src/georeg/qa/*",
+    "src/georeg/pipeline.py",
 ]

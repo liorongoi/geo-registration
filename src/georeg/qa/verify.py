@@ -39,7 +39,7 @@ from rasterio.windows import transform as window_transform
 from georeg.compute.device import ComputeDevice, select_device
 from georeg.geometry._kernels import F32, F64, Bool
 from georeg.geometry.height import HeightService
-from georeg.geometry.ortho import TargetGrid, ground_coordinates
+from georeg.geometry.ortho import TargetGrid, ground_coordinates, read_band, read_reference
 from georeg.geometry.rpc import RpcModel
 from georeg.matching.classical import SiftParams, sift_match
 from georeg.matching.phasecorr import phase_correlate
@@ -163,6 +163,7 @@ def gdal_ortho(
     grids: Sequence[TargetGrid],
     *,
     band: int = 1,
+    nodata: float | None = None,
 ) -> list[F32]:
     """Orthorectify each of ``grids`` through GDAL's RPC transformer and OpenCV's remap.
 
@@ -172,7 +173,7 @@ def gdal_ortho(
     """
     rpc = RPC.from_gdal(rpc_to_gdal_metadata(model))
     with RPCTransformer(rpc, RPC_PIXEL_ERROR_THRESHOLD=0.001) as tr:
-        return [_ortho_one(src, model, correction, heights, g, tr, band) for g in grids]
+        return [_ortho_one(src, model, correction, heights, g, tr, band, nodata) for g in grids]
 
 
 def _ortho_one(  # noqa: PLR0917 (private helper of gdal_ortho)
@@ -183,6 +184,7 @@ def _ortho_one(  # noqa: PLR0917 (private helper of gdal_ortho)
     grid: TargetGrid,
     tr: RPCTransformer,
     band: int,
+    nodata: float | None,
 ) -> F32:
     # The grid-to-geographic lattice is map projection, not RPC: sharing it costs no
     # independence, and it is exact to far below a pixel.
@@ -204,8 +206,7 @@ def _ortho_one(  # noqa: PLR0917 (private helper of gdal_ortho)
     c1 = min(math.ceil(fs.max()) + 2, src.width) if fs.size else 0
     if r1 <= r0 or c1 <= c0:
         return np.full(lon.shape, np.nan, np.float32)
-    img = src.read(band, window=Window(c0, r0, c1 - c0, r1 - r0), out_dtype="float32",
-                   masked=True).filled(np.nan)  # fmt: skip
+    img = read_band(src, band, Window(c0, r0, c1 - c0, r1 - r0), nodata=nodata)
     # Maps relative to the window keep float32 precision far below 0.01 px. Past the
     # outer pixel centres the NaN border enters the interpolation, so those are NaN.
     mx = np.where(ok, samp - c0, -1.0).astype(np.float32)
@@ -372,20 +373,22 @@ def verify(
     family: Family,
     params: VerifyParams = VerifyParams(),
     device: ComputeDevice | None = None,
+    nodata: float | None = None,
 ) -> VerifyResult:
     """Measure the corrected RPC's error on the held-out check blocks.
 
-    ``ref`` is the orthophoto; ``blocks`` lie on its grid. Each block is orthorectified
+    ``nodata`` is the image's no-data value when its file does not declare it.
+
+    ``ref`` is the orthophoto; ``blocks`` lie on its grid or on a pixel-aligned window of
+    it (such as the image footprint). Each block is orthorectified
     by ``gdal_ortho`` and its displacement against the orthophoto measured by ``family``.
     """
     grid = blocks.grid
-    if ref.transform != grid.transform or ref.crs != grid.crs:
-        raise ValueError("the check blocks must lie on the orthophoto's grid")
     windows = blocks.windows
     subs = [TargetGrid(grid.crs, window_transform(w, grid.transform), w.width, w.height)
             for w in windows]  # fmt: skip
-    eo = gdal_ortho(src, model, correction, heights, subs)
-    rf = [ref.read(1, window=w, out_dtype="float32", masked=True).filled(np.nan) for w in windows]
+    rf = [read_reference(ref, s) for s in subs]
+    eo = gdal_ortho(src, model, correction, heights, subs, nodata=nodata)
     shifts = block_shifts(eo, rf, family, params, device)
     t = grid.transform
     # Pixels to metres on a north-up grid: t.a > 0 east per column, t.e < 0 north per row.

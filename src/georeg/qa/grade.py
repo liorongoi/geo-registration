@@ -93,6 +93,21 @@ class GradeInputs:
     #: EROS C images are never published with their raw RPC (architecture).
     eros_c: bool = False
 
+    @classmethod
+    def unsolved(cls, vendor_ce90_m: float, *, eros_c: bool = False) -> GradeInputs:
+        """A run that produced no correction (graded F whatever the other fields say)."""
+        return cls(
+            solved=False,
+            verifier_ce90_m=None,
+            estimated_ce90_m=0.0,
+            coverage=Coverage(0, 16, 0.0),
+            shift_only=False,
+            correction_m=0.0,
+            vendor_ce90_m=vendor_ce90_m,
+            pattern_z=0.0,
+            eros_c=eros_c,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class GradeResult:
