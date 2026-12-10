@@ -37,7 +37,6 @@ Memory has two modes, set by ``$GEOREG_MEMORY_MODE``:
 
 from __future__ import annotations
 
-import ctypes
 import math
 import os
 import sys
@@ -75,7 +74,8 @@ class WorkerLimits:
     threads: int
     #: Memory budget in bytes, or ``None`` when nothing limits it.
     memory_bytes: int | None = None
-    #: Enforce ``memory_bytes`` as a hard limit (Windows only) instead of a budget.
+    #: Enforce ``memory_bytes`` as a hard limit instead of a budget (Windows only; ignored
+    #: elsewhere, where ``detect_limits`` never sets it).
     hard_memory: bool = False
 
     def __post_init__(self) -> None:
@@ -83,11 +83,6 @@ class WorkerLimits:
             raise ValueError("threads must be at least 1")
         if self.memory_bytes is not None and self.memory_bytes < 1:
             raise ValueError("memory_bytes must be positive")
-        if self.hard_memory and sys.platform != "win32":
-            raise ValueError(
-                "hard memory limits are enforced on Windows only; on the cluster the pod's "
-                "memory limit is the hard limit"
-            )
 
 
 # ---------------------------------------------------------------- cgroups
@@ -201,6 +196,11 @@ def _hard_memory_mode() -> bool:
     mode = os.environ.get(MODE_VAR) or ("hard" if sys.platform == "win32" else "budget")
     if mode not in {"budget", "hard"}:
         raise ValueError(f"${MODE_VAR} must be 'budget' or 'hard', got {mode!r}")
+    if mode == "hard" and sys.platform != "win32":
+        raise ValueError(
+            f"${MODE_VAR}=hard is enforced on Windows only; on the cluster the pod's memory "
+            "limit is the hard limit"
+        )
     return mode == "hard"
 
 
@@ -278,6 +278,7 @@ def apply_limits(limits: WorkerLimits) -> None:
 
 
 if sys.platform == "win32":  # pragma: no cover (run by the Windows CI job)
+    import ctypes
     from ctypes import wintypes
 
     class _BasicLimits(ctypes.Structure):
