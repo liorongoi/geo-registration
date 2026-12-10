@@ -148,6 +148,8 @@ class Pools:
 
     interop: int = 64
     blas: list[int] = field(default_factory=list)
+    #: OpenCV's getNumThreads does not echo setNumThreads on every backend (macOS GCD).
+    opencv: list[int] = field(default_factory=list)
     started: bool = False
 
     def set_interop(self, n: int) -> None:
@@ -162,6 +164,7 @@ def pools(monkeypatch: pytest.MonkeyPatch) -> Iterator[Pools]:
     monkeypatch.setattr(limits_mod.torch, "get_num_interop_threads", lambda: fake.interop)
     monkeypatch.setattr(limits_mod.torch, "set_num_interop_threads", fake.set_interop)
     monkeypatch.setattr(limits_mod.threadpoolctl, "threadpool_limits", fake.blas.append)
+    monkeypatch.setattr(limits_mod.cv2, "setNumThreads", fake.opencv.append)
     before = numba.get_num_threads(), torch.get_num_threads()
     yield fake
     numba.set_num_threads(before[0])
@@ -174,6 +177,7 @@ def test_apply_caps_thread_pools(pools: Pools) -> None:
     assert torch.get_num_threads() == 1
     assert pools.interop == 1
     assert pools.blas == [1]
+    assert pools.opencv == [1]
     apply_limits(WorkerLimits(10_000))  # clipped to Numba's pool, no error
     assert numba.get_num_threads() == numba.config.NUMBA_NUM_THREADS
     assert pools.interop == 1  # never raised: it can only be set once

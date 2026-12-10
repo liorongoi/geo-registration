@@ -19,6 +19,7 @@ dependencies = [
     "rasterio==1.5.2",
     "httpx>=0.28",
     "numba>=0.61",
+    "opencv-python-headless>=4.11",
     "threadpoolctl>=3.8.0",
 ]
 
@@ -123,6 +124,7 @@ core_paths = [
     "src/georeg/parsers/*",
     "src/georeg/data/manifest.py",
     "src/georeg/matching/phasecorr.py",
+    "src/georeg/matching/classical.py",
     "src/georeg/preprocess/*",
     "src/georeg/compute/limits.py",
 ]
