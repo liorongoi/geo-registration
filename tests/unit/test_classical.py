@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+import cv2
+import numpy as np
+import pytest
+
+from georeg.matching.classical import SiftParams, sift_match
+
+
+def _scene(size: int, seed: int) -> np.ndarray:
+    """Blobby texture in [0, 1], like terrain at 1 m: features at several scales."""
+    rng = np.random.default_rng(seed)
+    img = np.zeros((size, size), np.float32)
+    for s in (3, 9, 27):
+        n = rng.normal(0, 1, (size, size)).astype(np.float32)
+        img += cv2.GaussianBlur(n, (0, 0), s) * s
+    img -= img.min()
+    return img / img.max()
+
+
+def _warp(img: np.ndarray, a: np.ndarray) -> np.ndarray:
+    h, w = img.shape
+    return cv2.warpAffine(img, a, (w, h), flags=cv2.INTER_CUBIC, borderValue=np.nan)
+
+
+def test_recovers_shift_and_small_rotation() -> None:
+    big = _scene(640, 1)
+    t = np.deg2rad(1.0)
+    a = np.array([[np.cos(t), -np.sin(t), 7.3], [np.sin(t), np.cos(t), -4.6]])
+    ref = _warp(big, a)[64:576, 64:576]
+    eo = big[64:576, 64:576]
+    m = sift_match(eo, ref)
+    assert m.count >= 50
+    assert m.affine is not None
+    # The tile affine maps EO tile coordinates to ref tile coordinates: same as `a` with
+    # the crop offset applied.
+    expect = a.copy()
+    expect[:, 2] += a[:, :2] @ [64, 64] - [64, 64]
+    np.testing.assert_allclose(m.affine[:, :2], expect[:, :2], atol=2e-3)
+    np.testing.assert_allclose(m.affine[:, 2], expect[:, 2], atol=0.2)
+    res = m.ref_xy - (m.eo_xy @ expect[:, :2].T + expect[:, 2])
+    assert np.median(np.hypot(*res.T)) < 0.5
+    assert np.all((m.score > 0) & (m.score <= 1))
+
+
+def test_search_radius_and_validity_mask() -> None:
+    big = _scene(512, 2)
+    shifted = np.roll(big, (40, 0), axis=(0, 1))
+    # A 40 px shift is beyond a 32 px search radius: nothing survives.
+    assert sift_match(big, shifted).count == 0
+    assert sift_match(big, shifted, params=SiftParams(max_shift_px=50)).count > 20
+    # With the whole EO tile masked out, nothing is detected.
+    zero = np.zeros_like(big)
+    assert sift_match(big, big, eo_weight=zero).count == 0
+
+
+def test_flat_and_nan_tiles_give_no_matches() -> None:
+    flat = np.full((128, 128), 0.5, np.float32)
+    m = sift_match(flat, flat)
+    assert m.count == 0
+    assert m.affine is None
+    nan = np.full((128, 128), np.nan, np.float32)
+    assert sift_match(nan, _scene(128, 3)).count == 0
+
+
+def test_argument_checks() -> None:
+    a = np.zeros((10, 10), np.float32)
+    with pytest.raises(ValueError, match="same shape"):
+        sift_match(a, a[:5])
+    with pytest.raises(ValueError, match="same shape"):
+        sift_match(a, a, eo_weight=a[:5])
+    with pytest.raises(ValueError, match="ratio"):
+        SiftParams(ratio=0.0)
+    with pytest.raises(ValueError, match="max_shift_px"):
+        SiftParams(ransac_px=0.0)
