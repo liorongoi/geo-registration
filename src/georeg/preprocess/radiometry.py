@@ -53,24 +53,36 @@ class RadiometryParams:
     #: Histogram bins for CLAHE.
     bins: int = 256
 
+    def __post_init__(self) -> None:
+        w = self.rgb_weights
+        if min(w) < 0 or not sum(w) > 0:
+            raise ValueError("rgb_weights must be non-negative with a positive sum")
+        if not 0.0 <= self.low_pct < self.high_pct <= 100.0:
+            raise ValueError("0 <= low_pct < high_pct <= 100 is required")
+        if self.clahe_tiles < 1 or self.bins < 2 or self.clahe_clip <= 0:
+            raise ValueError("clahe_tiles >= 1, bins >= 2 and clahe_clip > 0 are required")
+
 
 # ---------------------------------------------------------------- helpers
 
 
 def _valid_sample(img: F32, weight: F32 | None, min_weight: float) -> F32:
-    """Finite pixels with ``weight >= min_weight``, from a regular subsample of the tile."""
-    k = max(1, math.isqrt(img.size // _SAMPLE))
-    while True:
+    """Finite pixels with ``weight >= min_weight``, from a regular subsample of the tile.
+
+    A small or thin valid area can fall between the subsample's rows and columns; when
+    the subsample finds too few valid pixels, every pixel is read instead.
+    """
+
+    def take(k: int) -> F32:
         x = img[::k, ::k]
         ok = np.isfinite(x)
         if weight is not None:
             ok &= weight[::k, ::k] >= min_weight
-        sample = np.asarray(x[ok], dtype=np.float32)
-        # A small or thin valid area can fall between the subsample's rows and columns:
-        # then read every pixel rather than report too few (or no) valid ones.
-        if k == 1 or sample.size >= _SAMPLE // 16:
-            return sample
-        k = 1
+        return np.asarray(x[ok], dtype=np.float32)
+
+    k = max(1, math.isqrt(img.size // _SAMPLE))
+    sample = take(k)
+    return take(1) if k > 1 and sample.size < _SAMPLE // 16 else sample
 
 
 def _check_weight(img: F32, weight: F32 | None) -> None:
@@ -86,13 +98,9 @@ def luminance(rgb: NDArray[np.generic], params: RadiometryParams = RadiometryPar
     rgb = np.asarray(rgb)
     if rgb.ndim != 3 or rgb.shape[0] != 3:
         raise ValueError("rgb must have shape (3, rows, cols)")
-    w = np.asarray(params.rgb_weights, dtype=np.float32)
-    if np.any(w < 0) or not w.sum() > 0:
-        raise ValueError("rgb_weights must be non-negative with a positive sum")
-    w = w / w.sum()
-    out: F32 = rgb[0].astype(np.float32) * w[0]
-    out += rgb[1].astype(np.float32) * w[1]
-    out += rgb[2].astype(np.float32) * w[2]
+    w = np.asarray(params.rgb_weights, dtype=np.float64)
+    out = np.empty(rgb.shape[1:], dtype=np.float32)
+    _luminance(np.ascontiguousarray(rgb), w / w.sum(), out)
     return out
 
 
@@ -106,15 +114,14 @@ def percentile_stretch(
     valid pixels, or a flat one, comes back as all 0 (NaN where NaN).
     """
     _check_weight(img, weight)
-    if not 0.0 <= params.low_pct < params.high_pct <= 100.0:
-        raise ValueError("0 <= low_pct < high_pct <= 100 is required")
-    img = np.asarray(img, dtype=np.float32)
+    img = np.ascontiguousarray(img, dtype=np.float32)
     sample = _valid_sample(img, weight, params.min_weight)
     lo, hi = np.percentile(sample, [params.low_pct, params.high_pct]) if sample.size else (0, 0)
     if not hi > lo:
         return np.where(np.isnan(img), np.float32(np.nan), np.float32(0.0))
-    out = (img - np.float32(lo)) * np.float32(1.0 / (hi - lo))
-    return np.clip(out, 0.0, 1.0, out=out)
+    out = np.empty_like(img)
+    _stretch(img, float(lo), 1.0 / float(hi - lo), out)
+    return out
 
 
 def match_histogram(
@@ -158,7 +165,7 @@ def match_histogram(
     start = np.cumsum(np.bincount(cell, minlength=cells)) - 1
     np.clip(start, 0, sq.size - 2, out=start)
     slope = np.diff(rq_run) / np.diff(sq)
-    _quantile_map(src, float(sq[0]), float(step), start, sq, rq_run, slope, out)
+    _quantile_map(src, float(step), start, sq, rq_run, slope, out)
     return out
 
 
@@ -173,11 +180,11 @@ def _quantiles(x: F32, n: int) -> F64:
 
 
 def _quantile_map_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
-    x: F32, x0: float, step: float, start: I64, sq: F64, rq: F64, slope: F64, out: F32
+    x: F32, step: float, start: I64, sq: F64, rq: F64, slope: F64, out: F32
 ) -> None:
     """Piecewise-linear map from levels ``sq`` to ``rq``, clamped at both ends.
 
-    ``start[c]`` is about the interval holding ``x0 + c * step``; each pixel starts there
+    ``start[c]`` is about the interval holding ``sq[0] + c * step``; each pixel starts there
     and walks to its own interval. ``slope`` is each interval's gradient.
     """
     h, w = x.shape
@@ -192,7 +199,7 @@ def _quantile_map_kernel(  # noqa: PLR0917 (Numba kernels take positional argume
                 out[i, j] = math.nan
                 continue
             u = min(max(float(v), lo), hi)
-            k = start[min(int((u - x0) / step), last)]
+            k = start[min(int((u - lo) / step), last)]
             while k < top and sq[k + 1] <= u:
                 k += 1
             while k > 0 and sq[k] > u:
@@ -208,8 +215,8 @@ def _clahe_hist_kernel(  # noqa: PLR0917 (Numba kernels take positional argument
 ) -> None:
     """Clipped, redistributed cumulative histogram of each tile, as a [0, 1] LUT."""
     h, w = img.shape
-    th = (h + ty - 1) // ty
-    tw = (w + tx - 1) // tx
+    th = -(-h // ty)
+    tw = -(-w // tx)
     for t in numba.prange(ty * tx):
         a = t // tx
         b = t - a * tx
@@ -242,11 +249,19 @@ def _clahe_apply_kernel(img: F32, luts: F32, out: F32) -> None:
     """Bilinear blend of the four nearest tiles' LUTs at each pixel."""
     h, w = img.shape
     ty, tx, bins = luts.shape
-    th = (h + ty - 1) // ty
-    tw = (w + tx - 1) // tx
+    th = -(-h // ty)
+    tw = -(-w // tx)
+    # Column blend positions are the same on every row: work them out once.
+    b0s = np.empty(w, np.int64)
+    wxs = np.empty(w)
+    for j in range(w):
+        fx = min(max((j + 0.5) / tw - 0.5, 0.0), tx - 1.0)
+        b0s[j] = min(int(fx), max(tx - 2, 0))
+        wxs[j] = fx - b0s[j]
+    b_step = 1 if tx > 1 else 0
     for i in numba.prange(h):
         fy = min(max((i + 0.5) / th - 0.5, 0.0), ty - 1.0)
-        a0 = int(fy)
+        a0 = min(int(fy), max(ty - 2, 0))
         a1 = min(a0 + 1, ty - 1)
         wy = fy - a0
         for j in range(w):
@@ -255,17 +270,47 @@ def _clahe_apply_kernel(img: F32, luts: F32, out: F32) -> None:
                 out[i, j] = math.nan
                 continue
             k = min(max(int(v * bins), 0), bins - 1)
-            fx = min(max((j + 0.5) / tw - 0.5, 0.0), tx - 1.0)
-            b0 = int(fx)
-            b1 = min(b0 + 1, tx - 1)
-            wx = fx - b0
+            b0 = b0s[j]
+            b1 = b0 + b_step
+            wx = wxs[j]
             top = luts[a0, b0, k] * (1.0 - wx) + luts[a0, b1, k] * wx
             bottom = luts[a1, b0, k] * (1.0 - wx) + luts[a1, b1, k] * wx
             out[i, j] = top * (1.0 - wy) + bottom * wy
 
 
+def _luminance_kernel(rgb: NDArray[np.generic], w: F64, out: F32) -> None:
+    _, h, wd = rgb.shape
+    for i in numba.prange(h):
+        for j in range(wd):
+            out[i, j] = w[0] * rgb[0, i, j] + w[1] * rgb[1, i, j] + w[2] * rgb[2, i, j]
+
+
+def _stretch_kernel(img: F32, lo: float, scale: float, out: F32) -> None:
+    """``clip((img - lo) * scale, 0, 1)`` in one pass; NaN stays NaN, inf becomes NaN."""
+    h, w = img.shape
+    for i in numba.prange(h):
+        for j in range(w):
+            v = img[i, j]
+            if math.isfinite(v):
+                out[i, j] = min(max((v - lo) * scale, 0.0), 1.0)
+            else:
+                out[i, j] = math.nan
+
+
 _clahe_hist = cast(Callable[..., None], JIT(_clahe_hist_kernel))
 _clahe_apply = cast(Callable[..., None], JIT(_clahe_apply_kernel))
+_luminance = cast(Callable[..., None], JIT(_luminance_kernel))
+_stretch = cast(Callable[..., None], JIT(_stretch_kernel))
+
+
+def _tile_count(n: int, k: int) -> int:
+    """Tiles of equal size ``ceil(n / k)`` along an axis of ``n``, none of them empty.
+
+    Equal sizes matter: the clip limit scales with a tile's pixel count, so a short last
+    tile would get a different table. 8 tiles over 10 rows become 5 tiles of 2 rows.
+    """
+    size = -(-n // min(k, n))
+    return -(-n // size)
 
 
 def clahe(img: F32, params: RadiometryParams = RadiometryParams()) -> F32:
@@ -276,16 +321,11 @@ def clahe(img: F32, params: RadiometryParams = RadiometryParams()) -> F32:
     and its cumulative histogram becomes a lookup table. Each pixel blends the tables of
     the four nearest region centres. NaN pixels are ignored and stay NaN.
     """
-    if params.clahe_tiles < 1 or params.bins < 2 or params.clahe_clip <= 0:
-        raise ValueError("clahe_tiles >= 1, bins >= 2 and clahe_clip > 0 are required")
     img = np.ascontiguousarray(img, dtype=np.float32)
     if img.ndim != 2 or not img.size:
         raise ValueError("img must be a non-empty 2-D array")
     h, w = img.shape
-    # Tiles are ceil(h / n) rows tall; drop the trailing ones that would hold no rows
-    # (such as 8 tiles over 10 rows), so no pixel blends with an empty tile's table.
-    ty = -(-h // -(-h // min(params.clahe_tiles, h)))
-    tx = -(-w // -(-w // min(params.clahe_tiles, w)))
+    ty, tx = _tile_count(h, params.clahe_tiles), _tile_count(w, params.clahe_tiles)
     luts = np.empty((ty, tx, params.bins), dtype=np.float32)
     _clahe_hist(img, ty, tx, params.bins, params.clahe_clip, luts)
     out = np.empty_like(img)
@@ -305,7 +345,7 @@ def harmonise(
     ``ortho`` is either one band or (3, rows, cols) RGB. The weights are the two validity
     rasters. Returns both tiles as float32 in [0, 1], ready for matching.
     """
-    band = luminance(ortho, params) if ortho.ndim == 3 else ortho.astype(np.float32)
+    band = luminance(ortho, params) if ortho.ndim == 3 else np.asarray(ortho, np.float32)
     if band.shape != np.shape(eo):
         raise ValueError("eo and ortho must cover the same grid (same rows and cols)")
     e = percentile_stretch(eo, eo_weight, params)
