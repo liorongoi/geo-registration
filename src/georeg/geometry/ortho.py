@@ -104,6 +104,16 @@ def _keys(t: float) -> float:
     return 0.0
 
 
+@JIT_INLINE
+def _lerp(a: float, b: float, t: float) -> float:
+    """``a + t (b - a)`` that ignores the end with zero weight, so a NaN there is not spread."""
+    if t == 0.0:
+        return a
+    if t == 1.0:
+        return b
+    return a * (1.0 - t) + b * t
+
+
 def _resample_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
     img: F32, row0: int, col0: int, line: F64, samp: F64, cubic: bool, out: F32,
     valid: NDArray[np.bool_],
@@ -132,15 +142,17 @@ def _resample_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
                     for dc in range(-1, 3):
                         cc = min(max(c + dc, 0), cols - 1)
                         wgt = wy * _keys(tx - dc)
+                        if wgt == 0.0:  # 0 * NaN would void a defined value
+                            continue
                         acc += wgt * img[rr, cc]
                         wsum += wgt
                 v = acc / wsum
             else:
                 r1 = min(r + 1, rows - 1)
                 c1 = min(c + 1, cols - 1)
-                top = img[r, c] * (1.0 - tx) + img[r, c1] * tx
-                bottom = img[r1, c] * (1.0 - tx) + img[r1, c1] * tx
-                v = top * (1.0 - ty) + bottom * ty
+                top = _lerp(img[r, c], img[r, c1], tx)
+                bottom = _lerp(img[r1, c], img[r1, c1], tx)
+                v = _lerp(top, bottom, ty)
             if math.isfinite(v):
                 out[i, j] = v
                 valid[i, j] = True
@@ -171,11 +183,17 @@ def ground_coordinates(grid: TargetGrid, step: int = 32) -> tuple[F64, F64]:
     x = t.c + cc * t.a + rr * t.b
     y = t.f + cc * t.d + rr * t.e
     lon_n, lat_n = rasterio.warp.transform(grid.crs, WGS84, x.ravel(), y.ravel())
+    lon_n = np.asarray(lon_n).reshape(cc.shape)
+    # Make longitudes continuous across the antimeridian before interpolating them.
+    ref = lon_n.flat[0]
+    lon_n = ref + (lon_n - ref + 180.0) % 360.0 - 180.0
     shape = (grid.height, grid.width)
     lon = np.empty(shape)
     lat = np.empty(shape)
-    _upsample(_stretch(np.asarray(lon_n).reshape(cc.shape), nr, nc, step), step, lon)
+    _upsample(_stretch(lon_n, nr, nc, step), step, lon)
     _upsample(_stretch(np.asarray(lat_n).reshape(cc.shape), nr, nc, step), step, lat)
+    if np.abs(lon_n).max() > 180.0:
+        lon = (lon + 180.0) % 360.0 - 180.0
     return lon, lat
 
 
@@ -209,13 +227,22 @@ def resample(
     band: int = 1,
     method: Resampling = Resampling.BILINEAR,
 ) -> tuple[F32, NDArray[np.bool_]]:
-    """Read only the image window under (line, samp) and resample it there."""
+    """Resample one band of ``src`` at image positions (line, samp).
+
+    ``line`` and ``samp`` are image pixels in the RPC convention (pixel centres at integer
+    coordinates) and have the same shape, which is also the shape of both outputs. Only
+    the image window under the finite positions is read. Returns float32 values, NaN where
+    invalid, and a mask that is True where the position lies inside the image and every
+    input pixel with a non-zero weight is valid. ``method`` may also be given by name.
+    """
+    method = Resampling(method)
+    cubic = method == Resampling.CUBIC
     out = np.full(line.shape, np.nan, dtype=np.float32)
     valid = np.zeros(line.shape, dtype=bool)
     finite = np.isfinite(line) & np.isfinite(samp)
     if not finite.any():
         return out, valid
-    pad = 2 if method is Resampling.CUBIC else 1
+    pad = 2 if cubic else 1
     r0 = max(math.floor(float(line[finite].min())) - pad, 0)
     c0 = max(math.floor(float(samp[finite].min())) - pad, 0)
     r1 = min(math.ceil(float(line[finite].max())) + pad + 1, src.height)
@@ -225,7 +252,7 @@ def resample(
     window = Window(c0, r0, c1 - c0, r1 - r0)
     img = src.read(band, window=window, out_dtype="float32", masked=True).filled(np.nan)
     with np.errstate(all="ignore"):
-        _resample(img, r0, c0, line, samp, method is Resampling.CUBIC, out, valid)
+        _resample(img, r0, c0, line, samp, cubic, out, valid)
     return out, valid
 
 
@@ -238,7 +265,12 @@ def orthorectify(
     band: int = 1,
     method: Resampling = Resampling.BILINEAR,
 ) -> OrthoResult:
-    """Orthorectify one band of ``src`` onto ``grid``."""
+    """Orthorectify one band of ``src`` onto ``grid``.
+
+    Every output array has the grid's shape (height, width). ``values`` are float32, NaN
+    where ``valid`` is False; ``line`` and ``samp`` are the image positions (RPC
+    convention, pixel centres at integer coordinates) of the target pixel centres.
+    """
     lon, lat = ground_coordinates(grid)
     line, samp = image_coordinates(model, heights, lon, lat)
     values, valid = resample(src, line, samp, band=band, method=method)

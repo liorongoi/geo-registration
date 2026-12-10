@@ -52,7 +52,7 @@ def scene_model(
         "samp_num": poly({0: -0.002, 1: 1.01, 2: 0.02, 3: -0.01}),
         "samp_den": poly({0: 1.0}),
     }
-    return RpcModel.from_coefficients(coeffs, **(scene or SCENE))
+    return RpcModel.from_coefficients(coeffs, **(SCENE if scene is None else scene))
 
 
 def ground_points(model: RpcModel, n: int, seed: int = 1) -> tuple[F64, F64, F64]:

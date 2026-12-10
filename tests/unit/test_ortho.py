@@ -7,6 +7,8 @@ import numpy as np
 import pytest
 import rasterio
 import rasterio.warp
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from rasterio.crs import CRS
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.transform import from_origin
@@ -117,9 +119,9 @@ def test_agrees_with_gdal_warp(tmp_path: Path) -> None:
                        dtype="float32", crs="EPSG:4326", transform=DEM_T) as dst:  # fmt: skip
         dst.write(DEM.astype(np.float32), 1)
     grid = _utm_grid()
-    ours = orthorectify(_open(img), MODEL, HEIGHTS, grid)
     gdal = np.full((grid.height, grid.width), np.nan, np.float32)
     with _open(img) as src:
+        ours = orthorectify(src, MODEL, HEIGHTS, grid)
         rasterio.warp.reproject(
             rasterio.band(src, 1), gdal, rpcs=src.rpcs, dst_crs=UTM36N,
             dst_transform=grid.transform, resampling=GdalResampling.bilinear,
@@ -180,3 +182,65 @@ def test_argument_checks() -> None:
         TargetGrid(UTM36N, from_origin(0, 0, 1, 1), 0, 5)
     with pytest.raises(ValueError, match="step"):
         ground_coordinates(_utm_grid(), step=0)
+
+
+@settings(max_examples=50, deadline=None)
+@given(
+    st.lists(st.floats(0.0, SIZE - 1.0), min_size=2, max_size=2),
+    st.sampled_from(list(Resampling)),
+)
+def test_ramps_property(ramps: Path, pos: list[float], method: Resampling) -> None:
+    """Both methods reproduce linear ramps inside the image.
+
+    Cubic replicates the edge pixel, so it is exact only a pixel or more from the edge.
+    """
+    if method == Resampling.CUBIC:
+        pos = [min(max(p, 1.0), SIZE - 2.0) for p in pos]
+    line = np.array([[pos[0]]])
+    samp = np.array([[pos[1]]])
+    with _open(ramps) as src:
+        rows, valid = resample(src, line, samp, band=1, method=method)
+        cols, _ = resample(src, line, samp, band=2, method=method)
+    assert valid.all()
+    assert rows[0, 0] == pytest.approx(pos[0], abs=2e-3)
+    assert cols[0, 0] == pytest.approx(pos[1], abs=2e-3)
+
+
+def test_method_by_name(ramps: Path) -> None:
+    line = np.array([[10.25]])
+    samp = np.array([[10.75]])
+    with _open(ramps) as src:
+        by_name = resample(src, line, samp, method="cubic")  # type: ignore[arg-type]
+        by_enum = resample(src, line, samp, method=Resampling.CUBIC)
+        np.testing.assert_array_equal(by_name[0], by_enum[0])
+        with pytest.raises(ValueError, match="nearest"):
+            resample(src, line, samp, method="nearest")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("method", list(Resampling))
+def test_pixel_centre_next_to_nodata_is_valid(tmp_path: Path, method: Resampling) -> None:
+    data = np.full((1, SIZE, SIZE), 7.0, np.float32)
+    data[0, 101, :] = np.nan
+    data[0, SIZE - 2, :] = np.nan
+    img = _image(tmp_path / "row.tif", data)
+    line = np.array([[100.0, SIZE - 1.0]])
+    samp = np.array([[50.0, 50.0]])
+    with _open(img) as src:
+        values, valid = resample(src, line, samp, method=method)
+    assert valid.all()
+    np.testing.assert_allclose(values, 7.0)
+
+
+def test_lattice_across_the_antimeridian() -> None:
+    utm60 = CRS.from_epsg(32660)
+    x, y = rasterio.warp.transform(CRS.from_epsg(4326), utm60, [179.99], [-17.0])
+    grid = TargetGrid(utm60, from_origin(x[0], y[0], 10.0, 10.0), 301, 40)
+    lon, _ = ground_coordinates(grid, step=32)
+    c, r = np.meshgrid(np.arange(grid.width) + 0.5, np.arange(grid.height) + 0.5)
+    gx, gy = grid.transform @ (c, r)
+    d_lon, _ = rasterio.warp.transform(utm60, CRS.from_epsg(4326), gx.ravel(), gy.ravel())
+    d_lon = np.asarray(d_lon).reshape(gx.shape)
+    assert (lon < 0).any()
+    assert (lon > 0).any()
+    diff = (lon - d_lon + 180.0) % 360.0 - 180.0
+    assert np.abs(diff).max() < 1e-8  # ~1 mm; without unwrapping it is ~360
