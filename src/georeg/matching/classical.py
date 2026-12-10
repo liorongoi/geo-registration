@@ -31,7 +31,7 @@ from georeg.geometry._kernels import F32, F64, JIT
 _MIN_FIT = 3  # an affine needs three point pairs
 #: Most grid cells per side in guided matching. Cells are at least ``max_shift_px`` wide;
 #: this cap keeps the cell index small when the search radius is tiny next to the tile.
-_MAX_CELLS = 1024
+_MAX_CELLS = 256
 #: Keypoints closer than this many ``KeyPoint.size`` to an invalid pixel are dropped: their
 #: Gaussian-weighted orientation and descriptor windows would encode the no-data edge, and
 #: tiles on one grid share that edge, so such keypoints match each other at zero shift.
@@ -173,8 +173,8 @@ def _guided_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
     score: F64,
 ) -> None:
     """For each EO keypoint, the best and second-best orthophoto descriptors within
-    ``radius`` pixels; ``best`` is -1 where the ratio test fails or fewer than two
-    candidates lie within the radius.
+    ``radius`` pixels. ``best`` (preset to -1) and ``score`` are written only where the
+    ratio test passes, which needs at least two candidates within the radius.
 
     ``xb``/``db`` are sorted by grid cell (``cell`` px squares, row-major) and the
     orthophoto keypoints of cell ``c`` are ``start[c]:start[c + 1]``; with ``cell >= radius``
@@ -200,18 +200,17 @@ def _guided_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
                     for k in range(ndim):
                         t = da[i, k] - db[j, k]
                         d += t * t
+                        if d >= d2:
+                            break  # cannot be first or second best: skip the rest
                     if d < d1:
                         d2 = d1
                         d1 = d
                         j1 = j
                     elif d < d2:
                         d2 = d
-        if j1 >= 0 and d2 < np.inf and d1 < ratio * ratio * d2:
+        if d2 < np.inf and d1 < ratio * ratio * d2:  # d2 finite: two candidates seen
             best[i] = j1
             score[i] = 1.0 - math.sqrt(d1 / d2)
-        else:
-            best[i] = -1
-            score[i] = 0.0
 
 
 _guided = cast(Callable[..., None], JIT(_guided_kernel))
@@ -235,13 +234,14 @@ def _guided_match(
     key = cxy[:, 1] * ncx + cxy[:, 0]
     order = np.argsort(key, kind="stable")
     start = np.searchsorted(key[order], np.arange(ncx * ncy + 1)).astype(np.intp)
-    best = np.empty(len(xa), np.intp)
-    score = np.empty(len(xa))
+    xb_s = xb[order]  # sorted by cell; ``best`` indexes this order
+    best = np.full(len(xa), -1, np.intp)
+    score = np.zeros(len(xa))
     _guided(
-        np.ascontiguousarray(xa_g),
+        xa_g,
         np.ascontiguousarray(da),
-        np.ascontiguousarray(xb_g[order]),
-        np.ascontiguousarray(db[order]),
+        xb_s - lo,
+        db[order],
         start,
         ncx,
         ncy,
@@ -252,7 +252,7 @@ def _guided_match(
         score,
     )
     ok = best >= 0
-    return xa[ok], xb[order][best[ok]], score[ok]
+    return xa[ok], xb_s[best[ok]], score[ok]
 
 
 def sift_match(
@@ -274,7 +274,7 @@ def sift_match(
     sift = cv2.SIFT.create(nfeatures=params.max_features)
     xa, da = _detect(sift, a, ma)
     xb, db = _detect(sift, b, mb)
-    if da is None or db is None or len(xa) < 2 or len(xb) < 2:
+    if da is None or db is None:
         return _empty()
     pa, pb, score = _unique_pairs(*_guided_match(xa, da, xb, db, params))
     if len(pa) < params.min_inliers:
