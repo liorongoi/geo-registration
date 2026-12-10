@@ -183,6 +183,11 @@ def test_machine_key_is_stable_and_safe() -> None:
     assert info.key == machine_info(CPU).key
     assert all(ch.isalnum() or ch == "-" for ch in info.key)
     assert info.to_dict()["key"] == info.key
+    # A capped run (fewer threads than cores) gets its own baseline; an uncapped one keeps
+    # the key it always had.
+    full = replace(info, threads=info.cpu_count)
+    assert "-t" not in full.key.rsplit("-", 1)[-1]
+    assert replace(info, cpu_count=16, threads=8).key.endswith("-t8")
 
 
 def test_mps_key_uses_chip_model() -> None:

@@ -15,6 +15,7 @@ import torch
 
 from georeg.compute import ComputeDevice
 from georeg.compute.device import cpu_model
+from georeg.compute.limits import THREADS_VAR
 
 
 def git_sha() -> str | None:
@@ -37,6 +38,8 @@ class MachineInfo:
     arch: str
     cpu: str
     cpu_count: int
+    #: CPU threads the run was capped to with ``$GEOREG_THREADS``, else ``cpu_count``.
+    threads: int
     device_kind: str
     device_name: str
     python: str
@@ -49,6 +52,8 @@ class MachineInfo:
         upgrade that slows things down shows up as a regression instead of a new baseline.
         """
         raw = f"{self.os}-{self.arch}-{self.device_kind}-{self.device_name}"
+        if self.threads != self.cpu_count:  # a capped run is its own baseline
+            raw += f"-t{self.threads}"
         return re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
 
     def to_dict(self) -> dict[str, Any]:
@@ -61,6 +66,7 @@ def machine_info(device: ComputeDevice) -> MachineInfo:
         arch=platform.machine(),
         cpu=cpu_model(),
         cpu_count=os.cpu_count() or 1,
+        threads=torch.get_num_threads() if os.environ.get(THREADS_VAR) else (os.cpu_count() or 1),
         device_kind=device.kind.value,
         device_name=device.name,
         python=sys.version.split()[0],
