@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,8 +9,14 @@ import numba
 import pytest
 import torch
 
-from georeg.compute import WorkerLimits, apply_limits, detect_limits, thread_env
 from georeg.compute import limits as limits_mod
+from georeg.compute.limits import (
+    WorkerLimits,
+    apply_limits,
+    detect_limits,
+    limit_this_thread,
+    thread_env,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -21,10 +28,8 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def detect(root: Path, proc: str = "") -> WorkerLimits:
     """detect_limits on a fake cgroup tree, with /proc/self/cgroup holding ``proc``."""
-    proc_file = root / "proc-self-cgroup"
-    proc_file.parent.mkdir(parents=True, exist_ok=True)
-    proc_file.write_text(proc, encoding="ascii")
-    return detect_limits(root, proc_file)
+    _write(root, "proc-self-cgroup", proc)
+    return detect_limits(root, root / "proc-self-cgroup")
 
 
 def _write(root: Path, rel: str, text: str) -> None:
@@ -93,8 +98,8 @@ def test_no_cgroup_uses_affinity(tmp_path: Path) -> None:
 
 
 def test_environment_overrides_cgroup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _write(tmp_path, "cpu.max", "200000 100000")
-    _write(tmp_path, "memory.max", str(8 << 30))
+    _write(tmp_path, "cpu.max", "garbage")  # never read: the overrides are set
+    _write(tmp_path, "memory.max", "garbage")
     monkeypatch.setenv(limits_mod.THREADS_VAR, "16")
     monkeypatch.setenv(limits_mod.MEMORY_VAR, "512")
     assert detect(tmp_path) == WorkerLimits(16, 512 << 20)
@@ -194,21 +199,14 @@ def test_affinity_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     assert limits_mod._affinity_cpus() == 1
 
 
-def test_apply_caps_opencv_when_present(monkeypatch: pytest.MonkeyPatch, pools: Pools) -> None:
-    calls: list[int] = []
+def test_limit_this_thread_is_per_thread(pools: Pools) -> None:
+    seen: list[int] = []
 
-    class FakeCv2:
-        @staticmethod
-        def setNumThreads(n: int) -> None:  # noqa: N802 (OpenCV's name)
-            calls.append(n)
+    def worker() -> None:
+        limit_this_thread(WorkerLimits(1))
+        seen.append(numba.get_num_threads())
 
-    monkeypatch.setattr(limits_mod.importlib, "import_module", lambda _: FakeCv2)
-    apply_limits(WorkerLimits(2))
-    assert calls == [2]
-
-    def missing(name: str) -> None:
-        raise ModuleNotFoundError(name)
-
-    monkeypatch.setattr(limits_mod.importlib, "import_module", missing)
-    apply_limits(WorkerLimits(2))  # no OpenCV: nothing to cap, no error
-    assert calls == [2]
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join()
+    assert seen == [1]

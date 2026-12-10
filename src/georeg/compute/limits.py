@@ -3,15 +3,21 @@
 A worker is one process that runs jobs. Several share a host or a container, so each must
 stay inside its share of the CPUs and memory instead of sizing itself from the whole
 machine. Several libraries run their own thread pools: Numba (masks, geometry kernels),
-PyTorch (FFTs and CPU matchers), OpenCV (classical features) and BLAS/OpenMP (NumPy
-linear algebra). Left alone, each starts one thread per host core, so a 4-CPU container
-on a 64-core node runs hundreds of threads that fight over 4 CPUs.
+PyTorch (FFTs and CPU matchers) and BLAS/OpenMP (NumPy linear algebra). Left alone, each
+starts one thread per host core, so a 4-CPU container on a 64-core node runs hundreds of
+threads that fight over 4 CPUs.
 
 ``detect_limits`` finds the worker's share: ``$GEOREG_THREADS`` and ``$GEOREG_MEMORY_MB``
 first, then the tightest cgroup limit on the process's own cgroup and its ancestors
-(Linux, v2 or v1), then the CPUs this process may run on. ``apply_limits`` caps the
-thread pools to it. ``thread_env`` gives the variables a child worker process needs,
-because some pools (OpenMP, BLAS, Numba) read their size only at start.
+(Linux, v2 or v1), then the CPUs this process may run on.
+
+Two ways to apply it, best first:
+
+- Start the worker process with ``thread_env(limits)`` merged into its environment. Every
+  pool then starts at its cap, in every thread, with nothing more to call.
+- Otherwise call ``apply_limits`` once at worker start, before any PyTorch work, and
+  ``limit_this_thread`` in every other thread that runs Numba kernels (Numba's setting is
+  per thread).
 
 The memory figure is a budget, not an enforced limit: callers size tile batches and
 prefetch queues from it. A hard limit (``RLIMIT_AS``) would break CUDA and Numba, which
@@ -20,7 +26,6 @@ reserve far more address space than they use.
 
 from __future__ import annotations
 
-import importlib
 import math
 import os
 from dataclasses import dataclass
@@ -64,6 +69,9 @@ class WorkerLimits:
             raise ValueError("memory_bytes must be positive")
 
 
+# ---------------------------------------------------------------- cgroups
+
+
 def _read(path: Path) -> str | None:
     """Contents of a cgroup file, or ``None`` where the file does not exist."""
     try:
@@ -72,7 +80,7 @@ def _read(path: Path) -> str | None:
         return None
 
 
-def _cgroup_int(path: Path, text: str) -> int:
+def _parse(path: Path, text: str) -> int:
     try:
         return int(text)
     except ValueError:
@@ -82,37 +90,31 @@ def _cgroup_int(path: Path, text: str) -> int:
         ) from None
 
 
-def _cpu_v2(d: Path) -> int | None:
-    text = _read(d / "cpu.max")  # "max 100000" or "<quota> <period>"
-    if text is None or text.startswith("max"):
+def _read_int(path: Path) -> int | None:
+    text = _read(path)
+    return None if text is None or text == "max" else _parse(path, text)
+
+
+def _cpus(quota: int | None, period: int | None) -> int | None:
+    """CPUs a quota allows, rounded up (2.5 CPUs need 3 threads to use them)."""
+    if quota is None or period is None or quota <= 0:  # v1 writes -1 for no quota
         return None
-    quota, _, period = text.partition(" ")
-    return _quota(d / "cpu.max", quota, period or "100000")
+    return max(1, math.ceil(quota / period))
+
+
+def _cpu_v2(d: Path) -> int | None:
+    path = d / "cpu.max"  # "max <period>" or "<quota> <period>"
+    quota, _, period = (_read(path) or "max").partition(" ")
+    return None if quota == "max" else _cpus(_parse(path, quota), _parse(path, period))
 
 
 def _cpu_v1(d: Path) -> int | None:
-    quota, period = _read(d / "cpu.cfs_quota_us"), _read(d / "cpu.cfs_period_us")
-    if quota is None or period is None or quota.startswith("-"):  # -1: no quota
-        return None
-    return _quota(d / "cpu.cfs_quota_us", quota, period)
-
-
-def _quota(path: Path, quota: str, period: str) -> int:
-    """CPUs a quota allows, rounded up (2.5 CPUs need 3 threads to use them)."""
-    return max(1, math.ceil(_cgroup_int(path, quota) / _cgroup_int(path, period)))
-
-
-def _memory_v2(d: Path) -> int | None:
-    text = _read(d / "memory.max")
-    return None if text is None or text == "max" else _cgroup_int(d / "memory.max", text)
+    return _cpus(_read_int(d / "cpu.cfs_quota_us"), _read_int(d / "cpu.cfs_period_us"))
 
 
 def _memory_v1(d: Path) -> int | None:
-    text = _read(d / "memory.limit_in_bytes")
-    if text is None:
-        return None
-    limit = _cgroup_int(d / "memory.limit_in_bytes", text)
-    return None if limit >= _V1_UNLIMITED else limit
+    limit = _read_int(d / "memory.limit_in_bytes")
+    return None if limit is None or limit >= _V1_UNLIMITED else limit
 
 
 def _own_cgroups(proc_cgroup: Path) -> dict[str, str]:
@@ -125,29 +127,36 @@ def _own_cgroups(proc_cgroup: Path) -> dict[str, str]:
     return paths
 
 
-def _chain(mount: Path, path: str) -> list[Path]:
+def _chain(mount: Path, own: dict[str, str], controller: str) -> list[Path]:
     """The mount point and, below it, the process's cgroup and each of its ancestors.
 
     A container with its own cgroup namespace sees its cgroup at the mount point; a
     systemd service or a host-namespace container sees its path below it. Directories that
     are not there are harmless: their files read as absent.
     """
-    parts = PurePosixPath(path or "/").parts[1:]
-    return [mount] + [mount.joinpath(*parts[: i + 1]) for i in range(len(parts))]
+    parts = PurePosixPath(own.get(controller, "/")).parts[1:]
+    return [mount.joinpath(*parts[:i]) for i in range(len(parts) + 1)]
 
 
-def _cgroup_limits(root: Path, proc_cgroup: Path) -> tuple[int | None, int | None]:
-    """The tightest CPU quota and memory limit over this process's cgroups (v2 and v1)."""
-    own = _own_cgroups(proc_cgroup)
-    unified = _chain(root, own.get("", "/"))
-    cpus = [_cpu_v2(d) for d in unified]
-    cpus += [_cpu_v1(d) for d in _chain(root / "cpu", own.get("cpu", "/"))]
-    memory = [_memory_v2(d) for d in unified]
-    memory += [_memory_v1(d) for d in _chain(root / "memory", own.get("memory", "/"))]
-    return (
-        min((n for n in cpus if n is not None), default=None),
-        min((n for n in memory if n is not None), default=None),
+def _tightest(values: list[int | None]) -> int | None:
+    return min((v for v in values if v is not None), default=None)
+
+
+def _cgroup_cpus(root: Path, own: dict[str, str]) -> int | None:
+    return _tightest(
+        [_cpu_v2(d) for d in _chain(root, own, "")]
+        + [_cpu_v1(d) for d in _chain(root / "cpu", own, "cpu")]
     )
+
+
+def _cgroup_memory(root: Path, own: dict[str, str]) -> int | None:
+    return _tightest(
+        [_read_int(d / "memory.max") for d in _chain(root, own, "")]
+        + [_memory_v1(d) for d in _chain(root / "memory", own, "memory")]
+    )
+
+
+# ---------------------------------------------------------------- detection
 
 
 def _affinity_cpus() -> int:
@@ -172,46 +181,25 @@ def detect_limits(cgroup_root: Path = CGROUP_ROOT, proc_cgroup: Path = PROC_CGRO
 
     Order: ``$GEOREG_THREADS`` / ``$GEOREG_MEMORY_MB``, then the tightest cgroup limit on
     the process's own cgroup or its ancestors (Linux), then the CPUs in the affinity mask.
-    On Windows and macOS there are no cgroups, and the affinity count (or all cores) is used.
+    The cgroups are read only for a value the environment does not set. On Windows and
+    macOS there are no cgroups, and the affinity count (or all cores) is used.
     """
-    quota, cgroup_memory = _cgroup_limits(cgroup_root, proc_cgroup)
     env_threads = os.environ.get(THREADS_VAR)
+    env_mem = os.environ.get(MEMORY_VAR)
+    own = {} if env_threads and env_mem else _own_cgroups(proc_cgroup)
     if env_threads:
         threads = _positive_int(THREADS_VAR, env_threads)
     else:
-        cpus = _affinity_cpus()
+        cpus, quota = _affinity_cpus(), _cgroup_cpus(cgroup_root, own)
         threads = cpus if quota is None else min(cpus, quota)
-    env_mem = os.environ.get(MEMORY_VAR)
-    memory = _positive_int(MEMORY_VAR, env_mem) << 20 if env_mem else cgroup_memory
+    if env_mem:
+        memory: int | None = _positive_int(MEMORY_VAR, env_mem) << 20
+    else:
+        memory = _cgroup_memory(cgroup_root, own)
     return WorkerLimits(threads, memory)
 
 
-def apply_limits(limits: WorkerLimits) -> None:
-    """Cap the thread pools of this process: Numba, PyTorch, OpenCV, BLAS and OpenMP.
-
-    Call it at worker start, before any PyTorch work: PyTorch's inter-op pool can be sized
-    only before it starts. Numba's setting is per calling thread, so call it again in every
-    thread that runs kernels (the inter-op pool is then already at or below the cap).
-    Numba cannot grow past the pool it started with (``NUMBA_NUM_THREADS``), so a larger
-    request is clipped to it.
-    """
-    numba.set_num_threads(min(limits.threads, int(numba.config.NUMBA_NUM_THREADS)))  # type: ignore[attr-defined]
-    torch.set_num_threads(limits.threads)
-    if torch.get_num_interop_threads() > limits.threads:
-        try:
-            torch.set_num_interop_threads(limits.threads)
-        except RuntimeError as e:
-            raise RuntimeError(
-                "PyTorch's inter-op pool has already started; call apply_limits at worker "
-                "start, before any PyTorch work"
-            ) from e
-    # BLAS (NumPy, SciPy) and OpenMP pools already loaded in this process.
-    threadpoolctl.threadpool_limits(limits.threads)
-    try:  # OpenCV arrives with the CPU matcher route; until then there is nothing to cap.
-        cv2 = importlib.import_module("cv2")
-    except ModuleNotFoundError:
-        return
-    cv2.setNumThreads(limits.threads)
+# ---------------------------------------------------------------- applying
 
 
 def thread_env(limits: WorkerLimits) -> dict[str, str]:
@@ -223,5 +211,36 @@ def thread_env(limits: WorkerLimits) -> dict[str, str]:
     env = dict.fromkeys(POOL_VARS, str(limits.threads))
     env[THREADS_VAR] = str(limits.threads)
     if limits.memory_bytes is not None:
-        env[MEMORY_VAR] = str(max(1, limits.memory_bytes // (1024 * 1024)))
+        env[MEMORY_VAR] = str(max(1, limits.memory_bytes >> 20))
     return env
+
+
+def limit_this_thread(limits: WorkerLimits) -> None:
+    """Cap Numba in the calling thread (its setting is per thread).
+
+    Numba cannot grow past the pool it started with (``NUMBA_NUM_THREADS``), so a larger
+    request is clipped to it.
+    """
+    pool = int(numba.config.NUMBA_NUM_THREADS)  # type: ignore[attr-defined]
+    numba.set_num_threads(min(limits.threads, pool))
+
+
+def apply_limits(limits: WorkerLimits) -> None:
+    """Cap this process's thread pools: PyTorch, BLAS, OpenMP, and Numba in this thread.
+
+    Call it once at worker start, before any PyTorch work: PyTorch's inter-op pool can be
+    sized only before it starts. Other threads that run Numba kernels call
+    ``limit_this_thread``. BLAS and OpenMP libraries loaded after this call start at
+    their own default; ``thread_env`` covers those.
+    """
+    limit_this_thread(limits)
+    torch.set_num_threads(limits.threads)
+    if torch.get_num_interop_threads() > limits.threads:
+        try:
+            torch.set_num_interop_threads(limits.threads)
+        except RuntimeError as e:
+            raise RuntimeError(
+                "PyTorch's inter-op pool has already started; call apply_limits at worker "
+                "start, before any PyTorch work"
+            ) from e
+    threadpoolctl.threadpool_limits(limits.threads)  # BLAS and OpenMP loaded so far
