@@ -134,6 +134,16 @@ def test_read_grid_nodata_becomes_nan(tmp_path: Path) -> None:
     assert float(g.sample(35.3, 31.3)) == pytest.approx(1.0)
 
 
+def test_read_grid_keeps_sea_level_without_nodata_tag(tmp_path: Path) -> None:
+    # GLO-30 tiles have no nodata tag, and sea and coast posts are exactly 0 m.
+    v = np.zeros((100, 100), np.float32)
+    v[:, 50:] = 25.0
+    p = _write(tmp_path / "coast.tif", v, T)
+    g = read_grid([p], (35.2, 31.2, 35.8, 31.8))
+    np.testing.assert_array_equal(g.sample(np.array([35.3, 35.7]), 31.5), [0.0, 25.0])
+    assert not np.isnan(g.values).any()
+
+
 def test_read_grid_rejects_projected_and_empty(tmp_path: Path) -> None:
     p = _write(tmp_path / "utm.tif", np.zeros((4, 4), np.float32),
                from_origin(500000, 3500000, 30, 30), crs="EPSG:32636")  # fmt: skip
