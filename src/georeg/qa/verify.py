@@ -36,6 +36,7 @@ from rasterio.transform import RPCTransformer
 from rasterio.windows import Window
 from rasterio.windows import transform as window_transform
 
+from georeg.compute.device import ComputeDevice, select_device
 from georeg.geometry._kernels import F32, F64, Bool
 from georeg.geometry.height import HeightService
 from georeg.geometry.ortho import TargetGrid, ground_coordinates
@@ -72,12 +73,16 @@ def verifier_family(used: Collection[Family | str]) -> Family | None:
 
 
 class ImageCorrection(Protocol):
-    """An image-space RPC correction, such as ``geometry.bias.RpcBias``."""
+    """An image-space RPC correction: offsets in pixels at RPC image positions (line,
+    samp), which are added to them (the affine bias adjustment has this shape)."""
 
     def correction(self, model: RpcModel, line: F64, samp: F64) -> tuple[F64, F64]: ...
 
 
 # ---------------------------------------------------------------- check blocks
+
+#: Smallest block side the matchers can measure, in pixels.
+MIN_BLOCK = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,8 +103,10 @@ class CheckBlocks:
     @classmethod
     def regular(cls, grid: TargetGrid, *, size: int = 256, spacing: int = 1024) -> CheckBlocks:
         """Blocks of ``size`` pixels every ``spacing`` pixels, centred on the grid."""
-        if size < 8 or spacing < size:
-            raise ValueError("size must be at least 8 and spacing at least size")
+        if size < MIN_BLOCK or spacing < size:
+            raise ValueError(f"size must be at least {MIN_BLOCK} and spacing at least size")
+        if grid.transform.b != 0.0 or grid.transform.d != 0.0:
+            raise ValueError("check blocks need a north-up grid")
         rows = max((grid.height - size) // spacing + 1, 0)
         cols = max((grid.width - size) // spacing + 1, 0)
         row0 = (grid.height - (rows - 1) * spacing - size) // 2 if rows else 0
@@ -124,8 +131,6 @@ class CheckBlocks:
         if buffer_m < 0.0:
             raise ValueError("buffer_m must be non-negative")
         t = self.grid.transform
-        if t.b != 0.0 or t.d != 0.0:
-            raise ValueError("check blocks need a north-up grid")
         xs = np.asarray(x, dtype=np.float64).ravel()
         ys = np.asarray(y, dtype=np.float64).ravel()
         if xs.shape != ys.shape:
@@ -220,7 +225,16 @@ class VerifyParams:
     refine_px: int = 3
     #: SIFT: least inliers to accept a block.
     min_matches: int = 8
+    #: Verification counts as possible only when at least this share of the check
+    #: blocks was measured; otherwise a few easy blocks could stand for the scene.
+    min_measured: float = 0.5
     sift: SiftParams = field(default_factory=SiftParams)
+
+    def __post_init__(self) -> None:
+        if self.refine_px < 1:
+            raise ValueError("refine_px must be at least 1")
+        if not 0.0 < self.min_measured <= 1.0:
+            raise ValueError("min_measured must be in (0, 1]")
 
 
 def _filled(a: F32) -> F32:
@@ -242,34 +256,43 @@ def _ncc_refine(eo: F32, ref: F32, coarse: F64, params: VerifyParams) -> F64 | N
 
     Phase correlation alone is biased by up to half a pixel on smooth, resampled imagery,
     which is a sixth of the 3 m target; normalised cross-correlation is smooth near its
-    peak, so the parabola is accurate there.
+    peak, so the parabola is accurate there. A shift too large for the margin (a quarter
+    of the block) keeps the phase correlation's estimate: half a pixel does not matter
+    there, and dropping the block would hide the worst errors.
     """
-    size = ref.shape[0]
-    m, r = size // 4, params.refine_px
+    h, w = ref.shape
+    my, mx, r = h // 4, w // 4, params.refine_px
     cx, cy = round(coarse[0]), round(coarse[1])
-    y0, x0 = m + cy - r, m + cx - r
-    th, tw = ref.shape[0] - 2 * m, ref.shape[1] - 2 * m
-    if y0 < 0 or x0 < 0 or y0 + th + 2 * r > eo.shape[0] or x0 + tw + 2 * r > eo.shape[1]:
-        return None
+    y0, x0 = my + cy - r, mx + cx - r
+    th, tw = h - 2 * my, w - 2 * mx
+    if y0 < 0 or x0 < 0 or y0 + th + 2 * r > h or x0 + tw + 2 * r > w:
+        return coarse
     score = cv2.matchTemplate(
-        eo[y0 : y0 + th + 2 * r, x0 : x0 + tw + 2 * r], ref[m:-m, m:-m], cv2.TM_CCOEFF_NORMED
+        eo[y0 : y0 + th + 2 * r, x0 : x0 + tw + 2 * r],
+        ref[my : my + th, mx : mx + tw],
+        cv2.TM_CCOEFF_NORMED,
     )
     _, best, _, (ix, iy) = cv2.minMaxLoc(score)
     if best < params.min_ncc or not (0 < ix < 2 * r and 0 < iy < 2 * r):
         return None  # weak, or the peak sits on the search edge
     fx = _parabola(score[iy, ix - 1], score[iy, ix], score[iy, ix + 1])
     fy = _parabola(score[iy - 1, ix], score[iy, ix], score[iy + 1, ix])
-    return np.array([x0 + ix + fx - m, y0 + iy + fy - m])
+    return np.array([x0 + ix + fx - mx, y0 + iy + fy - my])
 
 
 def block_shifts(
-    eo: Sequence[F32], ref: Sequence[F32], family: Family, params: VerifyParams = VerifyParams()
+    eo: Sequence[F32],
+    ref: Sequence[F32],
+    family: Family,
+    params: VerifyParams = VerifyParams(),
+    device: ComputeDevice | None = None,
 ) -> F64:
     """(n, 2) displacement (dx, dy) in pixels of each EO block against its reference block.
 
     ``eo[k]`` shows the ground of ``ref[k]`` at ``ref`` position minus the displacement:
     ``eo[y, x] ~= ref[y - dy, x - dx]``. Rows are NaN where the block could not be
-    measured (too few valid pixels, no clear peak or too few matches).
+    measured (smaller than ``MIN_BLOCK``, too few valid pixels, no clear peak or too few
+    matches). The area family's batched FFT runs on ``device`` (default: the best one).
     """
     if len(eo) != len(ref):
         raise ValueError("eo and ref must hold the same number of blocks")
@@ -278,6 +301,7 @@ def block_shifts(
         k
         for k, (a, b) in enumerate(zip(eo, ref, strict=True))
         if a.shape == b.shape
+        and min(a.shape) >= MIN_BLOCK
         and np.isfinite(a).mean() >= params.min_valid
         and np.isfinite(b).mean() >= params.min_valid
     ]
@@ -290,10 +314,10 @@ def block_shifts(
         # the whitening from weighting resampling noise at the highest frequencies.
         blur = [cv2.GaussianBlur(a, (0, 0), 1.0) for a in filled_ref + filled_eo]
         n = len(usable)
-        res = phase_correlate(
-            torch.from_numpy(np.stack(blur[:n])), torch.from_numpy(np.stack(blur[n:]))
-        )
-        coarse = res.shift.numpy().astype(np.float64)[:, ::-1]  # (dy, dx) -> (dx, dy)
+        dev = (device or select_device()).torch_device
+        batch = torch.from_numpy(np.stack(blur)).to(dev)
+        res = phase_correlate(batch[:n], batch[n:])
+        coarse = res.shift.cpu().numpy().astype(np.float64)[:, ::-1]  # (dy, dx) -> (dx, dy)
         for i, k in enumerate(usable):
             fine = _ncc_refine(filled_eo[i], filled_ref[i], coarse[i], params)
             if fine is not None:
@@ -316,10 +340,19 @@ def block_shifts(
 @dataclass(frozen=True, slots=True)
 class VerifyResult:
     family: Family
-    #: (n_blocks, 2) residual (east, north) in metres; NaN rows were not measured.
+    #: (n_blocks, 2) residual (east, north) in metres: where the corrected RPC puts the
+    #: ground relative to the orthophoto. NaN rows were not measured.
     residuals_m: F64
     #: Check error in metres over the measured blocks.
     error: CheckError
+    #: Enough blocks were measured (``VerifyParams.min_measured``) for the check error to
+    #: stand for the scene. When False, verification is not possible.
+    possible: bool
+
+    @property
+    def ce90_m(self) -> float | None:
+        """The grade's verifier CE90: None when verification was not possible."""
+        return self.error.ce90 if self.possible else None
 
 
 def verify(
@@ -332,6 +365,7 @@ def verify(
     correction: ImageCorrection | None,
     family: Family,
     params: VerifyParams = VerifyParams(),
+    device: ComputeDevice | None = None,
 ) -> VerifyResult:
     """Measure the corrected RPC's error on the held-out check blocks.
 
@@ -346,8 +380,10 @@ def verify(
         sub = TargetGrid(grid.crs, window_transform(w, grid.transform), w.width, w.height)
         eo.append(gdal_ortho(src, model, correction, heights, sub))
         rf.append(ref.read(1, window=w, out_dtype="float32", masked=True).filled(np.nan))
-    shifts = block_shifts(eo, rf, family, params)
+    shifts = block_shifts(eo, rf, family, params, device)
     t = grid.transform
-    # Pixels to metres: columns go east, rows go south on a north-up grid.
-    res_m = shifts * np.array([t.a, -t.e])
-    return VerifyResult(family, res_m, check_error(res_m[:, 0], res_m[:, 1]))
+    # Pixels to metres on a north-up grid: t.a > 0 east per column, t.e < 0 north per row.
+    res_m = shifts * np.array([t.a, t.e])
+    err = check_error(res_m[:, 0], res_m[:, 1])
+    possible = bool(eo) and err.n >= params.min_measured * len(eo)
+    return VerifyResult(family, res_m, err, possible)

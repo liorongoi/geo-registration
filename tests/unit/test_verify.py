@@ -138,7 +138,7 @@ def test_held_out_rejects() -> None:
     g = _grid(1000)
     rot = TargetGrid(g.crs, g.transform @ Affine.rotation(10), 1000, 1000)
     with pytest.raises(ValueError, match="north-up"):
-        CheckBlocks.regular(rot, size=100, spacing=300).held_out([0.0], [0.0])
+        CheckBlocks.regular(rot, size=100, spacing=300)
 
 
 # ---------------------------------------------------------------- second ortho path
@@ -206,6 +206,12 @@ def test_block_shifts_reject() -> None:
     for fam in (Family.AREA, Family.CLASSICAL):
         assert np.isnan(block_shifts([flat], [flat], fam, VerifyParams())).all()
     assert np.isnan(block_shifts([], [], Family.AREA)).size == 0
+    small = np.ones((8, 8), np.float32)
+    assert np.isnan(block_shifts([small], [small], Family.AREA)).all()
+    with pytest.raises(ValueError, match="refine_px"):
+        VerifyParams(refine_px=0)
+    with pytest.raises(ValueError, match="min_measured"):
+        VerifyParams(min_measured=0.0)
 
 
 # ---------------------------------------------------------------- verify
@@ -230,9 +236,53 @@ def test_verify_sees_an_uncorrected_bias(scene: tuple[Path, Path, TargetGrid]) -
     blocks = CheckBlocks.regular(grid, size=128, spacing=192)
     with _open(img) as src, _open(ref) as r:
         res = verify(src, MODEL, HEIGHTS, r, blocks, correction=Shift(3.0, 0.0), family=Family.AREA)
-    # 3 image lines of about 1 m each, the same in every block.
+    # 3 image lines of about 1 m each, the same in every block. Image lines run south,
+    # so sampling 3 lines further down puts the ground about 3 m north.
     assert 2.5 < res.error.ce90 < 3.5
     assert np.std(np.hypot(*res.residuals_m.T)) < 0.05
+    assert (res.residuals_m[:, 1] > 2.5).all()
+    assert res.possible
+    assert res.ce90_m == res.error.ce90
+
+
+def test_verify_measures_errors_beyond_the_ncc_range(
+    scene: tuple[Path, Path, TargetGrid],
+) -> None:
+    img, ref, grid = scene
+    blocks = CheckBlocks.regular(grid, size=128, spacing=192)
+    with _open(img) as src, _open(ref) as r:
+        res = verify(
+            src, MODEL, HEIGHTS, r, blocks, correction=Shift(0.0, 40.0), family=Family.AREA
+        )
+    assert res.possible
+    assert 35.0 < res.error.ce90 < 50.0
+
+
+def test_verify_not_possible_when_few_blocks_measure(
+    scene: tuple[Path, Path, TargetGrid],
+) -> None:
+    img, ref, grid = scene
+    # Blocks over the whole grid: those past the image edge are not measured.
+    wide = TargetGrid(grid.crs, grid.transform @ Affine.translation(-450, -450), 1500, 1500)
+    blocks = CheckBlocks.regular(wide, size=128, spacing=192)
+    mem = rasterio.io.MemoryFile()
+    with _open(ref) as r, mem.open(driver="GTiff", width=1500, height=1500, count=1,
+                                   dtype="float32", crs=wide.crs, transform=wide.transform,
+                                   nodata=np.nan) as dst:  # fmt: skip
+        big = np.full((1500, 1500), np.nan, np.float32)
+        big[450:1050, 450:1050] = r.read(1)
+        dst.write(big, 1)
+    with _open(img) as src, mem.open() as r2:
+        res = verify(src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA)
+        strict = verify(
+            src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA,
+            params=VerifyParams(min_measured=0.05),
+        )  # fmt: skip
+    mem.close()
+    assert 0 < res.error.n < 0.5 * len(blocks.windows)
+    assert not res.possible
+    assert res.ce90_m is None
+    assert strict.possible
 
 
 def test_verify_needs_the_orthophoto_grid(scene: tuple[Path, Path, TargetGrid]) -> None:
