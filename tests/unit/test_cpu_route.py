@@ -3,19 +3,14 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from georeg.geometry.synthetic import texture
+from georeg.geometry.synthetic import shifted_pair, texture
 from georeg.matching import cpu_route
 from georeg.matching.cpu_route import CpuRouteParams, match_tile_cpu
 from georeg.matching.prealign import PreAlign, prealign
 
 
 def _pair(dx: int, dy: int, size: int = 512, seed: int = 3) -> tuple[np.ndarray, np.ndarray]:
-    """EO and orthophoto tiles where orthophoto position = EO position + (dx, dy)."""
-    m = 200
-    big = texture((size + 2 * m, size + 2 * m), seed)
-    eo = big[m : m + size, m : m + size]
-    ref = big[m - dy : m - dy + size, m - dx : m - dx + size]
-    return eo, ref
+    return shifted_pair(size, dx, dy, seed)
 
 
 @pytest.mark.parametrize(("dx", "dy"), [(0, 0), (-141, 57), (90, -120), (3, 7)])

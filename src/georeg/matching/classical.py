@@ -216,12 +216,13 @@ def _guided_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
 _guided = cast(Callable[..., None], JIT(_guided_kernel))
 
 
-def _guided_match(  # noqa: PLR0917 (internal helper)
+def _guided_match(
     xa: F64,
     da: NDArray[np.float32],
     xb: F64,
     db: NDArray[np.float32],
     params: SiftParams,
+    *,
     prior: tuple[float, float] = (0.0, 0.0),
 ) -> tuple[F64, F64, F64]:
     """Ratio-test matches where each EO keypoint is compared only with the orthophoto
@@ -262,6 +263,51 @@ def _guided_match(  # noqa: PLR0917 (internal helper)
     return xa[ok], xb_s[best[ok]], score[ok]
 
 
+@dataclass(frozen=True, slots=True)
+class TileFeatures:
+    """SIFT keypoints of one tile: positions (n, 2) and descriptors (n, 128)."""
+
+    xy: F64
+    desc: NDArray[np.float32] | None
+
+
+def detect_features(
+    tile: F32, weight: F32 | None = None, params: SiftParams = SiftParams()
+) -> TileFeatures:
+    """SIFT keypoints of a tile, away from pixels whose weight is below ``min_weight``."""
+    img, mask = _to_u8(tile, weight, params.min_weight)
+    return TileFeatures(*_detect(cv2.SIFT.create(nfeatures=params.max_features), img, mask))
+
+
+def match_features(
+    eo: TileFeatures,
+    ref: TileFeatures,
+    *,
+    params: SiftParams = SiftParams(),
+    prior: tuple[float, float] = (0.0, 0.0),
+) -> TileMatches:
+    """Guided ratio-test matches around ``prior``, kept if MAGSAC++ finds a local affine
+    with at least ``min_inliers`` inliers. Detection is separate, so one tile pair can be
+    matched around several priors without detecting again."""
+    if eo.desc is None or ref.desc is None:
+        return _empty()
+    pa, pb, score = _unique_pairs(
+        *_guided_match(eo.xy, eo.desc, ref.xy, ref.desc, params, prior=prior)
+    )
+    if len(pa) < params.min_inliers:
+        return _empty()
+    fit, inl = cv2.estimateAffine2D(
+        pa, pb, method=cv2.USAC_MAGSAC, ransacReprojThreshold=params.ransac_px
+    )
+    affine = cast("F64 | None", fit)  # None when MAGSAC++ finds no model
+    if affine is None:
+        return _empty()
+    keep = inl.ravel().astype(bool)
+    if keep.sum() < params.min_inliers:
+        return _empty()
+    return TileMatches(pa[keep], pb[keep], score[keep], affine)
+
+
 def sift_match(
     eo: F32,
     ref: F32,
@@ -280,23 +326,9 @@ def sift_match(
     """
     if np.shape(eo) != np.shape(ref):
         raise ValueError("eo and ref tiles must have the same shape")
-    a, ma = _to_u8(eo, eo_weight, params.min_weight)
-    b, mb = _to_u8(ref, ref_weight, params.min_weight)
-    sift = cv2.SIFT.create(nfeatures=params.max_features)
-    xa, da = _detect(sift, a, ma)
-    xb, db = _detect(sift, b, mb)
-    if da is None or db is None:
-        return _empty()
-    pa, pb, score = _unique_pairs(*_guided_match(xa, da, xb, db, params, prior))
-    if len(pa) < params.min_inliers:
-        return _empty()
-    fit, inl = cv2.estimateAffine2D(
-        pa, pb, method=cv2.USAC_MAGSAC, ransacReprojThreshold=params.ransac_px
+    return match_features(
+        detect_features(eo, eo_weight, params),
+        detect_features(ref, ref_weight, params),
+        params=params,
+        prior=prior,
     )
-    affine = cast("F64 | None", fit)  # None when MAGSAC++ finds no model
-    if affine is None:
-        return _empty()
-    keep = inl.ravel().astype(bool)
-    if keep.sum() < params.min_inliers:
-        return _empty()
-    return TileMatches(pa[keep], pb[keep], score[keep], affine)

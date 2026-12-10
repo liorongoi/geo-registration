@@ -61,10 +61,8 @@ _block = cast(Callable[..., None], JIT(_block_kernel))
 def _reduce(tile: F32, weight: F32 | None, factor: int, min_weight: float) -> torch.Tensor:
     """Block mean of the valid pixels; empty blocks get the mean of the valid pixels, so
     that they add no structure to the correlation."""
-    t = np.ascontiguousarray(tile, dtype=np.float32)
-    if t.ndim != 2:
-        raise ValueError(f"tiles must be 2-D (one band), got shape {t.shape}")
-    w = t if weight is None else np.ascontiguousarray(weight, dtype=np.float32)
+    t = np.asarray(tile, dtype=np.float32)  # Numba reads strided views without a copy
+    w = t if weight is None else np.asarray(weight, dtype=np.float32)
     shape = (t.shape[0] // factor, t.shape[1] // factor)
     s, n = np.empty(shape), np.empty(shape)
     _block(t, w, -math.inf if weight is None else min_weight, factor, s, n)
@@ -94,10 +92,12 @@ def prealign(
             raise ValueError("tile and weight must have the same shape")
     if downsample < 1:
         raise ValueError("downsample must be >= 1")
+    if np.ndim(eo) != 2:
+        raise ValueError(f"tiles must be 2-D (one band), got shape {np.shape(eo)}")
+    if min(np.shape(eo)) // downsample < 3:
+        raise ValueError("tile too small for this downsample factor")
     a = _reduce(eo, eo_weight, downsample, min_weight)
     b = _reduce(ref, ref_weight, downsample, min_weight)
-    if min(a.shape) < 3:
-        raise ValueError("tile too small for this downsample factor")
     res = phase_correlate(a, b)
     dy, dx = (float(v) * downsample for v in res.shift)
     return PreAlign((dx, dy), float(res.peak))

@@ -11,7 +11,7 @@ import cv2
 
 from georeg.bench.registry import BenchContext, Workload, register
 from georeg.geometry._kernels import F32
-from georeg.geometry.synthetic import texture
+from georeg.geometry.synthetic import shifted_pair, texture
 from georeg.matching.classical import sift_match
 from georeg.matching.cpu_route import match_tile_cpu
 from georeg.matching.prealign import prealign
@@ -40,10 +40,7 @@ def _offset_pair(size: int) -> tuple[F32, F32]:
     SIFT's 32 px search radius: (141, -57) px on a full tile and (45, -38) px on a quick
     one, whose pre-alignment finds shifts only up to 128 px (half of 256 / 4, times 4)."""
     dx, dy = (141, -57) if size >= 1024 else (45, -38)
-    big = texture((size + 320, size + 320), seed=7)
-    eo = big[160 : 160 + size, 160 : 160 + size]
-    ref = big[160 - dy : 160 - dy + size, 160 - dx : 160 - dx + size]
-    return eo, ref
+    return shifted_pair(size, dx, dy, seed=7)
 
 
 @register("matching.prealign_tile", "Phase-correlation pre-alignment of one tile pair (CPU).")
