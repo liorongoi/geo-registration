@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import torch
 
 from georeg.bench import cli
 from georeg.bench.baseline import (
@@ -19,7 +20,9 @@ from georeg.bench.harness import QUICK_CONFIG, BenchResult, RunConfig, run_one
 from georeg.bench.registry import BenchContext, Benchmark, Workload, register, select
 from georeg.bench.report import comparison_table, results_table
 from georeg.bench.stats import Summary, summarize
+from georeg.compute import limits as limits_mod
 from georeg.compute import select_device
+from georeg.compute.limits import THREADS_VAR
 
 CPU = select_device("cpu")
 
@@ -183,11 +186,26 @@ def test_machine_key_is_stable_and_safe() -> None:
     assert info.key == machine_info(CPU).key
     assert all(ch.isalnum() or ch == "-" for ch in info.key)
     assert info.to_dict()["key"] == info.key
-    # A capped run (fewer threads than cores) gets its own baseline; an uncapped one keeps
-    # the key it always had.
-    full = replace(info, threads=info.cpu_count)
-    assert "-t" not in full.key.rsplit("-", 1)[-1]
-    assert replace(info, cpu_count=16, threads=8).key.endswith("-t8")
+    # A capped run gets its own baseline, even at the full core count; an uncapped one
+    # keeps the key it always had.
+    assert info.threads is None
+    assert not info.key.endswith(f"-t{info.cpu_count}")
+    assert replace(info, threads=8).key == info.key + "-t8"
+    assert replace(info, cpu_count=4, threads=4).key.endswith("-t4")
+
+
+def test_threads_cap_is_recorded_and_applied(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(THREADS_VAR, "1")
+    assert machine_info(CPU).threads == 1
+    # Stub the process-wide pools; check the effect on PyTorch's intra-op pool only.
+    monkeypatch.setattr(limits_mod, "apply_limits", lambda lim: torch.set_num_threads(lim.threads))
+    monkeypatch.setattr(cli, "apply_limits", limits_mod.apply_limits)
+    before = torch.get_num_threads()
+    try:
+        assert cli.main(["list"]) == 0
+        assert torch.get_num_threads() == 1
+    finally:
+        torch.set_num_threads(before)
 
 
 def test_mps_key_uses_chip_model() -> None:

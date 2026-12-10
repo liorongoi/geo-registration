@@ -37,7 +37,6 @@ jobs:
         threads: [1, 2, 4]
     env:
       GEOREG_THREADS: ${{ matrix.threads }}
-      GEOREG_MEMORY_MODE: budget
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
@@ -45,7 +44,6 @@ jobs:
       - name: CPU benchmarks
         shell: bash
         run: |
-          set -o pipefail
           echo "### Windows, ${{ matrix.threads }} thread(s)" >> "$GITHUB_STEP_SUMMARY"
           uv run georeg-bench run --device cpu --min-time 2 \
             --out "bench-results/windows-t${{ matrix.threads }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -63,7 +61,6 @@ jobs:
     timeout-minutes: 45
     env:
       GEOREG_THREADS: 8
-      GEOREG_MEMORY_MODE: budget
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
@@ -71,7 +68,6 @@ jobs:
       - name: CPU benchmarks
         shell: bash
         run: |
-          set -o pipefail
           echo "### Windows, 8 threads" >> "$GITHUB_STEP_SUMMARY"
           uv run georeg-bench run --device cpu --min-time 2 \
             --out bench-results/windows-t8.json | tee -a "$GITHUB_STEP_SUMMARY"
@@ -88,7 +84,6 @@ jobs:
     timeout-minutes: 45
     env:
       GEOREG_THREADS: 16
-      GEOREG_MEMORY_MODE: budget
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
@@ -96,7 +91,6 @@ jobs:
       - name: CPU benchmarks
         shell: bash
         run: |
-          set -o pipefail
           echo "### Windows, 16 threads" >> "$GITHUB_STEP_SUMMARY"
           uv run georeg-bench run --device cpu --min-time 2 \
             --out bench-results/windows-t16.json | tee -a "$GITHUB_STEP_SUMMARY"
