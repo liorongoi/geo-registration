@@ -121,4 +121,5 @@ core_paths = [
     "src/georeg/data/manifest.py",
     "src/georeg/matching/phasecorr.py",
     "src/georeg/preprocess/*",
+    "src/georeg/compute/limits.py",
 ]
