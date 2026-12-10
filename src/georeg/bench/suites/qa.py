@@ -40,3 +40,44 @@ def grade_scene(ctx: BenchContext) -> Workload:
         )
 
     return Workload(run, items=n / 1e3, unit="kpts", params={"points": n})
+
+
+@register("qa.verify_blocks", "Verifier: GDAL ortho and area matching of check blocks.")
+def verify_blocks(ctx: BenchContext) -> Workload:
+    from rasterio.crs import CRS  # noqa: PLC0415 (keep suite import light)
+    from rasterio.io import MemoryFile  # noqa: PLC0415
+    from rasterio.transform import from_origin  # noqa: PLC0415
+    from rasterio.warp import transform  # noqa: PLC0415
+
+    from georeg.geometry.height import Grid, HeightService  # noqa: PLC0415
+    from georeg.geometry.ortho import TargetGrid, orthorectify  # noqa: PLC0415
+    from georeg.geometry.synthetic import (  # noqa: PLC0415
+        SMALL_SCENE,
+        open_rpc_image,
+        scene_model,
+        texture,
+    )
+    from georeg.qa.verify import CheckBlocks, Family, verify  # noqa: PLC0415
+
+    model = scene_model(scene=SMALL_SCENE)
+    dem_t = from_origin(35.20, 31.78, 0.0005, 0.0005)
+    heights = HeightService.from_dem(Grid(np.full((40, 40), 400.0, np.float32), dem_t), None)
+    data = (1000.0 + 400.0 * texture((1000, 1000), seed=3)).astype(np.float32)
+    src = open_rpc_image("/vsimem/bench_verify_eo.tif", model, data[np.newaxis])
+    utm = CRS.from_epsg(32636)
+    x, y = transform(CRS.from_epsg(4326), utm, [35.21], [31.77])
+    grid = TargetGrid(utm, from_origin(x[0] - 300, y[0] + 300, 1.0, 1.0), 600, 600)
+    ortho = orthorectify(src, model, heights, grid).values
+    mem = MemoryFile()
+    with mem.open(driver="GTiff", width=600, height=600, count=1, dtype="float32",
+                  crs=utm, transform=grid.transform) as dst:  # fmt: skip
+        dst.write(ortho, 1)
+    ref = mem.open()
+    size = 64 if ctx.quick else 128
+    blocks = CheckBlocks.regular(grid, size=size, spacing=192)
+
+    def run() -> object:
+        return verify(src, model, heights, ref, blocks, correction=None, family=Family.AREA)
+
+    n = len(blocks.windows)
+    return Workload(run, items=n, unit="blocks", params={"blocks": n, "size": size})

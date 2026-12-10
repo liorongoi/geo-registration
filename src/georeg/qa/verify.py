@@ -1,0 +1,353 @@
+"""Independent verification (architecture, "Independent verification"; SRS section 9).
+
+The grade is not final until a check that shares as little as possible with the main
+run confirms it:
+
+- **Check blocks fixed before matching.** A regular grid of square blocks on the
+  orthophoto grid is held out of the solve: tie points within ``buffer_m`` of a block
+  are dropped (``CheckBlocks.held_out``), so the blocks are never seen by the fit.
+- **A second orthorectification.** GDAL's RPC transformer, not our own RPC kernel,
+  projects each block's pixels into the image (with the refined correction added), and
+  OpenCV's ``remap``, not our resampler, reads the image there.
+- **A different matcher family.** The displacement of each EO block against the
+  orthophoto is measured by a family the main run did not use (``verifier_family``).
+- **Measured, not modelled.** The residual is that displacement, in metres, and the
+  check error is computed from it alone, never from the solve's residuals.
+
+Heights come from the same height service as the main run: they are input data, and an
+error in them is what the check must see, not hide.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Protocol
+
+import cv2
+import numpy as np
+import torch
+from numpy.typing import ArrayLike
+from rasterio.io import DatasetReader
+from rasterio.rpc import RPC
+from rasterio.transform import RPCTransformer
+from rasterio.windows import Window
+from rasterio.windows import transform as window_transform
+
+from georeg.geometry._kernels import F32, F64, Bool
+from georeg.geometry.height import HeightService
+from georeg.geometry.ortho import TargetGrid, ground_coordinates
+from georeg.geometry.rpc import RpcModel
+from georeg.matching.classical import SiftParams, sift_match
+from georeg.matching.phasecorr import phase_correlate
+from georeg.parsers.rpc import rpc_to_gdal_metadata
+from georeg.preprocess.radiometry import percentile_stretch
+from georeg.qa.metrics import CheckError, check_error
+
+
+class Family(StrEnum):
+    """Matcher families, as the architecture groups them for method diversity."""
+
+    #: Handcrafted features: SIFT with RANSAC.
+    CLASSICAL = "classical"
+    #: Area-based: phase correlation, NCC, CFOG or HOPC templates.
+    AREA = "area"
+    #: Learned matchers: SuperPoint + LightGlue, RoMa, ELoFTR.
+    LEARNED = "learned"
+
+
+#: Families the verifier can run, in order of preference.
+VERIFIER_FAMILIES: tuple[Family, ...] = (Family.AREA, Family.CLASSICAL)
+
+
+def verifier_family(used: Collection[Family | str]) -> Family | None:
+    """The first family the verifier can run that the main run did not use, else None.
+
+    None means verification is not possible, which caps the grade at B.
+    """
+    seen = {Family(f) for f in used}
+    return next((f for f in VERIFIER_FAMILIES if f not in seen), None)
+
+
+class ImageCorrection(Protocol):
+    """An image-space RPC correction, such as ``geometry.bias.RpcBias``."""
+
+    def correction(self, model: RpcModel, line: F64, samp: F64) -> tuple[F64, F64]: ...
+
+
+# ---------------------------------------------------------------- check blocks
+
+
+@dataclass(frozen=True, slots=True)
+class CheckBlocks:
+    """A regular grid of square check blocks on a target grid, in its pixels.
+
+    Block (i, j) covers rows ``row0 + i * spacing`` to ``+ size`` and the same in columns.
+    """
+
+    grid: TargetGrid
+    size: int
+    spacing: int
+    row0: int
+    col0: int
+    rows: int
+    cols: int
+
+    @classmethod
+    def regular(cls, grid: TargetGrid, *, size: int = 256, spacing: int = 1024) -> CheckBlocks:
+        """Blocks of ``size`` pixels every ``spacing`` pixels, centred on the grid."""
+        if size < 8 or spacing < size:
+            raise ValueError("size must be at least 8 and spacing at least size")
+        rows = max((grid.height - size) // spacing + 1, 0)
+        cols = max((grid.width - size) // spacing + 1, 0)
+        row0 = (grid.height - (rows - 1) * spacing - size) // 2 if rows else 0
+        col0 = (grid.width - (cols - 1) * spacing - size) // 2 if cols else 0
+        return cls(grid, size, spacing, row0, col0, rows, cols)
+
+    @property
+    def windows(self) -> list[Window]:
+        s = self.spacing
+        return [
+            Window(self.col0 + j * s, self.row0 + i * s, self.size, self.size)
+            for i in range(self.rows)
+            for j in range(self.cols)
+        ]
+
+    def held_out(self, x: ArrayLike, y: ArrayLike, *, buffer_m: float = 200.0) -> Bool:
+        """True for points (map coordinates in the grid's CRS) within ``buffer_m`` of a block.
+
+        These tie points must be dropped from the solve. O(n): on a regular lattice the
+        nearest block along each axis is the one whose centre is nearest.
+        """
+        if buffer_m < 0.0:
+            raise ValueError("buffer_m must be non-negative")
+        t = self.grid.transform
+        if t.b != 0.0 or t.d != 0.0:
+            raise ValueError("check blocks need a north-up grid")
+        xs = np.asarray(x, dtype=np.float64).ravel()
+        ys = np.asarray(y, dtype=np.float64).ravel()
+        if xs.shape != ys.shape:
+            raise ValueError("x and y must have the same size")
+        if not (self.rows and self.cols):
+            return np.zeros(xs.shape, bool)
+        col = (xs - t.c) / t.a
+        row = (ys - t.f) / t.e
+
+        def gap_px(p: F64, start: int, count: int) -> F64:
+            centre0 = start + self.size / 2
+            k = np.clip(np.rint((p - centre0) / self.spacing), 0, count - 1)
+            return np.maximum(np.abs(p - (centre0 + k * self.spacing)) - self.size / 2, 0.0)
+
+        dx = gap_px(col, self.col0, self.cols) * abs(t.a)
+        dy = gap_px(row, self.row0, self.rows) * abs(t.e)
+        with np.errstate(invalid="ignore"):
+            out: Bool = np.hypot(dx, dy) <= buffer_m
+        return out
+
+
+# ---------------------------------------------------------------- second ortho path
+
+
+def gdal_ortho(
+    src: DatasetReader,
+    model: RpcModel,
+    correction: ImageCorrection | None,
+    heights: HeightService,
+    grid: TargetGrid,
+    *,
+    band: int = 1,
+) -> F32:
+    """Orthorectify ``grid`` through GDAL's RPC transformer and OpenCV's bilinear remap.
+
+    The verifier's own path: it shares neither the RPC evaluation nor the resampling
+    with ``geometry.ortho``. Returns float32 values, NaN where the image does not cover
+    the pixel or holds no data.
+    """
+    # The grid-to-geographic lattice is map projection, not RPC: sharing it costs no
+    # independence, and it is exact to far below a pixel.
+    lon, lat = ground_coordinates(grid)
+    h = heights.heights(lon, lat)
+    with RPCTransformer(RPC.from_gdal(rpc_to_gdal_metadata(model)),
+                        RPC_PIXEL_ERROR_THRESHOLD=0.001) as tr:  # fmt: skip
+        rows, cols = tr.rowcol(
+            lon.ravel(), lat.ravel(), zs=h.ravel(), op=np.positive
+        )  # a no-op ufunc: keep fractions
+    # GDAL reports pixel corners; the RPC convention has pixel centres at integers.
+    line = np.asarray(rows, dtype=np.float64).reshape(lon.shape) - 0.5
+    samp = np.asarray(cols, dtype=np.float64).reshape(lon.shape) - 0.5
+    if correction is not None:
+        dl, ds = correction.correction(model, line, samp)
+        line, samp = line + dl, samp + ds
+    out = np.full(lon.shape, np.nan, np.float32)
+    ok = np.isfinite(line) & np.isfinite(samp)
+    if not ok.any():
+        return out
+    r0 = max(math.floor(line[ok].min()) - 1, 0)
+    c0 = max(math.floor(samp[ok].min()) - 1, 0)
+    r1 = min(math.ceil(line[ok].max()) + 2, src.height)
+    c1 = min(math.ceil(samp[ok].max()) + 2, src.width)
+    if r1 <= r0 or c1 <= c0:
+        return out
+    win = Window(c0, r0, c1 - c0, r1 - r0)
+    img = src.read(band, window=win, out_dtype="float32", masked=True).filled(np.nan)
+    # Maps relative to the window keep float32 precision far below 0.01 px.
+    mx = np.where(ok, samp - c0, -1.0).astype(np.float32)
+    my = np.where(ok, line - r0, -1.0).astype(np.float32)
+    vals = cv2.remap(img, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+                     borderValue=math.nan)  # fmt: skip
+    # Outside the image: positions more than half a pixel past the outer pixel centres.
+    inside = (line >= -0.5) & (line <= src.height - 0.5) & (samp >= -0.5)
+    inside &= samp <= src.width - 0.5
+    out[inside] = vals[inside]
+    return out
+
+
+# ---------------------------------------------------------------- block displacement
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyParams:
+    """Verifier thresholds. Defaults are provisional, to be tuned on the benchmark."""
+
+    #: A block needs at least this share of valid pixels in both rasters.
+    min_valid: float = 0.9
+    #: Area family: least normalised cross-correlation at the refined peak.
+    min_ncc: float = 0.7
+    #: Area family: the NCC search reaches this far, in pixels, around the phase
+    #: correlation's estimate.
+    refine_px: int = 3
+    #: SIFT: least inliers to accept a block.
+    min_matches: int = 8
+    sift: SiftParams = field(default_factory=SiftParams)
+
+
+def _filled(a: F32) -> F32:
+    """NaN replaced by the mean of the finite pixels, so the FFT sees no edges."""
+    finite = np.isfinite(a)
+    out: F32 = np.where(finite, a, a[finite].mean() if finite.any() else 0.0).astype(np.float32)
+    return out
+
+
+def _parabola(left: float, centre: float, right: float) -> float:
+    """Sub-pixel offset of a peak from its two neighbours, in (-0.5, 0.5)."""
+    d = left - 2.0 * centre + right
+    return 0.5 * (left - right) / d if d < 0.0 else 0.0
+
+
+def _ncc_refine(eo: F32, ref: F32, coarse: F64, params: VerifyParams) -> F64 | None:
+    """(dx, dy) to a few hundredths of a pixel: NCC of the reference block's interior
+    over the EO block, around ``coarse``, with a parabola through the peak on each axis.
+
+    Phase correlation alone is biased by up to half a pixel on smooth, resampled imagery,
+    which is a sixth of the 3 m target; normalised cross-correlation is smooth near its
+    peak, so the parabola is accurate there.
+    """
+    size = ref.shape[0]
+    m, r = size // 4, params.refine_px
+    cx, cy = round(coarse[0]), round(coarse[1])
+    y0, x0 = m + cy - r, m + cx - r
+    th, tw = ref.shape[0] - 2 * m, ref.shape[1] - 2 * m
+    if y0 < 0 or x0 < 0 or y0 + th + 2 * r > eo.shape[0] or x0 + tw + 2 * r > eo.shape[1]:
+        return None
+    score = cv2.matchTemplate(
+        eo[y0 : y0 + th + 2 * r, x0 : x0 + tw + 2 * r], ref[m:-m, m:-m], cv2.TM_CCOEFF_NORMED
+    )
+    _, best, _, (ix, iy) = cv2.minMaxLoc(score)
+    if best < params.min_ncc or not (0 < ix < 2 * r and 0 < iy < 2 * r):
+        return None  # weak, or the peak sits on the search edge
+    fx = _parabola(score[iy, ix - 1], score[iy, ix], score[iy, ix + 1])
+    fy = _parabola(score[iy - 1, ix], score[iy, ix], score[iy + 1, ix])
+    return np.array([x0 + ix + fx - m, y0 + iy + fy - m])
+
+
+def block_shifts(
+    eo: Sequence[F32], ref: Sequence[F32], family: Family, params: VerifyParams = VerifyParams()
+) -> F64:
+    """(n, 2) displacement (dx, dy) in pixels of each EO block against its reference block.
+
+    ``eo[k]`` shows the ground of ``ref[k]`` at ``ref`` position minus the displacement:
+    ``eo[y, x] ~= ref[y - dy, x - dx]``. Rows are NaN where the block could not be
+    measured (too few valid pixels, no clear peak or too few matches).
+    """
+    if len(eo) != len(ref):
+        raise ValueError("eo and ref must hold the same number of blocks")
+    out = np.full((len(eo), 2), np.nan)
+    usable = [
+        k
+        for k, (a, b) in enumerate(zip(eo, ref, strict=True))
+        if a.shape == b.shape
+        and np.isfinite(a).mean() >= params.min_valid
+        and np.isfinite(b).mean() >= params.min_valid
+    ]
+    if not usable:
+        return out
+    if family == Family.AREA:
+        filled_eo = [_filled(eo[k]) for k in usable]
+        filled_ref = [_filled(ref[k]) for k in usable]
+        # Coarse: phase correlation, all blocks in one batched FFT. A light blur keeps
+        # the whitening from weighting resampling noise at the highest frequencies.
+        blur = [cv2.GaussianBlur(a, (0, 0), 1.0) for a in filled_ref + filled_eo]
+        n = len(usable)
+        res = phase_correlate(
+            torch.from_numpy(np.stack(blur[:n])), torch.from_numpy(np.stack(blur[n:]))
+        )
+        coarse = res.shift.numpy().astype(np.float64)[:, ::-1]  # (dy, dx) -> (dx, dy)
+        for i, k in enumerate(usable):
+            fine = _ncc_refine(filled_eo[i], filled_ref[i], coarse[i], params)
+            if fine is not None:
+                out[k] = fine
+    elif family == Family.CLASSICAL:
+        for k in usable:
+            # SIFT takes harmonised tiles in [0, 1]; NaN pixels are masked out.
+            a, b = percentile_stretch(eo[k]), percentile_stretch(ref[k])
+            tm = sift_match(a, b, params=params.sift)
+            if tm.count >= params.min_matches:
+                out[k] = np.median(tm.eo_xy - tm.ref_xy, axis=0)
+    else:
+        raise ValueError(f"the verifier cannot run the {family} family yet")
+    return out
+
+
+# ---------------------------------------------------------------- verify
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyResult:
+    family: Family
+    #: (n_blocks, 2) residual (east, north) in metres; NaN rows were not measured.
+    residuals_m: F64
+    #: Check error in metres over the measured blocks.
+    error: CheckError
+
+
+def verify(
+    src: DatasetReader,
+    model: RpcModel,
+    heights: HeightService,
+    ref: DatasetReader,
+    blocks: CheckBlocks,
+    *,
+    correction: ImageCorrection | None,
+    family: Family,
+    params: VerifyParams = VerifyParams(),
+) -> VerifyResult:
+    """Measure the corrected RPC's error on the held-out check blocks.
+
+    ``ref`` is the orthophoto; ``blocks`` lie on its grid. Each block is orthorectified
+    by ``gdal_ortho`` and its displacement against the orthophoto measured by ``family``.
+    """
+    grid = blocks.grid
+    if ref.transform != grid.transform or ref.crs != grid.crs:
+        raise ValueError("the check blocks must lie on the orthophoto's grid")
+    eo, rf = [], []
+    for w in blocks.windows:
+        sub = TargetGrid(grid.crs, window_transform(w, grid.transform), w.width, w.height)
+        eo.append(gdal_ortho(src, model, correction, heights, sub))
+        rf.append(ref.read(1, window=w, out_dtype="float32", masked=True).filled(np.nan))
+    shifts = block_shifts(eo, rf, family, params)
+    t = grid.transform
+    # Pixels to metres: columns go east, rows go south on a north-up grid.
+    res_m = shifts * np.array([t.a, -t.e])
+    return VerifyResult(family, res_m, check_error(res_m[:, 0], res_m[:, 1]))
