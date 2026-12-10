@@ -19,6 +19,7 @@ dependencies = [
     "rasterio==1.5.2",
     "httpx>=0.28",
     "numba>=0.61",
+    "threadpoolctl>=3.8.0",
 ]
 
 [project.scripts]
@@ -79,7 +80,7 @@ warn_unreachable = true
 files = ["src", "tools"]
 
 [[tool.mypy.overrides]]
-module = ["rasterio.*"]
+module = ["rasterio.*", "threadpoolctl"]
 ignore_missing_imports = true
 
 # ---------------------------------------------------------------- pytest
@@ -123,4 +124,5 @@ core_paths = [
     "src/georeg/data/manifest.py",
     "src/georeg/matching/phasecorr.py",
     "src/georeg/preprocess/*",
+    "src/georeg/compute/limits.py",
 ]
