@@ -22,7 +22,21 @@ SCENE: dict[str, float] = {
 }
 
 
-def scene_model(seed: int = 7, nonlinear: float = 1e-4) -> RpcModel:
+#: A small 1000 x 1000 pixel scene of about 1 m pixels, for end-to-end tests.
+SMALL_SCENE: dict[str, float] = SCENE | {
+    "line_off": 500.0,
+    "samp_off": 500.0,
+    "line_scale": 500.0,
+    "samp_scale": 500.0,
+    "lat_scale": 0.0045,
+    "lon_scale": 0.0053,
+    "height_scale": 500.0,
+}
+
+
+def scene_model(
+    seed: int = 7, nonlinear: float = 1e-4, scene: dict[str, float] | None = None
+) -> RpcModel:
     """A near-affine pushbroom-like model with random higher-order terms of ``nonlinear``."""
     rng = np.random.default_rng(seed)
 
@@ -38,7 +52,7 @@ def scene_model(seed: int = 7, nonlinear: float = 1e-4) -> RpcModel:
         "samp_num": poly({0: -0.002, 1: 1.01, 2: 0.02, 3: -0.01}),
         "samp_den": poly({0: 1.0}),
     }
-    return RpcModel.from_coefficients(coeffs, **SCENE)
+    return RpcModel.from_coefficients(coeffs, **(scene or SCENE))
 
 
 def ground_points(model: RpcModel, n: int, seed: int = 1) -> tuple[F64, F64, F64]:
