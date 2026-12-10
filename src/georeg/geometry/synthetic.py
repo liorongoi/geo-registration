@@ -100,3 +100,13 @@ def texture(shape: tuple[int, int], seed: int = 0) -> F32:
     img -= img.min()
     out: F32 = img / img.max()
     return out
+
+
+def shifted_pair(size: int, dx: int, dy: int, seed: int = 0) -> tuple[F32, F32]:
+    """Two ``size`` x ``size`` crops of one texture, an EO tile and an orthophoto tile, with
+    orthophoto position = EO position + (dx, dy)."""
+    m = max(abs(dx), abs(dy)) + 8
+    big = texture((size + 2 * m, size + 2 * m), seed)
+    eo = big[m : m + size, m : m + size]
+    ref = big[m - dy : m - dy + size, m - dx : m - dx + size]
+    return eo, ref

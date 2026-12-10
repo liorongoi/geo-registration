@@ -217,16 +217,24 @@ _guided = cast(Callable[..., None], JIT(_guided_kernel))
 
 
 def _guided_match(
-    xa: F64, da: NDArray[np.float32], xb: F64, db: NDArray[np.float32], params: SiftParams
+    xa: F64,
+    da: NDArray[np.float32],
+    xb: F64,
+    db: NDArray[np.float32],
+    params: SiftParams,
+    *,
+    prior: tuple[float, float] = (0.0, 0.0),
 ) -> tuple[F64, F64, F64]:
     """Ratio-test matches where each EO keypoint is compared only with the orthophoto
-    keypoints within ``max_shift_px`` of it (both tiles are on one grid)."""
+    keypoints within ``max_shift_px`` of its expected position, ``xa + prior``."""
     if len(xa) == 0 or len(xb) == 0:
         return np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0)
-    # Grid from the orthophoto keypoints' corner, so that no cell index is negative; the
-    # kernel only uses coordinate differences, so shifting both sets changes nothing else.
+    # Grid from the orthophoto keypoints' corner, so that no orthophoto cell index is
+    # negative; the kernel only uses coordinate differences, so shifting both sets changes
+    # nothing else. Shifted EO points may fall outside the grid: the kernel clips the 3 x 3
+    # cell window to the grid, so they simply find no candidates.
     lo = xb.min(axis=0)
-    xa_g, xb_g = xa - lo, xb - lo
+    xa_g, xb_g = xa + np.asarray(prior) - lo, xb - lo
     cell = max(params.max_shift_px, float(xb_g.max()) / _MAX_CELLS)
     cxy = (xb_g // cell).astype(np.intp)
     ncx = int(cxy[:, 0].max()) + 1
@@ -255,28 +263,37 @@ def _guided_match(
     return xa[ok], xb_s[best[ok]], score[ok]
 
 
-def sift_match(
-    eo: F32,
-    ref: F32,
-    eo_weight: F32 | None = None,
-    ref_weight: F32 | None = None,
-    params: SiftParams = SiftParams(),
-) -> TileMatches:
-    """Match an EO tile to its orthophoto tile with SIFT and keep the MAGSAC++ inliers.
+@dataclass(frozen=True, slots=True)
+class TileFeatures:
+    """SIFT keypoints of one tile: positions (n, 2) and descriptors (n, 128)."""
 
-    ``eo`` and ``ref`` are 2-D tiles of the same shape; the weights, if given, are their
-    validity rasters in [0, 1]. Tie points are one-to-one.
-    """
-    if np.shape(eo) != np.shape(ref):
-        raise ValueError("eo and ref tiles must have the same shape")
-    a, ma = _to_u8(eo, eo_weight, params.min_weight)
-    b, mb = _to_u8(ref, ref_weight, params.min_weight)
-    sift = cv2.SIFT.create(nfeatures=params.max_features)
-    xa, da = _detect(sift, a, ma)
-    xb, db = _detect(sift, b, mb)
-    if da is None or db is None:
+    xy: F64
+    desc: NDArray[np.float32] | None
+
+
+def detect_features(
+    tile: F32, weight: F32 | None = None, params: SiftParams = SiftParams()
+) -> TileFeatures:
+    """SIFT keypoints of a tile, away from pixels whose weight is below ``min_weight``."""
+    img, mask = _to_u8(tile, weight, params.min_weight)
+    return TileFeatures(*_detect(cv2.SIFT.create(nfeatures=params.max_features), img, mask))
+
+
+def match_features(
+    eo: TileFeatures,
+    ref: TileFeatures,
+    *,
+    params: SiftParams = SiftParams(),
+    prior: tuple[float, float] = (0.0, 0.0),
+) -> TileMatches:
+    """Guided ratio-test matches around ``prior``, kept if MAGSAC++ finds a local affine
+    with at least ``min_inliers`` inliers. Detection is separate, so one tile pair can be
+    matched around several priors without detecting again."""
+    if eo.desc is None or ref.desc is None:
         return _empty()
-    pa, pb, score = _unique_pairs(*_guided_match(xa, da, xb, db, params))
+    pa, pb, score = _unique_pairs(
+        *_guided_match(eo.xy, eo.desc, ref.xy, ref.desc, params, prior=prior)
+    )
     if len(pa) < params.min_inliers:
         return _empty()
     fit, inl = cv2.estimateAffine2D(
@@ -289,3 +306,29 @@ def sift_match(
     if keep.sum() < params.min_inliers:
         return _empty()
     return TileMatches(pa[keep], pb[keep], score[keep], affine)
+
+
+def sift_match(
+    eo: F32,
+    ref: F32,
+    eo_weight: F32 | None = None,
+    ref_weight: F32 | None = None,
+    *,
+    params: SiftParams = SiftParams(),
+    prior: tuple[float, float] = (0.0, 0.0),
+) -> TileMatches:
+    """Match an EO tile to its orthophoto tile with SIFT and keep the MAGSAC++ inliers.
+
+    ``eo`` and ``ref`` are 2-D tiles of the same shape; the weights, if given, are their
+    validity rasters in [0, 1]. ``prior`` is the expected (dx, dy) offset from EO to
+    orthophoto, for example from phase correlation; the search radius is centred on it.
+    Tie points are one-to-one.
+    """
+    if np.shape(eo) != np.shape(ref):
+        raise ValueError("eo and ref tiles must have the same shape")
+    return match_features(
+        detect_features(eo, eo_weight, params),
+        detect_features(ref, ref_weight, params),
+        params=params,
+        prior=prior,
+    )
