@@ -123,9 +123,11 @@ def test_image_off_the_orthophoto(scene: tuple[Path, Path]) -> None:
         register(img, ref, HEIGHTS, far, vendor_ce90_m=10.0, params=PARAMS)
 
 
-def test_tile_px_minimum() -> None:
+def test_tile_params() -> None:
     with pytest.raises(ValueError, match="tile_px"):
         RegisterParams(tile_px=32)
+    with pytest.raises(ValueError, match="tile_overlap_px"):
+        RegisterParams(tile_px=256, tile_overlap_px=200)
 
 
 # ---------------------------------------------------------------- command line
@@ -214,15 +216,24 @@ def test_cli_prints_the_report(cli_args: list[str], capsys: pytest.CaptureFixtur
     assert json.loads(capsys.readouterr().out)["grade"] == "D"
 
 
-@pytest.mark.parametrize(("n", "size"), [(100, 512), (512, 512), (1100, 512), (2108, 1024)])
-def test_tiles_cover_the_grid_once(n: int, size: int) -> None:
+@pytest.mark.parametrize(
+    ("n", "size", "overlap"), [(100, 512, 64), (512, 512, 0), (1100, 512, 64), (2108, 1024, 64)]
+)
+def test_tiles_overlap_and_own_each_pixel_once(n: int, size: int, overlap: int) -> None:
     owner = np.zeros((n, n), np.int32)
-    tiles = _tiles(n, n, size)
-    for win in tiles:
-        assert max(win.width, win.height) <= size
-        owner[win.row_off : win.row_off + win.height, win.col_off : win.col_off + win.width] += 1
-    assert (owner == 1).all()
+    tiles = _tiles(n, n, size, overlap)
     assert len(tiles) == (-(-n // size)) ** 2
+    ys, xs = np.mgrid[0:n, 0:n].astype(np.float64)
+    for t in tiles:
+        w = t.window
+        c0, r0 = int(w.col_off), int(w.row_off)
+        sub = np.s_[r0 : r0 + int(w.height), c0 : c0 + int(w.width)]
+        owner[sub] += t.owns(xs[sub] - c0, ys[sub] - r0)
+        cc0, _, cc1, _ = t.core
+        # The window reaches ``overlap`` past the core wherever the grid allows.
+        assert cc0 == min(overlap, c0 + cc0)
+        assert cc1 - cc0 <= size
+    assert (owner == 1).all()
 
 
 def test_footprint_bounds_cover_the_height_range(scene: tuple[Path, Path]) -> None:

@@ -28,6 +28,7 @@ import rasterio
 import rasterio.warp
 from numpy.typing import NDArray
 from rasterio.crs import CRS
+from rasterio.enums import Resampling as RioResampling
 from rasterio.io import DatasetReader
 from rasterio.transform import Affine
 from rasterio.windows import Window
@@ -208,13 +209,27 @@ def ground_coordinates(grid: TargetGrid, step: int = 32) -> tuple[F64, F64]:
     return lon, lat
 
 
-def read_band(src: DatasetReader, band: int, window: Window, *, nodata: float | None = None) -> F32:
+def read_band(
+    src: DatasetReader,
+    band: int,
+    window: Window,
+    *,
+    nodata: float | None = None,
+    out_shape: tuple[int, int] | None = None,
+) -> F32:
     """One band of ``src`` over ``window`` as float32, NaN where masked or equal to ``nodata``.
 
     NaN at the read, before any resampling, so every interpolation that touches a no-data
     pixel is invalid too. ``nodata`` is for products whose files do not declare theirs.
+    With a smaller ``out_shape`` the window is read reduced by averaging, from the file's
+    overviews when it has them; with ``nodata`` it is read by nearest neighbour instead,
+    so no-data pixels keep their exact value and are not blended into their neighbours.
     """
-    img: F32 = src.read(band, window=window, out_dtype="float32", masked=True).filled(np.nan)
+    kw: dict[str, object] = {}
+    if out_shape is not None and out_shape != (int(window.height), int(window.width)):
+        avg = RioResampling.nearest if nodata is not None else RioResampling.average
+        kw = {"out_shape": out_shape, "resampling": avg}
+    img: F32 = src.read(band, window=window, out_dtype="float32", masked=True, **kw).filled(np.nan)
     if nodata is not None:
         img[img == np.float32(nodata)] = np.nan
     return img
@@ -278,7 +293,8 @@ def resample(
     hi_l, hi_s = rows[:, 1].max(), rows[:, 3].max()
     if not (math.isfinite(lo_l) and math.isfinite(lo_s)):
         return _nothing(line.shape)
-    pad = 2 if cubic else 1
+    k = decimation(line, samp)
+    pad = (2 if cubic else 1) * k
     r0 = max(math.floor(lo_l) - pad, 0)
     c0 = max(math.floor(lo_s) - pad, 0)
     r1 = min(math.ceil(hi_l) + pad + 1, src.height)
@@ -288,10 +304,45 @@ def resample(
     out = np.empty(line.shape, dtype=np.float32)
     valid = np.empty(line.shape, dtype=bool)
     window = Window(c0, r0, c1 - c0, r1 - r0)
-    img = read_band(src, band, window, nodata=nodata)
+    if k == 1:
+        img = read_band(src, band, window, nodata=nodata)
+        with np.errstate(all="ignore"):
+            _resample(img, r0, c0, line, samp, cubic, out, valid)
+        return out, valid
+    shape = (-(-(r1 - r0) // k), -(-(c1 - c0) // k))
+    img = read_band(src, band, window, nodata=nodata, out_shape=shape)
+    # Reduced pixel i covers source rows r0 + [i, i + 1) * fy: centres map accordingly.
+    fy, fx = (r1 - r0) / shape[0], (c1 - c0) / shape[1]
     with np.errstate(all="ignore"):
-        _resample(img, r0, c0, line, samp, cubic, out, valid)
+        _resample(img, 0, 0, (line - r0 + 0.5) / fy - 0.5, (samp - c0 + 0.5) / fx - 0.5,
+                  cubic, out, valid)  # fmt: skip
     return out, valid
+
+
+#: Rows sampled to estimate how many image pixels one output pixel spans.
+_STEP_ROWS = 16
+
+
+def decimation(line: F64, samp: F64) -> int:
+    """Power-of-two reduction to read the image at, for output positions (line, samp).
+
+    When one output pixel spans ``s`` image pixels (``s`` >= 2), reading the image at
+    full resolution wastes ``s``^2 of the I/O and memory and aliases. The image is read
+    reduced by the largest power of two not above ``s`` (from overviews when the file has
+    them), so the bilinear or cubic kernel still sees at least one sample per output pixel.
+    """
+    if line.shape[0] < 2 or line.shape[1] < 2:
+        return 1
+    step = max(line.shape[0] // _STEP_ROWS, 1)
+    ln, sm = line[::step], samp[::step]
+    with np.errstate(invalid="ignore"):
+        along = np.hypot(np.diff(ln, axis=1), np.diff(sm, axis=1))
+        across = np.hypot(np.diff(ln, axis=0), np.diff(sm, axis=0)) / step
+    finite = [a[np.isfinite(a)] for a in (along, across)]
+    if not all(f.size for f in finite):
+        return 1
+    s = min(float(np.median(f)) for f in finite)
+    return 1 << int(math.log2(s)) if s >= 2.0 else 1
 
 
 def _nothing(shape: tuple[int, ...]) -> tuple[F32, NDArray[np.bool_]]:
