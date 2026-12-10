@@ -66,6 +66,31 @@ jobs:
         if: ${{ matrix.coverage }}
         run: uv run python tools/check_coverage.py coverage.json
 
+  self-hosted:
+    name: Tests on ${{ matrix.name }}
+    # Lior's own machines: the Mac's Apple GPU (MPS tests) and the Windows CPU VM that
+    # stands for a production worker. The repository is public, so these runners must
+    # never run code from a fork: only pushes and pull requests from branches of this
+    # repository reach them.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ matrix.labels }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "Mac GPU (MPS)", labels: [self-hosted, macOS, ARM64] }
+          - { name: "Windows CPU VM", labels: [self-hosted, Windows, X64] }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - run: uv sync
+      - run: uv run pytest
+
   bench-smoke:
     name: Benchmark smoke run
     # Shared runners are too noisy to gate on speed. This only proves every benchmark
