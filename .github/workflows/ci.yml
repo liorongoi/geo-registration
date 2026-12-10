@@ -68,10 +68,11 @@ jobs:
 
   self-hosted:
     name: Tests on ${{ matrix.name }}
-    # Lior's own machines: the Mac's Apple GPU (MPS tests) and the Windows CPU VM that
-    # stands for a production worker. The repository is public, so these runners must
-    # never run code from a fork: only pushes and pull requests from branches of this
-    # repository reach them.
+    # Lior's own machines: the Mac's Apple GPU (MPS tests run only here). A Windows CPU
+    # VM runner joins this matrix once one is available; until then Windows CPU coverage
+    # comes from the hosted windows-latest job above. The repository is public, so these
+    # runners must never run code from a fork: only pushes and pull requests from
+    # branches of this repository reach them.
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
@@ -82,7 +83,6 @@ jobs:
       matrix:
         include:
           - { name: "Mac GPU (MPS)", labels: [self-hosted, macOS, ARM64] }
-          - { name: "Windows CPU VM", labels: [self-hosted, Windows, X64] }
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
