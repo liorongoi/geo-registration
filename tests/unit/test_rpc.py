@@ -40,10 +40,11 @@ def test_inverse_agrees_with_gdal() -> None:
     """
     lon, lat, h = ground_points(MODEL, 200, seed=2)
     line, samp = MODEL.ground_to_image(lon, lat, h)
-    with RPCTransformer(_gdal_rpc(MODEL)) as t:
+    # GDAL's inverse stops iterating at RPC_PIXEL_ERROR_THRESHOLD, 0.1 px by default; the
+    # verifier and this check ask it for 0.001 px.
+    with RPCTransformer(_gdal_rpc(MODEL), RPC_PIXEL_ERROR_THRESHOLD=0.001) as t:
         gx, gy = t.xy(line + 0.5, samp + 0.5, zs=h, offset="ul")
     inv = MODEL.image_to_ground(line, samp, h)
-    # GDAL's own inverse stops at a looser tolerance (a few cm); ours is exact here.
     np.testing.assert_allclose(np.asarray(gx), inv.lon, atol=1e-5)
     np.testing.assert_allclose(np.asarray(gy), inv.lat, atol=1e-5)
     # The same in image pixels, the unit of the 0.05 px requirement.
