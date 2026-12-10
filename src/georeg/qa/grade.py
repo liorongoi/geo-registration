@@ -1,0 +1,153 @@
+"""Grades A to F (architecture, "Grades" and "Independent verification"; SRS section 9).
+
+=====  ========================================================  =============================
+Grade  Meaning                                                   Action
+=====  ========================================================  =============================
+A      CE90 within target, coverage >= 12 of 16, no pattern      Publish refined RPC
+B      Within 2 x target, or coverage 8 to 11 cells              Publish with error map
+C      Shift-only model used, or coverage under 8 cells          Publish shift-only, flagged
+D      Correction implausible or check points fail               Retry through the ladder
+F      Nothing usable                                            Raw RPC (EROS C: not
+                                                                 registered)
+=====  ========================================================  =============================
+
+Each criterion gives a grade on its own and the result takes the worst. If no matcher
+family other than the main run's finds check points, verification is not possible and
+the grade is capped at B. The CE90 that decides is the verifier's; when it differs from
+the main run's own estimate by more than ``review_gap_m`` the result is flagged for
+review even if both are within target.
+
+All thresholds are ``GradeParams`` fields, configurable by an administrator (SRS). Their
+defaults are the architecture's starting values, to be tuned on the benchmark.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from enum import IntEnum, StrEnum
+
+
+class Grade(IntEnum):
+    """Higher is worse, so the worst of several grades is ``max``."""
+
+    A = 0
+    B = 1
+    C = 2
+    D = 3
+    F = 4
+
+
+class Action(StrEnum):
+    PUBLISH = "publish refined RPC"
+    PUBLISH_WITH_ERROR_MAP = "publish refined RPC with the predicted-error map"
+    PUBLISH_SHIFT_ONLY = "publish shift-only RPC, flagged"
+    RETRY = "retry through the fallback ladder"
+    RAW_RPC = "publish raw RPC with vendor CE90 as its stated accuracy"
+    NOT_REGISTERED = "report as not registered"
+
+
+@dataclass(frozen=True, slots=True)
+class GradeParams:
+    """Grade thresholds. Defaults are the architecture's starting values."""
+
+    #: Accuracy target: CE90 against the orthophoto, in metres.
+    target_m: float = 3.0
+    #: Grade B allows CE90 up to this multiple of the target; beyond it check points fail.
+    b_factor: float = 2.0
+    #: Coverage cells (of 16) for grade A, and the least for grade B.
+    a_cells: int = 12
+    b_cells: int = 8
+    #: A solved shift above this multiple of the vendor CE90 is a likely wrong lock.
+    max_correction_factor: float = 3.0
+    #: Verifier and main-run CE90 further apart than this are flagged for review.
+    review_gap_m: float = 1.0
+    #: Residual pattern: Moran's I z-score at or above this counts as a pattern.
+    pattern_z: float = 3.0
+
+
+@dataclass(frozen=True, slots=True)
+class GradeInputs:
+    """What the run and the verifier measured for one image."""
+
+    #: The solve produced a correction at all.
+    solved: bool
+    #: CE90 in metres from the verifier, or None when no different family found points.
+    verifier_ce90_m: float | None
+    #: The main run's own CE90 estimate in metres (residuals and covariance).
+    estimated_ce90_m: float
+    #: Coverage cells holding enough inliers, out of 16.
+    coverage_cells: int
+    #: The solved model is shift-only (the affine terms were not estimable).
+    shift_only: bool
+    #: Size of the solved correction on the ground, in metres.
+    correction_m: float
+    #: The vendor's stated CE90 for the image, in metres.
+    vendor_ce90_m: float
+    #: Moran's I z-score of the residuals (``metrics.residual_pattern``).
+    pattern_z: float
+    #: EROS C images are never published with their raw RPC (architecture).
+    eros_c: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class GradeResult:
+    grade: Grade
+    action: Action
+    #: Why the grade is not A, one line per criterion that lowered it.
+    reasons: tuple[str, ...]
+    #: The CE90 the grade used, in metres: the verifier's when there is one.
+    ce90_m: float
+    verified: bool
+    #: Send to the review queue (D and F, or verifier and estimate disagree).
+    review: bool
+
+
+_ACTIONS = {
+    Grade.A: Action.PUBLISH,
+    Grade.B: Action.PUBLISH_WITH_ERROR_MAP,
+    Grade.C: Action.PUBLISH_SHIFT_ONLY,
+    Grade.D: Action.RETRY,
+}
+
+
+def _finite(name: str, value: float) -> None:
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(f"{name} must be finite and non-negative")
+
+
+def grade(m: GradeInputs, p: GradeParams = GradeParams()) -> GradeResult:
+    """Grade one image result."""
+    fail = Action.NOT_REGISTERED if m.eros_c else Action.RAW_RPC
+    if not m.solved:
+        return GradeResult(Grade.F, fail, ("no solution",), math.nan, False, True)
+    _finite("estimated_ce90_m", m.estimated_ce90_m)
+    _finite("correction_m", m.correction_m)
+    _finite("vendor_ce90_m", m.vendor_ce90_m)
+    verified = m.verifier_ce90_m is not None
+    if m.verifier_ce90_m is not None:
+        _finite("verifier_ce90_m", m.verifier_ce90_m)
+    ce90 = m.estimated_ce90_m if m.verifier_ce90_m is None else m.verifier_ce90_m
+
+    found: list[tuple[Grade, str]] = []
+    if m.correction_m > p.max_correction_factor * m.vendor_ce90_m:
+        found.append((Grade.D, "correction implausible"))
+    if ce90 > p.b_factor * p.target_m:
+        found.append((Grade.D, "check points fail"))
+    elif ce90 > p.target_m:
+        found.append((Grade.B, "CE90 above target"))
+    if m.coverage_cells < p.b_cells:
+        found.append((Grade.C, "coverage under minimum"))
+    elif m.coverage_cells < p.a_cells:
+        found.append((Grade.B, "coverage below grade A"))
+    if m.shift_only:
+        found.append((Grade.C, "shift-only model"))
+    if m.pattern_z >= p.pattern_z:
+        found.append((Grade.B, "residual pattern"))
+    if not verified:
+        found.append((Grade.B, "verification not possible"))
+
+    g = max((f[0] for f in found), default=Grade.A)
+    gap = verified and abs(ce90 - m.estimated_ce90_m) > p.review_gap_m
+    reasons = tuple(r for _, r in found) + (("verifier and estimate disagree",) if gap else ())
+    return GradeResult(g, _ACTIONS[g], reasons, ce90, verified, g >= Grade.D or gap)
