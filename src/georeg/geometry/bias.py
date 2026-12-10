@@ -103,16 +103,23 @@ class BiasFit:
     bias: RpcBias
     #: (n, 2) residuals (line, sample) in pixels after the correction.
     residuals: F64
-    #: Final Huber weights times the input weights, (n,); 0 for unusable points.
+    #: Huber weights times the input weights used in the final solve, (n,); 0 for
+    #: unusable points.
     weights: F64
     #: Weighted RMS residual in pixels, per image axis, over the points within three
-    #: Huber thresholds (the outliers' residuals would swamp it otherwise).
+    #: Huber thresholds (the outliers' residuals would swamp it otherwise); NaN if no
+    #: point is within them.
     rmse_px: float
 
 
 def _solve(design: F64, obs: F64, w: F64) -> F64:
     sw = np.sqrt(w)[:, None]
-    coef, *_ = np.linalg.lstsq(design * sw, obs * sw, rcond=None)
+    coef, _, rank, _ = np.linalg.lstsq(design * sw, obs * sw, rcond=None)
+    if rank < design.shape[1]:
+        raise ValueError(
+            "tie points are degenerate (collinear or coincident in the image) and cannot fix "
+            "the bias; spread them over the image or fit order='shift'"
+        )
     return np.asarray(coef, dtype=np.float64)
 
 
@@ -131,14 +138,22 @@ def fit_bias(  # noqa: PLR0917 (a tie point is five coordinates)
 ) -> BiasFit:
     """Fit the bias from tie points: ground (lon, lat, height) seen at image (line, samp).
 
+    ``lon``/``lat`` are in degrees and ``height`` in metres, in the RPC's own conventions;
+    ``line``/``samp`` are image pixels in the RPC's convention (as
+    :meth:`RpcModel.ground_to_image` returns them). All inputs, ``weights`` included,
+    broadcast together and are flattened to ``n`` points.
+
     ``weights`` (for example matcher confidence) scale each point; Huber reweighting with
-    threshold ``huber_px`` then down-weights points whose residual exceeds it.
+    threshold ``huber_px`` (pixels, on the 2-D residual) then down-weights points whose
+    residual exceeds it. Raises ``ValueError`` for too few usable points or a degenerate
+    point layout.
     """
     order = BiasOrder(order)
     if not huber_px > 0 or iterations < 1:
         raise ValueError("huber_px must be positive and iterations at least 1")
-    _, (x, y, z, li, sa) = flatten_broadcast(lon, lat, height, line, samp)
-    w0 = np.ones_like(x) if weights is None else np.broadcast_to(weights, x.shape).astype(float)
+    _, (x, y, z, li, sa, w0) = flatten_broadcast(
+        lon, lat, height, line, samp, 1.0 if weights is None else weights
+    )
     if np.any(w0 < 0) or not np.all(np.isfinite(w0)):
         raise ValueError("weights must be finite and non-negative")
     pl, ps = model.ground_to_image(x, y, z)
@@ -160,13 +175,15 @@ def fit_bias(  # noqa: PLR0917 (a tie point is five coordinates)
         res = obs - design @ coef
         r = np.hypot(res[:, 0], res[:, 1])
         new = np.minimum(1.0, huber_px / np.maximum(r, 1e-12))
-        if np.allclose(new, hub, atol=1e-6):
+        if np.allclose(new[ok], hub[ok], atol=1e-6):
             break
         hub = new
-    w = np.where(ok, w0 * hub, 0.0)
     full = np.zeros((3, 2))
     full[: coef.shape[0]] = coef
-    bias = RpcBias((full[0, 0], full[1, 0], full[2, 0]), (full[0, 1], full[1, 1], full[2, 1]))
+    a0, a1, a2 = (float(c) for c in full[:, 0])
+    b0, b1, b2 = (float(c) for c in full[:, 1])
+    bias = RpcBias((a0, a1, a2), (b0, b1, b2))
     inl = ok & (r <= 3 * huber_px)
-    rmse = math.sqrt(float((w0[inl] * r[inl] ** 2).sum() / max(w0[inl].sum(), 1e-300)) / 2.0)
+    wsum = float(w0[inl].sum())
+    rmse = math.sqrt(float((w0[inl] * r[inl] ** 2).sum()) / wsum / 2.0) if wsum > 0 else math.nan
     return BiasFit(bias, np.where(ok[:, None], res, np.nan), w, rmse)

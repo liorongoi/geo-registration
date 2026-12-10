@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from georeg.geometry.bias import AdjustedRpc, BiasOrder, RpcBias, fit_bias
 from georeg.geometry.synthetic import ground_points, scene_model
@@ -73,3 +75,36 @@ def test_argument_checks() -> None:
         fit_bias(MODEL, lon, lat, h, line, samp, order="shift", weights=[1.0, -1.0, 1.0])
     with pytest.raises(ValueError, match="'cubic'"):
         fit_bias(MODEL, lon, lat, h, line, samp, order="cubic")
+
+
+def test_degenerate_layout_and_edge_cases() -> None:
+    lon, lat, h, line, samp = _observed(20)
+    n = 5  # one ground point repeated: the drift terms are undetermined
+    rep = [np.full(n, a[0]) for a in (lon, lat, h, line, samp)]
+    with pytest.raises(ValueError, match="degenerate"):
+        fit_bias(MODEL, *rep)
+    # No point within three Huber thresholds: the RMS is undefined, not zero.
+    noisy = line + np.random.default_rng(0).normal(0, 1.0, 20)
+    assert np.isnan(fit_bias(MODEL, lon, lat, h, noisy, samp, huber_px=1e-9).rmse_px)
+    # Weights broadcast and flatten like the coordinates.
+    grid = [a.reshape(4, 5) for a in (lon, lat, h, line, samp)]
+    fit = fit_bias(MODEL, *grid, weights=np.ones((4, 5)))
+    assert fit.weights.shape == (20,)
+    assert type(fit.bias.line[0]) is float
+
+
+@settings(max_examples=40, deadline=None)
+@given(
+    coef=st.lists(st.floats(-20, 20), min_size=6, max_size=6),
+    seed=st.integers(0, 2**16),
+)
+def test_recovers_any_affine_bias(coef: list[float], seed: int) -> None:
+    bias = RpcBias(line=(coef[0], coef[1], coef[2]), samp=(coef[3], coef[4], coef[5]))
+    fit = fit_bias(MODEL, *_observed(30, bias, seed=seed))
+    np.testing.assert_allclose(fit.bias.line, bias.line, atol=1e-6)
+    np.testing.assert_allclose(fit.bias.samp, bias.samp, atol=1e-6)
+    back = AdjustedRpc(MODEL, fit.bias)
+    lon, lat, h, line, samp = _observed(30, bias, seed=seed)
+    inv = back.image_to_ground(line, samp, h)
+    np.testing.assert_allclose(inv.lon, lon, atol=1e-8)
+    np.testing.assert_allclose(inv.lat, lat, atol=1e-8)
