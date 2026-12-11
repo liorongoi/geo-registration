@@ -21,6 +21,7 @@ from georeg.geometry.ortho import (
     TargetGrid,
     ground_coordinates,
     orthorectify,
+    overviews_agree,
     read_band,
     resample,
 )
@@ -342,31 +343,36 @@ def test_read_band_of_a_colour_image(tmp_path: Path) -> None:
     np.testing.assert_array_equal(one, data[2])
 
 
+#: A 256 px uint16 image with no-data 0, for the overview tests.
+_U16 = {"driver": "GTiff", "width": 256, "height": 256, "count": 1, "dtype": "uint16",
+        "nodata": 0}  # fmt: skip
+
+
+def _zero_ovr(image: Path) -> None:
+    """An external 2x overview of ``image`` whose pixels are all zero (no data)."""
+    with rasterio.open(str(image) + ".ovr", "w", driver="GTiff", width=128, height=128,
+                       count=1, dtype="uint16") as dst:  # fmt: skip
+        dst.write(np.zeros((1, 128, 128), np.uint16))
+
+
 def test_overviews_that_do_not_match_the_image_are_not_used(tmp_path: Path) -> None:
     """An external overview of zeros (as a Cartosat-3 sample's .rrd reads) is ignored:
     reduced reads would otherwise come back empty."""
-    from georeg.geometry import ortho as ortho_mod  # noqa: PLC0415
-
     rng = np.random.default_rng(1)
     data = (1000 + 300 * rng.random((1, 256, 256))).astype(np.uint16)
     good, bad = tmp_path / "good.tif", tmp_path / "bad.tif"
-    profile = {"driver": "GTiff", "width": 256, "height": 256, "count": 1, "dtype": "uint16",
-               "nodata": 0}  # fmt: skip
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", NotGeoreferencedWarning)
         for path in (good, bad):
-            with rasterio.open(path, "w", **profile) as dst:
+            with rasterio.open(path, "w", **_U16) as dst:
                 dst.write(data)
         with rasterio.open(good, "r+") as dst:
             dst.build_overviews([2, 4], GdalResampling.average)
-        # An external overview of the right size whose pixels are all zero (no data).
-        with rasterio.open(str(bad) + ".ovr", "w", driver="GTiff", width=128, height=128,
-                           count=1, dtype="uint16") as dst:  # fmt: skip
-            dst.write(np.zeros((1, 128, 128), np.uint16))
+        _zero_ovr(bad)
         with rasterio.open(good) as g, rasterio.open(bad) as b:
             assert b.overviews(1) == [2]
-            assert ortho_mod.overviews_agree(g)
-            assert not ortho_mod.overviews_agree(b)
+            assert overviews_agree(g)
+            assert not overviews_agree(b)
             line, samp = np.meshgrid(np.arange(0, 256, 4.0), np.arange(0, 256, 4.0), indexing="ij")
             values, valid = resample(b, line, samp)  # decimated: would read the overview
             assert valid[2:-2, 2:-2].all()
@@ -375,39 +381,31 @@ def test_overviews_that_do_not_match_the_image_are_not_used(tmp_path: Path) -> N
 
 def test_overviews_are_checked_at_every_level_and_off_centre(tmp_path: Path) -> None:
     """A bad overview past the first level is found, and so is one under an image whose
-    centre has no data; a file rewritten at the same path is checked again."""
-    from georeg.geometry import ortho as ortho_mod  # noqa: PLC0415
-
+    centre has no data."""
     rng = np.random.default_rng(2)
     data = (1000 + 300 * rng.random((1, 256, 256))).astype(np.uint16)
     hole = data.copy()
     hole[:, 64:192, 64:192] = 0  # no data at the centre
-    profile = {"driver": "GTiff", "width": 256, "height": 256, "count": 1, "dtype": "uint16",
-               "nodata": 0}  # fmt: skip
     deep, centre = tmp_path / "deep.tif", tmp_path / "centre.tif"
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        with rasterio.open(deep, "w", **profile) as dst:
+        with rasterio.open(deep, "w", **_U16) as dst:
             dst.write(data)
             dst.build_overviews([2, 4], GdalResampling.average)
         with rasterio.open(deep, "r+", overview_level=1) as ov:  # zero the 4x overview only
             assert ov.shape == (64, 64)
             ov.write(np.zeros((1, 64, 64), np.uint16))
-        with rasterio.open(centre, "w", **profile) as dst:
+        with rasterio.open(centre, "w", **_U16) as dst:
             dst.write(hole)
-        with rasterio.open(str(centre) + ".ovr", "w", driver="GTiff", width=128, height=128,
-                           count=1, dtype="uint16") as dst:  # fmt: skip
-            dst.write(np.zeros((1, 128, 128), np.uint16))
+        _zero_ovr(centre)
         with rasterio.open(deep) as d, rasterio.open(centre) as c:
             assert d.overviews(1) == [2, 4]
-            assert not ortho_mod.overviews_agree(d)
-            assert not ortho_mod.overviews_agree(c)
+            assert not overviews_agree(d)
+            assert not overviews_agree(c)
 
 
 def test_nearest_overviews_of_a_detailed_image_are_trusted(tmp_path: Path) -> None:
     """Nearest-neighbour overviews differ from block means by design; they are not bad."""
-    from georeg.geometry import ortho as ortho_mod  # noqa: PLC0415
-
     noise = np.random.default_rng(2).integers(1, 4000, (1, 1024, 1024)).astype(np.uint16)
     path = tmp_path / "nearest.tif"
     with warnings.catch_warnings():
@@ -417,4 +415,4 @@ def test_nearest_overviews_of_a_detailed_image_are_trusted(tmp_path: Path) -> No
             dst.write(noise)
             dst.build_overviews([2, 4], GdalResampling.nearest)
         with rasterio.open(path) as src:
-            assert ortho_mod.overviews_agree(src)
+            assert overviews_agree(src)

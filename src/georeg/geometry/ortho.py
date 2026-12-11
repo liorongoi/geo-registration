@@ -30,7 +30,6 @@ import rasterio.warp
 from numpy.typing import NDArray
 from rasterio.crs import CRS
 from rasterio.enums import Resampling as RioResampling
-from rasterio.errors import NotGeoreferencedWarning
 from rasterio.io import DatasetReader
 from rasterio.transform import Affine
 from rasterio.windows import Window
@@ -229,7 +228,6 @@ def read_band(
     *,
     nodata: float | None = None,
     out_shape: tuple[int, int] | None = None,
-    use_mask: bool = True,
 ) -> F32:
     """One band of ``src`` over ``window`` as float32, NaN where masked or equal to ``nodata``.
 
@@ -238,17 +236,13 @@ def read_band(
     With a smaller ``out_shape`` the window is read reduced by averaging, from the file's
     overviews when it has them. An (r, g, b) ``band`` is read as the luminance of the
     three, as an RGB orthophoto is (:func:`read_reference`), NaN where any is invalid.
-    Without ``use_mask`` GDAL's mask is not read and the file's no-data value marks the
-    invalid pixels instead (GDAL reads a reduced mask from the overviews even when the
-    file is opened without them).
     """
     avg = RioResampling.average  # used only when out_shape reduces the window
-    data = src.read(band, window=window, out_dtype="float32", masked=use_mask,
-                    out_shape=out_shape, resampling=avg)  # fmt: skip
-    img: F32 = np.ma.filled(data, np.nan)
-    for value in (nodata, None if use_mask else src.nodata):
-        if value is not None:
-            img[img == np.float32(value)] = np.nan
+    data = src.read(band, window=window, out_dtype="float32", masked=True, out_shape=out_shape,
+                    resampling=avg)  # fmt: skip
+    img: F32 = data.filled(np.nan)
+    if nodata is not None:
+        img[img == np.float32(nodata)] = np.nan
     return _luminance(img) if img.ndim == 3 else img
 
 
@@ -331,15 +325,7 @@ def resample(
         with np.errstate(all="ignore"):
             _resample(img, r0, c0, line, samp, cubic, out, valid)
         return out, valid
-    span = (r0, c0, r1, c1)
-    if overviews_agree(src, band):
-        reduced = _reduced(src, band, k, span, line, samp, pad)
-    else:  # GDAL averages the pixels itself, as for a file without overviews
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", NotGeoreferencedWarning)
-            plain = rasterio.open(src.name, OVERVIEW_LEVEL="NONE")
-        with plain:
-            reduced = _reduced(plain, band, k, span, line, samp, pad, use_mask=False)
+    reduced = _reduced(src, band, k, (r0, c0, r1, c1), line, samp, pad)
     if reduced is None:
         return _nothing(line.shape)
     img, (lr, ls) = reduced
@@ -348,10 +334,10 @@ def resample(
     return out, valid
 
 
-#: Whether a file's overviews match its pixels, by (file name, band, size, overview
-#: factors): checked once each. The size and factors are in the key so a path that is
-#: rewritten with other content (a reused /vsimem path, rebuilt overviews) is checked again.
-_OVERVIEWS_AGREE: dict[tuple[str, Band, int, int, tuple[int, ...]], bool] = {}
+#: Whether a file's overviews match its pixels, by (file name, band, size): checked once
+#: each. The size is in the key so a reused path (a /vsimem benchmark file rewritten at
+#: another size) is checked again.
+_OVERVIEWS_AGREE: dict[tuple[str, Band, int, int], bool] = {}
 
 #: Where windows are tried, as fractions of the image (row, column): the centre first.
 _PROBES = ((0.5, 0.5), (0.25, 0.25), (0.25, 0.75), (0.75, 0.25), (0.75, 0.75))
@@ -368,12 +354,12 @@ def overviews_agree(src: DatasetReader, band: Band = 1) -> bool:
     overview has data in fewer than half the places the image has, or is flat where the
     image is not; nothing finer is judged, since overviews made by nearest-neighbour
     sampling differ from block means by design. Files without overviews agree (GDAL then
-    averages the pixels itself). Checked once per file and band. :func:`resample` reads
-    a file whose overviews disagree with them turned off, so GDAL averages its pixels.
+    averages the pixels itself). Checked once per file and band. :func:`resample` reduces
+    the pixels of a file whose overviews disagree itself.
     """
-    factors = tuple(src.overviews(band[0] if isinstance(band, tuple) else band))
-    key = (src.name, band, src.width, src.height, factors)
+    key = (src.name, band, src.width, src.height)
     if key not in _OVERVIEWS_AGREE:
+        factors = tuple(src.overviews(band[0] if isinstance(band, tuple) else band))
         _OVERVIEWS_AGREE[key] = _check_overviews(src, band, factors)
     return _OVERVIEWS_AGREE[key]
 
@@ -397,9 +383,7 @@ def _overview_agrees(
 ) -> bool:
     """Whether the ``f`` overview matches ``full`` (read at ``corner``) averaged by ``f``."""
     m = full.shape[0] // f * f
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN blocks
-        mean = np.nanmean(full[:m, :m].reshape(m // f, f, m // f, f), axis=(1, 3))
+    mean = _block_mean(full[:m, :m], f)
     small = read_band(src, band, Window(corner[1], corner[0], m, m), out_shape=(m // f, m // f))
     have = np.isfinite(mean)
     if not have.any():
@@ -410,6 +394,15 @@ def _overview_agrees(
     return bool(np.ptp(small[both]) > 0 or np.ptp(mean[have]) == 0)  # flat only if the image is
 
 
+def _block_mean(img: F32, k: int) -> F32:
+    """Means of the ``k`` x ``k`` blocks of ``img`` over their valid pixels (NaN where none),
+    as GDAL's average reduction does. The shape must be a multiple of ``k``."""
+    rows, cols = img.shape[0] // k, img.shape[1] // k
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN blocks
+        return np.nanmean(img.reshape(rows, k, cols, k), axis=(1, 3)).astype(np.float32)
+
+
 def _reduced(  # noqa: PLR0917 (private helper of resample)
     src: DatasetReader,
     band: Band,
@@ -418,8 +411,6 @@ def _reduced(  # noqa: PLR0917 (private helper of resample)
     line: F64,
     samp: F64,
     pad: int,
-    *,
-    use_mask: bool = True,
 ) -> tuple[F32, tuple[F64, F64]] | None:
     """The image under ``span`` reduced by ``k``, and (line, samp) in its pixels.
 
@@ -441,8 +432,16 @@ def _reduced(  # noqa: PLR0917 (private helper of resample)
     if min(shape) < 2:
         return None
     r1, c1 = r0 + shape[0] * k, c0 + shape[1] * k
-    img = read_band(src, band, Window(c0, r0, c1 - c0, r1 - r0), out_shape=shape,
-                    use_mask=use_mask)  # fmt: skip
+    win = Window(c0, r0, c1 - c0, r1 - r0)
+    if overviews_agree(src, band):
+        img = read_band(src, band, win, out_shape=shape)
+    else:  # average the pixels here, in strips, so memory stays near the reduced tile's
+        img = np.empty(shape, np.float32)
+        step = max(1, (1 << 22) // (k * k * shape[1]))  # reduced rows per ~16 MB strip
+        for i in range(0, shape[0], step):
+            rows = min(step, shape[0] - i)
+            strip = Window(c0, r0 + i * k, c1 - c0, rows * k)
+            img[i : i + rows] = _block_mean(read_band(src, band, strip), k)
     bad = ~np.isfinite(img)
     if bad.any():
         from georeg.preprocess.masks import dilate  # noqa: PLC0415 (layering)
