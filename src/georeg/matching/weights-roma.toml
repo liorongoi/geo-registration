@@ -1,0 +1,31 @@
+# RoMa, the GPU route's matcher for steep terrain (georeg.matching.roma), and the DINOv2
+# backbone it builds on. Fetched once into the same root as weights.toml
+# ($GEOREG_WEIGHTS), never at run time:
+#
+#   georeg-data fetch src/georeg/matching/weights-roma.toml --root <dir>
+#
+# Checksummed on the Mac on 2026-12-11 (the files RoMa itself downloads from these URLs).
+
+[dataset]
+name = "weights-roma"
+version = "1.0.0"
+description = "RoMa outdoor dense matcher and its DINOv2 ViT-L/14 backbone."
+frozen = true
+
+[[item]]
+id = "roma-outdoor"
+role = "model"
+url = "https://github.com/Parskatt/storage/releases/download/roma/roma_outdoor.pth"
+licence = "MIT (c) 2023 Johan Edstedt (RoMa)"
+source = "RoMa official weights, github.com/Parskatt/RoMa"
+sha256 = "c7a45c80d41ad788a63c641d1b686d7cb3f297f40097c6f4e75039889e5cc8ba"
+size = 445647516
+
+[[item]]
+id = "dinov2-vitl14"
+role = "model"
+url = "https://dl.fbaipublicfiles.com/dinov2/dinov2_vitl14/dinov2_vitl14_pretrain.pth"
+licence = "Apache-2.0 (DINOv2, Meta AI)"
+source = "DINOv2 official release, github.com/facebookresearch/dinov2"
+sha256 = "d5383ea8f4877b2472eb973e0fd72d557c7da5d3611bd527ceeb1d7162cbf428"
+size = 1217586395

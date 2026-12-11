@@ -24,6 +24,11 @@ dependencies = [
     "kornia>=0.9.2",
 ]
 
+[project.optional-dependencies]
+# RoMa, the GPU route's steep-terrain fallback (georeg.matching.roma). Heavy (it brings
+# timm, albumentations, poselib, wandb and the non-headless OpenCV wheel), so not default.
+roma = ["romatch>=0.1.2"]
+
 [project.scripts]
 georeg-bench = "georeg.bench.cli:main"
 georeg-data = "georeg.data.cli:main"
@@ -38,6 +43,7 @@ dev = [
     "mypy>=1.15",
     "pre-commit>=4.0",
     "pytest-xdist>=3.6",
+    "pillow>=13.0.0",
 ]
 
 [build-system]
@@ -84,7 +90,7 @@ warn_unreachable = true
 files = ["src", "tools"]
 
 [[tool.mypy.overrides]]
-module = ["rasterio.*", "threadpoolctl"]
+module = ["rasterio.*", "threadpoolctl", "romatch", "PIL"]  # romatch and PIL: the optional roma extra
 ignore_missing_imports = true
 
 # ---------------------------------------------------------------- pytest

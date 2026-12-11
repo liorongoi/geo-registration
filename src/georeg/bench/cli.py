@@ -48,6 +48,9 @@ def _run(
         if b.requires_gpu and not device.is_gpu:
             print(f"skip  {b.name} (needs a GPU)", file=sys.stderr)
             continue
+        if (why := b.missing()) is not None:
+            print(f"skip  {b.name} (needs {why})", file=sys.stderr)
+            continue
         print(f"run   {b.name}", file=sys.stderr, flush=True)
         results.append(run_one(b, ctx, cfg))
     return RunRecord(
