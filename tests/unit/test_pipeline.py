@@ -87,6 +87,9 @@ def test_gsd_and_footprint(scene: tuple[Path, Path]) -> None:
 def test_register_recovers_the_bias(scene: tuple[Path, Path]) -> None:
     img, ref = scene
     r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS)
+    assert r.matcher == "sift"
+    assert r.verify is not None
+    assert r.verify.family == "area"  # a family the matcher is not
     assert r.bias is not None
     assert not r.shift_only
     assert r.bias.line[0] == pytest.approx(-3.0, abs=0.05)
@@ -162,15 +165,18 @@ def cli_args(
 
 
 def test_cli_register(cli_args: list[str], tmp_path: Path) -> None:
+    """End to end with the other matcher: CFOG (area family), so the verifier is SIFT.
+    (One full run per matcher: the coverage job runs without compiled kernels.)"""
     out = tmp_path / "report.json"
-    code = cli.main([*cli_args, "--vendor-ce90", "10", "--route", "cpu", "--out", str(out)])
+    args = ["--vendor-ce90", "10", "--route", "cpu", "--matcher", "cfog", "--out", str(out)]
+    code = cli.main([*cli_args, *args])
     assert code == 0
     rep = json.loads(out.read_text())
     assert rep["grade"] == "A"
     assert rep["verified"]
-    assert rep["route"] == "cpu"
+    assert (rep["route"], rep["matcher"]) == ("cpu", "cfog")
     assert rep["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
-    assert rep["verifier"]["family"] == "area"
+    assert rep["verifier"]["family"] == "classical"
     assert rep["ce90_m"] < 1.0
     assert "rpc_out" not in rep
 
@@ -204,7 +210,9 @@ def test_cli_errors(
 
 
 def test_report_without_a_fit() -> None:
-    r = RegisterResult(grade(GradeInputs.unsolved(5.0)), None, False, 0, 0, None, 1.0, "cpu")
+    r = RegisterResult(
+        grade(GradeInputs.unsolved(5.0)), None, False, 0, 0, None, 1.0, "cpu", "sift"
+    )
     rep = cli.report(Path("x.tif"), r)
     assert (rep["grade"], rep["bias"], rep["verifier"], rep["ce90_m"]) == ("F", None, None, None)
     json.dumps(rep, allow_nan=False)
@@ -234,7 +242,7 @@ def _canned(monkeypatch: pytest.MonkeyPatch, grade_: Grade, *, fitted: bool = Tr
     the coverage job runs without compiled kernels, where a full run is slow."""
     g = dataclasses.replace(grade(GradeInputs.unsolved(10.0)), grade=grade_, action=Action.PUBLISH)
     bias = RpcBias(line=(-3.0, 0.0, 0.0), samp=(2.0, 0.0, 0.0))
-    result = RegisterResult(g, bias if fitted else None, False, 100, 10, None, 1.0, "cpu")
+    result = RegisterResult(g, bias if fitted else None, False, 100, 10, None, 1.0, "cpu", "sift")
     monkeypatch.setattr(cli, "register", lambda *_, **__: result)
 
 

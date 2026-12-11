@@ -117,6 +117,8 @@ class RegisterResult:
     #: Ground size of one image pixel at the scene centre, in metres.
     gsd_m: float
     route: str
+    #: The route's matcher for this job ("sift", "cfog").
+    matcher: str
 
 
 def open_image(path: str | Path) -> DatasetReader:
@@ -300,15 +302,17 @@ def register(
     params: RegisterParams = RegisterParams(),
     device: ComputeDevice | None = None,
     route: str | None = None,
+    matcher: str | None = None,
 ) -> RegisterResult:
     """Register ``image`` (with RPC ``model``) against the orthophoto ``ortho``.
 
-    ``route`` is "auto" (the default), "cpu" or "gpu"; see ``georeg.matching.route``.
+    ``route`` is "auto" (the default), "cpu" or "gpu", and ``matcher`` one of the route's
+    matchers (default: its first); see ``georeg.matching.route``.
     Paths may be strings, for GDAL virtual paths such as ``/vsimem/`` (a ``Path`` would
     turn their slashes into backslashes on Windows).
     """
     dev = device or select_device()
-    job = choose_route(dev, route)
+    job = choose_route(dev, route, matcher)
     with open_image(image) as src, rasterio.open(ortho) as ref:
         h0 = model.height_off
         grid = footprint_grid(src, model, ref, h0)
@@ -336,7 +340,7 @@ def register(
             )  # fmt: skip
         return RegisterResult(grade(inputs, params.grade), fit.bias if fit else None,
                               shift_only, train.count, int(held.sum()), ver, gsd,
-                              job.route.value)  # fmt: skip
+                              job.route.value, job.matcher)  # fmt: skip
 
 
 def _measure(
