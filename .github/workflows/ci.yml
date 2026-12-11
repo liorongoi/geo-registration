@@ -52,6 +52,15 @@ jobs:
           enable-cache: true
           python-version: ${{ matrix.python }}
       - run: uv sync
+      - name: Matcher weights (cached; checksums pinned in weights.toml)
+        if: ${{ matrix.coverage }}
+        uses: actions/cache@v4
+        with:
+          path: ~/georeg-weights
+          key: weights-${{ hashFiles('src/georeg/matching/weights.toml') }}
+      - name: Fetch matcher weights
+        if: ${{ matrix.coverage }}
+        run: uv run georeg-data fetch src/georeg/matching/weights.toml --root ~/georeg-weights
       - name: Unit tests
         if: ${{ !matrix.coverage }}
         run: uv run pytest
@@ -62,6 +71,7 @@ jobs:
         # core of the runner (pytest-xdist; coverage combines the workers' data).
         env:
           NUMBA_DISABLE_JIT: "1"
+          GEOREG_WEIGHTS: ~/georeg-weights
         run: uv run pytest -n auto --cov --cov-report=json --cov-report=term
       - name: Coverage gate (80% overall, 95% core)
         if: ${{ matrix.coverage }}
@@ -90,7 +100,11 @@ jobs:
         with:
           python-version: "3.12"
       - run: uv sync
+      - name: Fetch matcher weights (kept on the runner; checksums pinned in weights.toml)
+        run: uv run georeg-data fetch src/georeg/matching/weights.toml --root ~/georeg-weights
       - run: uv run pytest
+        env:
+          GEOREG_WEIGHTS: ~/georeg-weights
 
   bench-smoke:
     name: Benchmark smoke run

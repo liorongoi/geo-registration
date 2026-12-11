@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -23,8 +24,11 @@ from georeg.bench.stats import Summary, summarize
 from georeg.compute import limits as limits_mod
 from georeg.compute import select_device
 from georeg.compute.limits import THREADS_VAR
+from georeg.matching.learned import WEIGHTS_ENV
 
 CPU = select_device("cpu")
+#: The matcher weights, read before the autouse fixture in conftest clears the variable.
+WEIGHTS = os.environ.get(WEIGHTS_ENV, "")
 
 
 def _summary(median: float) -> Summary:
@@ -302,7 +306,9 @@ def test_every_cpu_benchmark_runs_in_quick_mode(bench: Benchmark) -> None:
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("bench", select(), ids=lambda b: b.name)
-def test_every_benchmark_runs_on_gpu(bench: Benchmark) -> None:
+def test_every_benchmark_runs_on_gpu(bench: Benchmark, monkeypatch: pytest.MonkeyPatch) -> None:
+    if WEIGHTS:  # the learned matcher's benchmark needs its weights
+        monkeypatch.setenv(WEIGHTS_ENV, WEIGHTS)
 
     dev = select_device("auto")
     res = run_one(bench, BenchContext(dev, quick=True), QUICK_CONFIG)

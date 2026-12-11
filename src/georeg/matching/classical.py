@@ -26,7 +26,7 @@ import numba
 import numpy as np
 from numpy.typing import NDArray
 
-from georeg.geometry._kernels import F32, F64, JIT
+from georeg.geometry._kernels import F32, F64, JIT, Bool
 
 MIN_FIT = 3  # an affine needs three point pairs
 #: Most grid cells per side in guided matching. Cells are at least ``max_shift_px`` wide;
@@ -117,14 +117,10 @@ def fit_local_affine(
     return TileMatches(pa[keep], pb[keep], score[keep], affine)
 
 
-def _to_u8(
-    tile: F32, weight: F32 | None, min_weight: float
-) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]:
-    """8-bit image and the detection mask (nonzero where valid).
-
-    The valid pixels are stretched to the full 8-bit range so that low-contrast tiles keep
-    their texture; invalid pixels are 0.
-    """
+def stretch(tile: F32, weight: F32 | None, min_weight: float) -> tuple[F32, Bool]:
+    """The tile's valid pixels (finite, weight at least ``min_weight``) stretched to
+    [0, 1] so that low-contrast tiles keep their texture, invalid pixels 0; and the
+    valid mask. Values are clipped to [0, 1] first, as harmonised tiles are."""
     t = np.asarray(tile, dtype=np.float32)
     if t.ndim != 2:
         raise ValueError(f"tiles must be 2-D (one band), got shape {t.shape}")
@@ -136,8 +132,18 @@ def _to_u8(
     x = np.clip(t, 0.0, 1.0)
     lo = float(np.min(x, where=valid, initial=1.0))
     hi = float(np.max(x, where=valid, initial=0.0))
-    gain = 255.0 / (hi - lo) if hi > lo else 0.0
-    img = np.where(valid, (x - lo) * gain + 0.5, 0.0).astype(np.uint8)
+    gain = np.float32(1.0 / (hi - lo) if hi > lo else 0.0)
+    out: F32 = np.where(valid, (x - lo) * gain, np.float32(0.0))
+    return out, valid
+
+
+def _to_u8(
+    tile: F32, weight: F32 | None, min_weight: float
+) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]:
+    """8-bit image (:func:`stretch` to the full 8-bit range) and the detection mask
+    (nonzero where valid)."""
+    x, valid = stretch(tile, weight, min_weight)
+    img = (x * 255.0 + 0.5).astype(np.uint8)
     return img, valid.view(np.uint8)
 
 

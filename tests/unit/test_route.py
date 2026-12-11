@@ -32,6 +32,8 @@ def test_auto_takes_gpu_when_both_are_there(monkeypatch: pytest.MonkeyPatch) -> 
 
     learned = {"lightglue": route_mod.RouteMatcher("learned", build)}
     monkeypatch.setitem(route_mod.MATCHERS, Route.GPU, learned)
+    assert choose_route(FAKE_GPU).route is Route.CPU  # auto keeps CPU until GPU wins
+    monkeypatch.setattr(route_mod, "AUTO_GPU", True)
     job = choose_route(FAKE_GPU)
     assert job.route is Route.GPU
     assert job.family == "learned"
@@ -43,8 +45,9 @@ def test_auto_takes_gpu_when_both_are_there(monkeypatch: pytest.MonkeyPatch) -> 
 def test_requests_that_cannot_run_are_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="needs a GPU"):
         choose_route(CPU, "gpu")
-    with pytest.raises(ValueError, match="no matcher yet"):
+    with pytest.raises(ValueError, match="needs the matcher weights"):
         choose_route(FAKE_GPU, "gpu")
+    assert choose_route(FAKE_GPU).route is Route.CPU  # auto: no weights, so the CPU route
     with pytest.raises(ValueError, match="unknown route"):
         choose_route(CPU, "fpga")
     monkeypatch.setenv(route_mod.ENV_VAR, "gpu")

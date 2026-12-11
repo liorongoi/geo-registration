@@ -7,8 +7,9 @@ from one matcher family and its results do not depend on which tiles happened to
 where.
 
 The route comes from the job's request (``auto``, ``cpu`` or ``gpu``; ``$GEOREG_ROUTE``
-when the job does not say). ``auto`` takes the GPU route when the job has a GPU and a GPU
-matcher is available, otherwise the CPU route. Asking for a route that cannot run is an
+when the job does not say). ``auto`` takes the CPU route until a GPU matcher beats it on
+the benchmark scenes (``AUTO_GPU``); then the GPU route when the job has a GPU and the
+matcher weights. Asking for a route that cannot run is an
 error, not a silent fallback.
 
 A route can offer several matchers, each of one family; the job's request names one,
@@ -36,6 +37,7 @@ from georeg.compute import ComputeDevice
 from georeg.geometry._kernels import F32
 from georeg.matching.classical import TileMatches
 from georeg.matching.cpu_route import match_tile_cfog, match_tile_cpu
+from georeg.matching.learned import LearnedModels, match_tile_learned, weights_root
 
 ENV_VAR: Final = "GEOREG_ROUTE"
 MATCHER_ENV_VAR: Final = "GEOREG_MATCHER"
@@ -59,6 +61,8 @@ class RouteMatcher:
     #: Builds the tile matcher for the job's device, so a GPU matcher runs where the job
     #: runs (``cuda:1`` stays ``cuda:1``).
     build: Callable[[ComputeDevice], TileMatcher]
+    #: Whether it can run here (a learned matcher needs its fetched weights).
+    available: Callable[[], bool] = lambda: True
 
 
 def _sift_matcher(_: ComputeDevice) -> TileMatcher:
@@ -77,14 +81,35 @@ def _cfog_matcher(device: ComputeDevice) -> TileMatcher:
     return match
 
 
-#: Matchers by route and name; a route's first is its default. The GPU route registers
-#: itself when the learned matchers land.
+def _aliked_matcher(device: ComputeDevice) -> TileMatcher:
+    models = LearnedModels.load(device)  # once per job
+
+    def match(eo: F32, ref: F32, eo_weight: F32 | None, ref_weight: F32 | None) -> TileMatches:
+        return match_tile_learned(eo, ref, eo_weight, ref_weight, models=models)
+
+    return match
+
+
+#: Matchers by route and name; a route's first is its default.
 MATCHERS: dict[Route, dict[str, RouteMatcher]] = {
     Route.CPU: {
         "cfog": RouteMatcher("area", _cfog_matcher),
         "sift": RouteMatcher("classical", _sift_matcher),
-    }
+    },
+    Route.GPU: {
+        "aliked-lightglue": RouteMatcher(
+            "learned", _aliked_matcher, available=lambda: weights_root() is not None
+        )
+    },
 }
+
+#: Whether ``auto`` may take the GPU route (see :func:`choose_route`).
+AUTO_GPU: bool = False
+
+
+def _available(route: Route) -> bool:
+    """Whether the route can run here: its default (first) matcher can."""
+    return next(iter(MATCHERS[route].values())).available()
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +139,10 @@ def choose_route(
     """The route for a job on ``device``. Call once per job and use it for every tile."""
     request = (requested or os.environ.get(ENV_VAR) or "auto").strip().lower()
     if request == "auto":
-        route = Route.GPU if device.is_gpu and Route.GPU in MATCHERS else Route.CPU
+        # The CPU route until a GPU matcher beats it on the benchmark scenes: ALIKED +
+        # LightGlue found 8-20x more tie points but a worse CE90 than CFOG on four of five
+        # (La Crau 3.7-3.9 m vs 2.1-2.2 m; 11 Dec). The GPU route runs when asked for.
+        route = Route.GPU if device.is_gpu and AUTO_GPU and _available(Route.GPU) else Route.CPU
     else:
         try:
             route = Route(request)
@@ -123,8 +151,9 @@ def choose_route(
             raise ValueError(f"unknown route {request!r}; expected auto, {choices}") from None
         if route is Route.GPU and not device.is_gpu:
             raise ValueError(f"the GPU route needs a GPU, but the job runs on {device}")
-        if route not in MATCHERS:
-            raise ValueError(f"the {route.value} route has no matcher yet")
+        if not _available(route):
+            raise ValueError(f"the {route.value} route needs the matcher weights: "
+                             "set GEOREG_WEIGHTS (see georeg/matching/weights.toml)")  # fmt: skip
     offered = list(MATCHERS[route])
     env = os.environ.get(MATCHER_ENV_VAR, "").strip().lower()
     name = (matcher or "").strip().lower() or (env if env in offered else "")

@@ -100,7 +100,8 @@ def hash_file(path: Path) -> tuple[str, int]:
     return h.hexdigest(), size
 
 
-def _check(item: Item, sha: str, size: int) -> None:
+def check(item: Item, sha: str, size: int) -> None:
+    """Raise :class:`FetchError` unless ``sha`` and ``size`` match the item's."""
     if item.size is not None and size != item.size:
         raise FetchError(f"{item.id}: size {size} != expected {item.size}")
     if item.sha256 is not None and sha != item.sha256:
@@ -149,7 +150,7 @@ def _verify_cached(item: Item, dest: Path) -> FetchResult | None:
     stamped = _read_stamp(dest)
     sha, size = (stamped, dest.stat().st_size) if stamped else hash_file(dest)
     try:
-        _check(item, sha, size)
+        check(item, sha, size)
     except FetchError:
         # The checksum is the identity: a mismatching file is stale, not precious.
         dest.unlink()
@@ -264,7 +265,7 @@ def fetch_item(
             sleep(_backoff(exc, max(failures, 1)))
     sha = p.hasher.hexdigest()
     try:
-        _check(item, sha, p.offset)
+        check(item, sha, p.offset)
     except FetchError:
         p.discard()  # corrupt: do not resume from it next time
         raise

@@ -3,12 +3,14 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import os
 from pathlib import Path
 
 import numpy as np
 import pytest
 import rasterio
 import rasterio.warp
+import torch
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from rasterio.crs import CRS
@@ -16,6 +18,7 @@ from rasterio.transform import from_origin
 
 from georeg import cli
 from georeg.aoi import Aoi, RpcScope
+from georeg.compute import DeviceKind, select_device
 from georeg.geometry.bias import RpcBias
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
@@ -26,6 +29,7 @@ from georeg.geometry.synthetic import (
     scene_model,
     texture,
 )
+from georeg.matching.learned import WEIGHTS_ENV
 from georeg.matching.route import JobRoute
 from georeg.parsers.metadata import SensorMetadata
 from georeg.parsers.rpc import read_rpc, read_rpc_text, rpc_to_text
@@ -111,6 +115,29 @@ def test_register_recovers_the_bias(scene: tuple[Path, Path]) -> None:
     assert r.verify.possible
     assert r.grade.verified
     assert r.grade.ce90_m < 1.0
+    assert r.grade.grade == Grade.A, r.grade.reasons
+
+
+#: Read at collection, before the autouse fixture hides it (see tests/conftest.py).
+_WEIGHTS = os.environ.get(WEIGHTS_ENV, "")
+
+
+@pytest.mark.skipif(not _WEIGHTS, reason=f"set {WEIGHTS_ENV} to the fetched weights")
+def test_register_on_the_gpu_route(
+    scene: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The GPU route, asked for: learned tie points, area verifier."""
+    monkeypatch.setenv(WEIGHTS_ENV, _WEIGHTS)  # the route checks it; load() expands ~
+    gpu = dataclasses.replace(select_device("cpu"), kind=DeviceKind.MPS, half_dtype=torch.bfloat16)
+    img, ref = scene
+    r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS, device=gpu,
+                 route="gpu")  # fmt: skip
+    assert (r.route, r.matcher) == ("gpu", "aliked-lightglue")
+    assert r.verify is not None
+    assert r.verify.family == "area"
+    assert r.bias is not None
+    assert r.bias.line[0] == pytest.approx(-3.0, abs=0.05)
+    assert r.bias.samp[0] == pytest.approx(2.0, abs=0.05)
     assert r.grade.grade == Grade.A, r.grade.reasons
 
 
