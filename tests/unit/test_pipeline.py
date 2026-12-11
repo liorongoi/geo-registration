@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +38,7 @@ from georeg.pipeline import (
     gsd_m,
     open_image,
     register,
+    terrain_error_m,
 )
 from georeg.qa.grade import Action, Grade, GradeInputs, grade
 
@@ -488,8 +490,11 @@ def test_cli_registers_a_pan_sharpened_image(
     assert rep["band"] == [3, 2, 1]
     assert (sensor["off_nadir_deg"], sensor["incidence_deg"]) == (34.5, 38.0)
     assert sensor["acquired"] == "2020-01-01T08:30:00+00:00"
+    assert rep["terrain_error_m"] == pytest.approx(4.0 * math.tan(math.radians(38.0)))
     assert rep["warnings"] == [
-        "incidence 38.0 degrees is past the 30 degree limit: height errors move the image more"
+        "incidence 38.0 degrees is past the 30 degree limit: height errors move the image more",
+        "terrain: a 4 m DEM height error (LE90) at this incidence moves the image 3.1 m, "
+        "past the 3 m target",
     ]
 
 
@@ -504,11 +509,28 @@ def test_cli_bands_option(cli_args: list[str], capsys: pytest.CaptureFixture[str
 
 
 def test_incidence_warning_falls_back_to_off_nadir() -> None:
-    assert _warnings(SensorMetadata(off_nadir_deg=28.0, incidence_deg=31.0), 30.0) == (
+    p = RegisterParams()
+    assert _warnings(SensorMetadata(off_nadir_deg=28.0, incidence_deg=31.0), p) == (
         "incidence 31.0 degrees is past the 30 degree limit: height errors move the image more",
     )
-    assert _warnings(SensorMetadata(off_nadir_deg=-31.0), 30.0)[0].startswith(
+    assert _warnings(SensorMetadata(off_nadir_deg=-31.0), p)[0].startswith(
         "off-nadir angle (no incidence given) 31.0 degrees"
     )
-    assert _warnings(SensorMetadata(off_nadir_deg=29.0), 30.0) == ()
-    assert _warnings(SensorMetadata(), 30.0) == ()
+    assert _warnings(SensorMetadata(off_nadir_deg=29.0), p) == ()
+    assert _warnings(SensorMetadata(), p) == ()
+
+
+def test_terrain_error_prediction() -> None:
+    """A DEM height error dh moves the image dh * tan(incidence); past the target, a warning."""
+    assert terrain_error_m(SensorMetadata(), 4.0) is None
+    assert terrain_error_m(SensorMetadata(incidence_deg=45.0), 4.0) == pytest.approx(4.0)
+    assert terrain_error_m(SensorMetadata(off_nadir_deg=-45.0), 2.0) == pytest.approx(2.0)
+    # GLO-30's 4 m LE90 passes the 3 m target beyond 36.9 degrees.
+    assert _warnings(SensorMetadata(incidence_deg=36.0), RegisterParams()) == (
+        "incidence 36.0 degrees is past the 30 degree limit: height errors move the image more",
+    )
+    worse = _warnings(SensorMetadata(incidence_deg=20.0), RegisterParams(dem_le90_m=10.0))
+    assert worse == (
+        "terrain: a 10 m DEM height error (LE90) at this incidence moves the image 3.6 m, "
+        "past the 3 m target",
+    )

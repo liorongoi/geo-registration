@@ -97,6 +97,10 @@ class RegisterParams:
     #: a height error dh moves them by dh * tan(incidence). About 30 degrees with a GLO-30
     #: DEM (plan, Phase 1 gate; incidence rather than off-nadir by Lior's choice, 11 Dec).
     max_incidence_deg: float = 30.0
+    #: Vertical error of the DEM, 90% linear (metres): GLO-30's specified absolute
+    #: accuracy, < 4 m LE90 (Copernicus DEM product handbook). The run predicts the image
+    #: error it causes as ``dem_le90_m * tan(incidence)`` and warns past the CE90 target.
+    dem_le90_m: float = 4.0
     grade: GradeParams = field(default_factory=GradeParams)
     verify: VerifyParams = field(default_factory=VerifyParams)
 
@@ -150,6 +154,9 @@ class RegisterResult:
     #: What the vendor's metadata says about the image, and the band the run matched.
     sensor: SensorMetadata = field(default_factory=SensorMetadata)
     band: Band = 1
+    #: Predicted image error from the DEM's height error at this view angle, in metres
+    #: (90%); None when the metadata gives no angle. See :func:`terrain_error_m`.
+    terrain_error_m: float | None = None
     #: Conditions the operator should know of that the grade does not cover.
     warnings: tuple[str, ...] = ()
 
@@ -548,19 +555,46 @@ def register(
         return RegisterResult(grade(inputs, params.grade), fit.bias if fit else None,
                               shift_only, train.count, int(held.sum()), ver, gsd,
                               job.route.value, job.matcher, aoi_result, sensor, band,
-                              _warnings(sensor, params.max_incidence_deg))  # fmt: skip
+                              terrain_error_m(sensor, params.dem_le90_m),
+                              _warnings(sensor, params))  # fmt: skip
 
 
-def _warnings(sensor: SensorMetadata, limit: float) -> tuple[str, ...]:
-    """What the operator should know of beyond the grade: an incidence angle past
-    ``limit`` (the off-nadir angle, a little smaller, when the product gives no incidence)."""
-    angle, name = sensor.incidence_deg, "incidence"
-    if angle is None:
-        angle, name = sensor.off_nadir_deg, "off-nadir angle (no incidence given)"
-    if angle is not None and abs(angle) > limit:
-        return (f"{name} {abs(angle):.1f} degrees is past the {limit:g} degree limit: "
-                "height errors move the image more",)  # fmt: skip
-    return ()
+def _view_angle(sensor: SensorMetadata) -> tuple[float, str] | None:
+    """The incidence angle on the ground (degrees, unsigned) and its name; the off-nadir
+    angle, a little smaller, when the product gives no incidence."""
+    if sensor.incidence_deg is not None:
+        return abs(sensor.incidence_deg), "incidence"
+    if sensor.off_nadir_deg is not None:
+        return abs(sensor.off_nadir_deg), "off-nadir angle (no incidence given)"
+    return None
+
+
+def terrain_error_m(sensor: SensorMetadata, dem_le90_m: float) -> float | None:
+    """Image error (metres, 90%) that the DEM's height error causes at the image's view
+    angle: a height error dh moves the image by dh * tan(incidence) on the ground."""
+    view = _view_angle(sensor)
+    return None if view is None else dem_le90_m * math.tan(math.radians(view[0]))
+
+
+def _warnings(sensor: SensorMetadata, params: RegisterParams) -> tuple[str, ...]:
+    """What the operator should know of beyond the grade: a view angle past
+    ``max_incidence_deg``, and a predicted terrain error past the CE90 target."""
+    view = _view_angle(sensor)
+    if view is None:
+        return ()
+    angle, name = view
+    out = []
+    limit = params.max_incidence_deg
+    if angle > limit:
+        out.append(f"{name} {angle:.1f} degrees is past the {limit:g} degree limit: "
+                   "height errors move the image more")  # fmt: skip
+    predicted = terrain_error_m(sensor, params.dem_le90_m)
+    target = params.grade.target_m
+    if predicted is not None and predicted > target:
+        out.append(f"terrain: a {params.dem_le90_m:g} m DEM height error (LE90) at this "
+                   f"{name} moves the image {predicted:.1f} m, "
+                   f"past the {target:g} m target")  # fmt: skip
+    return tuple(out)
 
 
 def _measure(
