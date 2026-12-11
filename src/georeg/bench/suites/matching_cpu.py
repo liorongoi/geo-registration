@@ -1,5 +1,5 @@
 """CPU-route matcher benchmarks on one 1024 x 1024 tile pair: SIFT with MAGSAC++,
-phase-correlation pre-alignment, and the two together.
+phase-correlation pre-alignment, the two together, and the same with CFOG templates.
 
 The CPU route (plan, Phase 1) is measured on the Windows VMs with 8 and 16 threads; this is
 the classical step of it.
@@ -8,12 +8,13 @@ the classical step of it.
 from __future__ import annotations
 
 import cv2
+import torch
 
 from georeg.bench.registry import BenchContext, Workload, register
 from georeg.geometry._kernels import F32
 from georeg.geometry.synthetic import shifted_pair, texture
 from georeg.matching.classical import sift_match
-from georeg.matching.cpu_route import match_tile_cpu
+from georeg.matching.cpu_route import match_tile_cfog, match_tile_cpu
 from georeg.matching.prealign import prealign
 
 
@@ -67,4 +68,24 @@ def cpu_route_tile(ctx: BenchContext) -> Workload:
         items=size * size / 1e6,
         unit="Mpx",
         params={"tile": size, "threads": cv2.getNumThreads()},
+    )
+
+
+@register(
+    "matching.cfog_route_tile",
+    "CPU route for one tile pair with CFOG: pre-alignment and edge templates (job device).",
+)
+def cfog_route_tile(ctx: BenchContext) -> Workload:
+    size = 256 if ctx.quick else 1024
+    eo, ref = _offset_pair(size)
+    device = ctx.device.torch_device
+
+    def run() -> object:
+        return match_tile_cfog(eo, ref, device=device)
+
+    return Workload(
+        run,
+        items=size * size / 1e6,
+        unit="Mpx",
+        params={"tile": size, "device": str(device), "threads": torch.get_num_threads()},
     )
