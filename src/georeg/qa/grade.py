@@ -68,6 +68,10 @@ class GradeParams:
     #: Residual pattern: Moran's I z-score (the higher of the two axes) at or above this
     #: counts as a pattern.
     pattern_z: float = 3.0
+    #: A pattern smaller than this (metres) does not lower the grade: half the 3 m CE90
+    #: target. Thousands of tie points make sub-metre drifts significant; higher-order
+    #: bias terms gave no cross-validated gain on them. At 0 every significant one counts.
+    pattern_min_m: float = 1.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +94,8 @@ class GradeInputs:
     vendor_ce90_m: float
     #: Moran's I z-score of the residuals (``metrics.residual_pattern``).
     pattern_z: float
+    #: Size of that pattern on the ground, metres (``ResidualPattern.p90`` times the GSD).
+    pattern_m: float
     #: EROS C images are never published with their raw RPC (architecture).
     eros_c: bool = False
 
@@ -105,6 +111,7 @@ class GradeInputs:
             correction_m=0.0,
             vendor_ce90_m=vendor_ce90_m,
             pattern_z=0.0,
+            pattern_m=0.0,
             eros_c=eros_c,
         )
 
@@ -131,7 +138,7 @@ _ACTIONS = {
 
 
 def _check(m: GradeInputs) -> None:
-    for name in ("estimated_ce90_m", "correction_m", "verifier_ce90_m"):
+    for name in ("estimated_ce90_m", "correction_m", "verifier_ce90_m", "pattern_m"):
         value = getattr(m, name)
         if value is not None and not (math.isfinite(value) and value >= 0.0):
             raise ValueError(f"{name} must be finite and non-negative")
@@ -168,8 +175,8 @@ def grade(m: GradeInputs, p: GradeParams = GradeParams()) -> GradeResult:
         found.append((Grade.B, "coverage below grade A"))
     if m.shift_only:
         found.append((Grade.C, "shift-only model"))
-    if m.pattern_z >= p.pattern_z:
-        found.append((Grade.B, "residual pattern"))
+    if m.pattern_z >= p.pattern_z and m.pattern_m >= p.pattern_min_m:
+        found.append((Grade.B, f"residual pattern ({m.pattern_m:.2f} m)"))
     if not verified:
         found.append((Grade.B, "verification not possible"))
 

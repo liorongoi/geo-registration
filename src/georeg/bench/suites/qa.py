@@ -37,6 +37,7 @@ def grade_scene(ctx: BenchContext) -> Workload:
                 correction_m=6.0,
                 vendor_ce90_m=5.0,
                 pattern_z=pat.z,
+                pattern_m=pat.p90,
             )
         )
 
