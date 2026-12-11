@@ -5,6 +5,7 @@ import os
 import pytest
 
 from georeg.compute import select_device
+from georeg.matching import learned
 from georeg.matching import route as route_mod
 
 
@@ -20,6 +21,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 @pytest.fixture(autouse=True)
 def _no_route_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Tests see the default route and matcher (with its fallback), whatever the shell sets."""
+    """Tests see the default route and matcher (with its fallback), whatever the shell sets,
+    and no fetched matcher weights, so ``auto`` keeps the CPU route on GPU machines
+    (test_learned reads ``$GEOREG_WEIGHTS`` at collection)."""
     monkeypatch.delenv(route_mod.ENV_VAR, raising=False)
     monkeypatch.delenv(route_mod.MATCHER_ENV_VAR, raising=False)
+    monkeypatch.delenv(learned.WEIGHTS_ENV, raising=False)

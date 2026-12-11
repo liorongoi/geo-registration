@@ -36,6 +36,7 @@ from georeg.compute import ComputeDevice
 from georeg.geometry._kernels import F32
 from georeg.matching.classical import TileMatches
 from georeg.matching.cpu_route import match_tile_cfog, match_tile_cpu
+from georeg.matching.learned import LearnedModels, match_tile_learned, weights_root
 
 ENV_VAR: Final = "GEOREG_ROUTE"
 MATCHER_ENV_VAR: Final = "GEOREG_MATCHER"
@@ -77,14 +78,28 @@ def _cfog_matcher(device: ComputeDevice) -> TileMatcher:
     return match
 
 
-#: Matchers by route and name; a route's first is its default. The GPU route registers
-#: itself when the learned matchers land.
+def _aliked_matcher(device: ComputeDevice) -> TileMatcher:
+    models = LearnedModels.load(device)  # once per job
+
+    def match(eo: F32, ref: F32, eo_weight: F32 | None, ref_weight: F32 | None) -> TileMatches:
+        return match_tile_learned(eo, ref, eo_weight, ref_weight, models=models)
+
+    return match
+
+
+#: Matchers by route and name; a route's first is its default.
 MATCHERS: dict[Route, dict[str, RouteMatcher]] = {
     Route.CPU: {
         "cfog": RouteMatcher("area", _cfog_matcher),
         "sift": RouteMatcher("classical", _sift_matcher),
-    }
+    },
+    Route.GPU: {"aliked-lightglue": RouteMatcher("learned", _aliked_matcher)},
 }
+
+
+def _available(route: Route) -> bool:
+    """Whether ``route`` can run here: the GPU route needs its fetched weights."""
+    return route is not Route.GPU or weights_root() is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +129,7 @@ def choose_route(
     """The route for a job on ``device``. Call once per job and use it for every tile."""
     request = (requested or os.environ.get(ENV_VAR) or "auto").strip().lower()
     if request == "auto":
-        route = Route.GPU if device.is_gpu and Route.GPU in MATCHERS else Route.CPU
+        route = Route.GPU if device.is_gpu and _available(Route.GPU) else Route.CPU
     else:
         try:
             route = Route(request)
@@ -123,8 +138,9 @@ def choose_route(
             raise ValueError(f"unknown route {request!r}; expected auto, {choices}") from None
         if route is Route.GPU and not device.is_gpu:
             raise ValueError(f"the GPU route needs a GPU, but the job runs on {device}")
-        if route not in MATCHERS:
-            raise ValueError(f"the {route.value} route has no matcher yet")
+        if not _available(route):
+            raise ValueError(f"the {route.value} route needs the matcher weights: "
+                             "set GEOREG_WEIGHTS (see georeg/matching/weights.toml)")  # fmt: skip
     offered = list(MATCHERS[route])
     env = os.environ.get(MATCHER_ENV_VAR, "").strip().lower()
     name = (matcher or "").strip().lower() or (env if env in offered else "")

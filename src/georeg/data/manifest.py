@@ -30,6 +30,7 @@ class Role(StrEnum):
     GEOID = "geoid"  # geoid undulation grid, to convert DEM heights to ellipsoidal
     CHECKPOINTS = "checkpoints"  # independent check points or truth
     METADATA = "metadata"  # sidecar files (RPC text, XML, tarballs of metadata)
+    MODEL = "model"  # learned matcher weights
 
 
 class ManifestError(ValueError):

@@ -1,0 +1,33 @@
+# Learned matcher weights, fetched once from their official sources and checksummed.
+# Sites never download them: the installer bundles them, and a run checks each file's
+# SHA-256 before loading it (with torch.load(weights_only=True)).
+#
+#   georeg-data fetch src/georeg/matching/weights.toml --root <dir>
+#   export GEOREG_WEIGHTS=<dir>
+#
+# Only permissive licences: SuperPoint (non-commercial research only) is excluded.
+# Checksummed in the cloud sandbox on 2026-12-11.
+
+[dataset]
+name = "weights"
+version = "1.0.0"
+description = "ALIKED-N16 keypoints and the LightGlue matcher trained for them."
+frozen = true
+
+[[item]]
+id = "aliked-n16"
+role = "model"
+url = "https://raw.githubusercontent.com/Shiaoming/ALIKED/main/models/aliked-n16.pth"
+licence = "BSD-3-Clause (c) 2022 Zhao Xiaoming"
+source = "ALIKED official repository, github.com/Shiaoming/ALIKED"
+sha256 = "5be8704840ed662d9d8c561bf7279c222092674e7eb05fd0feab94899e9d82f2"
+size = 2738091
+
+[[item]]
+id = "aliked-lightglue"
+role = "model"
+url = "https://github.com/cvg/LightGlue/releases/download/v0.1_arxiv/aliked_lightglue.pth"
+licence = "Apache-2.0 (LightGlue code and weights)"
+source = "LightGlue official release v0.1_arxiv, github.com/cvg/LightGlue"
+sha256 = "d975e965b105311a6143194852297dff4f02aea5cc2e10cecfed966ca0e22503"
+size = 47632827
