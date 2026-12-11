@@ -34,7 +34,6 @@ from rasterio.io import DatasetReader
 from rasterio.rpc import RPC
 from rasterio.transform import RPCTransformer
 from rasterio.windows import Window
-from rasterio.windows import transform as window_transform
 
 from georeg.compute.device import ComputeDevice, select_device
 from georeg.geometry._kernels import F32, F64, Bool
@@ -489,12 +488,19 @@ class VerifyResult:
         """The check restricted to the blocks in ``mask`` (for example those in an area of
         interest), with its error and possibility recomputed there. False matches stay
         as the whole check flagged them."""
-        res, rej = self.residuals_m[mask], self.rejected[mask]
-        kept = res[~rej]
+        res, rej, usable = self.residuals_m[mask], self.rejected[mask], self.usable_mask[mask]
+        return VerifyResult.summarise(self.family, res, rej, usable, params)
+
+    @classmethod
+    def summarise(
+        cls, family: Family, residuals_m: F64, rejected: Bool, usable: Bool, params: VerifyParams
+    ) -> VerifyResult:
+        """The check from per-block residuals: its error over the kept blocks, and whether
+        it is possible (:func:`check_possible`)."""
+        kept = residuals_m[~rejected]
         err = check_error(kept[:, 0], kept[:, 1])
-        usable = self.usable_mask[mask]
-        possible = check_possible(err.n, int(rej.sum()), int(usable.sum()), params)
-        return VerifyResult(self.family, res, err, possible, rej, usable)
+        possible = check_possible(err.n, int(rejected.sum()), int(usable.sum()), params)
+        return cls(family, residuals_m, err, possible, rejected, usable)
 
 
 def verify(
@@ -520,20 +526,15 @@ def verify(
     """
     grid = blocks.grid
     windows = blocks.windows
-    subs = [TargetGrid(grid.crs, window_transform(w, grid.transform), w.width, w.height)
-            for w in windows]  # fmt: skip
+    subs = [grid.window(w) for w in windows]
     rf = [read_reference(ref, s) for s in subs]
     eo = gdal_ortho(src, model, correction, heights, subs, nodata=nodata)
     shifts = block_shifts(eo, rf, family, params, device)
     t = grid.transform
     # Pixels to metres on a north-up grid: t.a > 0 east per column, t.e < 0 north per row.
     res_m = shifts * np.array([t.a, t.e])
-    rejected = outliers(res_m, params)
-    kept = res_m[~rejected]
-    err = check_error(kept[:, 0], kept[:, 1])
     usable = np.array([_usable(a, b, params) for a, b in zip(eo, rf, strict=True)], bool)
-    possible = check_possible(err.n, int(rejected.sum()), int(usable.sum()), params)
-    return VerifyResult(family, res_m, err, possible, rejected, usable)
+    return VerifyResult.summarise(family, res_m, outliers(res_m, params), usable, params)
 
 
 def check_possible(kept: int, rejected: int, usable: int, params: VerifyParams) -> bool:

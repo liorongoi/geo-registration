@@ -104,19 +104,25 @@ def test_raster_contains_and_weights() -> None:
         ar.weights(x, y, 1.5)
 
 
+def test_raster_covers_only_the_aois_window() -> None:
+    ar = BOX.raster(GRID)
+    w = ar.window
+    assert (w.col_off, w.row_off) == (9, 39)  # a pixel of margin around the box
+    assert ar.inside.shape == (w.height, w.width) == (12, 12)
+    sub = ar.sub_grid(margin=5)
+    assert (sub.width, sub.height) == (22, 22)
+    assert ar.sub_grid(margin=1000).width == GRID.width  # clipped to the grid
+
+
 def test_raster_of_an_aoi_off_the_grid() -> None:
-    ar = Aoi.box(150.0, 0.0, 160.0, 10.0).raster(GRID)
-    assert not ar.inside.any()
-    assert ar.width_m == 0.0
-    assert ar.distance_m is not None
-    assert np.isinf(ar.distance_m).all()
-    np.testing.assert_array_equal(ar.weights([15.0], [5.0], 0.1), [0.0])
+    with pytest.raises(ValueError, match="does not overlap"):
+        Aoi.box(150.0, 0.0, 160.0, 10.0).raster(GRID)
 
 
-def test_raster_without_distance() -> None:
-    ar = BOX.raster(GRID, distance=False)
-    assert ar.distance_m is None
-    assert ar.inside.sum() == BOX.raster(GRID).inside.sum()
-    np.testing.assert_array_equal(ar.contains([15.0], [5.0]), [True])
-    with pytest.raises(ValueError, match="distance"):
-        ar.weights([15.0], [5.0], 0.1)
+def test_weights_on_a_coarsened_grid() -> None:
+    """On a large grid the distance is measured coarser, still close to the true one."""
+    big = TargetGrid(GRID.crs, from_origin(0.0, 50.0, 0.01, 0.01), 10_000, 10_000)
+    ar = BOX.raster(big)
+    w = ar.weights([25.0, 15.0], [5.0, 5.0], 0.1)  # 5 degrees east of the AOI
+    assert w[1] == 1.0
+    assert w[0] == pytest.approx(0.1 ** (5.0 / ar.width_m), rel=0.05)

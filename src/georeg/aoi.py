@@ -30,9 +30,11 @@ import cv2
 import numpy as np
 import rasterio.features
 import rasterio.warp
+from affine import Affine
 from numpy.typing import ArrayLike
+from rasterio.windows import Window, from_bounds
 
-from georeg.geometry._kernels import F32, F64
+from georeg.geometry._kernels import F64
 from georeg.geometry.ortho import TargetGrid
 
 #: Larger AOI files are refused (a detailed national border is under 1 MiB).
@@ -123,23 +125,31 @@ class Aoi:
             float(xy[:, 1].max()),
         )
 
-    def raster(self, grid: TargetGrid, *, distance: bool = True) -> AoiRaster:
-        """Rasterise onto ``grid``: membership and, with ``distance``, the distance to the
-        AOI in metres (a float32 raster the size of the grid: only weights need it)."""
-        shapes = [rasterio.warp.transform_geom(_WGS84, grid.crs, g) for g in self.geometries]
-        inside = rasterio.features.rasterize(
-            ((s, 1) for s in shapes), out_shape=(grid.height, grid.width),
-            transform=grid.transform, fill=0, dtype="uint8", all_touched=True,
-        ).astype(bool)  # fmt: skip
-        res = math.sqrt(abs(grid.transform.a * grid.transform.e))
-        dist: F32 | None = None
-        if distance and inside.any():
-            dist = cv2.distanceTransform((~inside).astype(np.uint8), cv2.DIST_L2, 5)
-            dist *= np.float32(res)
-        elif distance:
-            dist = np.full(inside.shape, np.inf, np.float32)
-        width = math.sqrt(float(inside.sum())) * res
-        return AoiRaster(grid, inside, dist, width)
+    def raster(self, grid: TargetGrid) -> AoiRaster:
+        """Rasterise onto ``grid``, over the AOI's own window of it only (an AOI is
+        usually a small part of a large scene)."""
+        shapes = tuple(rasterio.warp.transform_geom(_WGS84, grid.crs, g) for g in self.geometries)
+        x0, y0, x1, y1 = np.array([rasterio.features.bounds(s) for s in shapes]).T
+        win = from_bounds(x0.min(), y0.min(), x1.max(), y1.max(), grid.transform)
+        c0, r0 = max(math.floor(win.col_off) - 1, 0), max(math.floor(win.row_off) - 1, 0)
+        c1 = min(math.ceil(win.col_off + win.width) + 1, grid.width)
+        r1 = min(math.ceil(win.row_off + win.height) + 1, grid.height)
+        if c1 <= c0 or r1 <= r0:
+            raise ValueError("the AOI does not overlap the image")
+        window = Window(c0, r0, c1 - c0, r1 - r0)
+        inside = _burn(shapes, grid.window(window))
+        if not inside.any():
+            raise ValueError("the AOI does not overlap the image")
+        return AoiRaster(grid, window, inside, shapes)
+
+
+def _burn(shapes: tuple[dict[str, Any], ...], grid: TargetGrid) -> np.ndarray:
+    """True on the pixels of ``grid`` the shapes touch."""
+    out: np.ndarray = rasterio.features.rasterize(
+        ((s, 1) for s in shapes), out_shape=(grid.height, grid.width),
+        transform=grid.transform, fill=0, dtype="uint8", all_touched=True,
+    ).view(bool)  # fmt: skip
+    return out
 
 
 def _points(coords: Any) -> list[list[float]]:
@@ -153,41 +163,67 @@ def _points(coords: Any) -> list[list[float]]:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class AoiRaster:
-    """An AOI on a map grid."""
+    """An AOI on a map grid, rasterised over its window of the grid."""
 
     grid: TargetGrid
-    #: (H, W) True inside the AOI.
+    #: The AOI's bounding window on ``grid``.
+    window: Window
+    #: (window rows, window cols) True inside the AOI.
     inside: np.ndarray
-    #: (H, W) distance to the AOI in metres, 0 inside (inf when the AOI misses the grid);
-    #: None when rasterised without it.
-    distance_m: F32 | None
-    #: The AOI's size on the grid: the square root of its area, metres (0 when it misses).
-    width_m: float
+    #: The AOI in the grid's CRS.
+    shapes: tuple[dict[str, Any], ...]
 
-    def _index(self, x: ArrayLike, y: ArrayLike) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    @property
+    def res_m(self) -> float:
+        return math.sqrt(abs(self.grid.transform.a * self.grid.transform.e))
+
+    @property
+    def width_m(self) -> float:
+        """The AOI's size: the square root of its area, metres."""
+        return math.sqrt(float(self.inside.sum())) * self.res_m
+
+    def sub_grid(self, margin: int = 0) -> TargetGrid:
+        """The AOI's window of the grid, plus ``margin`` pixels where the grid has them."""
+        w, g = self.window, self.grid
+        c0, r0 = max(w.col_off - margin, 0), max(w.row_off - margin, 0)
+        c1 = min(w.col_off + w.width + margin, g.width)
+        r1 = min(w.row_off + w.height + margin, g.height)
+        return g.window(Window(c0, r0, c1 - c0, r1 - r0))
+
+    def pixels(self, x: ArrayLike, y: ArrayLike) -> tuple[np.ndarray, np.ndarray]:
+        """(row, col) on the grid of map points, rounded down."""
         t = ~self.grid.transform
         x, y = np.asarray(x, np.float64), np.asarray(y, np.float64)
         col, row = t.a * x + t.b * y + t.c, t.d * x + t.e * y + t.f
-        c, r = np.floor(col).astype(np.intp), np.floor(row).astype(np.intp)
-        ok = (c >= 0) & (c < self.grid.width) & (r >= 0) & (r < self.grid.height)
-        return ok, r.clip(0, self.grid.height - 1), c.clip(0, self.grid.width - 1)
+        return np.floor(row).astype(np.intp), np.floor(col).astype(np.intp)
 
     def contains(self, x: ArrayLike, y: ArrayLike) -> np.ndarray:
         """Whether map points (in the grid's CRS) are in the AOI."""
-        ok, r, c = self._index(x, y)
-        out: np.ndarray = ok & self.inside[r, c]
+        r, c = self.pixels(x, y)
+        h, w = self.inside.shape
+        r, c = r - self.window.row_off, c - self.window.col_off
+        ok = (r >= 0) & (r < h) & (c >= 0) & (c < w)
+        out: np.ndarray = ok & self.inside[r.clip(0, h - 1), c.clip(0, w - 1)]
         return out
 
     def weights(self, x: ArrayLike, y: ArrayLike, falloff: float) -> F64:
-        """Fit weights of map points: 1 inside, ``falloff ** (d / width)`` outside."""
+        """Fit weights of map points: 1 inside, ``falloff ** (d / width)`` outside, ``d``
+        the distance to the AOI. The distance is measured on the grid coarsened to at
+        most 2048 pixels a side (exact on smaller grids): the weights change over an AOI
+        width, so this is far finer than they need, at a few MB on any scene."""
         if not 0.0 <= falloff <= 1.0:
             raise ValueError("falloff must be in [0, 1]")
-        if self.distance_m is None:
-            raise ValueError("weights need an AOI rasterised with its distance")
-        ok, r, c = self._index(x, y)
-        d = np.where(ok, self.distance_m[r, c], np.inf).astype(np.float64)
-        if self.width_m <= 0.0:
-            return np.zeros_like(d)
+        g = self.grid
+        f = max(math.ceil(max(g.width, g.height) / 2048), 1)
+        coarse = TargetGrid(g.crs, g.transform @ Affine.scale(f), -(-g.width // f),
+                            -(-g.height // f))  # fmt: skip
+        out = _burn(self.shapes, coarse)
+        dist = cv2.distanceTransform((~out).view(np.uint8), cv2.DIST_L2, 5)
+        r, c = self.pixels(x, y)
+        r, c = r // f, c // f
+        ok = (r >= 0) & (r < coarse.height) & (c >= 0) & (c < coarse.width)
+        d = np.where(ok, dist[r.clip(0, coarse.height - 1), c.clip(0, coarse.width - 1)], np.inf)
+        d = np.where(self.contains(x, y), 0.0, d * (self.res_m * f))
         with np.errstate(divide="ignore"):
             w: F64 = np.where(d <= 0.0, 1.0, np.power(falloff, d / self.width_m))
         return w

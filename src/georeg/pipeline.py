@@ -28,12 +28,19 @@ import rasterio.warp
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.io import DatasetReader
 from rasterio.windows import Window, from_bounds
-from rasterio.windows import transform as window_transform
 
 from georeg.aoi import Aoi, AoiRaster, RpcScope
 from georeg.compute.device import ComputeDevice, select_device
 from georeg.geometry._kernels import F64
-from georeg.geometry.bias import AdjustedRpc, BiasFit, BiasOrder, RpcBias, fit_bias
+from georeg.geometry.bias import (
+    AdjustedRpc,
+    BiasFit,
+    BiasOrder,
+    FoldedRpc,
+    RpcBias,
+    fit_bias,
+    fold_bias,
+)
 from georeg.geometry.height import HeightService
 from georeg.geometry.ortho import WGS84, TargetGrid, orthorectify, read_reference
 from georeg.geometry.rpc import RpcModel
@@ -144,10 +151,10 @@ class AoiResult:
     #: Tie points in the AOI used in the fit.
     tie_points: int
     #: ``aoi`` scope: the image crop the output RPC is for, (row0, col0, rows, cols), and
-    #: the ground box of its validity, (lon_off, lat_off, height_off, lon_scale,
-    #: lat_scale, height_scale). None otherwise, or when nothing was fitted.
+    #: that RPC's frame (offsets, scales, denominators; see :func:`corrected_rpc`). None
+    #: otherwise, or when nothing was fitted.
     crop: tuple[int, int, int, int] | None = None
-    ground: tuple[float, float, float, float, float, float] | None = None
+    frame: RpcModel | None = None
 
 
 def open_image(path: str | Path) -> DatasetReader:
@@ -235,9 +242,8 @@ def footprint_grid(
     r1 = min(math.ceil(f.row_off + f.height), ref.height)
     if c1 <= c0 or r1 <= r0:
         raise ValueError("the image does not overlap the orthophoto")
-    win = Window(c0, r0, c1 - c0, r1 - r0)
-    return TargetGrid(
-        ref.crs, window_transform(win, ref.transform), int(win.width), int(win.height)
+    return TargetGrid(ref.crs, ref.transform, ref.width, ref.height).window(
+        Window(c0, r0, c1 - c0, r1 - r0)
     )
 
 
@@ -294,15 +300,6 @@ def _sample(a: F64, x: F64, y: F64) -> F64:
     return out
 
 
-def _sub_grid(grid: TargetGrid, mask: np.ndarray, margin: int = 0) -> TargetGrid:
-    """The window of ``grid`` around the True pixels of ``mask``, plus ``margin``."""
-    rows, cols = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
-    r0, r1 = max(int(rows[0]) - margin, 0), min(int(rows[-1]) + 1 + margin, grid.height)
-    c0, c1 = max(int(cols[0]) - margin, 0), min(int(cols[-1]) + 1 + margin, grid.width)
-    win = Window(c0, r0, c1 - c0, r1 - r0)
-    return TargetGrid(grid.crs, window_transform(win, grid.transform), c1 - c0, r1 - r0)
-
-
 def _aoi_blocks(grid: TargetGrid, params: RegisterParams) -> CheckBlocks:
     """Check blocks over an AOI's grid, denser than the image's: about six per side, but
     spaced so that the held-out buffer still leaves tie points between them."""
@@ -311,19 +308,6 @@ def _aoi_blocks(grid: TargetGrid, params: RegisterParams) -> CheckBlocks:
     spacing = min(max(min(grid.width, grid.height) // 6, least), params.block_spacing_px)
     return CheckBlocks.regular(grid, size=params.block_px,
                                spacing=max(spacing, params.block_px))  # fmt: skip
-
-
-def _aoi_grid(aoi: Aoi, grid: TargetGrid, params: RegisterParams) -> tuple[TargetGrid, AoiRaster]:
-    """The AOI on the job's grid; for scope ``aoi``, the grid shrinks to the AOI (plus the
-    tile overlap), so only tiles there are matched."""
-    focus = params.scope is RpcScope.AOI_FOCUS  # only its weights need the distance
-    ar = aoi.raster(grid, distance=focus)
-    if not ar.inside.any():
-        raise ValueError("the AOI does not overlap the image")
-    if params.scope is RpcScope.AOI:
-        grid = _sub_grid(grid, ar.inside, margin=params.tile_overlap_px)
-        ar = aoi.raster(grid, distance=False)
-    return grid, ar
 
 
 def _split_check(
@@ -337,20 +321,42 @@ def _split_check(
             ver.within(~inside, params) if (~inside).any() else None)  # fmt: skip
 
 
+def _aoi_checks(
+    ar: AoiRaster,
+    regular: CheckBlocks,
+    dense: CheckBlocks,
+    checks: list[VerifyResult | None],
+    params: VerifyParams,
+) -> tuple[VerifyResult | None, VerifyResult | None]:
+    """The check inside and outside the AOI. ``checks`` is on ``dense`` (last) and, for
+    aoi-focus, on ``regular`` (first). The dense blocks span the AOI's box: only those in
+    the AOI count; with none there, the regular blocks inside it do."""
+    inside = _split_check(ar, dense, checks[-1], params)[0]
+    if len(checks) == 1:  # scope aoi: nothing outside
+        return inside, None
+    regular_in, outside = _split_check(ar, regular, checks[0], params)
+    return inside or regular_in, outside
+
+
 def _crop(
     src: DatasetReader, corrected: AdjustedRpc, heights: HeightService, ar: AoiRaster
-) -> tuple[tuple[int, int, int, int], tuple[float, float, float, float, float, float]]:
+) -> tuple[tuple[int, int, int, int], RpcModel]:
     """The image crop covering the AOI under the corrected RPC, with a 16-pixel margin,
-    and the ground box its RPC is valid for (the AOI's lon/lat box, heights in it)."""
-    rows, cols = np.nonzero(ar.inside)
-    pick = np.linspace(0, rows.size - 1, min(rows.size, 4096)).astype(np.intp)
-    # Plus each row's first and last AOI pixel: the projection is near affine over an AOI,
-    # so the crop's extremes lie there, and an even sample in raster order can miss them.
-    first = np.flatnonzero(np.r_[True, rows[1:] != rows[:-1]])
-    last = np.r_[first[1:] - 1, rows.size - 1]
-    pick = np.unique(np.concatenate([pick, first, last]))
+    and the frame of its RPC: the uncorrected model renormalised to the crop and to the
+    ground box the AOI spans (see :meth:`RpcModel.reframed`)."""
+    inside = ar.inside
+    # Each row's first and last AOI pixel (the projection is near affine over an AOI, so
+    # the crop's extremes lie there), and an even sample of about 4096 pixels across it
+    # for the heights.
+    rows = np.flatnonzero(inside.any(axis=1))
+    first = inside[rows].argmax(axis=1)
+    last = inside.shape[1] - 1 - inside[rows, ::-1].argmax(axis=1)
+    step = max(math.isqrt(int(inside.sum()) // 4096), 1)
+    sr, sc = np.nonzero(inside[::step, ::step])
+    r = np.concatenate([rows, rows, sr * step]) + ar.window.row_off
+    c = np.concatenate([first, last, sc * step]) + ar.window.col_off
     t = ar.grid.transform
-    x, y = t.c + (cols[pick] + 0.5) * t.a, t.f + (rows[pick] + 0.5) * t.e
+    x, y = t.c + (c + 0.5) * t.a, t.f + (r + 0.5) * t.e
     lon, lat = (np.asarray(v) for v in rasterio.warp.transform(ar.grid.crs, WGS84, x, y))
     h = heights.heights(lon, lat)
     line, samp = corrected.ground_to_image(lon, lat, h)
@@ -363,8 +369,28 @@ def _crop(
     hs = max((float(np.nanmax(h)) - float(np.nanmin(h))) / 2, 1.0) + 50.0  # a margin for heights
     mid = [(float(np.nanmin(a)) + float(np.nanmax(a))) / 2 for a in (lon, lat, h)]
     half = [max(float(np.nanmax(a)) - float(np.nanmin(a)), 2e-5) / 2 * 1.05 for a in (lon, lat)]
-    ground = (mid[0], mid[1], mid[2], half[0], half[1], hs)
-    return (r0, c0, r1 - r0, c1 - c0), ground
+    rows_, cols_ = r1 - r0, c1 - c0
+    frame = corrected.model.reframed(
+        (mid[0], mid[1], mid[2], half[0], half[1], hs),
+        ((rows_ - 1) / 2, (cols_ - 1) / 2, rows_ / 2, cols_ / 2),
+        (r0, c0),
+    )
+    return (r0, c0, rows_, cols_), frame
+
+
+def corrected_rpc(model: RpcModel, result: RegisterResult) -> FoldedRpc | None:
+    """The run's corrected RPC as a plain RPC00B model (None when nothing was fitted).
+
+    For scope ``aoi`` it is the RPC of the image cropped to ``result.aoi.crop``, pixel
+    (0, 0) at the crop's corner; otherwise the whole image's.
+    """
+    if result.bias is None:
+        return None
+    adjusted = AdjustedRpc(model, result.bias)
+    a = result.aoi
+    if a is None or a.crop is None or a.frame is None:
+        return fold_bias(adjusted)
+    return fold_bias(adjusted, frame=a.frame, origin=(a.crop[0], a.crop[1]))
 
 
 def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
@@ -379,9 +405,8 @@ def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
     """Orthorectify, harmonise and match every tile of ``grid``; return the tie points."""
     parts: list[tuple[F64, ...]] = []
     for t in _tiles(grid.width, grid.height, params.tile_px, params.tile_overlap_px):
-        win = t.window
-        tt = window_transform(win, grid.transform)
-        tile = TargetGrid(grid.crs, tt, int(win.width), int(win.height))
+        tile = grid.window(t.window)
+        tt = tile.transform
         ortho = orthorectify(src, model, heights, tile, nodata=params.nodata)
         if ortho.valid.mean() < 0.1:
             continue
@@ -453,23 +478,25 @@ def register(
         h0 = model.height_off
         grid = footprint_grid(src, model, ref, h0)
         gsd = gsd_m(model, h0)
-        dense = None
-        grid, ar = _aoi_grid(aoi, grid, params) if aoi is not None else (grid, None)
-        tp = collect_tie_points(src, model, heights, ref, grid, job, params)
+        ar = aoi.raster(grid) if aoi is not None else None
         if ar is not None and scope is RpcScope.AOI:
-            tp = tp.subset(ar.contains(tp.map_x, tp.map_y))
-            blocks = _aoi_blocks(grid, params)
-        else:
-            blocks = CheckBlocks.regular(grid, size=params.block_px,
-                                         spacing=params.block_spacing_px)  # fmt: skip
-            if ar is not None:  # aoi-focus: denser blocks in the AOI as well
-                dense = _aoi_blocks(_sub_grid(grid, ar.inside), params)
-        held = blocks.held_out(tp.map_x, tp.map_y, buffer_m=params.buffer_m)
-        if dense is not None:
-            held |= dense.held_out(tp.map_x, tp.map_y, buffer_m=params.buffer_m)
+            grid = ar.sub_grid(margin=params.tile_overlap_px)  # match only around the AOI
+        tp = collect_tie_points(src, model, heights, ref, grid, job, params)
+        if scope is RpcScope.AOI:
+            tp = tp.subset(ar.contains(tp.map_x, tp.map_y))  # type: ignore[union-attr]
+        regular = CheckBlocks.regular(grid, size=params.block_px,
+                                      spacing=params.block_spacing_px)  # fmt: skip
+        # Check blocks: the image's, and for an AOI denser ones over it; scope aoi has
+        # only those.
+        dense = _aoi_blocks(ar.sub_grid(), params) if ar is not None else None
+        block_sets = [b for b in (None if scope is RpcScope.AOI else regular, dense)
+                      if b is not None]  # fmt: skip
+        held = np.logical_or.reduce(
+            [b.held_out(tp.map_x, tp.map_y, buffer_m=params.buffer_m) for b in block_sets]
+        )
         train = tp.subset(~held)
-        if ar is not None and scope is RpcScope.AOI_FOCUS:
-            w = ar.weights(train.map_x, train.map_y, params.aoi_falloff)
+        if scope is RpcScope.AOI_FOCUS:
+            w = ar.weights(train.map_x, train.map_y, params.aoi_falloff)  # type: ignore[union-attr]
             train = dataclasses.replace(train, score=train.score * w)
         fitted = _fit(model, train, params.huber_px) if train.count else None
         fit = ver = None
@@ -479,27 +506,22 @@ def register(
         if fitted is not None:
             fit, shift_only = fitted
             family = verifier_family([Family(job.family)])
-
-            def check(b: CheckBlocks, fam: Family) -> VerifyResult:
-                return verify(src, model, heights, ref, b, correction=fit.bias, family=fam,
-                              params=params.verify, device=dev, nodata=params.nodata)  # fmt: skip
-
-            ver = check(blocks, family) if family is not None else None
+            checks: list[VerifyResult | None] = [None] * len(block_sets)
+            if family is not None:
+                checks = [verify(src, model, heights, ref, b, correction=fit.bias,
+                                 family=family, params=params.verify, device=dev,
+                                 nodata=params.nodata) for b in block_sets]  # fmt: skip
+            ver = checks[0]
             in_aoi = None if ar is None else ar.contains(train.map_x, train.map_y)
             measured = _measure(fit, train, (src.height, src.width), gsd, params.huber_px,
                                 keep=in_aoi)  # fmt: skip
             graded = ver
-            if ar is not None and in_aoi is not None:
-                inside, outside = _split_check(ar, blocks, ver, params.verify)
-                if dense is not None and family is not None:
-                    # The dense blocks span the AOI's box: only those in the AOI count.
-                    inside = (
-                        _split_check(ar, dense, check(dense, family), params.verify)[0] or inside
-                    )
-                crop = ground = None
+            if ar is not None and in_aoi is not None and dense is not None:  # an AOI
+                inside, outside = _aoi_checks(ar, regular, dense, checks, params.verify)
+                crop = frame = None
                 if scope is RpcScope.AOI:
-                    crop, ground = _crop(src, AdjustedRpc(model, fit.bias), heights, ar)
-                aoi_result = AoiResult(scope, inside, outside, int(in_aoi.sum()), crop, ground)
+                    crop, frame = _crop(src, AdjustedRpc(model, fit.bias), heights, ar)
+                aoi_result = AoiResult(scope, inside, outside, int(in_aoi.sum()), crop, frame)
                 graded = inside
             inputs = dataclasses.replace(
                 measured, shift_only=shift_only, vendor_ce90_m=vendor_ce90_m, eros_c=eros_c,

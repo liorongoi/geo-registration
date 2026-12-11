@@ -60,3 +60,30 @@ def register_scene(ctx: BenchContext) -> Workload:
         rasterio.shutil.delete(ref)
 
     return Workload(run, items=1.0, unit="images", close=close, params={"mpx": 1.0, "tile": tile})
+
+
+@register(
+    "pipeline.aoi_weights",
+    "AOI on a 40k x 40k px scene grid: rasterise, then weigh 50k tie points (aoi-focus).",
+)
+def aoi_weights(ctx: BenchContext) -> Workload:
+    from rasterio.crs import CRS  # noqa: PLC0415 (keep suite import light)
+    from rasterio.transform import from_origin  # noqa: PLC0415
+    from rasterio.warp import transform  # noqa: PLC0415
+
+    from georeg.aoi import Aoi  # noqa: PLC0415
+    from georeg.geometry.ortho import TargetGrid  # noqa: PLC0415
+
+    side = 10_000 if ctx.quick else 40_000
+    utm = CRS.from_epsg(32636)
+    x, y = transform(CRS.from_epsg(4326), utm, [35.21], [31.77])
+    grid = TargetGrid(utm, from_origin(x[0] - side / 4, y[0] + side / 4, 0.5, 0.5), side, side)
+    aoi = Aoi.box(35.20, 31.76, 35.22, 31.78)  # about 2 x 2 km
+    rng = np.random.default_rng(0)
+    px = x[0] + rng.uniform(-side / 4, side / 4, 50_000)
+    py = y[0] + rng.uniform(-side / 4, side / 4, 50_000)
+
+    def run() -> object:
+        return aoi.raster(grid).weights(px, py, 0.1)
+
+    return Workload(run, items=1.0, unit="AOIs", params={"side_px": side, "points": 50_000})

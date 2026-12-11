@@ -21,7 +21,6 @@ from typing import Any
 from rasterio.errors import RasterioError
 
 from georeg.aoi import Aoi, RpcScope
-from georeg.geometry.bias import AdjustedRpc, fold_bias
 from georeg.geometry.height import HeightService
 from georeg.geometry.rpc import RpcModel
 from georeg.parsers.rpc import RpcFormatError, read_rpc, read_rpc_text, rpc_to_text
@@ -29,6 +28,7 @@ from georeg.pipeline import (
     AoiResult,
     RegisterParams,
     RegisterResult,
+    corrected_rpc,
     footprint_bounds,
     open_image,
     register,
@@ -168,18 +168,11 @@ def _write_outputs(
         "shift_only": result.shift_only,
         "error": None,
     }
-    if result.bias is None:
+    folded = corrected_rpc(model, result)
+    if folded is None:
         entry["error"] = "no bias was fitted"
         return entry
-    adjusted = AdjustedRpc(model, result.bias)
     crop = result.aoi.crop if result.aoi is not None else None
-    if crop is not None and result.aoi is not None and result.aoi.ground is not None:
-        r0, c0, rows, cols = crop
-        image = ((rows - 1) / 2, (cols - 1) / 2, rows / 2, cols / 2)
-        frame = model.reframed(result.aoi.ground, image, (r0, c0))
-        folded = fold_bias(adjusted, frame=frame, origin=(r0, c0))
-    else:
-        folded = fold_bias(adjusted)
     entry["fold_error_px"] = _finite(folded.max_error_px)
     if not folded.max_error_px <= MAX_FOLD_ERROR_PX:
         entry["error"] = f"fold is off by {folded.max_error_px:.3g} px"

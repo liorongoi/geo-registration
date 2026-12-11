@@ -28,7 +28,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from georeg.geometry._kernels import F64, flatten_broadcast
-from georeg.geometry.rpc import InverseResult, RpcModel, rpc_terms
+from georeg.geometry.rpc import InverseResult, RpcModel, rpc_terms, unit_cube
 
 
 class BiasOrder(StrEnum):
@@ -206,10 +206,7 @@ _FOLD_GRID: Final = 11
 def _cube(model: RpcModel, n: int, *, mid: bool) -> tuple[F64, F64, F64, F64]:
     """Ground points on an n^3 grid over the model's normalised cube [-1, 1]^3 (or the
     (n - 1)^3 midpoints between its nodes): (lon, lat, height, (m, 20) RPC terms)."""
-    t = np.linspace(-1.0, 1.0, n)
-    if mid:
-        t = (t[:-1] + t[1:]) / 2
-    u, v, w = (g.ravel() for g in np.meshgrid(t, t, t, indexing="ij"))
+    u, v, w = unit_cube(n, mid=mid)
     return (
         u * model.lon_scale + model.lon_off,
         v * model.lat_scale + model.lat_off,

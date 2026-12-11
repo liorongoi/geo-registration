@@ -32,6 +32,7 @@ from rasterio.enums import Resampling as RioResampling
 from rasterio.io import DatasetReader
 from rasterio.transform import Affine
 from rasterio.windows import Window
+from rasterio.windows import transform as window_transform
 
 from georeg.geometry._kernels import F32, F64, JIT, JIT_INLINE
 from georeg.geometry.height import HeightService
@@ -58,6 +59,11 @@ class TargetGrid:
     def __post_init__(self) -> None:
         if self.width < 1 or self.height < 1:
             raise ValueError("target grid must have at least one pixel")
+
+    def window(self, win: Window) -> TargetGrid:
+        """The part of this grid in ``win`` (whole pixels), as a grid of its own."""
+        return TargetGrid(self.crs, window_transform(win, self.transform), int(win.width),
+                          int(win.height))  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)

@@ -66,6 +66,16 @@ def _poly4(u: float, v: float, w: float, c: F64) -> tuple[float, float, float, f
     return a, b, s, d
 
 
+def unit_cube(n: int, *, mid: bool = False) -> tuple[F64, F64, F64]:
+    """Normalised (u, v, w) on an n^3 grid over [-1, 1]^3 (or the (n - 1)^3 midpoints
+    between its nodes), flattened."""
+    t = np.linspace(-1.0, 1.0, n)
+    if mid:
+        t = (t[:-1] + t[1:]) / 2
+    u, v, w = (g.ravel() for g in np.meshgrid(t, t, t, indexing="ij"))
+    return u, v, w
+
+
 def rpc_terms(u: F64, v: F64, w: F64) -> F64:
     """(n, 20) RPC00B terms at normalised (lon, lat, height), in :func:`_poly4`'s order."""
     uv, uw, vw, uu, vv, ww = u * v, u * w, v * w, u * u, v * v, w * w
@@ -301,8 +311,7 @@ class RpcModel:
         """
         lon_off, lat_off, h_off, lon_s, lat_s, h_s = ground
         line_off, samp_off, line_s, samp_s = image
-        t = np.linspace(-1.0, 1.0, 5)
-        u, v, w = (g.ravel() for g in np.meshgrid(t, t, t, indexing="ij"))
+        u, v, w = unit_cube(5)
         # This model's normalised ground coordinates at the new box's grid points.
         old = rpc_terms((u * lon_s + lon_off - self.lon_off) / self.lon_scale,
                         (v * lat_s + lat_off - self.lat_off) / self.lat_scale,
