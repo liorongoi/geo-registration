@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from georeg.bench import cli
+from georeg.bench import cli, registry
 from georeg.bench.baseline import (
     Baseline,
     RunRecord,
@@ -21,8 +21,8 @@ from georeg.bench.harness import QUICK_CONFIG, BenchResult, RunConfig, run_one
 from georeg.bench.registry import BenchContext, Benchmark, Workload, register, select
 from georeg.bench.report import comparison_table, results_table
 from georeg.bench.stats import Summary, summarize
+from georeg.compute import DeviceKind, select_device
 from georeg.compute import limits as limits_mod
-from georeg.compute import select_device
 from georeg.compute.limits import THREADS_VAR
 from georeg.matching.learned import WEIGHTS_ENV
 
@@ -295,6 +295,34 @@ def test_cli_skips_gpu_benchmarks_on_cpu(
     assert json.loads(out.read_text())["results"] == []
 
 
+def test_cli_skips_benchmarks_missing_an_optional_part(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = next(b for b in select() if b.name == "io.h2d_tiles")
+    monkeypatch.setitem(registry._REGISTRY, bench.name, replace(bench, missing=lambda: "X"))
+    out = tmp_path / "r.json"
+    args = ["run", "--quick", "--device", "cpu", "--filter", "io.h2d_tiles", "--out", str(out)]
+    monkeypatch.setattr(cli, "select_device", lambda _: replace(CPU, kind=DeviceKind.MPS))
+    assert cli.main(args) == 0
+    assert "needs X" in capsys.readouterr().err
+    assert json.loads(out.read_text())["results"] == []
+
+
+def test_check_fails_a_baseline_benchmark_that_cannot_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "baselines"
+    first = tmp_path / "first.json"
+    args = ["--filter", "match.phasecorr_256", "--baselines", str(base), "--min-time", "0.01"]
+    assert cli.main(["check", "--device", "cpu", "--out", str(first), "--update", *args]) == 0
+    bench = next(b for b in select() if b.name == "match.phasecorr_256")
+    monkeypatch.setitem(registry._REGISTRY, bench.name, replace(bench, missing=lambda: "X"))
+    assert cli.main(["check", "--device", "cpu", "--out", str(first), *args]) == 1
+    assert f"FAIL  {bench.name} is in the baseline but could not run here" in (
+        capsys.readouterr().err
+    )
+
+
 @pytest.mark.parametrize("bench", [b for b in select() if not b.requires_gpu], ids=lambda b: b.name)
 def test_every_cpu_benchmark_runs_in_quick_mode(bench: Benchmark) -> None:
 
@@ -309,6 +337,8 @@ def test_every_cpu_benchmark_runs_in_quick_mode(bench: Benchmark) -> None:
 def test_every_benchmark_runs_on_gpu(bench: Benchmark, monkeypatch: pytest.MonkeyPatch) -> None:
     if WEIGHTS:  # the learned matcher's benchmark needs its weights
         monkeypatch.setenv(WEIGHTS_ENV, WEIGHTS)
+    if (why := bench.missing()) is not None:  # an optional extra (RoMa) not installed here
+        pytest.skip(f"needs {why}")
 
     dev = select_device("auto")
     res = run_one(bench, BenchContext(dev, quick=True), QUICK_CONFIG)

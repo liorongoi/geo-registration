@@ -60,9 +60,13 @@ class LearnedParams:
             raise ValueError("min_weight must be in [0, 1] and min_score in (0, 1]")
 
 
+#: The default weights manifest, next to this module (others: weights-*.toml).
+MANIFEST: Final = "weights.toml"
+
+
 @functools.cache
-def _manifest() -> tuple[mf.Manifest, dict[str, mf.Item]]:
-    m = mf.loads(resources.files(__package__).joinpath("weights.toml").read_text("utf-8"))
+def _manifest(name: str = MANIFEST) -> tuple[mf.Manifest, dict[str, mf.Item]]:
+    m = mf.loads(resources.files(__package__).joinpath(name).read_text("utf-8"))
     return m, {it.id: it for it in m.items}
 
 
@@ -71,23 +75,38 @@ def _env_root() -> Path | None:
     return Path(env).expanduser() if env else None
 
 
-def weights_root() -> Path | None:
-    """``$GEOREG_WEIGHTS`` when it holds every weights file (checksums are checked at
-    load), else None: the learned matcher is then not available."""
-    root, (m, _) = _env_root(), _manifest()
+def weights_root(manifest: str = MANIFEST) -> Path | None:
+    """``$GEOREG_WEIGHTS`` when it holds every weights file of ``manifest`` (checksums
+    are checked at load), else None: the matcher is then not available."""
+    root, (m, _) = _env_root(), _manifest(manifest)
     if root is None:
         return None
     return root if all(item_path(root, m, it).is_file() for it in m.items) else None
 
 
-def _weights(item_id: str, root: Path) -> dict[str, torch.Tensor]:
-    """The state dict of manifest item ``item_id`` under ``root``, after its checksum."""
-    m, items = _manifest()
+def weights_missing(manifest: str = MANIFEST) -> str | None:
+    """What a matcher with the weights of ``manifest`` lacks here, or None."""
+    if weights_root(manifest) is not None:
+        return None
+    return (
+        f"the matcher weights: fetch georeg/matching/{manifest} and set {WEIGHTS_ENV} to their root"
+    )
+
+
+def load_weights(
+    item_id: str, root: Path | None = None, manifest: str = MANIFEST
+) -> dict[str, torch.Tensor]:
+    """The state dict of item ``item_id`` of ``manifest`` under ``root`` (default
+    ``$GEOREG_WEIGHTS``), after its checksum."""
+    root = root.expanduser() if root is not None else _env_root()
+    if root is None:
+        raise RuntimeError(f"set {WEIGHTS_ENV} to the matcher weights' root directory")
+    m, items = _manifest(manifest)
     path = item_path(root, m, items[item_id])
     if not path.is_file():
         raise FileNotFoundError(
             f"{path} is missing: fetch the matcher weights with "
-            f"'georeg-data fetch <georeg>/matching/weights.toml --root {root}'"
+            f"'georeg-data fetch <georeg>/matching/{manifest} --root {root}'"
         )
     try:
         check(items[item_id], *hash_file(path))
@@ -115,16 +134,13 @@ class LearnedModels:
         cls, device: ComputeDevice, root: Path | None = None, params: LearnedParams | None = None
     ) -> LearnedModels:
         """Load the weights from ``root`` (default ``$GEOREG_WEIGHTS``) onto ``device``."""
-        root = root.expanduser() if root is not None else _env_root()
-        if root is None:
-            raise RuntimeError(f"set {WEIGHTS_ENV} to the matcher weights' root directory")
         p = params or LearnedParams()
         aliked = ALIKED(model_name="aliked-n16", max_num_keypoints=p.max_keypoints)
-        aliked.load_state_dict(_weights("aliked-n16", root))
+        aliked.load_state_dict(load_weights("aliked-n16", root))
         # LightGlue runs its own autocast (``mp``), at the precision kornia picks per device.
         lightglue = LightGlue(features=None, input_dim=128, mp=device.is_gpu)
         sd = {_RENAME.sub(r"transformers.\2.\1.", k): v
-              for k, v in _weights("aliked-lightglue", root).items()}  # fmt: skip
+              for k, v in load_weights("aliked-lightglue", root).items()}  # fmt: skip
         missing = lightglue.load_state_dict(sd, strict=False).missing_keys
         if any(k != "confidence_thresholds" for k in missing):  # a derived buffer
             raise ValueError(f"LightGlue weights are missing {missing}")

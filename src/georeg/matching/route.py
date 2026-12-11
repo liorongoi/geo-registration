@@ -35,12 +35,15 @@ from typing import Final
 
 from georeg.compute import ComputeDevice
 from georeg.geometry._kernels import F32
+from georeg.matching import roma
 from georeg.matching.classical import TileMatches
 from georeg.matching.cpu_route import match_tile_cfog, match_tile_cpu
-from georeg.matching.learned import LearnedModels, match_tile_learned, weights_root
+from georeg.matching.learned import LearnedModels, match_tile_learned, weights_missing
 
 ENV_VAR: Final = "GEOREG_ROUTE"
 MATCHER_ENV_VAR: Final = "GEOREG_MATCHER"
+#: The GPU route's matcher for steep terrain (the pipeline's fallback there).
+ROMA: Final = "roma"
 
 
 class Route(StrEnum):
@@ -61,8 +64,11 @@ class RouteMatcher:
     #: Builds the tile matcher for the job's device, so a GPU matcher runs where the job
     #: runs (``cuda:1`` stays ``cuda:1``).
     build: Callable[[ComputeDevice], TileMatcher]
-    #: Whether it can run here (a learned matcher needs its fetched weights).
-    available: Callable[[], bool] = lambda: True
+    #: What it lacks to run here (a learned matcher needs its fetched weights), or None.
+    missing: Callable[[], str | None] = lambda: None
+    #: Whether the route may take it on its own (first choice or fallback); if not, it
+    #: runs only when named, or as the pipeline's steep-terrain fallback.
+    automatic: bool = True
 
 
 def _sift_matcher(_: ComputeDevice) -> TileMatcher:
@@ -77,6 +83,16 @@ def _cfog_matcher(device: ComputeDevice) -> TileMatcher:
 
     def match(eo: F32, ref: F32, eo_weight: F32 | None, ref_weight: F32 | None) -> TileMatches:
         return match_tile_cfog(eo, ref, eo_weight, ref_weight, device=dev).matches
+
+    return match
+
+
+def _roma_matcher(device: ComputeDevice) -> TileMatcher:
+    model = roma.load(device)  # once per job
+    dev = device.torch_device
+
+    def match(eo: F32, ref: F32, eo_weight: F32 | None, ref_weight: F32 | None) -> TileMatches:
+        return roma.match_tile_roma(eo, ref, eo_weight, ref_weight, model=model, device=dev)
 
     return match
 
@@ -98,8 +114,17 @@ MATCHERS: dict[Route, dict[str, RouteMatcher]] = {
     },
     Route.GPU: {
         "aliked-lightglue": RouteMatcher(
-            "learned", _aliked_matcher, available=lambda: weights_root() is not None
-        )
+            "learned",
+            _aliked_matcher,
+            missing=weights_missing,
+        ),
+        # Steep terrain only: about twenty times slower than CFOG (see georeg.matching.roma).
+        ROMA: RouteMatcher(
+            "learned",
+            _roma_matcher,
+            missing=roma.missing,
+            automatic=False,
+        ),
     },
 }
 
@@ -109,7 +134,7 @@ AUTO_GPU: bool = False
 
 def _available(route: Route) -> bool:
     """Whether the route can run here: its default (first) matcher can."""
-    return next(iter(MATCHERS[route].values())).available()
+    return next(iter(MATCHERS[route].values())).missing() is None
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +151,8 @@ class JobRoute:
     #: The matcher to run again with when this one grades poorly: the next one the route
     #: offers, when the job left the choice to the route (None when it chose one).
     fallback: str | None = None
+    #: Whether the job named its route or matcher (else ``auto`` chose both).
+    requested: bool = False
 
     def match_tile(
         self, eo: F32, ref: F32, eo_weight: F32 | None = None, ref_weight: F32 | None = None
@@ -151,30 +178,31 @@ def choose_route(
             raise ValueError(f"unknown route {request!r}; expected auto, {choices}") from None
         if route is Route.GPU and not device.is_gpu:
             raise ValueError(f"the GPU route needs a GPU, but the job runs on {device}")
-        if not _available(route):
-            raise ValueError(f"the {route.value} route needs the matcher weights: "
-                             "set GEOREG_WEIGHTS (see georeg/matching/weights.toml)")  # fmt: skip
     offered = list(MATCHERS[route])
     env = os.environ.get(MATCHER_ENV_VAR, "").strip().lower()
     name = (matcher or "").strip().lower() or (env if env in offered else "")
     if not name:  # the route's choice: its first matcher, then down its list
-        return _job(route, device, offered[0], _next(route, offered[0]))
+        return _job(route, device, offered[0], _next(route, offered[0]), request != "auto")
     if name not in offered:
         raise ValueError(f"the {route.value} route has no matcher {name!r}; "
                          f"expected {', '.join(offered)}")  # fmt: skip
-    return _job(route, device, name, None)
+    return _job(route, device, name, None, requested=True)
 
 
 def _next(route: Route, name: str) -> str | None:
-    """The matcher after ``name`` on the route's list, if any."""
+    """The automatic matcher after ``name`` on the route's list, if any."""
     offered = list(MATCHERS[route])
-    i = offered.index(name) + 1
-    return offered[i] if i < len(offered) else None
+    later = offered[offered.index(name) + 1 :]
+    return next((n for n in later if MATCHERS[route][n].automatic), None)
 
 
-def _job(route: Route, device: ComputeDevice, name: str, fallback: str | None) -> JobRoute:
+def _job(
+    route: Route, device: ComputeDevice, name: str, fallback: str | None, requested: bool
+) -> JobRoute:
     m = MATCHERS[route][name]
-    return JobRoute(route, device, name, m.family, m.build(device), fallback)
+    if (lacks := m.missing()) is not None:
+        raise ValueError(f"the {route.value} route's matcher {name!r} needs {lacks}")
+    return JobRoute(route, device, name, m.family, m.build(device), fallback, requested)
 
 
 def fallback_route(job: JobRoute) -> JobRoute | None:
@@ -182,8 +210,4 @@ def fallback_route(job: JobRoute) -> JobRoute | None:
     with the next fallback after it, if the route has one."""
     if job.fallback is None:
         return None
-    offered = list(MATCHERS[job.route])
-    i = offered.index(job.fallback)
-    return _job(
-        job.route, job.device, job.fallback, offered[i + 1] if i + 1 < len(offered) else None
-    )
+    return _job(job.route, job.device, job.fallback, _next(job.route, job.fallback), job.requested)

@@ -20,6 +20,7 @@ import functools
 import itertools
 import math
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
@@ -45,7 +46,14 @@ from georeg.geometry.bias import (
 from georeg.geometry.height import M_PER_DEG, HeightService
 from georeg.geometry.ortho import WGS84, Band, TargetGrid, orthorectify, read_reference
 from georeg.geometry.rpc import RpcModel
-from georeg.matching.route import JobRoute, choose_route, fallback_route
+from georeg.matching.route import (
+    MATCHERS,
+    ROMA,
+    JobRoute,
+    Route,
+    choose_route,
+    fallback_route,
+)
 from georeg.parsers.metadata import SensorMetadata, image_band, read_metadata
 from georeg.preprocess.masks import nodata_weight
 from georeg.preprocess.radiometry import harmonise
@@ -114,6 +122,12 @@ class RegisterParams:
     #: uses the root mean square of the two over the footprint's share of steep posts.
     dem_steep_le90_m: float = 5.66
     steep_grade: float = 0.2
+    #: A run on a GPU, with no route or matcher asked for, whose matcher grades B or worse
+    #: on a scene with at least this share of steep posts runs RoMa too (if installed with
+    #: its weights) and keeps the better result; None turns it off. RoMa gave Himalaya aft
+    #: A, 1.64 m against CFOG's B, 2.93 m, and nothing on flat La Crau. The share sits
+    #: between the steepest flat scene and Himalaya (Salon about 0.1, Himalaya about 0.9).
+    steep_fallback_share: float | None = 0.5
     grade: GradeParams = field(default_factory=GradeParams)
     verify: VerifyParams = field(default_factory=VerifyParams)
 
@@ -127,6 +141,8 @@ class RegisterParams:
             raise ValueError("aoi_falloff must be in [0, 1]")
         if self.steep_grade <= 0.0 or min(self.dem_le90_m, self.dem_steep_le90_m) < 0.0:
             raise ValueError("steep_grade must be positive and the DEM LE90s non-negative")
+        if self.steep_fallback_share is not None and not 0.0 <= self.steep_fallback_share <= 1:
+            raise ValueError("steep_fallback_share must be in [0, 1] or None")
         if not 0.0 < self.max_held_out <= 1.0:
             raise ValueError("max_held_out must be in (0, 1]")
         if self.block_spacing_px is not None and self.block_spacing_px < self.block_px:
@@ -525,32 +541,51 @@ def register(
     if (aoi is None) != (params.scope is RpcScope.IMAGE):
         raise ValueError("an AOI goes with RPC scope 'aoi' or 'aoi-focus', and they need one")
     dev = device or select_device()
-    le90 = scene_dem_le90_m(heights.grid.steep_share(params.steep_grade), params)
+    steep = heights.grid.steep_share(params.steep_grade)
+    le90 = scene_dem_le90_m(steep, params)
     run = functools.partial(_register_with, image=image, ortho=ortho, heights=heights,
                             model=model, vendor_ce90_m=vendor_ce90_m, eros_c=eros_c,
                             params=params, dev=dev, aoi=aoi, le90=le90)  # fmt: skip
     job = choose_route(dev, route, matcher)
     result = run(job)
+    notes: list[str] = []  # how the result came to be, added to its own warnings
     while result.grade.grade >= Grade.D and (alt := fallback_route(job)) is not None:
         job = alt
-        first = result.grade.grade.name
-        try:
-            other = run(alt)
-        except Exception as e:  # the result so far still stands
-            return _with_warning(result, f"matcher {result.matcher} graded {first}; its "
-                                 f"fallback {alt.matcher} failed ({type(e).__name__}: {e}); "
-                                 f"kept {result.matcher}")  # fmt: skip
-        keep = other if _rank(other) < _rank(result) else result
-        result = _with_warning(
-            keep,
-            f"matcher {result.matcher} graded {first}, so {alt.matcher} was also run "
-            f"(graded {other.grade.grade.name}); kept {keep.matcher}",
-        )
-    return result
+        why = f"matcher {result.matcher} graded {result.grade.grade.name}"
+        result = _also_run(result, run, alt, why, notes)
+    if (
+        params.steep_fallback_share is not None
+        and steep >= params.steep_fallback_share
+        and result.grade.grade >= Grade.B
+        and dev.is_gpu
+        and not job.requested
+        and MATCHERS[Route.GPU][ROMA].missing() is None
+    ):
+        why = f"{steep:.0%} of the DEM is steep and matcher {result.matcher} graded "
+        why += result.grade.grade.name
+        result = _also_run(result, run, choose_route(dev, Route.GPU.value, ROMA), why, notes)
+    return dataclasses.replace(result, warnings=(*result.warnings, *notes)) if notes else result
 
 
-def _with_warning(result: RegisterResult, note: str) -> RegisterResult:
-    return dataclasses.replace(result, warnings=(*result.warnings, note))
+def _also_run(
+    result: RegisterResult,
+    run: Callable[[JobRoute], RegisterResult],
+    alt: JobRoute,
+    why: str,
+    notes: list[str],
+) -> RegisterResult:
+    """``result``, or ``alt``'s if it ranks better; adds a note saying ``why`` it ran and
+    which was kept. A failed ``alt`` leaves ``result`` standing."""
+    try:
+        other = run(alt)
+    except Exception as e:  # the result so far still stands
+        notes.append(f"{why}; {alt.matcher} failed ({type(e).__name__}: {e}); "
+                     f"kept {result.matcher}")  # fmt: skip
+        return result
+    keep = other if _rank(other) < _rank(result) else result
+    notes.append(f"{why}, so {alt.matcher} was also run (graded {other.grade.grade.name}); "
+                 f"kept {keep.matcher}")  # fmt: skip
+    return keep
 
 
 def _rank(r: RegisterResult) -> tuple[int, int, float]:

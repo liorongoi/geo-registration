@@ -29,8 +29,9 @@ from georeg.geometry.synthetic import (
     scene_model,
     texture,
 )
+from georeg.matching.classical import no_matches
 from georeg.matching.learned import WEIGHTS_ENV
-from georeg.matching.route import JobRoute
+from georeg.matching.route import JobRoute, Route
 from georeg.parsers.metadata import SensorMetadata
 from georeg.parsers.rpc import read_rpc, read_rpc_text, rpc_to_text
 from georeg.pipeline import (
@@ -614,9 +615,7 @@ def test_a_failing_fallback_keeps_the_first_result(
     img, ref = scene
     r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS)
     assert (r.grade.grade, r.matcher) == (Grade.F, "cfog")
-    assert r.warnings == (
-        "matcher cfog graded F; its fallback sift failed (RuntimeError: boom); kept cfog",
-    )
+    assert r.warnings == ("matcher cfog graded F; sift failed (RuntimeError: boom); kept cfog",)
 
 
 @settings(deadline=None)
@@ -657,3 +656,79 @@ def test_dem_le90_weights_flat_and_steep() -> None:
         RegisterParams(steep_grade=0.0)
     with pytest.raises(ValueError, match="LE90"):
         RegisterParams(dem_steep_le90_m=-1.0)
+
+
+def _graded(g: Grade, ce90: float, route: str, matcher: str) -> RegisterResult:
+    base = grade(GradeInputs.unsolved(5.0))
+    return RegisterResult(dataclasses.replace(base, grade=g, ce90_m=ce90), None, False, 0, 0,
+                          None, 1.0, route, matcher)  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("roma_grade", "kept"),
+    [(Grade.A, "roma"), (Grade.C, "cfog"), (None, "cfog")],  # None: RoMa fails
+)
+def test_steep_scenes_try_roma_after_a_poor_grade(
+    scene: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, roma_grade: Grade | None,
+    kept: str,
+) -> None:  # fmt: skip
+    from georeg import pipeline  # noqa: PLC0415
+    from georeg.matching import route as route_mod  # noqa: PLC0415
+
+    def canned(job: JobRoute, **_: object) -> RegisterResult:
+        if job.matcher == "roma":
+            if roma_grade is None:
+                raise RuntimeError("boom")
+            return _graded(roma_grade, 1.6, "gpu", "roma")
+        return _graded(Grade.B, 2.9, "cpu", job.matcher)
+
+    def build(_: object) -> route_mod.TileMatcher:
+        return lambda *_: no_matches()
+
+    monkeypatch.setattr(pipeline, "_register_with", canned)
+    roma = route_mod.RouteMatcher("learned", build, automatic=False)
+    monkeypatch.setitem(route_mod.MATCHERS[Route.GPU], "roma", roma)
+    gpu = dataclasses.replace(select_device("cpu"), kind=DeviceKind.MPS)
+    img, ref = scene
+    steep = dataclasses.replace(PARAMS, steep_fallback_share=0.0)  # the test DEM is gentle
+    r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=steep, device=gpu)
+    assert r.matcher == kept
+    (note,) = r.warnings
+    assert note.startswith("0% of the DEM is steep and matcher cfog graded B")
+    assert ("roma failed (RuntimeError: boom)" in note) == (roma_grade is None)
+    # Not on a CPU, a scene under the share, with it off, or a route or matcher asked for.
+    off = dataclasses.replace(PARAMS, steep_fallback_share=None)
+    for device, params, route, matcher in (
+        (select_device("cpu"), steep, None, None),
+        (gpu, PARAMS, None, None),
+        (gpu, off, None, None),
+        (gpu, steep, "cpu", None),
+        (gpu, steep, None, "cfog"),
+    ):
+        other = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=params,
+                         device=device, route=route, matcher=matcher)  # fmt: skip
+        assert (other.matcher, other.warnings) == ("cfog", ())
+
+
+def test_roma_follows_a_failed_fallback_on_steep_scenes(
+    scene: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from georeg import pipeline  # noqa: PLC0415
+    from georeg.matching import route as route_mod  # noqa: PLC0415
+
+    def canned(job: JobRoute, **_: object) -> RegisterResult:
+        if job.matcher == "sift":
+            raise RuntimeError("boom")
+        if job.matcher == "roma":
+            return _graded(Grade.A, 1.6, "gpu", "roma")
+        return _graded(Grade.D, 9.0, "cpu", "cfog")
+
+    monkeypatch.setattr(pipeline, "_register_with", canned)
+    roma = route_mod.RouteMatcher("learned", lambda _: lambda *_: no_matches(), automatic=False)
+    monkeypatch.setitem(route_mod.MATCHERS[Route.GPU], "roma", roma)
+    gpu = dataclasses.replace(select_device("cpu"), kind=DeviceKind.MPS)
+    img, ref = scene
+    steep = dataclasses.replace(PARAMS, steep_fallback_share=0.0)
+    r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=steep, device=gpu)
+    assert r.matcher == "roma"
+    assert len(r.warnings) == 2  # sift failed, then RoMa ran

@@ -39,20 +39,27 @@ class Benchmark:
     setup: Callable[[BenchContext], Workload]
     description: str
     requires_gpu: bool = False
+    #: Why it cannot run here (an optional package or weights missing), or None.
+    missing: Callable[[], str | None] = lambda: None
 
 
 _REGISTRY: dict[str, Benchmark] = {}
 
 
 def register(
-    name: str, description: str, *, requires_gpu: bool = False
+    name: str,
+    description: str,
+    *,
+    requires_gpu: bool = False,
+    missing: Callable[[], str | None] = lambda: None,
 ) -> Callable[[Callable[[BenchContext], Workload]], Callable[[BenchContext], Workload]]:
-    """Decorator that registers a setup function as a benchmark."""
+    """Decorator that registers a setup function as a benchmark. ``missing`` says why it
+    cannot run on this machine, if it cannot (it is then skipped, not failed)."""
 
     def deco(fn: Callable[[BenchContext], Workload]) -> Callable[[BenchContext], Workload]:
         if name in _REGISTRY:
             raise ValueError(f"benchmark {name!r} registered twice")
-        _REGISTRY[name] = Benchmark(name, fn, description, requires_gpu)
+        _REGISTRY[name] = Benchmark(name, fn, description, requires_gpu, missing)
         return fn
 
     return deco
