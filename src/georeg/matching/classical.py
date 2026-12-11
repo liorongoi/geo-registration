@@ -28,7 +28,7 @@ from numpy.typing import NDArray
 
 from georeg.geometry._kernels import F32, F64, JIT
 
-_MIN_FIT = 3  # an affine needs three point pairs
+MIN_FIT = 3  # an affine needs three point pairs
 #: Most grid cells per side in guided matching. Cells are at least ``max_shift_px`` wide;
 #: this cap keeps the cell index small when the search radius is tiny next to the tile.
 _MAX_CELLS = 256
@@ -68,8 +68,8 @@ class SiftParams:
             raise ValueError("max_shift_px must be > 0")
         if self.ransac_px <= 0:
             raise ValueError("ransac_px must be > 0")
-        if self.min_inliers < _MIN_FIT:
-            raise ValueError(f"min_inliers must be >= {_MIN_FIT} (an affine needs three pairs)")
+        if self.min_inliers < MIN_FIT:
+            raise ValueError(f"min_inliers must be >= {MIN_FIT} (an affine needs three pairs)")
         if self.max_features < 0:
             raise ValueError("max_features must be >= 0 (0 = no limit)")
         if not 0.0 <= self.min_weight <= 1.0:
@@ -94,9 +94,27 @@ class TileMatches:
         return int(self.eo_xy.shape[0])
 
 
-def _empty() -> TileMatches:
+def no_matches() -> TileMatches:
+    """A tile pair without tie points."""
     z = np.zeros((0, 2))
     return TileMatches(z, z.copy(), np.zeros(0), None)
+
+
+def fit_local_affine(
+    pa: F64, pb: F64, score: F64, *, ransac_px: float, min_inliers: int
+) -> TileMatches:
+    """Candidate pairs, kept if MAGSAC++ fits a local affine (EO to orthophoto) with at
+    least ``min_inliers`` inliers: the second outlier layer (SRS FR-ENG-008)."""
+    if len(pa) < min_inliers:
+        return no_matches()
+    fit, inl = cv2.estimateAffine2D(pa, pb, method=cv2.USAC_MAGSAC, ransacReprojThreshold=ransac_px)
+    affine = cast("F64 | None", fit)  # None when MAGSAC++ finds no model
+    if affine is None:
+        return no_matches()
+    keep = inl.ravel().astype(bool)
+    if keep.sum() < min_inliers:
+        return no_matches()
+    return TileMatches(pa[keep], pb[keep], score[keep], affine)
 
 
 def _to_u8(
@@ -290,22 +308,13 @@ def match_features(
     with at least ``min_inliers`` inliers. Detection is separate, so one tile pair can be
     matched around several priors without detecting again."""
     if eo.desc is None or ref.desc is None:
-        return _empty()
+        return no_matches()
     pa, pb, score = _unique_pairs(
         *_guided_match(eo.xy, eo.desc, ref.xy, ref.desc, params, prior=prior)
     )
-    if len(pa) < params.min_inliers:
-        return _empty()
-    fit, inl = cv2.estimateAffine2D(
-        pa, pb, method=cv2.USAC_MAGSAC, ransacReprojThreshold=params.ransac_px
+    return fit_local_affine(
+        pa, pb, score, ransac_px=params.ransac_px, min_inliers=params.min_inliers
     )
-    affine = cast("F64 | None", fit)  # None when MAGSAC++ finds no model
-    if affine is None:
-        return _empty()
-    keep = inl.ravel().astype(bool)
-    if keep.sum() < params.min_inliers:
-        return _empty()
-    return TileMatches(pa[keep], pb[keep], score[keep], affine)
 
 
 def sift_match(

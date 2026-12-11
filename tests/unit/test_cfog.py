@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from georeg.geometry.synthetic import shifted_pair, texture
+from georeg.matching import cfog
 from georeg.matching.cfog import CfogParams, cfog_match, descriptor
 from georeg.matching.cpu_route import CpuRouteParams, match_tile_cfog
 
@@ -131,3 +132,11 @@ def test_without_smoothing() -> None:
     eo, ref = shifted_pair(256, 3, -2, seed=12)
     m = cfog_match(eo, ref, params=CfogParams(sigma=0.0))
     assert np.median(m.ref_xy - m.eo_xy, axis=0) == pytest.approx([3, -2], abs=0.05)
+
+
+def test_cpu_and_device_blur_agree() -> None:
+    """The OpenCV blur used on the CPU and the convolutions used on a GPU are one filter."""
+    ch = torch.rand(3, 40, 50)
+    torch.testing.assert_close(
+        cfog._blur(ch, 0.8, opencv=True), cfog._blur(ch, 0.8, opencv=False), atol=1e-5, rtol=0
+    )

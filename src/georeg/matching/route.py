@@ -117,7 +117,7 @@ def choose_route(
             raise ValueError(f"the {route.value} route has no matcher yet")
     offered = MATCHERS[route]
     env = os.environ.get(MATCHER_ENV_VAR, "").strip().lower()
-    name = (matcher or (env if env in offered else "") or next(iter(offered))).strip().lower()
+    name = (matcher or "").strip().lower() or (env if env in offered else next(iter(offered)))
     if name not in offered:
         raise ValueError(f"the {route.value} route has no matcher {name!r}; "
                          f"expected {', '.join(offered)}")  # fmt: skip

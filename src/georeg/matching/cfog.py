@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import cast
 
 import cv2
 import numpy as np
@@ -33,10 +32,8 @@ import torch
 import torch.nn.functional as F  # noqa: N812 (the usual torch alias)
 from torch import Tensor
 
-from georeg.geometry._kernels import F32, F64
-from georeg.matching.classical import TileMatches
-
-_MIN_FIT = 3  # an affine needs three point pairs
+from georeg.geometry._kernels import F32
+from georeg.matching.classical import MIN_FIT, TileMatches, fit_local_affine, no_matches
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,13 +85,8 @@ class CfogParams:
             raise ValueError("unique_px must be >= 1 and min_valid in [0, 1]")
         if not 0.0 <= self.min_weight <= 1.0:
             raise ValueError("min_weight must be in [0, 1]")
-        if self.ransac_px <= 0 or self.min_inliers < _MIN_FIT:
-            raise ValueError(f"ransac_px must be > 0 and min_inliers >= {_MIN_FIT}")
-
-
-def _empty() -> TileMatches:
-    z = np.zeros((0, 2))
-    return TileMatches(z, z.copy(), np.zeros(0), None)
+        if self.ransac_px <= 0 or self.min_inliers < MIN_FIT:
+            raise ValueError(f"ransac_px must be > 0 and min_inliers >= {MIN_FIT}")
 
 
 def _gauss(sigma: float, device: torch.device) -> Tensor:
@@ -104,20 +96,38 @@ def _gauss(sigma: float, device: torch.device) -> Tensor:
     return k / k.sum()
 
 
-def descriptor(tile: Tensor, valid: Tensor, params: CfogParams) -> Tensor:
+def _blur(ch: Tensor, sigma: float, *, opencv: bool | None = None) -> Tensor:
+    """Gaussian blur of each (C, H, W) channel, edges replicated.
+
+    On the CPU, OpenCV's separable filter is 4x faster than torch's convolutions; on a
+    GPU, grouped convolutions (4x faster than a batch of single-channel images) keep the
+    data on the device. Both use the same kernel, radius ceil(3 sigma); ``opencv``
+    overrides the choice (default: OpenCV for CPU tensors).
+    """
+    gk = _gauss(sigma, ch.device)
+    r, n = gk.numel() // 2, ch.shape[0]
+    if ch.device.type == "cpu" if opencv is None else opencv:
+        k = gk.numpy()
+        out = [cv2.sepFilter2D(c, -1, k, k, borderType=cv2.BORDER_REPLICATE) for c in ch.numpy()]
+        return torch.from_numpy(np.stack(out))
+    c = F.pad(ch[None], (r, r, r, r), mode="replicate")
+    c = F.conv2d(c, gk.view(1, 1, 1, -1).expand(n, 1, 1, -1), groups=n)
+    return F.conv2d(c, gk.view(1, 1, -1, 1).expand(n, 1, -1, 1), groups=n)[0]
+
+
+def descriptor(
+    tile: Tensor, valid: Tensor, params: CfogParams, *, whole: bool | None = None
+) -> Tensor:
     """(n_orient, H, W) CFOG channels of a (H, W) tile; invalid pixels are zero.
 
-    ``valid`` is a boolean (H, W) mask. The no-data edge makes no gradient: a gradient
+    ``valid`` is a boolean (H, W) mask; ``whole`` says whether it is all True, when the
+    caller knows without asking the device. The no-data edge makes no gradient: a gradient
     whose 3 x 3 support reaches an invalid pixel is zero, and the blur is normalised by
     the valid weight it covers, so the zeros beyond the edge do not fade the channels.
     """
     dev = tile.device
-    img = torch.where(valid, tile, 0.0)[None, None]
-    vf = valid.to(tile.dtype)[None, None]
-    # Valid where the whole Sobel support is valid (a 3 x 3 erosion; the tile's own border
-    # is not no-data, so it is padded as valid).
-    gvalid = -F.max_pool2d(-F.pad(vf, (1, 1, 1, 1), value=1.0), 3, stride=1)[0, 0]
-    whole = bool(valid.all())
+    whole = bool(valid.all()) if whole is None else whole
+    img = (tile if whole else torch.where(valid, tile, 0.0))[None, None]
     sob = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], device=dev) / 8
     k = torch.stack([sob, sob.T])[:, None]  # (2, 1, 3, 3): d/dx, d/dy
     g = F.conv2d(F.pad(img, (1, 1, 1, 1), mode="replicate"), k)[0]  # (2, H, W)
@@ -126,23 +136,26 @@ def descriptor(tile: Tensor, valid: Tensor, params: CfogParams) -> Tensor:
     )
     ch = (torch.cos(theta)[:, None, None] * g[0] + torch.sin(theta)[:, None, None] * g[1]).abs()
     if not whole:
+        # Valid where the whole Sobel support is valid (a 3 x 3 erosion; the tile's own
+        # border is not no-data, so it is padded as valid).
+        vf = F.pad(valid.to(tile.dtype)[None, None], (1, 1, 1, 1), value=1.0)
+        gvalid = -F.max_pool2d(-vf, 3, stride=1)[0, 0]
         ch = torch.cat([ch * gvalid, gvalid[None]])
     if params.sigma > 0:
-        # Separable blur as grouped convolutions (4x faster than a batch of 9 images).
         # With no-data, the valid weight is blurred alongside as one more channel and
         # divides the rest (a normalised convolution).
-        gk = _gauss(params.sigma, dev)
-        r, n = gk.numel() // 2, ch.shape[0]
-        c = F.pad(ch[None], (r, r, r, r), mode="replicate")
-        c = F.conv2d(c, gk.view(1, 1, 1, -1).expand(n, 1, 1, -1), groups=n)
-        ch = F.conv2d(c, gk.view(1, 1, -1, 1).expand(n, 1, -1, 1), groups=n)[0]
+        ch = _blur(ch, params.sigma)
     if not whole:
         ch = ch[:-1] / ch[-1:].clamp(min=1e-6)
-    # Neighbouring orientations: [1, 2, 1] / 4, wrapping round the half turn.
-    ch = (torch.roll(ch, 1, 0) + 2 * ch + torch.roll(ch, -1, 0)) / 4
-    # sqrt of a sum, not linalg.vector_norm: that reduction is 10x slower over dim 0.
-    ch = ch / (torch.sqrt((ch * ch).sum(0, keepdim=True)) + 1e-6)
-    return ch * valid
+    # Neighbouring orientations: [1, 2, 1] / 4, wrapping round the half turn, as one
+    # small matrix product (5x faster than two rolled copies).
+    n = params.n_orient
+    eye = torch.eye(n, device=dev, dtype=ch.dtype)
+    mix = (eye.roll(1, 0) + 2 * eye + eye.roll(-1, 0)) / 4
+    ch = (mix @ ch.reshape(n, -1)).reshape(ch.shape)
+    # rsqrt of a sum, not linalg.vector_norm: that reduction is 10x slower over dim 0.
+    ch = ch * torch.rsqrt((ch * ch).sum(0, keepdim=True) + 1e-12)
+    return ch if whole else ch * valid
 
 
 def _box(x: Tensor, size: int) -> Tensor:
@@ -151,22 +164,23 @@ def _box(x: Tensor, size: int) -> Tensor:
     return s[:, size:, size:] - s[:, :-size, size:] - s[:, size:, :-size] + s[:, :-size, :-size]
 
 
-def _zncc(templates: Tensor, windows: Tensor) -> Tensor:
+def _zncc(templates: Tensor, windows: Tensor, s1: Tensor, s2: Tensor) -> Tensor:
     """ZNCC of each (C, T, T) template at every position in its (C, W, W) window.
 
-    Returns (B, W - T + 1, W - T + 1), computed as one batched FFT correlation.
+    ``s1`` and ``s2`` are the windows' sums and sums of squares over every T x T position,
+    (B, W - T + 1, W - T + 1). Returns the scores in that shape, from one batched FFT.
     """
     _, c, t, _ = templates.shape
     w = windows.shape[-1]
     n = c * t * t
     ft = torch.fft.rfft2(templates, s=(w, w))
     fw = torch.fft.rfft2(windows)
-    cross = torch.fft.irfft2((fw * ft.conj()).sum(1), s=(w, w))[:, : w - t + 1, : w - t + 1]
+    prod = torch.einsum("bcij,bcij->bij", fw, ft.conj())  # no B x C x W x W temporary
+    cross = torch.fft.irfft2(prod, s=(w, w))[:, : w - t + 1, : w - t + 1]
     st = templates.sum((1, 2, 3))
     vt = (templates**2).sum((1, 2, 3)) - st**2 / n
-    sw = _box(windows.sum(1), t)
-    vw = _box((windows**2).sum(1), t) - sw**2 / n
-    num = cross - st[:, None, None] * sw / n
+    vw = s2 - s1**2 / n
+    num = cross - st[:, None, None] * s1 / n
     den = torch.sqrt(torch.clamp(vt[:, None, None] * vw, min=0.0))
     return torch.where(den > 1e-9, num / den.clamp(min=1e-9), torch.zeros_like(num))
 
@@ -200,8 +214,96 @@ def _peaks(score: Tensor, params: CfogParams) -> tuple[Tensor, Tensor, Tensor, T
     return ok, py.to(score.dtype) + fy, px.to(score.dtype) + fx, best
 
 
-def _as_tensor(a: F32, device: torch.device) -> Tensor:
-    return torch.as_tensor(np.ascontiguousarray(a, dtype=np.float32), device=device)
+def _crops(
+    x: Tensor, origin: tuple[int, int], size: int, step: int, grid: tuple[int, int]
+) -> Tensor:
+    """(ny * nx, ..., size, size) crops of (..., H, W) every ``step`` from ``origin`` (y, x)
+    on a ``grid`` of (ny, nx): strided views, not a gather."""
+    (y0, x0), (ny, nx) = origin, grid
+    c = x[..., y0:, x0:].unfold(-2, size, step).unfold(-2, size, step)[..., :ny, :nx, :, :]
+    c = c.reshape(*x.shape[:-2], ny * nx, size, size)
+    return c.movedim(-3, 0)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class CfogTiles:
+    """An EO and an orthophoto tile described once, to search around any prior."""
+
+    params: CfogParams
+    #: (C, H, W) descriptors.
+    eo: Tensor
+    ref: Tensor
+    #: (H, W) validity, 0 or 1.
+    eo_valid: Tensor
+    ref_valid: Tensor
+
+
+def describe(
+    eo: F32,
+    ref: F32,
+    eo_weight: F32 | None = None,
+    ref_weight: F32 | None = None,
+    *,
+    params: CfogParams = CfogParams(),
+    device: torch.device | str = "cpu",
+) -> CfogTiles:
+    """Describe both tiles on ``device``; NaN and weights below ``min_weight`` are no-data."""
+    if np.shape(eo) != np.shape(ref):
+        raise ValueError("eo and ref tiles must have the same shape")
+    dev = torch.device(device)
+    out: list[Tensor] = []
+    for img, wt in ((eo, eo_weight), (ref, ref_weight)):
+        v = np.isfinite(img) if wt is None else np.isfinite(img) & (wt >= params.min_weight)
+        valid = torch.as_tensor(v, device=dev)
+        tile = torch.as_tensor(np.nan_to_num(img).astype(np.float32, copy=False), device=dev)
+        out += [descriptor(tile, valid, params, whole=bool(v.all())), valid.to(torch.float32)]
+    return CfogTiles(params, out[0], out[2], out[1], out[3])
+
+
+def search(tiles: CfogTiles, prior: tuple[float, float] | None = None) -> TileMatches:
+    """Match described tiles; keep MAGSAC++ inliers. ``prior`` is a trusted (dx, dy)
+    offset from EO to orthophoto: the search spans ``search_px`` around it. Without one,
+    it spans ``blind_search_px`` around zero."""
+    p = tiles.params
+    h, w = tiles.eo.shape[-2:]
+    t, step = p.template_px, p.spacing_px
+    r = p.blind_search_px if prior is None else p.search_px
+    ox, oy = (0, 0) if prior is None else (round(prior[0]), round(prior[1]))
+    # Template origins whose search window, shifted by the prior, stays inside the tile.
+    x0 = np.arange(max(0, r - ox), min(w - t, w - t - r - ox) + 1, step)
+    y0 = np.arange(max(0, r - oy), min(h - t, h - t - r - oy) + 1, step)
+    if x0.size == 0 or y0.size == 0:
+        return no_matches()
+    ny, nx, ws = y0.size, x0.size, t + 2 * r
+    wy0, wx0 = int(y0[0]) + oy - r, int(x0[0]) + ox - r
+    # Valid share of each template and window, from box sums on the grid.
+    ve = _box(tiles.eo_valid[None], t)[0, y0[0] :: step, x0[0] :: step][:ny, :nx]
+    vr = _box(tiles.ref_valid[None], ws)[0, wy0::step, wx0::step][:ny, :nx]
+    keep_t = ((ve >= p.min_valid * t * t) & (vr >= p.min_valid * ws * ws)).reshape(-1)
+    keep = keep_t.cpu().numpy()
+    if not keep.any():
+        return no_matches()
+    grid = (ny, nx)
+
+    def kept(x: Tensor) -> Tensor:
+        return x if keep.all() else x[keep_t]  # boolean indexing copies; skip it if it can
+
+    templates = kept(_crops(tiles.eo, (int(y0[0]), int(x0[0])), t, step, grid))
+    windows = kept(_crops(tiles.ref, (wy0, wx0), ws, step, grid))
+    # Each window's sums over every template-sized position, from one integral image of
+    # the whole orthophoto tile.
+    sums = _box(torch.stack([tiles.ref.sum(0), (tiles.ref * tiles.ref).sum(0)]), t)
+    s12 = kept(_crops(sums, (wy0, wx0), 2 * r + 1, step, grid))
+    ok, dy, dx, best = _peaks(_zncc(templates, windows, s12[:, 0], s12[:, 1]), p)
+    fetched = torch.stack([ok.to(dy.dtype), dy, dx, best]).cpu().numpy().astype(np.float64)
+    sel = fetched[0] > 0
+    gy, gx = (g.ravel()[keep][sel] for g in np.meshgrid(y0, x0, indexing="ij"))
+    half = (t - 1) / 2
+    pa = np.stack([gx + half, gy + half], axis=1)
+    pb = pa + np.stack([ox - r + fetched[2, sel], oy - r + fetched[1, sel]], axis=1)
+    return fit_local_affine(
+        pa, pb, fetched[3, sel], ransac_px=p.ransac_px, min_inliers=p.min_inliers
+    )
 
 
 def cfog_match(
@@ -214,68 +316,11 @@ def cfog_match(
     prior: tuple[float, float] | None = None,
     device: torch.device | str = "cpu",
 ) -> TileMatches:
-    """Match an EO tile to its orthophoto tile with CFOG templates; keep MAGSAC++ inliers.
+    """Match an EO tile to its orthophoto tile with CFOG templates: :func:`describe`, then
+    :func:`search` around ``prior``.
 
     ``eo`` and ``ref`` are 2-D tiles of the same shape (NaN for no-data); the weights, if
-    given, are their validity rasters in [0, 1] (valid at ``min_weight`` and above). ``prior`` is
-    a trusted (dx, dy) offset from EO to orthophoto: the search spans ``search_px``
-    around it. Without one, it spans ``blind_search_px`` around zero.
+    given, are their validity rasters in [0, 1].
     """
-    if np.shape(eo) != np.shape(ref):
-        raise ValueError("eo and ref tiles must have the same shape")
-    h, w = np.shape(eo)
-    t = params.template_px
-    r = params.blind_search_px if prior is None else params.search_px
-    ox, oy = (0, 0) if prior is None else (round(prior[0]), round(prior[1]))
-    # Template origins whose search window, shifted by the prior, stays inside the tile.
-    x0 = np.arange(max(0, r - ox), min(w - t, w - t - r - ox) + 1, params.spacing_px)
-    y0 = np.arange(max(0, r - oy), min(h - t, h - t - r - oy) + 1, params.spacing_px)
-    if x0.size == 0 or y0.size == 0:
-        return _empty()
-    dev = torch.device(device)
-    tiles, masks = [], []
-    for img, wt in ((eo, eo_weight), (ref, ref_weight)):
-        v = np.isfinite(img) if wt is None else np.isfinite(img) & (wt >= params.min_weight)
-        m = _as_tensor(v.astype(np.float32), dev) > 0
-        tiles.append(descriptor(_as_tensor(np.nan_to_num(img), dev), m, params))
-        masks.append(m.to(torch.float32))
-    gy, gx = (g.ravel() for g in np.meshgrid(y0, x0, indexing="ij"))
-    # Valid share of each template and each search window, from box sums.
-    ve = _box(masks[0][None], t)[0][gy, gx] / (t * t)
-    vr = _box(masks[1][None], t + 2 * r)[0][gy + oy - r, gx + ox - r] / (t + 2 * r) ** 2
-    keep = ((ve >= params.min_valid) & (vr >= params.min_valid)).cpu().numpy()
-    if not keep.any():
-        return _empty()
-    gy, gx = gy[keep], gx[keep]
-    iy, ix = torch.as_tensor(gy, device=dev), torch.as_tensor(gx, device=dev)
-    ar_t = torch.arange(t, device=dev)
-    ar_w = torch.arange(t + 2 * r, device=dev)
-    ty, tx = iy[:, None] + ar_t, ix[:, None] + ar_t
-    templates = tiles[0][:, ty[:, :, None], tx[:, None, :]].permute(1, 0, 2, 3)
-    wy, wx = iy[:, None] + (oy - r) + ar_w, ix[:, None] + (ox - r) + ar_w
-    windows = tiles[1][:, wy[:, :, None], wx[:, None, :]].permute(1, 0, 2, 3)
-    ok, dy, dx, best = _peaks(_zncc(templates, windows), params)
-    sel = ok.cpu().numpy()
-    if sel.sum() < params.min_inliers:
-        return _empty()
-    half = (t - 1) / 2
-    cx, cy = gx[sel] + half, gy[sel] + half
-    pa = np.stack([cx, cy], axis=1).astype(np.float64)
-    pb = np.stack(
-        [
-            cx + ox - r + dx.cpu().numpy()[sel].astype(np.float64),
-            cy + oy - r + dy.cpu().numpy()[sel].astype(np.float64),
-        ],
-        axis=1,
-    )
-    score = best.cpu().numpy()[sel].astype(np.float64)
-    fit, inl = cv2.estimateAffine2D(
-        pa, pb, method=cv2.USAC_MAGSAC, ransacReprojThreshold=params.ransac_px
-    )
-    affine = cast("F64 | None", fit)
-    if affine is None:
-        return _empty()
-    k = inl.ravel().astype(bool)
-    if k.sum() < params.min_inliers:
-        return _empty()
-    return TileMatches(pa[k], pb[k], score[k], affine)
+    tiles = describe(eo, ref, eo_weight, ref_weight, params=params, device=device)
+    return search(tiles, prior)
