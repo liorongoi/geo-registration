@@ -8,7 +8,7 @@ from georeg.compute import DeviceKind, select_device
 from georeg.geometry.synthetic import shifted_pair
 from georeg.matching import route as route_mod
 from georeg.matching.classical import TileMatches
-from georeg.matching.route import Route, choose_route
+from georeg.matching.route import Route, choose_route, fallback_route
 
 CPU = select_device("cpu")
 FAKE_GPU = replace(CPU, kind=DeviceKind.MPS, name="fake")
@@ -60,7 +60,7 @@ def test_requests_that_cannot_run_are_errors(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_job_route_matches_tiles_on_its_route() -> None:
-    job = choose_route(CPU)
+    job = choose_route(CPU, matcher="sift")
     assert job.family == "classical"
     eo, ref = shifted_pair(256, 20, -10, seed=4)
     m = job.match_tile(eo, ref)
@@ -70,18 +70,30 @@ def test_job_route_matches_tiles_on_its_route() -> None:
 
 
 def test_matcher_choice(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert (choose_route(CPU).matcher, choose_route(CPU).family) == ("sift", "classical")
-    job = choose_route(CPU, matcher=" CFOG ")
-    assert (job.matcher, job.family) == ("cfog", "area")
-    monkeypatch.setenv(route_mod.MATCHER_ENV_VAR, "cfog")
-    assert choose_route(CPU).matcher == "cfog"
-    assert choose_route(CPU, matcher="sift").matcher == "sift"  # the argument wins
+    assert (choose_route(CPU).matcher, choose_route(CPU).family) == ("cfog", "area")
+    job = choose_route(CPU, matcher=" SIFT ")
+    assert (job.matcher, job.family) == ("sift", "classical")
+    monkeypatch.setenv(route_mod.MATCHER_ENV_VAR, "sift")
+    assert choose_route(CPU).matcher == "sift"
+    assert choose_route(CPU, matcher="cfog").matcher == "cfog"  # the argument wins
     with pytest.raises(ValueError, match="no matcher 'orb'"):
         choose_route(CPU, matcher="orb")
     monkeypatch.setenv(route_mod.MATCHER_ENV_VAR, "lightglue")  # another route's matcher
-    assert choose_route(CPU).matcher == "sift"
+    assert choose_route(CPU).matcher == "cfog"
     eo, ref = shifted_pair(256, 7, -5, seed=4)
     m = job.match_tile(eo, ref)
     assert m.count >= 8
     assert m.affine is not None
     assert m.affine[:, 2] == pytest.approx([7, -5], abs=0.2)
+
+
+def test_fallback_only_when_the_matcher_was_not_chosen(monkeypatch: pytest.MonkeyPatch) -> None:
+    job = choose_route(CPU, "cpu")
+    alt = fallback_route(job)
+    assert (job.matcher, alt.matcher if alt else None) == ("cfog", "sift")
+    assert alt is not None
+    assert alt.family == "classical"
+    assert fallback_route(job, "cfog") is None  # the job chose it
+    assert fallback_route(choose_route(CPU, "cpu", "sift")) is None  # sift has no fallback
+    monkeypatch.setenv(route_mod.MATCHER_ENV_VAR, "cfog")
+    assert fallback_route(choose_route(CPU, "cpu")) is None  # the environment chose it

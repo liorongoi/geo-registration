@@ -44,11 +44,11 @@ from georeg.geometry.bias import (
 from georeg.geometry.height import HeightService
 from georeg.geometry.ortho import WGS84, Band, TargetGrid, orthorectify, read_reference
 from georeg.geometry.rpc import RpcModel
-from georeg.matching.route import JobRoute, choose_route
+from georeg.matching.route import JobRoute, choose_route, fallback_route
 from georeg.parsers.metadata import SensorMetadata, image_band, read_metadata
 from georeg.preprocess.masks import nodata_weight
 from georeg.preprocess.radiometry import harmonise
-from georeg.qa.grade import GradeInputs, GradeParams, GradeResult, grade
+from georeg.qa.grade import Grade, GradeInputs, GradeParams, GradeResult, grade
 from georeg.qa.metrics import (
     CE90_PER_SIGMA,
     check_error,
@@ -485,17 +485,49 @@ def register(
     """Register ``image`` (with RPC ``model``) against the orthophoto ``ortho``.
 
     ``route`` is "auto" (the default), "cpu" or "gpu", and ``matcher`` one of the route's
-    matchers (default: its first); see ``georeg.matching.route``.
+    matchers (default: its first, and when that grades C or worse its fallback too, keeping
+    the better result); see ``georeg.matching.route``.
     ``aoi`` is the job's area of interest, used as ``params.scope`` says (see
     :mod:`georeg.aoi`); the grade then rests on the check inside it.
     Paths may be strings, for GDAL virtual paths such as ``/vsimem/`` (a ``Path`` would
     turn their slashes into backslashes on Windows).
     """
-    scope = params.scope
-    if (aoi is None) != (scope is RpcScope.IMAGE):
+    if (aoi is None) != (params.scope is RpcScope.IMAGE):
         raise ValueError("an AOI goes with RPC scope 'aoi' or 'aoi-focus', and they need one")
     dev = device or select_device()
     job = choose_route(dev, route, matcher)
+    args = (image, ortho, heights, model, vendor_ce90_m, eros_c, params, dev, aoi)
+    result = _register_with(job, *args)
+    alt = fallback_route(job, matcher) if result.grade.grade >= Grade.C else None
+    if alt is None:
+        return result
+    other = _register_with(alt, *args)
+    keep = other if _rank(other) < _rank(result) else result
+    note = (f"matcher {result.matcher} graded {result.grade.grade.name}, so {alt.matcher} "
+            f"was also run (graded {other.grade.grade.name}); kept {keep.matcher}")  # fmt: skip
+    return dataclasses.replace(keep, warnings=(*keep.warnings, note))
+
+
+def _rank(r: RegisterResult) -> tuple[int, int, float]:
+    """Better first: the grade, then a verified CE90 over an estimate, then the CE90."""
+    ce90 = r.grade.ce90_m if math.isfinite(r.grade.ce90_m) else math.inf
+    return (int(r.grade.grade), 0 if r.grade.verified else 1, ce90)
+
+
+def _register_with(  # noqa: PLR0917 (register's arguments, passed through)
+    job: JobRoute,
+    image: str | Path,
+    ortho: str | Path,
+    heights: HeightService,
+    model: RpcModel,
+    vendor_ce90_m: float,
+    eros_c: bool,
+    params: RegisterParams,
+    dev: ComputeDevice,
+    aoi: Aoi | None,
+) -> RegisterResult:
+    """:func:`register` with one matcher route."""
+    scope = params.scope
     with open_image(image) as src, rasterio.open(ortho) as ref:
         sensor = read_metadata(src)
         band = image_band(src.count, sensor, params.band)

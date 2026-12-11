@@ -15,6 +15,13 @@ A route can offer several matchers, each of one family; the job's request names 
 else ``$GEOREG_MATCHER`` if the chosen route offers it, else the route's first. (The
 variable is a preference, so that setting it for CPU jobs does not break GPU ones.) The
 verifier then measures with a family the matcher is not.
+
+The CPU route leads with CFOG and falls back to SIFT: when the job names no matcher (and
+``$GEOREG_MATCHER`` none), a run that grades C or worse is run again with the fallback and
+the better result is kept. On real scenes (La Crau, Kumaon Himalaya, Cartosat-3; 11 Dec)
+CFOG gave a 23-40% better CE90 wherever it solved, and turned SIFT's D into A or B on
+high relief; SIFT still solves on very small grids where CFOG finds nothing. The second
+run costs time only on a poor result. See :func:`fallback_route`.
 """
 
 from __future__ import annotations
@@ -74,10 +81,14 @@ def _cfog_matcher(device: ComputeDevice) -> TileMatcher:
 #: itself when the learned matchers land.
 MATCHERS: dict[Route, dict[str, RouteMatcher]] = {
     Route.CPU: {
-        "sift": RouteMatcher("classical", _sift_matcher),
         "cfog": RouteMatcher("area", _cfog_matcher),
+        "sift": RouteMatcher("classical", _sift_matcher),
     }
 }
+
+
+#: The matcher a route falls back to when its default one grades C or worse.
+FALLBACK: Final = {"cfog": "sift"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,3 +134,15 @@ def choose_route(
                          f"expected {', '.join(offered)}")  # fmt: skip
     m = offered[name]
     return JobRoute(route, device, name, m.family, m.build(device))
+
+
+def fallback_route(job: JobRoute, requested: str | None = None) -> JobRoute | None:
+    """The route to run again with when ``job`` grades poorly: its fallback matcher, unless
+    the job (``requested``) or ``$GEOREG_MATCHER`` chose the matcher."""
+    if (requested or "").strip() or os.environ.get(MATCHER_ENV_VAR, "").strip():
+        return None
+    name = FALLBACK.get(job.matcher)
+    if name is None or name not in MATCHERS[job.route]:
+        return None
+    m = MATCHERS[job.route][name]
+    return JobRoute(job.route, job.device, name, m.family, m.build(job.device))

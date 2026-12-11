@@ -94,9 +94,9 @@ def test_gsd_and_footprint(scene: tuple[Path, Path]) -> None:
 def test_register_recovers_the_bias(scene: tuple[Path, Path]) -> None:
     img, ref = scene
     r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS)
-    assert r.matcher == "sift"
+    assert r.matcher == "cfog"  # the CPU route's default
     assert r.verify is not None
-    assert r.verify.family == "area"  # a family the matcher is not
+    assert r.verify.family == "classical"  # a family the matcher is not
     assert r.bias is not None
     assert not r.shift_only
     assert r.bias.line[0] == pytest.approx(-3.0, abs=0.05)
@@ -172,18 +172,18 @@ def cli_args(
 
 
 def test_cli_register(cli_args: list[str], tmp_path: Path) -> None:
-    """End to end with the other matcher: CFOG (area family), so the verifier is SIFT.
+    """End to end with the other matcher: SIFT (classical family), so the verifier is CFOG.
     (One full run per matcher: the coverage job runs without compiled kernels.)"""
     out = tmp_path / "report.json"
-    args = ["--vendor-ce90", "10", "--route", "cpu", "--matcher", "cfog", "--out", str(out)]
+    args = ["--vendor-ce90", "10", "--route", "cpu", "--matcher", "sift", "--out", str(out)]
     code = cli.main([*cli_args, *args])
     assert code == 0
     rep = json.loads(out.read_text())
     assert rep["grade"] == "A"
     assert rep["verified"]
-    assert (rep["route"], rep["matcher"]) == ("cpu", "cfog")
+    assert (rep["route"], rep["matcher"]) == ("cpu", "sift")
     assert rep["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
-    assert rep["verifier"]["family"] == "classical"
+    assert rep["verifier"]["family"] == "area"
     assert rep["ce90_m"] < 1.0
     assert "rpc_out" not in rep
 
@@ -241,7 +241,10 @@ def test_fit_falls_back_to_shift_only() -> None:
 def test_cli_prints_the_report(cli_args: list[str], capsys: pytest.CaptureFixture[str]) -> None:
     # A 3 px correction is implausible for a 1 mm vendor CE90: grade D, exit status 2.
     assert cli.main([*cli_args, "--vendor-ce90", "0.001"]) == 2
-    assert json.loads(capsys.readouterr().out)["grade"] == "D"
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["grade"] == "D"
+    # No matcher was named, so SIFT was tried too; both grade D.
+    assert rep["warnings"][-1].startswith("matcher cfog graded D, so sift was also run (graded D)")
 
 
 def _canned(monkeypatch: pytest.MonkeyPatch, grade_: Grade, *, fitted: bool = True) -> None:
