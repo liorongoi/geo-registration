@@ -12,11 +12,17 @@ from rasterio.crs import CRS
 from rasterio.transform import from_origin
 
 from georeg import cli
+from georeg.geometry.bias import RpcBias
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
-from georeg.geometry.rpc import RpcModel
-from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model, texture
-from georeg.parsers.rpc import rpc_to_gdal_metadata
+from georeg.geometry.synthetic import (
+    SMALL_SCENE,
+    ground_points,
+    open_rpc_image,
+    scene_model,
+    texture,
+)
+from georeg.parsers.rpc import read_rpc_text, rpc_to_text
 from georeg.pipeline import (
     RegisterParams,
     RegisterResult,
@@ -149,7 +155,7 @@ def cli_args(
     """``georeg register`` arguments for the test scene, with the test's block layout."""
     img, ref = scene
     rpc = tmp_path / "eo_rpc.txt"
-    rpc.write_text(_rpc_text(BIASED))
+    rpc.write_text(rpc_to_text(BIASED))
     monkeypatch.setattr("georeg.cli.RegisterParams", lambda **kw: dataclasses.replace(PARAMS, **kw))
     return ["register", str(img), str(ref), "--dem", str(dem_file), "--rpc", str(rpc),
             "--tile-px", "512"]  # fmt: skip
@@ -166,6 +172,24 @@ def test_cli_register(cli_args: list[str], tmp_path: Path) -> None:
     assert rep["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
     assert rep["verifier"]["family"] == "area"
     assert rep["ce90_m"] < 1.0
+    assert "rpc_out" not in rep
+
+
+def test_cli_writes_the_corrected_rpc(cli_args: list[str], tmp_path: Path) -> None:
+    """The written RPC projects like the true model: the bias is in its coefficients."""
+    rpc_out, out = tmp_path / "corrected_RPC.TXT", tmp_path / "report.json"
+    args = [*cli_args, "--vendor-ce90", "10", "--route", "cpu", "--out", str(out)]
+    assert cli.main([*args, "--rpc-out", str(rpc_out)]) == 0
+    rep = json.loads(out.read_text())
+    assert rep["rpc_out"]["fold_error_px"] < cli.MAX_FOLD_ERROR_PX
+    assert rep["rpc_out"]["path"] == str(rpc_out)
+    assert not rpc_out.with_name(rpc_out.name + ".tmp").exists()
+    lon, lat, h = ground_points(MODEL, 200)
+    got, want = (
+        read_rpc_text(rpc_out).ground_to_image(lon, lat, h),
+        MODEL.ground_to_image(lon, lat, h),
+    )
+    assert np.hypot(got[0] - want[0], got[1] - want[1]).max() < 0.1
 
 
 def test_cli_errors(
@@ -186,17 +210,6 @@ def test_report_without_a_fit() -> None:
     json.dumps(rep, allow_nan=False)
 
 
-def _rpc_text(m: RpcModel) -> str:
-    lines = []
-    for k, v in rpc_to_gdal_metadata(m).items():
-        terms = v.split()
-        if len(terms) == 1:
-            lines.append(f"{k}: {v}")
-        else:
-            lines += [f"{k}_{i}: {t}" for i, t in enumerate(terms, 1)]
-    return "\n".join(lines) + "\n"
-
-
 def test_fit_falls_back_to_shift_only() -> None:
     lon, lat = np.array([35.209, 35.21, 35.211]), np.array([31.769, 31.77, 31.771])
     h = np.full(3, 500.0)
@@ -214,6 +227,63 @@ def test_cli_prints_the_report(cli_args: list[str], capsys: pytest.CaptureFixtur
     # A 3 px correction is implausible for a 1 mm vendor CE90: grade D, exit status 2.
     assert cli.main([*cli_args, "--vendor-ce90", "0.001"]) == 2
     assert json.loads(capsys.readouterr().out)["grade"] == "D"
+
+
+def _canned(monkeypatch: pytest.MonkeyPatch, grade_: Grade, *, fitted: bool = True) -> None:
+    """Make the CLI's run return at once, with the test scene's correction and ``grade_``:
+    the coverage job runs without compiled kernels, where a full run is slow."""
+    g = dataclasses.replace(grade(GradeInputs.unsolved(10.0)), grade=grade_, action=Action.PUBLISH)
+    bias = RpcBias(line=(-3.0, 0.0, 0.0), samp=(2.0, 0.0, 0.0))
+    result = RegisterResult(g, bias if fitted else None, False, 100, 10, None, 1.0, "cpu")
+    monkeypatch.setattr(cli, "register", lambda *_, **__: result)
+
+
+def test_cli_writes_no_rpc_for_a_failed_grade(
+    cli_args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    _canned(monkeypatch, Grade.D)
+    rpc_out = tmp_path / "corrected_RPC.TXT"
+    rpc_out.write_text("an earlier run's correction")
+    assert cli.main([*cli_args, "--vendor-ce90", "10", "--rpc-out", str(rpc_out)]) == 2
+    assert not rpc_out.exists()  # the stale file is removed
+    assert json.loads(capsys.readouterr().out)["rpc_out"] is None
+
+
+def test_cli_reports_a_failed_fold(
+    cli_args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    """A passing run whose RPC cannot be folded keeps its report and exits 1."""
+    _canned(monkeypatch, Grade.A)
+    monkeypatch.setattr(cli, "MAX_FOLD_ERROR_PX", 0.0)
+    rpc_out = tmp_path / "corrected_RPC.TXT"
+    assert cli.main([*cli_args, "--vendor-ce90", "10", "--rpc-out", str(rpc_out)]) == 1
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["grade"] == "A"
+    assert rep["rpc_out"]["path"] is None
+    assert "fold is off" in rep["rpc_out"]["error"]
+    assert not rpc_out.exists()
+
+
+def test_cli_reports_a_run_without_a_fit(
+    cli_args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    _canned(monkeypatch, Grade.C, fitted=False)
+    rpc_out = tmp_path / "corrected_RPC.TXT"
+    assert cli.main([*cli_args, "--vendor-ce90", "10", "--rpc-out", str(rpc_out)]) == 1
+    assert json.loads(capsys.readouterr().out)["rpc_out"]["error"] == "no bias was fitted"
+
+
+def test_cli_refuses_to_overwrite_the_input_rpc(
+    cli_args: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    rpc_in = Path(cli_args[cli_args.index("--rpc") + 1])
+    for target in (rpc_in, rpc_in.parent / "." / rpc_in.name):
+        assert cli.main([*cli_args, "--vendor-ce90", "10", "--rpc-out", str(target)]) == 1
+        assert "must not overwrite" in capsys.readouterr().err
+    assert rpc_in.read_text().startswith("LINE_OFF")
 
 
 @pytest.mark.parametrize(

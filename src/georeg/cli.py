@@ -2,7 +2,10 @@
 
 ``georeg register IMAGE ORTHO --dem TILE [TILE ...] --vendor-ce90 M`` runs one image
 through the whole chain (orthorectify, match, fit the RPC bias, verify, grade) and writes
-a JSON report. The exit status is 0 for grades A to C, 2 for D and F, and 1 on errors.
+a JSON report. With ``--rpc-out`` it also writes the corrected RPC as ``_RPC.TXT`` text,
+for grades A to C only (removing any older file there otherwise). The exit status is 0
+for grades A to C, 2 for D and F, and 1 on errors, including a corrected RPC that was
+asked for but could not be written.
 """
 
 from __future__ import annotations
@@ -17,8 +20,10 @@ from typing import Any
 
 from rasterio.errors import RasterioError
 
+from georeg.geometry.bias import AdjustedRpc, fold_bias
 from georeg.geometry.height import HeightService
-from georeg.parsers.rpc import RpcFormatError, read_rpc, read_rpc_text
+from georeg.geometry.rpc import RpcModel
+from georeg.parsers.rpc import RpcFormatError, read_rpc, read_rpc_text, rpc_to_text
 from georeg.pipeline import (
     RegisterParams,
     RegisterResult,
@@ -27,6 +32,9 @@ from georeg.pipeline import (
     register,
 )
 from georeg.qa.grade import Grade
+
+#: A folded RPC must project within this of the corrected model (pixels) to be written.
+MAX_FOLD_ERROR_PX = 0.01
 
 
 def _finite(x: float | None) -> float | None:
@@ -75,6 +83,13 @@ def _positive(text: str) -> float:
 
 
 def cmd_register(args: argparse.Namespace) -> int:
+    inputs = [p for p in (args.image, args.rpc) if p is not None and p.exists()]
+    # samefile, not path equality: macOS and Windows file names ignore case.
+    if args.rpc_out and args.rpc_out.exists() and any(args.rpc_out.samefile(p) for p in inputs):
+        raise ValueError("--rpc-out must not overwrite the input image or RPC")
+    if args.rpc_out:
+        # Whatever happens next, no earlier run's correction stays there looking current.
+        args.rpc_out.unlink(missing_ok=True)
     model = read_rpc_text(args.rpc) if args.rpc else read_rpc(args.image)
     with open_image(args.image) as src:
         bounds = footprint_bounds(src, model)
@@ -82,12 +97,42 @@ def cmd_register(args: argparse.Namespace) -> int:
     params = RegisterParams(tile_px=args.tile_px, nodata=args.nodata)
     result = register(args.image, args.ortho, heights, model, vendor_ce90_m=args.vendor_ce90,
                       eros_c=args.eros_c, params=params, route=args.route)  # fmt: skip
-    text = json.dumps(report(args.image, result), indent=2)
+    out = report(args.image, result)
+    passed = result.grade.grade < Grade.D
+    status = 0 if passed else 2
+    if args.rpc_out:
+        out["rpc_out"] = _write_rpc(args.rpc_out, model, result) if passed else None
+        if passed and out["rpc_out"]["path"] is None:
+            status = 1  # asked for a corrected RPC and did not get one
+    text = json.dumps(out, indent=2)
     if args.out:
         args.out.write_text(text + "\n")
     else:
         print(text)
-    return 2 if result.grade.grade >= Grade.D else 0
+    return status
+
+
+def _write_rpc(path: Path, model: RpcModel, result: RegisterResult) -> dict[str, Any]:
+    """Write the corrected RPC atomically; the report's ``rpc_out`` entry."""
+    entry: dict[str, Any] = {
+        "path": None,
+        "fold_error_px": None,
+        "review": result.grade.review,
+        "shift_only": result.shift_only,
+    }
+    if result.bias is None:
+        entry["error"] = "no bias was fitted"
+        return entry
+    folded = fold_bias(AdjustedRpc(model, result.bias))
+    entry["fold_error_px"] = _finite(folded.max_error_px)
+    if not folded.max_error_px <= MAX_FOLD_ERROR_PX:
+        entry["error"] = f"fold is off by {folded.max_error_px:.3g} px"
+        return entry
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(rpc_to_text(folded.model))
+    tmp.replace(path)
+    entry["path"] = str(path)
+    return entry
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -106,6 +151,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--tile-px", type=int, default=RegisterParams().tile_px)
     sp.add_argument("--nodata", type=float, help="image no-data value")
     sp.add_argument("--out", type=Path, help="write the report here instead of stdout")
+    sp.add_argument("--rpc-out", type=Path, metavar="PATH",
+                    help="write the corrected RPC (_RPC.TXT text); grades A to C only")  # fmt: skip
     sp.set_defaults(fn=cmd_register)
     return p
 

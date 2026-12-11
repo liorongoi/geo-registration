@@ -21,6 +21,7 @@ from georeg.parsers.rpc import (
     read_rpc_text,
     rpc_from_gdal_metadata,
     rpc_to_gdal_metadata,
+    rpc_to_text,
 )
 
 MODEL = scene_model()
@@ -217,3 +218,17 @@ def test_read_invalid_embedded(tmp_path: Path) -> None:
         dst.update_tags(ns="RPC", LINE_SCALE="0")
     with pytest.raises(RpcFormatError, match=r"bad\.tif: line_scale: must be non-zero"):
         read_rpc(img)
+
+
+def test_written_text_reads_back_exactly(tmp_path: Path) -> None:
+    """:func:`rpc_to_text` round-trips through our parser and through GDAL's sidecar reader."""
+    rt = parse_rpc_text(rpc_to_text(MODEL))  # MODEL has no vendor error estimates
+    assert_same(rt, MODEL)
+    assert math.isnan(rt.err_bias)
+    assert math.isnan(rt.err_rand)
+    img = tmp_path / "scene.tif"
+    _write_image(img)
+    (tmp_path / "scene_RPC.TXT").write_text(rpc_to_text(MODEL))
+    m = read_rpc(img)
+    assert_same(m, MODEL)
+    np.testing.assert_array_equal(m.coeffs, MODEL.coeffs)

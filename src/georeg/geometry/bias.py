@@ -22,12 +22,13 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Final
 
 import numpy as np
 from numpy.typing import ArrayLike
 
 from georeg.geometry._kernels import F64, flatten_broadcast
-from georeg.geometry.rpc import InverseResult, RpcModel
+from georeg.geometry.rpc import InverseResult, RpcModel, rpc_terms
 
 
 class BiasOrder(StrEnum):
@@ -195,3 +196,67 @@ def fit_bias(  # noqa: PLR0917 (a tie point is five coordinates)
     weights_out = np.zeros(x.size)
     weights_out[ok] = used  # the weights of the final solve
     return BiasFit(bias, residuals, weights_out, rmse)
+
+
+#: Ground points per axis of the normalised (lon, lat, height) cube used to fold the bias
+#: into the RPC; the check uses the midpoints between them.
+_FOLD_GRID: Final = 11
+
+
+def _cube(model: RpcModel, n: int, *, mid: bool) -> tuple[F64, F64, F64, F64]:
+    """Ground points on an n^3 grid over the model's normalised cube [-1, 1]^3 (or the
+    (n - 1)^3 midpoints between its nodes): (lon, lat, height, (m, 20) RPC terms)."""
+    t = np.linspace(-1.0, 1.0, n)
+    if mid:
+        t = (t[:-1] + t[1:]) / 2
+    u, v, w = (g.ravel() for g in np.meshgrid(t, t, t, indexing="ij"))
+    return (
+        u * model.lon_scale + model.lon_off,
+        v * model.lat_scale + model.lat_off,
+        w * model.height_scale + model.height_off,
+        rpc_terms(u, v, w),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class FoldedRpc:
+    """Result of :func:`fold_bias`."""
+
+    #: A plain RPC00B model that projects like the corrected model.
+    model: RpcModel
+    #: Largest difference from the corrected model, in pixels, at check points between
+    #: the fit points across the model's normalised ground cube.
+    max_error_px: float
+
+
+def fold_bias(adjusted: AdjustedRpc) -> FoldedRpc:
+    """Write the bias correction into the RPC coefficients, for tools that read RPC00B.
+
+    The corrected normalised line is ``L + (a0 + a1 L + a2 S) / line_scale``. When the
+    line and sample denominators are equal this is exactly an RPC with the same
+    denominator; otherwise the ``S`` term is not. Each numerator is refitted (linear
+    least squares, denominator kept, rows weighted by ``1 / den`` so that the fit
+    minimises the image error) on a grid over the model's normalised ground cube. The
+    bias is metres over a scene, so the refit stays far below a pixel; ``max_error_px``
+    reports it (infinite where only one model projects) so callers can refuse a poor fold.
+
+    The vendor's error estimates describe the uncorrected model, so the folded model
+    carries none (``ERR_BIAS`` and ``ERR_RAND`` are written as unknown); the run's own
+    CE90 is the accuracy of the corrected one.
+    """
+    m = adjusted.model
+    lon, lat, h, t = _cube(m, _FOLD_GRID, mid=False)
+    # Fit targets from the corrected model itself, in the RPC's normalised image space.
+    line, samp = adjusted.ground_to_image(lon, lat, h)
+    targets = ((line - m.line_off) / m.line_scale, (samp - m.samp_off) / m.samp_scale)
+    den = t @ m.coeffs[:, [1, 3]]
+    coeffs = m.coeffs.copy()
+    for k, target in enumerate(targets):
+        coeffs[:, 2 * k] = np.linalg.lstsq(t / den[:, k, None], target, rcond=None)[0]
+    folded = m.with_coeffs(coeffs)
+    # Check between the fit points, in pixels, against the corrected model.
+    lon, lat, h, _ = _cube(m, _FOLD_GRID, mid=True)
+    l0, s0 = adjusted.ground_to_image(lon, lat, h)
+    l1, s1 = folded.ground_to_image(lon, lat, h)
+    err = np.hypot(l1 - l0, s1 - s0)
+    return FoldedRpc(folded, float(np.where(np.isfinite(err), err, np.inf).max()))
