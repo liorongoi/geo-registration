@@ -12,6 +12,7 @@ from rasterio.crs import CRS
 from rasterio.transform import from_origin
 
 from georeg import cli
+from georeg.geometry.bias import RpcBias
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
 from georeg.geometry.synthetic import (
@@ -228,12 +229,23 @@ def test_cli_prints_the_report(cli_args: list[str], capsys: pytest.CaptureFixtur
     assert json.loads(capsys.readouterr().out)["grade"] == "D"
 
 
+def _canned(monkeypatch: pytest.MonkeyPatch, grade_: Grade, *, fitted: bool = True) -> None:
+    """Make the CLI's run return at once, with the test scene's correction and ``grade_``:
+    the coverage job runs without compiled kernels, where a full run is slow."""
+    g = dataclasses.replace(grade(GradeInputs.unsolved(10.0)), grade=grade_, action=Action.PUBLISH)
+    bias = RpcBias(line=(-3.0, 0.0, 0.0), samp=(2.0, 0.0, 0.0))
+    result = RegisterResult(g, bias if fitted else None, False, 100, 10, None, 1.0, "cpu")
+    monkeypatch.setattr(cli, "register", lambda *_, **__: result)
+
+
 def test_cli_writes_no_rpc_for_a_failed_grade(
-    cli_args: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+    cli_args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    _canned(monkeypatch, Grade.D)
     rpc_out = tmp_path / "corrected_RPC.TXT"
     rpc_out.write_text("an earlier run's correction")
-    assert cli.main([*cli_args, "--vendor-ce90", "0.001", "--rpc-out", str(rpc_out)]) == 2
+    assert cli.main([*cli_args, "--vendor-ce90", "10", "--rpc-out", str(rpc_out)]) == 2
     assert not rpc_out.exists()  # the stale file is removed
     assert json.loads(capsys.readouterr().out)["rpc_out"] is None
 
@@ -243,6 +255,7 @@ def test_cli_reports_a_failed_fold(
     capsys: pytest.CaptureFixture[str],
 ) -> None:  # fmt: skip
     """A passing run whose RPC cannot be folded keeps its report and exits 1."""
+    _canned(monkeypatch, Grade.A)
     monkeypatch.setattr(cli, "MAX_FOLD_ERROR_PX", 0.0)
     rpc_out = tmp_path / "corrected_RPC.TXT"
     assert cli.main([*cli_args, "--vendor-ce90", "10", "--rpc-out", str(rpc_out)]) == 1
@@ -251,6 +264,16 @@ def test_cli_reports_a_failed_fold(
     assert rep["rpc_out"]["path"] is None
     assert "fold is off" in rep["rpc_out"]["error"]
     assert not rpc_out.exists()
+
+
+def test_cli_reports_a_run_without_a_fit(
+    cli_args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    _canned(monkeypatch, Grade.C, fitted=False)
+    rpc_out = tmp_path / "corrected_RPC.TXT"
+    assert cli.main([*cli_args, "--vendor-ce90", "10", "--rpc-out", str(rpc_out)]) == 1
+    assert json.loads(capsys.readouterr().out)["rpc_out"]["error"] == "no bias was fitted"
 
 
 def test_cli_refuses_to_overwrite_the_input_rpc(
