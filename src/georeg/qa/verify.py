@@ -121,6 +121,13 @@ class CheckBlocks:
         col0 = (grid.width - (cols - 1) * spacing - size) // 2 if cols else 0
         return cls(grid, size, spacing, row0, col0, rows, cols)
 
+    @staticmethod
+    def spacing_for(size: int, buffer_px: float, share: float) -> int:
+        """The densest spacing at which each ``size`` block and the ``buffer_px`` around it
+        (the rounded square :meth:`held_out` marks) cover at most ``share`` of the scene."""
+        area = size * size + 4 * size * buffer_px + math.pi * buffer_px * buffer_px
+        return math.ceil(math.sqrt(area / share))
+
     @property
     def windows(self) -> list[Window]:
         s = self.spacing

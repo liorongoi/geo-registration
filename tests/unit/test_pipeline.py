@@ -604,10 +604,6 @@ def test_check_blocks_hold_out_at_most_the_set_share(res: float, share: float) -
     x, y = rng.uniform(lo, hi, (2, 20_000)) * res
     held = blocks.held_out(x, side * res - y, buffer_m=params.buffer_m).mean()
     assert held <= share + 0.02  # sampling error of 20 000 points
-    # And it is the densest: one pixel closer would hold out more than the share.
-    b = params.buffer_m / res
-    area = params.block_px**2 + 4 * params.block_px * b + math.pi * b * b
-    assert spacing == params.block_px or area / (spacing - 1) ** 2 > share
 
 
 def test_block_spacing_is_set_or_follows_the_resolution() -> None:

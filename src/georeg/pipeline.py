@@ -331,13 +331,10 @@ def _sample(a: F64, x: F64, y: F64) -> F64:
 
 def block_spacing(res_m: float, params: RegisterParams) -> int:
     """Check-block spacing in pixels of a ``res_m`` grid: ``params.block_spacing_px``, else
-    the densest at which each block and its ``buffer_m`` (a rounded square) cover at most
-    ``max_held_out`` of the lattice cell."""
+    the densest that holds out at most ``max_held_out`` of the scene."""
     if params.block_spacing_px is not None:
         return params.block_spacing_px
-    s, b = params.block_px, params.buffer_m / res_m
-    area = s * s + 4 * s * b + math.pi * b * b
-    return max(math.ceil(math.sqrt(area / params.max_held_out)), s)
+    return CheckBlocks.spacing_for(params.block_px, params.buffer_m / res_m, params.max_held_out)
 
 
 def _aoi_blocks(grid: TargetGrid, params: RegisterParams) -> CheckBlocks:
@@ -346,7 +343,8 @@ def _aoi_blocks(grid: TargetGrid, params: RegisterParams) -> CheckBlocks:
     points between them."""
     res = abs(grid.transform.a)
     least = 2 * params.block_px + 2 * math.ceil(params.buffer_m / res)
-    spacing = max(min(min(grid.width, grid.height) // 6, block_spacing(res, params)), least)
+    six = min(grid.width, grid.height) // 6
+    spacing = max(min(six, block_spacing(res, params)), least)
     return CheckBlocks.regular(grid, size=params.block_px, spacing=spacing)
 
 
