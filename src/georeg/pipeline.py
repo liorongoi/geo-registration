@@ -682,6 +682,7 @@ def _measure(
         shape = (math.ceil(line.max()) + 1, math.ceil(samp.max()) + 1)
     # The run's own estimate: inlier residual CE90, at least the fit's RMSE as CE90.
     own = check_error(ds * gsd, dl * gsd)
+    pattern = residual_pattern(line, samp, ds, dl, shape)
     est = own.ce90 if own.n else math.inf
     if math.isfinite(fit.rmse_px):
         est = max(est, CE90_PER_SIGMA * fit.rmse_px * gsd)  # rmse_px is per axis
@@ -694,5 +695,6 @@ def _measure(
         # Correction size at the scene centre, where the normalised coordinates are 0.
         correction_m=math.hypot(fit.bias.line[0], fit.bias.samp[0]) * gsd,
         vendor_ce90_m=1.0,  # set by the caller
-        pattern_z=residual_pattern(line, samp, ds, dl, shape).z,
+        pattern_z=pattern.z,
+        pattern_m=pattern.p90 * gsd,
     )

@@ -139,6 +139,12 @@ class ResidualPattern:
     z: float
     #: Cells with points, out of grid x grid.
     cells: int
+    #: Size of the coherent part: the 90th percentile length of the per-cell mean
+    #: residual vectors about their mean, in the residuals' units (with few points per
+    #: cell it includes their noise, about 2 sigma / sqrt(points per cell)). Moran's I
+    #: says whether there is a pattern, not how large; averaging many points per cell
+    #: makes a tiny one significant.
+    p90: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,4 +221,8 @@ def residual_pattern(
         mx = (np.bincount(cell, ex[mask], size) / count).reshape(grid, grid)
         my = (np.bincount(cell, ey[mask], size) / count).reshape(grid, grid)
     best = max(rook.moran(mx), rook.moran(my), key=lambda t: t[1])
-    return ResidualPattern(best[0], best[1], rook.n)
+    p90 = 0.0
+    if rook.n:  # around the mean, as Moran's I is: a uniform offset is no pattern
+        fx, fy = mx[rook.filled], my[rook.filled]
+        p90 = check_error(fx - fx.mean(), fy - fy.mean()).ce90
+    return ResidualPattern(best[0], best[1], rook.n, p90)
