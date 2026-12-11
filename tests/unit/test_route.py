@@ -34,6 +34,8 @@ def test_auto_takes_gpu_when_both_are_there(monkeypatch: pytest.MonkeyPatch) -> 
     learned = {"lightglue": route_mod.RouteMatcher("learned", build)}
     monkeypatch.setitem(route_mod.MATCHERS, Route.GPU, learned)
     monkeypatch.setattr(route_mod, "weights_root", lambda: Path("/weights"))
+    assert choose_route(FAKE_GPU).route is Route.CPU  # auto keeps CPU until GPU wins
+    monkeypatch.setattr(route_mod, "AUTO_GPU", True)
     job = choose_route(FAKE_GPU)
     assert job.route is Route.GPU
     assert job.family == "learned"

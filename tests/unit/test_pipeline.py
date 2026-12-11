@@ -126,11 +126,12 @@ _WEIGHTS = os.environ.get(WEIGHTS_ENV, "")
 def test_register_on_the_gpu_route(
     scene: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With weights, auto takes the GPU route on a GPU: learned tie points, area verifier."""
+    """The GPU route, asked for: learned tie points, area verifier."""
     monkeypatch.setenv(WEIGHTS_ENV, _WEIGHTS)  # the route checks it; load() expands ~
     gpu = dataclasses.replace(select_device("cpu"), kind=DeviceKind.MPS, half_dtype=torch.bfloat16)
     img, ref = scene
-    r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS, device=gpu)
+    r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS, device=gpu,
+                 route="gpu")  # fmt: skip
     assert (r.route, r.matcher) == ("gpu", "aliked-lightglue")
     assert r.verify is not None
     assert r.verify.family == "area"

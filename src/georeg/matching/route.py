@@ -7,8 +7,9 @@ from one matcher family and its results do not depend on which tiles happened to
 where.
 
 The route comes from the job's request (``auto``, ``cpu`` or ``gpu``; ``$GEOREG_ROUTE``
-when the job does not say). ``auto`` takes the GPU route when the job has a GPU and a GPU
-matcher is available, otherwise the CPU route. Asking for a route that cannot run is an
+when the job does not say). ``auto`` takes the CPU route until a GPU matcher beats it on
+the benchmark scenes (``AUTO_GPU``); then the GPU route when the job has a GPU and the
+matcher weights. Asking for a route that cannot run is an
 error, not a silent fallback.
 
 A route can offer several matchers, each of one family; the job's request names one,
@@ -97,6 +98,10 @@ MATCHERS: dict[Route, dict[str, RouteMatcher]] = {
 }
 
 
+#: Whether ``auto`` may take the GPU route (see :func:`choose_route`).
+AUTO_GPU: bool = False
+
+
 def _available(route: Route) -> bool:
     """Whether ``route`` can run here: the GPU route needs its fetched weights."""
     return route is not Route.GPU or weights_root() is not None
@@ -129,7 +134,10 @@ def choose_route(
     """The route for a job on ``device``. Call once per job and use it for every tile."""
     request = (requested or os.environ.get(ENV_VAR) or "auto").strip().lower()
     if request == "auto":
-        route = Route.GPU if device.is_gpu and _available(Route.GPU) else Route.CPU
+        # The CPU route until a GPU matcher beats it on the benchmark scenes: ALIKED +
+        # LightGlue found 8-20x more tie points but a worse CE90 than CFOG on four of five
+        # (La Crau 3.7-3.9 m vs 2.1-2.2 m; 11 Dec). The GPU route runs when asked for.
+        route = Route.GPU if device.is_gpu and AUTO_GPU and _available(Route.GPU) else Route.CPU
     else:
         try:
             route = Route(request)
