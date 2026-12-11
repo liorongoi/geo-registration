@@ -91,6 +91,18 @@ def test_residual_pattern_finds_coherent_error() -> None:
     p = residual_pattern(line, samp, dx, dy, (10_000, 10_000))
     assert p.z > 5.0
     assert p.moran_i > 0.5
+    # Its size: 0.8 sin(.) peaks at 0.8; the 90th percentile cell is near that.
+    assert 0.6 < p.p90 < 0.95
+
+
+def test_a_tiny_pattern_is_significant_but_small() -> None:
+    """Many points per cell make even a 0.05 px pattern significant: its size tells."""
+    line, samp = _scene(50_000, 5)
+    rng = np.random.default_rng(6)
+    dx = 0.05 * np.sin(line / 3000.0) + rng.normal(0, 0.3, line.size)
+    p = residual_pattern(line, samp, dx, rng.normal(0, 0.3, line.size), (10_000, 10_000))
+    assert p.z > 3.0
+    assert p.p90 < 0.1
 
 
 def test_points_on_the_last_row_and_column() -> None:
@@ -165,7 +177,7 @@ def test_grade_a() -> None:
         ({"coverage": _cov(7)}, Grade.C, "coverage under minimum"),
         ({"coverage": Coverage(48, 64, 0.9)}, Grade.A, None),
         ({"shift_only": True}, Grade.C, "shift-only model"),
-        ({"pattern_z": 3.0}, Grade.B, "residual pattern"),
+        ({"pattern_z": 3.0, "pattern_m": 0.25}, Grade.B, "residual pattern (0.25 m)"),
         ({"correction_m": 15.0}, Grade.A, None),
         ({"correction_m": 15.1}, Grade.D, "correction implausible"),
         ({"verifier_ce90_m": None}, Grade.B, "verification not possible"),
@@ -180,7 +192,13 @@ def test_grade_criteria(changes: dict[str, object], expected: Grade, reason: str
 def test_grade_takes_the_worst_and_lists_every_reason() -> None:
     r = _r(coverage=_cov(9), shift_only=True, pattern_z=9.0)
     assert r.grade == Grade.C
-    assert r.reasons == ("coverage below grade A", "shift-only model", "residual pattern")
+    assert r.reasons == ("coverage below grade A", "shift-only model", "residual pattern (0.00 m)")
+
+
+def test_a_pattern_under_the_minimum_size_does_not_count() -> None:
+    small = {"pattern_z": 9.0, "pattern_m": 0.1}
+    assert _r(**small).grade == Grade.B  # the default counts every significant pattern
+    assert _r(**small, params=GradeParams(pattern_min_m=0.3)).grade == Grade.A
 
 
 def test_unverified_grades_on_the_estimate() -> None:

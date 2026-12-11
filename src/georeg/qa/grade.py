@@ -68,6 +68,9 @@ class GradeParams:
     #: Residual pattern: Moran's I z-score (the higher of the two axes) at or above this
     #: counts as a pattern.
     pattern_z: float = 3.0
+    #: A pattern smaller than this (metres) does not lower the grade. 0 until Lior sets
+    #: it: every significant pattern counts.
+    pattern_min_m: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +93,8 @@ class GradeInputs:
     vendor_ce90_m: float
     #: Moran's I z-score of the residuals (``metrics.residual_pattern``).
     pattern_z: float
+    #: Size of that pattern on the ground, metres (``ResidualPattern.p90`` times the GSD).
+    pattern_m: float = 0.0
     #: EROS C images are never published with their raw RPC (architecture).
     eros_c: bool = False
 
@@ -168,8 +173,8 @@ def grade(m: GradeInputs, p: GradeParams = GradeParams()) -> GradeResult:
         found.append((Grade.B, "coverage below grade A"))
     if m.shift_only:
         found.append((Grade.C, "shift-only model"))
-    if m.pattern_z >= p.pattern_z:
-        found.append((Grade.B, "residual pattern"))
+    if m.pattern_z >= p.pattern_z and m.pattern_m >= p.pattern_min_m:
+        found.append((Grade.B, f"residual pattern ({m.pattern_m:.2f} m)"))
     if not verified:
         found.append((Grade.B, "verification not possible"))
 
