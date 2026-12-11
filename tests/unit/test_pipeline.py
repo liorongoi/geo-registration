@@ -445,3 +445,57 @@ def test_cli_writes_the_cropped_aoi_image(
 def test_cli_crop_needs_scope_aoi(cli_args: list[str], tmp_path: Path) -> None:
     args = [*cli_args, "--vendor-ce90", "10", "--crop-out", str(tmp_path / "aoi.tif")]
     assert cli.main(args) == 1
+
+
+# ---------------------------------------------------------------- pan-sharpened images
+
+_IMD = """bandId = "BGRN";
+BEGIN_GROUP = IMAGE_1
+	satId = "WV03";
+	firstLineTime = 2020-01-01T08:30:00.000000Z;
+	meanSunEl = 40.5;
+	meanSatEl = 52.0;
+	meanOffNadirViewAngle = 34.5;
+	meanCollectedGSD = 1.0;
+END_GROUP = IMAGE_1
+END;
+"""
+
+
+def test_cli_registers_a_pan_sharpened_image(
+    scene: tuple[Path, Path], cli_args: list[str], tmp_path: Path
+) -> None:
+    """A BGRN WorldView image is matched on the luminance of R, G and B (its blue band is
+    hazy), and the report gives the sensor metadata and the off-nadir warning."""
+    img, _ = scene
+    with open_image(img) as src:
+        pan = src.read(1)
+    rng = np.random.default_rng(1)
+    bgrn = np.stack([0.3 * pan + 700.0, pan, 1.1 * pan, rng.uniform(500, 1500, pan.shape)])
+    colour = tmp_path / "ps.tif"
+    open_rpc_image(colour, BIASED, bgrn.astype(np.float32)).close()
+    (tmp_path / "ps.IMD").write_text(_IMD)
+    out = tmp_path / "report.json"
+    args = [str(colour) if a == str(img) else a for a in cli_args]
+    assert cli.main([*args, "--vendor-ce90", "10", "--route", "cpu", "--out", str(out)]) == 0
+    rep = json.loads(out.read_text())
+    assert rep["grade"] == "A", rep["reasons"]
+    assert rep["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
+    sensor = rep["sensor"]
+    assert (sensor["satellite"], sensor["bands"]) == ("WV03", ["B", "G", "R", "N"])
+    assert sensor["matched_band"] == [3, 2, 1]
+    assert (sensor["off_nadir_deg"], sensor["incidence_deg"]) == (34.5, 38.0)
+    assert sensor["acquired"] == "2020-01-01T08:30:00+00:00"
+    assert rep["warnings"] == [
+        "viewed 34.5 degrees off nadir, past the 30 degree limit: height errors move it more"
+    ]
+
+
+def test_cli_bands_option(cli_args: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    for bad in ("0", "1,2", "a", "1,2,3,4"):
+        with pytest.raises(SystemExit):
+            cli.main([*cli_args, "--vendor-ce90", "10", "--bands", bad])
+    assert "--bands" in capsys.readouterr().err
+    # A band the image does not have is refused before any work.
+    assert cli.main([*cli_args, "--vendor-ce90", "10", "--bands", "2"]) == 1
+    assert "not in an image of 1 bands" in capsys.readouterr().err

@@ -42,9 +42,10 @@ from georeg.geometry.bias import (
     fold_bias,
 )
 from georeg.geometry.height import HeightService
-from georeg.geometry.ortho import WGS84, TargetGrid, orthorectify, read_reference
+from georeg.geometry.ortho import WGS84, Band, TargetGrid, orthorectify, read_reference
 from georeg.geometry.rpc import RpcModel
 from georeg.matching.route import JobRoute, choose_route
+from georeg.parsers.metadata import SensorMetadata, image_band, read_metadata
 from georeg.preprocess.masks import nodata_weight
 from georeg.preprocess.radiometry import harmonise
 from georeg.qa.grade import GradeInputs, GradeParams, GradeResult, grade
@@ -89,6 +90,12 @@ class RegisterParams:
     #: ``aoi-focus``: tie points one AOI width outside the AOI weigh this much in the fit.
     #: Operator parameter.
     aoi_falloff: float = 0.1
+    #: The image band to match (see :data:`georeg.geometry.ortho.Band`); None picks it
+    #: from the file and its metadata (:func:`georeg.parsers.metadata.image_band`).
+    band: Band | None = None
+    #: Images viewed further off nadir than this (degrees) are reported, because height
+    #: errors move them more: about 30 degrees with a GLO-30 DEM (plan, Phase 1 gate).
+    max_off_nadir_deg: float = 30.0
     grade: GradeParams = field(default_factory=GradeParams)
     verify: VerifyParams = field(default_factory=VerifyParams)
 
@@ -139,6 +146,11 @@ class RegisterResult:
     matcher: str
     #: The area-of-interest part of the run, when it had one.
     aoi: AoiResult | None = None
+    #: What the vendor's metadata says about the image, and the band the run matched.
+    sensor: SensorMetadata = field(default_factory=SensorMetadata)
+    band: Band = 1
+    #: Conditions the operator should know of that the grade does not cover.
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,13 +413,16 @@ def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
     grid: TargetGrid,
     route: JobRoute,
     params: RegisterParams,
+    *,
+    band: Band = 1,
 ) -> TiePoints:
-    """Orthorectify, harmonise and match every tile of ``grid``; return the tie points."""
+    """Orthorectify ``band`` of the image, harmonise and match every tile of ``grid``;
+    return the tie points."""
     parts: list[tuple[F64, ...]] = []
     for t in _tiles(grid.width, grid.height, params.tile_px, params.tile_overlap_px):
         tile = grid.window(t.window)
         tt = tile.transform
-        ortho = orthorectify(src, model, heights, tile, nodata=params.nodata)
+        ortho = orthorectify(src, model, heights, tile, nodata=params.nodata, band=band)
         if ortho.valid.mean() < 0.1:
             continue
         rt = read_reference(ref, tile)
@@ -475,13 +490,15 @@ def register(
     dev = device or select_device()
     job = choose_route(dev, route, matcher)
     with open_image(image) as src, rasterio.open(ortho) as ref:
+        sensor = read_metadata(src)
+        band = image_band(src.count, sensor, params.band)
         h0 = model.height_off
         grid = footprint_grid(src, model, ref, h0)
         gsd = gsd_m(model, h0)
         ar = aoi.raster(grid) if aoi is not None else None
         if ar is not None and scope is RpcScope.AOI:
             grid = ar.sub_grid(margin=params.tile_overlap_px)  # match only around the AOI
-        tp = collect_tie_points(src, model, heights, ref, grid, job, params)
+        tp = collect_tie_points(src, model, heights, ref, grid, job, params, band=band)
         if scope is RpcScope.AOI:
             tp = tp.subset(ar.contains(tp.map_x, tp.map_y))  # type: ignore[union-attr]
         regular = CheckBlocks.regular(grid, size=params.block_px,
@@ -510,7 +527,7 @@ def register(
             if family is not None:
                 checks = [verify(src, model, heights, ref, b, correction=fit.bias,
                                  family=family, params=params.verify, device=dev,
-                                 nodata=params.nodata) for b in block_sets]  # fmt: skip
+                                 nodata=params.nodata, band=band) for b in block_sets]  # fmt: skip
             ver = checks[0]
             in_aoi = None if ar is None else ar.contains(train.map_x, train.map_y)
             measured = _measure(fit, train, (src.height, src.width), gsd, params.huber_px,
@@ -529,7 +546,18 @@ def register(
             )  # fmt: skip
         return RegisterResult(grade(inputs, params.grade), fit.bias if fit else None,
                               shift_only, train.count, int(held.sum()), ver, gsd,
-                              job.route.value, job.matcher, aoi_result)  # fmt: skip
+                              job.route.value, job.matcher, aoi_result, sensor, band,
+                              _warnings(sensor, params))  # fmt: skip
+
+
+def _warnings(sensor: SensorMetadata, params: RegisterParams) -> tuple[str, ...]:
+    """What the operator should know of beyond the grade."""
+    off = sensor.off_nadir_deg
+    if off is not None and abs(off) > params.max_off_nadir_deg:
+        limit = params.max_off_nadir_deg
+        return (f"viewed {abs(off):.1f} degrees off nadir, past the {limit:g} degree "
+                "limit: height errors move it more",)  # fmt: skip
+    return ()
 
 
 def _measure(

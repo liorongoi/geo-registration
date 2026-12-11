@@ -215,9 +215,14 @@ def ground_coordinates(grid: TargetGrid, step: int = 32) -> tuple[F64, F64]:
     return lon, lat
 
 
+#: An image band to read: a 1-based index, or (red, green, blue) indices of a colour
+#: (pan-sharpened) image, read as one pan-like luminance band.
+Band = int | tuple[int, int, int]
+
+
 def read_band(
     src: DatasetReader,
-    band: int,
+    band: Band,
     window: Window,
     *,
     nodata: float | None = None,
@@ -228,7 +233,8 @@ def read_band(
     NaN at the read, before any resampling, so every interpolation that touches a no-data
     pixel is invalid too. ``nodata`` is for products whose files do not declare theirs.
     With a smaller ``out_shape`` the window is read reduced by averaging, from the file's
-    overviews when it has them.
+    overviews when it has them. An (r, g, b) ``band`` is read as the luminance of the
+    three, as an RGB orthophoto is (:func:`read_reference`), NaN where any is invalid.
     """
     avg = RioResampling.average  # used only when out_shape reduces the window
     data = src.read(band, window=window, out_dtype="float32", masked=True, out_shape=out_shape,
@@ -236,6 +242,12 @@ def read_band(
     img: F32 = data.filled(np.nan)
     if nodata is not None:
         img[img == np.float32(nodata)] = np.nan
+    if img.ndim == 3:
+        from georeg.preprocess.radiometry import luminance  # noqa: PLC0415 (layering)
+
+        bad = ~np.isfinite(img).all(axis=0)
+        img = luminance(np.where(np.isfinite(img), img, 0.0).astype(np.float32))
+        img[bad] = np.nan
     return img
 
 
@@ -275,7 +287,7 @@ def resample(
     line: F64,
     samp: F64,
     *,
-    band: int = 1,
+    band: Band = 1,
     method: Resampling | str = Resampling.BILINEAR,
     nodata: float | None = None,
 ) -> tuple[F32, NDArray[np.bool_]]:
@@ -325,7 +337,7 @@ def resample(
 
 def _reduced(  # noqa: PLR0917 (private helper of resample)
     src: DatasetReader,
-    band: int,
+    band: Band,
     k: int,
     span: tuple[int, int, int, int],
     line: F64,
@@ -403,7 +415,7 @@ def orthorectify(
     heights: HeightService,
     grid: TargetGrid,
     *,
-    band: int = 1,
+    band: Band = 1,
     method: Resampling | str = Resampling.BILINEAR,
     nodata: float | None = None,
 ) -> OrthoResult:

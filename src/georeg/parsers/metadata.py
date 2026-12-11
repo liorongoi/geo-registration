@@ -1,0 +1,150 @@
+"""Sensor metadata: what the vendor's files say about an image.
+
+GDAL reads the vendor files next to the image (WorldView ``.IMD``, Pléiades and Pléiades
+Neo ``DIM_*.XML``) into its ``IMD`` metadata domain, and a normalised summary into
+``IMAGERY``; this module picks out what the run needs: the satellite, the acquisition
+time, the viewing geometry (an image far off nadir moves with height errors, so its
+accuracy depends on it), the ground sample distance and the colour of each band.
+
+Values a product does not give are None: nothing is inferred from the sensor's type.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Final
+
+from rasterio.enums import ColorInterp
+from rasterio.io import DatasetReader
+
+from georeg.geometry.ortho import Band
+
+#: WorldView band orders by the ``.IMD`` ``bandId`` (and band count, for "Multi"), as
+#: the files store them: "P" panchromatic, "C" coastal, "Y" yellow, "RE" red edge.
+_DG_BANDS: Final[dict[tuple[str, int | None], tuple[str, ...]]] = {
+    ("P", None): ("P",),
+    ("RGB", None): ("R", "G", "B"),
+    ("BGRN", None): ("B", "G", "R", "N"),
+    ("NRG", None): ("N", "R", "G"),
+    ("Multi", 4): ("B", "G", "R", "N"),
+    ("Multi", 8): ("C", "B", "G", "Y", "R", "RE", "N", "N2"),
+}
+_COLOURS: Final = {ColorInterp.red: "R", ColorInterp.green: "G", ColorInterp.blue: "B",
+                   ColorInterp.gray: "P"}  # fmt: skip
+
+
+@dataclass(frozen=True, slots=True)
+class SensorMetadata:
+    #: Satellite, as GDAL normalises it (for example "WV03", "PNEO 3").
+    satellite: str | None = None
+    #: Acquisition time (UTC).
+    acquired: datetime | None = None
+    #: Angle between the view direction and nadir at the satellite, degrees.
+    off_nadir_deg: float | None = None
+    #: Angle between the view direction and the vertical on the ground, degrees: a
+    #: height error of dh moves the image by dh * tan(incidence).
+    incidence_deg: float | None = None
+    sun_elevation_deg: float | None = None
+    #: Ground sample distance at the scene centre, metres.
+    gsd_m: float | None = None
+    #: The colour of each band in file order ("P", "R", "G", "B", "N", ...), if known.
+    bands: tuple[str, ...] | None = None
+
+
+def _float(text: str | None) -> float | None:
+    if text is None:
+        return None
+    try:
+        value = float(text.strip().strip('"'))
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _worldview(imd: dict[str, str], count: int) -> dict[str, object]:
+    def get(key: str) -> float | None:
+        return _float(imd.get(f"IMAGE_1.{key}"))
+
+    sat_el = get("meanSatEl")
+    band_id = imd.get("bandId", "").strip('"')
+    bands = _DG_BANDS.get((band_id, None)) or _DG_BANDS.get((band_id, count))
+    return {
+        "off_nadir_deg": get("meanOffNadirViewAngle"),
+        "incidence_deg": None if sat_el is None else 90.0 - sat_el,
+        "sun_elevation_deg": get("meanSunEl"),
+        "gsd_m": get("meanCollectedGSD"),
+        "bands": bands if bands is not None and len(bands) == count else None,
+    }
+
+
+def _dimap(imd: dict[str, str]) -> dict[str, object]:
+    """Pléiades and Pléiades Neo: the angles of the scene centre (the
+    ``Located_Geometric_Values`` block whose ``LOCATION_TYPE`` is "Center")."""
+    centre = next(
+        (k.removesuffix("LOCATION_TYPE") for k, v in imd.items()
+         if k.endswith(".LOCATION_TYPE") and "Located_Geometric_Values" in k
+         and v.strip().lower() == "center"),
+        None,
+    )  # fmt: skip
+    if centre is None:
+        return {}
+
+    def get(name: str) -> float | None:
+        keys = [k for k in imd if k.startswith(centre) and k.endswith(f".{name}")]
+        return _float(imd[keys[0]]) if len(keys) == 1 else None
+
+    along, across = get("GSD_ALONG_TRACK"), get("GSD_ACROSS_TRACK")
+    return {
+        "off_nadir_deg": get("VIEWING_ANGLE"),
+        "incidence_deg": get("INCIDENCE_ANGLE"),
+        "sun_elevation_deg": get("SUN_ELEVATION"),
+        "gsd_m": None if along is None or across is None else math.sqrt(along * across),
+    }
+
+
+def read_metadata(src: DatasetReader) -> SensorMetadata:
+    """The sensor metadata GDAL found with ``src`` (empty when it found none)."""
+    imagery = src.tags(ns="IMAGERY")
+    imd = src.tags(ns="IMD")
+    acquired = None
+    if "ACQUISITIONDATETIME" in imagery:
+        try:
+            acquired = datetime.strptime(imagery["ACQUISITIONDATETIME"], "%Y-%m-%d %H:%M:%S")
+            acquired = acquired.replace(tzinfo=UTC)
+        except ValueError:
+            acquired = None
+    if "IMAGE_1.satId" in imd:
+        found = _worldview(imd, src.count)
+    elif any(k.endswith("Strip_Source.MISSION") for k in imd):
+        found = _dimap(imd)
+    else:
+        found = {}
+    colours = tuple(_COLOURS.get(c, "?") for c in src.colorinterp)
+    if "bands" not in found and len(set(colours) & {"R", "G", "B"}) == 3:
+        found["bands"] = colours  # the file's own colour interpretation
+    return SensorMetadata(imagery.get("SATELLITEID"), acquired, **found)  # type: ignore[arg-type]
+
+
+def image_band(count: int, meta: SensorMetadata, override: Band | None = None) -> Band:
+    """The band to match: ``override`` if given; the only band of a one-band image; the
+    panchromatic band; or the luminance of the red, green and blue bands. Raises when
+    the colours of a multi-band image are not known, rather than guess them."""
+    band = override
+    if band is None and count == 1:
+        band = 1
+    if band is None and meta.bands is not None:
+        if "P" in meta.bands:
+            band = meta.bands.index("P") + 1
+        elif {"R", "G", "B"} <= set(meta.bands):
+            r, g, b = (meta.bands.index(c) + 1 for c in "RGB")
+            band = (r, g, b)
+    if band is None:
+        raise ValueError(
+            f"the image has {count} bands and neither the file nor its metadata says which "
+            "is red, green and blue: give --bands R,G,B (or one band)"
+        )
+    if not all(1 <= b <= count for b in (band if isinstance(band, tuple) else (band,))):
+        raise ValueError(f"band {band} is not in an image of {count} bands")
+    return band

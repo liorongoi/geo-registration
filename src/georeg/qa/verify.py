@@ -38,7 +38,7 @@ from rasterio.windows import Window
 from georeg.compute.device import ComputeDevice, select_device
 from georeg.geometry._kernels import F32, F64, Bool
 from georeg.geometry.height import HeightService
-from georeg.geometry.ortho import TargetGrid, ground_coordinates, read_band, read_reference
+from georeg.geometry.ortho import Band, TargetGrid, ground_coordinates, read_band, read_reference
 from georeg.geometry.rpc import RpcModel
 from georeg.matching.classical import SiftParams, sift_match
 from georeg.matching.phasecorr import phase_correlate
@@ -178,7 +178,7 @@ def gdal_ortho(
     heights: HeightService,
     grids: Sequence[TargetGrid],
     *,
-    band: int = 1,
+    band: Band = 1,
     nodata: float | None = None,
 ) -> list[F32]:
     """Orthorectify each of ``grids`` through GDAL's RPC transformer and OpenCV's remap.
@@ -199,7 +199,7 @@ def _ortho_one(  # noqa: PLR0917 (private helper of gdal_ortho)
     heights: HeightService,
     grid: TargetGrid,
     tr: RPCTransformer,
-    band: int,
+    band: Band,
     nodata: float | None,
 ) -> F32:
     # The grid-to-geographic lattice is map projection, not RPC: sharing it costs no
@@ -515,10 +515,12 @@ def verify(
     params: VerifyParams = VerifyParams(),
     device: ComputeDevice | None = None,
     nodata: float | None = None,
+    band: Band = 1,
 ) -> VerifyResult:
     """Measure the corrected RPC's error on the held-out check blocks.
 
-    ``nodata`` is the image's no-data value when its file does not declare it.
+    ``nodata`` is the image's no-data value when its file does not declare it, and
+    ``band`` the image band to measure (see :data:`georeg.geometry.ortho.Band`).
 
     ``ref`` is the orthophoto; ``blocks`` lie on its grid or on a pixel-aligned window of
     it (such as the image footprint). Each block is orthorectified
@@ -528,7 +530,7 @@ def verify(
     windows = blocks.windows
     subs = [grid.window(w) for w in windows]
     rf = [read_reference(ref, s) for s in subs]
-    eo = gdal_ortho(src, model, correction, heights, subs, nodata=nodata)
+    eo = gdal_ortho(src, model, correction, heights, subs, band=band, nodata=nodata)
     shifts = block_shifts(eo, rf, family, params, device)
     t = grid.transform
     # Pixels to metres on a north-up grid: t.a > 0 east per column, t.e < 0 north per row.
