@@ -143,3 +143,24 @@ def test_fold_without_bias_is_the_model() -> None:
     folded = fold_bias(AdjustedRpc(MODEL, RpcBias()))
     np.testing.assert_allclose(folded.model.coeffs, MODEL.coeffs, atol=1e-12)
     assert folded.max_error_px < 1e-8
+
+
+def test_reframe_and_fold_for_a_crop() -> None:
+    """An RPC for a crop: renormalised to the crop's box, with the bias in it."""
+    lon, lat, h = ground_points(MODEL, 300, seed=4)
+    box = (float(lon.mean()), float(lat.mean()), float(h.mean()),
+           float(np.ptp(lon)) / 4, float(np.ptp(lat)) / 4, float(np.ptp(h)) / 2 + 1.0)  # fmt: skip
+    origin = (1200.0, 800.0)
+    framed = MODEL.reframed(box, (500.0, 600.0, 500.0, 600.0), origin)
+    near = np.abs(lon - box[0]) < box[3]
+    lo, la, hh = lon[near], lat[near], h[near]
+    want = MODEL.ground_to_image(lo, la, hh)
+    got = framed.ground_to_image(lo, la, hh)
+    np.testing.assert_allclose(got[0] + origin[0], want[0], atol=1e-6)
+    np.testing.assert_allclose(got[1] + origin[1], want[1], atol=1e-6)
+    adj = AdjustedRpc(MODEL, TRUE)
+    folded = fold_bias(adj, frame=framed, origin=origin)
+    assert folded.max_error_px < 1e-3
+    want = adj.ground_to_image(lo, la, hh)
+    got = folded.model.ground_to_image(lo, la, hh)
+    assert np.hypot(got[0] + origin[0] - want[0], got[1] + origin[1] - want[1]).max() < 1e-3

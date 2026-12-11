@@ -28,7 +28,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from georeg.geometry._kernels import F64, flatten_broadcast
-from georeg.geometry.rpc import InverseResult, RpcModel, rpc_terms
+from georeg.geometry.rpc import InverseResult, RpcModel, rpc_terms, unit_cube
 
 
 class BiasOrder(StrEnum):
@@ -206,10 +206,7 @@ _FOLD_GRID: Final = 11
 def _cube(model: RpcModel, n: int, *, mid: bool) -> tuple[F64, F64, F64, F64]:
     """Ground points on an n^3 grid over the model's normalised cube [-1, 1]^3 (or the
     (n - 1)^3 midpoints between its nodes): (lon, lat, height, (m, 20) RPC terms)."""
-    t = np.linspace(-1.0, 1.0, n)
-    if mid:
-        t = (t[:-1] + t[1:]) / 2
-    u, v, w = (g.ravel() for g in np.meshgrid(t, t, t, indexing="ij"))
+    u, v, w = unit_cube(n, mid=mid)
     return (
         u * model.lon_scale + model.lon_off,
         v * model.lat_scale + model.lat_off,
@@ -229,8 +226,17 @@ class FoldedRpc:
     max_error_px: float
 
 
-def fold_bias(adjusted: AdjustedRpc) -> FoldedRpc:
+def fold_bias(
+    adjusted: AdjustedRpc,
+    *,
+    frame: RpcModel | None = None,
+    origin: tuple[float, float] = (0.0, 0.0),
+) -> FoldedRpc:
     """Write the bias correction into the RPC coefficients, for tools that read RPC00B.
+
+    ``frame`` gives the output's offsets, scales and denominators (default: the input
+    model's); with ``origin`` it describes a crop, whose pixel (0, 0) is pixel ``origin``
+    (line, samp) of the image (see :meth:`RpcModel.reframed`).
 
     The corrected normalised line is ``L + (a0 + a1 L + a2 S) / line_scale``. When the
     line and sample denominators are equal this is exactly an RPC with the same
@@ -244,10 +250,11 @@ def fold_bias(adjusted: AdjustedRpc) -> FoldedRpc:
     carries none (``ERR_BIAS`` and ``ERR_RAND`` are written as unknown); the run's own
     CE90 is the accuracy of the corrected one.
     """
-    m = adjusted.model
+    m = frame or adjusted.model
     lon, lat, h, t = _cube(m, _FOLD_GRID, mid=False)
-    # Fit targets from the corrected model itself, in the RPC's normalised image space.
+    # Fit targets from the corrected model itself, in the output's normalised image space.
     line, samp = adjusted.ground_to_image(lon, lat, h)
+    line, samp = line - origin[0], samp - origin[1]
     targets = ((line - m.line_off) / m.line_scale, (samp - m.samp_off) / m.samp_scale)
     den = t @ m.coeffs[:, [1, 3]]
     coeffs = m.coeffs.copy()
@@ -258,5 +265,5 @@ def fold_bias(adjusted: AdjustedRpc) -> FoldedRpc:
     lon, lat, h, _ = _cube(m, _FOLD_GRID, mid=True)
     l0, s0 = adjusted.ground_to_image(lon, lat, h)
     l1, s1 = folded.ground_to_image(lon, lat, h)
-    err = np.hypot(l1 - l0, s1 - s0)
+    err = np.hypot(l1 + origin[0] - l0, s1 + origin[1] - s0)
     return FoldedRpc(folded, float(np.where(np.isfinite(err), err, np.inf).max()))

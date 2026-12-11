@@ -12,6 +12,7 @@ from rasterio.crs import CRS
 from rasterio.transform import from_origin
 
 from georeg import cli
+from georeg.aoi import Aoi, RpcScope
 from georeg.geometry.bias import RpcBias
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
@@ -22,7 +23,7 @@ from georeg.geometry.synthetic import (
     scene_model,
     texture,
 )
-from georeg.parsers.rpc import read_rpc_text, rpc_to_text
+from georeg.parsers.rpc import read_rpc, read_rpc_text, rpc_to_text
 from georeg.pipeline import (
     RegisterParams,
     RegisterResult,
@@ -294,6 +295,24 @@ def test_cli_refuses_to_overwrite_the_input_rpc(
     assert rpc_in.read_text().startswith("LINE_OFF")
 
 
+def test_cli_refuses_to_overwrite_the_orthophoto(
+    cli_args: list[str], scene: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = [*cli_args, "--vendor-ce90", "10", "--rpc-scope", "aoi", "--aoi", "0,0,1,1"]
+    assert cli.main([*args, "--crop-out", str(scene[1])]) == 1
+    assert "must not overwrite" in capsys.readouterr().err
+    assert scene[1].exists()
+
+
+def test_cli_refuses_one_path_for_two_outputs(
+    cli_args: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    same = str(tmp_path / "out.tif")
+    args = [*cli_args, "--vendor-ce90", "10", "--rpc-scope", "aoi", "--aoi", "0,0,1,1"]
+    assert cli.main([*args, "--rpc-out", same, "--crop-out", same]) == 1
+    assert "different files" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     ("n", "size", "overlap"), [(100, 512, 64), (512, 512, 0), (1100, 512, 64), (2108, 1024, 64)]
 )
@@ -341,3 +360,88 @@ def test_register_with_a_nodata_collar(scene: tuple[Path, Path], tmp_path: Path)
     assert r.bias is not None
     assert r.bias.line[0] == pytest.approx(-3.0, abs=0.05)
     assert r.bias.samp[0] == pytest.approx(2.0, abs=0.05)
+
+
+# ---------------------------------------------------------------- area of interest
+
+#: A 400 m box near the scene centre, and blocks small enough for several to fit in it.
+AOI_BOX = (35.2075, 31.7682, 35.2117, 31.7718)
+AOI = Aoi.box(*AOI_BOX)
+AOI_PARAMS = dataclasses.replace(PARAMS, block_px=48, block_spacing_px=160, buffer_m=8.0)
+
+
+def test_register_focused_on_an_aoi(scene: tuple[Path, Path]) -> None:
+    img, ref = scene
+    p = dataclasses.replace(AOI_PARAMS, scope=RpcScope.AOI_FOCUS)
+    r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=p, route="cpu", aoi=AOI)
+    assert r.bias is not None
+    assert r.bias.line[0] == pytest.approx(-3.0, abs=0.05)
+    assert r.aoi is not None
+    assert r.aoi.scope is RpcScope.AOI_FOCUS
+    assert 0 < r.aoi.tie_points < r.tie_points
+    assert r.aoi.crop is None
+    inside, outside = r.aoi.inside, r.aoi.outside
+    assert inside is not None
+    assert outside is not None
+    assert inside.possible
+    assert inside.error.n >= 9  # the dense AOI blocks
+    assert r.grade.ce90_m == inside.error.ce90  # graded on the AOI
+    assert r.grade.grade == Grade.A, r.grade.reasons
+
+
+def test_register_checks_the_aoi_and_scope(scene: tuple[Path, Path]) -> None:
+    img, ref = scene
+    with pytest.raises(ValueError, match="AOI goes with"):
+        register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS, aoi=AOI)
+    p = dataclasses.replace(PARAMS, scope=RpcScope.AOI)
+    with pytest.raises(ValueError, match="AOI goes with"):
+        register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=p)
+    with pytest.raises(ValueError, match="does not overlap"):
+        register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=p,
+                 aoi=Aoi.box(36.0, 31.0, 36.1, 31.1))  # fmt: skip
+    with pytest.raises(ValueError, match="aoi_falloff"):
+        RegisterParams(aoi_falloff=2.0)
+    with pytest.raises(ValueError, match="not a valid RpcScope"):
+        RegisterParams(scope="everything")  # type: ignore[arg-type]
+
+
+def test_cli_writes_the_cropped_aoi_image(
+    cli_args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scene: tuple[Path, Path]
+) -> None:
+    """Scope ``aoi``: the crop carries an RPC with pixel (0, 0) at its corner, which projects
+    the AOI's ground like the true model does into the full image, shifted by the crop."""
+    monkeypatch.setattr("georeg.cli.RegisterParams",
+                        lambda **kw: dataclasses.replace(AOI_PARAMS, **kw))  # fmt: skip
+    rpc_out, crop_out, out = (tmp_path / n for n in ("aoi_RPC.TXT", "aoi.tif", "report.json"))
+    args = [*cli_args, "--vendor-ce90", "10", "--route", "cpu", "--out", str(out),
+            "--aoi", ",".join(map(str, AOI_BOX)), "--rpc-scope", "aoi",
+            "--rpc-out", str(rpc_out), "--crop-out", str(crop_out)]  # fmt: skip
+    assert cli.main(args) == 0
+    rep = json.loads(out.read_text())
+    assert rep["grade"] == "A", rep["reasons"]
+    assert rep["aoi"]["scope"] == "aoi"
+    entry = rep["rpc_out"]
+    assert (entry["path"], entry["crop_path"], entry["error"]) == (
+        str(rpc_out),
+        str(crop_out),
+        None,
+    )
+    r0, c0, rows, cols = rep["aoi"]["crop"].values()
+    with open_image(crop_out) as dst, open_image(scene[0]) as src:
+        assert (dst.height, dst.width) == (rows, cols)
+        np.testing.assert_array_equal(
+            dst.read(1), src.read(1, window=rasterio.windows.Window(c0, r0, cols, rows))
+        )
+    rng = np.random.default_rng(3)
+    lon = rng.uniform(AOI_BOX[0], AOI_BOX[2], 200)
+    lat = rng.uniform(AOI_BOX[1], AOI_BOX[3], 200)
+    h = HEIGHTS.heights(lon, lat)
+    want_l, want_s = MODEL.ground_to_image(lon, lat, h)
+    for m in (read_rpc(crop_out), read_rpc_text(rpc_out)):
+        got_l, got_s = m.ground_to_image(lon, lat, h)
+        assert np.hypot(got_l + r0 - want_l, got_s + c0 - want_s).max() < 0.1
+
+
+def test_cli_crop_needs_scope_aoi(cli_args: list[str], tmp_path: Path) -> None:
+    args = [*cli_args, "--vendor-ce90", "10", "--crop-out", str(tmp_path / "aoi.tif")]
+    assert cli.main(args) == 1

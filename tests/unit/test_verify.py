@@ -19,10 +19,12 @@ from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify, read_reference
 from georeg.geometry.rpc import RpcModel
 from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model, texture
+from georeg.qa.metrics import check_error
 from georeg.qa.verify import (
     CheckBlocks,
     Family,
     VerifyParams,
+    VerifyResult,
     block_shifts,
     gdal_ortho,
     outliers,
@@ -108,6 +110,26 @@ def test_regular_blocks_are_centred() -> None:
         CheckBlocks.regular(_grid(), size=4)
     with pytest.raises(ValueError, match="spacing"):
         CheckBlocks.regular(_grid(), size=64, spacing=32)
+    x, y = b.centres()
+    t = b.grid.transform
+    assert (x[0], y[0]) == (t.c + 150 * t.a, t.f + 150 * t.e)
+    assert x.size == y.size == 9
+
+
+def test_check_within_a_mask() -> None:
+    """The check over some blocks (an AOI's) recomputes its error and possibility there."""
+    res = np.array([[1.0, 0.0]] * 6 + [[np.nan, np.nan], [5.0, 0.0], [9.0, 9.0]])
+    rejected = np.zeros(9, bool)
+    rejected[8] = True
+    usable = np.ones(9, bool)
+    kept = res[:8][np.isfinite(res[:8, 0])]
+    whole = VerifyResult(Family.AREA, res, check_error(kept[:, 0], kept[:, 1]), True,
+                         rejected, usable)  # fmt: skip
+    p = VerifyParams(min_blocks=5)
+    first = whole.within(np.arange(9) < 6, p)
+    assert (first.error.n, first.error.ce90, first.possible, first.usable) == (6, 1.0, True, 6)
+    rest = whole.within(np.arange(9) >= 6, p)
+    assert (rest.error.n, rest.measured, rest.usable, rest.possible) == (1, 2, 3, False)
 
 
 def test_held_out_matches_brute_force() -> None:

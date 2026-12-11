@@ -34,7 +34,6 @@ from rasterio.io import DatasetReader
 from rasterio.rpc import RPC
 from rasterio.transform import RPCTransformer
 from rasterio.windows import Window
-from rasterio.windows import transform as window_transform
 
 from georeg.compute.device import ComputeDevice, select_device
 from georeg.geometry._kernels import F32, F64, Bool
@@ -130,6 +129,14 @@ class CheckBlocks:
             for i in range(self.rows)
             for j in range(self.cols)
         ]
+
+    def centres(self) -> tuple[F64, F64]:
+        """Map (x, y) of each block's centre, in the order of :attr:`windows`."""
+        t = self.grid.transform
+        w = self.windows
+        col = np.array([b.col_off + b.width / 2 for b in w], np.float64)
+        row = np.array([b.row_off + b.height / 2 for b in w], np.float64)
+        return t.c + col * t.a, t.f + row * t.e
 
     def held_out(self, x: ArrayLike, y: ArrayLike, *, buffer_m: float = 200.0) -> Bool:
         """True for points (map coordinates in the grid's CRS) within ``buffer_m`` of a block.
@@ -459,8 +466,13 @@ class VerifyResult:
     possible: bool
     #: (n_blocks,) measured blocks rejected as false matches (``outliers``).
     rejected: Bool
-    #: Blocks with data in both rasters: the base of ``min_measured``.
-    usable: int
+    #: (n_blocks,) blocks with data in both rasters: the base of ``min_measured``.
+    usable_mask: Bool
+
+    @property
+    def usable(self) -> int:
+        """Blocks with data in both rasters."""
+        return int(self.usable_mask.sum())
 
     @property
     def measured(self) -> int:
@@ -471,6 +483,24 @@ class VerifyResult:
     def ce90_m(self) -> float | None:
         """The grade's verifier CE90: None when verification was not possible."""
         return self.error.ce90 if self.possible else None
+
+    def within(self, mask: Bool, params: VerifyParams) -> VerifyResult:
+        """The check restricted to the blocks in ``mask`` (for example those in an area of
+        interest), with its error and possibility recomputed there. False matches stay
+        as the whole check flagged them."""
+        res, rej, usable = self.residuals_m[mask], self.rejected[mask], self.usable_mask[mask]
+        return VerifyResult.summarise(self.family, res, rej, usable, params)
+
+    @classmethod
+    def summarise(
+        cls, family: Family, residuals_m: F64, rejected: Bool, usable: Bool, params: VerifyParams
+    ) -> VerifyResult:
+        """The check from per-block residuals: its error over the kept blocks, and whether
+        it is possible (:func:`check_possible`)."""
+        kept = residuals_m[~rejected]
+        err = check_error(kept[:, 0], kept[:, 1])
+        possible = check_possible(err.n, int(rejected.sum()), int(usable.sum()), params)
+        return cls(family, residuals_m, err, possible, rejected, usable)
 
 
 def verify(
@@ -496,21 +526,15 @@ def verify(
     """
     grid = blocks.grid
     windows = blocks.windows
-    subs = [TargetGrid(grid.crs, window_transform(w, grid.transform), w.width, w.height)
-            for w in windows]  # fmt: skip
+    subs = [grid.window(w) for w in windows]
     rf = [read_reference(ref, s) for s in subs]
     eo = gdal_ortho(src, model, correction, heights, subs, nodata=nodata)
     shifts = block_shifts(eo, rf, family, params, device)
     t = grid.transform
     # Pixels to metres on a north-up grid: t.a > 0 east per column, t.e < 0 north per row.
     res_m = shifts * np.array([t.a, t.e])
-    rejected = outliers(res_m, params)
-    kept = res_m[~rejected]
-    err = check_error(kept[:, 0], kept[:, 1])
-    usable = sum(_usable(a, b, params) for a, b in zip(eo, rf, strict=True))
-    n_rejected = int(rejected.sum())
-    possible = check_possible(err.n, n_rejected, usable, params)
-    return VerifyResult(family, res_m, err, possible, rejected, usable)
+    usable = np.array([_usable(a, b, params) for a, b in zip(eo, rf, strict=True)], bool)
+    return VerifyResult.summarise(family, res_m, outliers(res_m, params), usable, params)
 
 
 def check_possible(kept: int, rejected: int, usable: int, params: VerifyParams) -> bool:

@@ -66,6 +66,16 @@ def _poly4(u: float, v: float, w: float, c: F64) -> tuple[float, float, float, f
     return a, b, s, d
 
 
+def unit_cube(n: int, *, mid: bool = False) -> tuple[F64, F64, F64]:
+    """Normalised (u, v, w) on an n^3 grid over [-1, 1]^3 (or the (n - 1)^3 midpoints
+    between its nodes), flattened."""
+    t = np.linspace(-1.0, 1.0, n)
+    if mid:
+        t = (t[:-1] + t[1:]) / 2
+    u, v, w = (g.ravel() for g in np.meshgrid(t, t, t, indexing="ij"))
+    return u, v, w
+
+
 def rpc_terms(u: F64, v: F64, w: F64) -> F64:
     """(n, 20) RPC00B terms at normalised (lon, lat, height), in :func:`_poly4`'s order."""
     uv, uw, vw, uu, vv, ww = u * v, u * w, v * w, u * u, v * v, w * w
@@ -284,6 +294,42 @@ class RpcModel:
             dict(zip(COEFFS, np.asarray(coeffs).T, strict=True)),
             **{k: getattr(self, k) for k in SCALARS},
         )
+
+    def reframed(
+        self,
+        ground: tuple[float, float, float, float, float, float],
+        image: tuple[float, float, float, float],
+        origin: tuple[float, float] = (0.0, 0.0),
+    ) -> RpcModel:
+        """The same projection, renormalised to a new validity box and, optionally, a crop.
+
+        ``ground`` is (lon_off, lat_off, height_off, lon_scale, lat_scale, height_scale)
+        and ``image`` (line_off, samp_off, line_scale, samp_scale) of the new model, whose
+        pixel (0, 0) is pixel ``origin`` (line, samp) of this one. A cubic in affinely
+        changed variables is still a cubic, so the result projects exactly as this model
+        does (to rounding) in the new box; it is solved on a grid there.
+        """
+        lon_off, lat_off, h_off, lon_s, lat_s, h_s = ground
+        line_off, samp_off, line_s, samp_s = image
+        u, v, w = unit_cube(5)
+        # This model's normalised ground coordinates at the new box's grid points.
+        old = rpc_terms((u * lon_s + lon_off - self.lon_off) / self.lon_scale,
+                        (v * lat_s + lat_off - self.lat_off) / self.lat_scale,
+                        (w * h_s + h_off - self.height_off) / self.height_scale)  # fmt: skip
+        sub = np.linalg.lstsq(rpc_terms(u, v, w), old @ self.coeffs, rcond=None)[0]
+        # Normalised line in the new frame: (L * line_scale + line_off - origin - line_off')
+        # / line_scale', an affine of L = num / den, so num' = a * num + b * den.
+        c = sub.copy()
+        for k, (scale, off, o, new_off, new_scale) in enumerate(
+            ((self.line_scale, self.line_off, origin[0], line_off, line_s),
+             (self.samp_scale, self.samp_off, origin[1], samp_off, samp_s))
+        ):  # fmt: skip
+            c[:, 2 * k] = (
+                scale * sub[:, 2 * k] + (off - o - new_off) * sub[:, 2 * k + 1]
+            ) / new_scale
+        values = dict(zip(SCALARS, (line_off, samp_off, lat_off, lon_off, h_off, line_s, samp_s,
+                                    lat_s, lon_s, h_s), strict=True))  # fmt: skip
+        return RpcModel.from_coefficients(dict(zip(COEFFS, c.T, strict=True)), **values)
 
     def ground_to_image(self, lon: ArrayLike, lat: ArrayLike, height: ArrayLike) -> tuple[F64, F64]:
         """Project ground points (degrees, degrees, metres above WGS 84) to (line, sample).
