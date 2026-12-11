@@ -47,7 +47,7 @@ from georeg.geometry.ortho import WGS84, Band, TargetGrid, orthorectify, read_re
 from georeg.geometry.rpc import RpcModel
 from georeg.matching.route import JobRoute, choose_route, fallback_route
 from georeg.parsers.metadata import SensorMetadata, image_band, read_metadata
-from georeg.preprocess.masks import nodata_weight
+from georeg.preprocess.masks import MaskParams, nodata_weight, shadow_weight, validity
 from georeg.preprocess.radiometry import harmonise
 from georeg.qa.grade import Grade, GradeInputs, GradeParams, GradeResult, grade
 from georeg.qa.metrics import (
@@ -113,6 +113,11 @@ class RegisterParams:
     #: fore (29 degrees incidence, nearly all steep) measured about 5.5 m. The prediction
     #: uses the root mean square of the two over the footprint's share of steep posts.
     dem_steep_le90_m: float = 5.66
+    #: Weight down terrain and building shadow in both images before matching
+    #: (:func:`georeg.preprocess.masks.shadow_weight`); CFOG then treats it as no-data.
+    #: Off until measured on the benchmark scenes.
+    shadow_mask: bool = False
+    masks: MaskParams = field(default_factory=MaskParams)
     steep_grade: float = 0.2
     grade: GradeParams = field(default_factory=GradeParams)
     verify: VerifyParams = field(default_factory=VerifyParams)
@@ -465,6 +470,9 @@ def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
         rt = read_reference(ref, tile)
         ew = ortho.valid.astype(np.float32)
         rw = nodata_weight(rt)
+        if params.shadow_mask:  # shadows move with the sun: each image's own, low weight
+            ew = validity(ew, shadow_weight(ortho.values, ortho.valid, params.masks))
+            rw = validity(rw, shadow_weight(rt, rw > 0.0, params.masks))
         e, o = harmonise(ortho.values, rt, ew, rw)
         m = route.match_tile(e, o, ew, rw)
         own = t.owns(m.ref_xy[:, 0], m.ref_xy[:, 1])

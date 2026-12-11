@@ -114,6 +114,17 @@ def test_register_recovers_the_bias(scene: tuple[Path, Path]) -> None:
     assert r.grade.grade == Grade.A, r.grade.reasons
 
 
+def test_register_with_the_shadow_mask(scene: tuple[Path, Path]) -> None:
+    """Shadow down-weighted in both images: the bias is still recovered."""
+    img, ref = scene
+    params = dataclasses.replace(PARAMS, shadow_mask=True)
+    r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=params)
+    assert r.bias is not None
+    assert r.bias.line[0] == pytest.approx(-3.0, abs=0.05)
+    assert r.bias.samp[0] == pytest.approx(2.0, abs=0.05)
+    assert r.grade.grade == Grade.A, r.grade.reasons
+
+
 def test_register_with_the_true_model_finds_nothing_to_fix(scene: tuple[Path, Path]) -> None:
     img, ref = scene
     r = register(img, ref, HEIGHTS, MODEL, vendor_ce90_m=10.0, params=PARAMS)
