@@ -17,6 +17,19 @@ from georeg.bench.registry import BenchContext, Workload, register
 
 @register("pipeline.register_scene", "georeg register: one synthetic 1 Mpx image end to end.")
 def register_scene(ctx: BenchContext) -> Workload:
+    return _register_scene(ctx, vendor_ce90_m=10.0)
+
+
+@register(
+    "pipeline.register_fallback",
+    "georeg register, 1 Mpx image that grades D: the default matcher, then its fallback.",
+)
+def register_fallback(ctx: BenchContext) -> Workload:
+    # A 3 px correction is implausible for a 1 mm vendor CE90: grade D, so both run.
+    return _register_scene(ctx, vendor_ce90_m=0.001)
+
+
+def _register_scene(ctx: BenchContext, *, vendor_ce90_m: float) -> Workload:
     from rasterio.crs import CRS  # noqa: PLC0415 (keep suite import light)
     from rasterio.transform import from_origin  # noqa: PLC0415
     from rasterio.warp import transform  # noqa: PLC0415
@@ -36,12 +49,15 @@ def register_scene(ctx: BenchContext) -> Workload:
     biased = dataclasses.replace(model, line_off=model.line_off + 3.0)
     dem_t = from_origin(35.20, 31.78, 0.0005, 0.0005)
     heights = HeightService.from_dem(Grid(np.full((40, 40), 400.0, np.float32), dem_t), None)
-    data = (1000.0 + 400.0 * texture((1000, 1000), seed=3)).astype(np.float32)
+    # Quick mode (CI smoke run, coverage job without compiled kernels): a quarter scene.
+    n = 500 if ctx.quick else 1000
+    data = (1000.0 + 400.0 * texture((n, n), seed=3)).astype(np.float32)
     img = "/vsimem/georeg-bench/register_eo.tif"
     ref = "/vsimem/georeg-bench/register_ref.tif"
     utm = CRS.from_epsg(32636)
     x, y = transform(CRS.from_epsg(4326), utm, [35.21], [31.77])
-    grid = TargetGrid(utm, from_origin(x[0] - 600, y[0] + 600, 1.0, 1.0), 1200, 1200)
+    half = n // 2 + 100
+    grid = TargetGrid(utm, from_origin(x[0] - half, y[0] + half, 1.0, 1.0), 2 * half, 2 * half)
     with open_rpc_image(img, model, data[np.newaxis]) as src:
         ortho = orthorectify(src, model, heights, grid).values
     profile = {"driver": "GTiff", "count": 1, "dtype": "float32", "crs": utm}
@@ -52,14 +68,16 @@ def register_scene(ctx: BenchContext) -> Workload:
     params = RegisterParams(tile_px=tile, block_px=128, block_spacing_px=400, buffer_m=20.0)
 
     def run() -> object:
-        return register_image(img, ref, heights, biased, vendor_ce90_m=10.0,
+        return register_image(img, ref, heights, biased, vendor_ce90_m=vendor_ce90_m,
                               params=params, device=ctx.device)  # fmt: skip
 
     def close() -> None:
         rasterio.shutil.delete(img)
         rasterio.shutil.delete(ref)
 
-    return Workload(run, items=1.0, unit="images", close=close, params={"mpx": 1.0, "tile": tile})
+    return Workload(
+        run, items=1.0, unit="images", close=close, params={"mpx": n * n / 1e6, "tile": tile}
+    )
 
 
 @register(

@@ -234,8 +234,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--rpc", type=Path, help="RPC text file, if not found with the image")
     sp.add_argument("--eros-c", action="store_true", help="EROS C image (F: not registered)")
     sp.add_argument("--route", choices=("auto", "cpu", "gpu"), help="default: GEOREG_ROUTE or auto")
-    sp.add_argument("--matcher", help="the route's matcher (CPU: sift, cfog); "
-                    "default: GEOREG_MATCHER or the route's first")  # fmt: skip
+    sp.add_argument("--matcher", help="the route's matcher (CPU: cfog, sift); "
+                    "default: GEOREG_MATCHER, or the route's first with its fallback "
+                    "tried when it grades D or F")  # fmt: skip
     sp.add_argument("--tile-px", type=int, default=RegisterParams().tile_px)
     sp.add_argument("--nodata", type=float, help="image no-data value")
     sp.add_argument(

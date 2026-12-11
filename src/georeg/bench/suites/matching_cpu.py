@@ -55,7 +55,10 @@ def prealign_tile(ctx: BenchContext) -> Workload:
     return Workload(run, items=size * size / 1e6, unit="Mpx", params={"tile": size})
 
 
-@register("matching.cpu_route_tile", "CPU route for one tile pair: pre-alignment and SIFT.")
+@register(
+    "matching.cpu_route_tile",
+    "CPU route with SIFT (its fallback) for one tile pair: pre-alignment and SIFT.",
+)
 def cpu_route_tile(ctx: BenchContext) -> Workload:
     size = 256 if ctx.quick else 1024
     eo, ref = _offset_pair(size)

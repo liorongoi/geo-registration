@@ -80,3 +80,5 @@ def test_dem_error_is_graded_down(steep_scene: tuple[Path, Path, RpcModel]) -> N
     assert r.grade.grade >= Grade.B
     assert r.verify is not None
     assert r.verify.error.ce90 > PARAMS.grade.target_m
+    # The default fails here, so the fallback was run too: matching cannot fix the DEM.
+    assert "was also run" in r.warnings[-1]
