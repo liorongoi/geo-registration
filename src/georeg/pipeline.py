@@ -501,7 +501,13 @@ def register(
     alt = fallback_route(job, matcher) if result.grade.grade >= Grade.C else None
     if alt is None:
         return result
-    other = _register_with(alt, *args)
+    try:
+        other = _register_with(alt, *args)
+    except Exception as e:  # the first run's result still stands
+        note = (f"matcher {result.matcher} graded {result.grade.grade.name}; its fallback "
+                f"{alt.matcher} failed ({type(e).__name__}: {e}); "
+                f"kept {result.matcher}")  # fmt: skip
+        return dataclasses.replace(result, warnings=(*result.warnings, note))
     keep = other if _rank(other) < _rank(result) else result
     note = (f"matcher {result.matcher} graded {result.grade.grade.name}, so {alt.matcher} "
             f"was also run (graded {other.grade.grade.name}); kept {keep.matcher}")  # fmt: skip

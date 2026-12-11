@@ -138,8 +138,10 @@ def choose_route(
 
 def fallback_route(job: JobRoute, requested: str | None = None) -> JobRoute | None:
     """The route to run again with when ``job`` grades poorly: its fallback matcher, unless
-    the job (``requested``) or ``$GEOREG_MATCHER`` chose the matcher."""
-    if (requested or "").strip() or os.environ.get(MATCHER_ENV_VAR, "").strip():
+    the job (``requested``) or ``$GEOREG_MATCHER`` chose the matcher. (As in
+    :func:`choose_route`, the variable chose it only when the job's route offers it.)"""
+    env = os.environ.get(MATCHER_ENV_VAR, "").strip().lower()
+    if (requested or "").strip() or env in MATCHERS[job.route]:
         return None
     name = FALLBACK.get(job.matcher)
     if name is None or name not in MATCHERS[job.route]:

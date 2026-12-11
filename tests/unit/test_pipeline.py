@@ -26,6 +26,7 @@ from georeg.geometry.synthetic import (
     scene_model,
     texture,
 )
+from georeg.matching import route as route_mod
 from georeg.parsers.metadata import SensorMetadata
 from georeg.parsers.rpc import read_rpc, read_rpc_text, rpc_to_text
 from georeg.pipeline import (
@@ -43,6 +44,14 @@ from georeg.pipeline import (
     terrain_error_m,
 )
 from georeg.qa.grade import Action, Grade, GradeInputs, grade
+
+
+@pytest.fixture(autouse=True)
+def _no_route_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default route and matcher (with its fallback), whatever the shell sets."""
+    monkeypatch.delenv(route_mod.ENV_VAR, raising=False)
+    monkeypatch.delenv(route_mod.MATCHER_ENV_VAR, raising=False)
+
 
 MODEL = scene_model(scene=SMALL_SCENE)
 #: The vendor RPC is off by +3 lines and -2 samples: the run must find (-3, +2).
@@ -562,3 +571,22 @@ def test_terrain_error_properties(angle: float, dh: float, k: float) -> None:
     steeper = terrain_error_m(SensorMetadata(incidence_deg=min(abs(angle) + 0.5, 89.5)), dh)
     assert steeper is not None
     assert steeper >= e
+
+
+def test_a_failing_fallback_keeps_the_first_result(
+    cli_args: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from georeg import pipeline  # noqa: PLC0415
+
+    real = pipeline._register_with
+
+    def flaky(job: object, *args: object) -> RegisterResult:
+        if getattr(job, "matcher", None) == "sift":
+            raise RuntimeError("boom")
+        return real(job, *args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pipeline, "_register_with", flaky)
+    assert cli.main([*cli_args, "--vendor-ce90", "0.001"]) == 2
+    rep = json.loads(capsys.readouterr().out)
+    assert (rep["grade"], rep["matcher"]) == ("D", "cfog")
+    assert "its fallback sift failed (RuntimeError: boom)" in rep["warnings"][-1]

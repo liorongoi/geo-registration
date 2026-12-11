@@ -18,8 +18,17 @@ from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
 from georeg.geometry.rpc import RpcModel
 from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model, texture
+from georeg.matching import route as route_mod
 from georeg.pipeline import RegisterParams, RegisterResult, open_image, register
 from georeg.qa.grade import Grade
+
+
+@pytest.fixture(autouse=True)
+def _no_route_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default route and matcher (with its fallback), whatever the shell sets."""
+    monkeypatch.delenv(route_mod.ENV_VAR, raising=False)
+    monkeypatch.delenv(route_mod.MATCHER_ENV_VAR, raising=False)
+
 
 #: DEM posts of about 50 m over the 1 km scene; 700 m of relief.
 DEM_T = from_origin(35.20, 31.78, 0.0005, 0.0005)

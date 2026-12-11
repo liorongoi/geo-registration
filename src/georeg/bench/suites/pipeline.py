@@ -17,6 +17,19 @@ from georeg.bench.registry import BenchContext, Workload, register
 
 @register("pipeline.register_scene", "georeg register: one synthetic 1 Mpx image end to end.")
 def register_scene(ctx: BenchContext) -> Workload:
+    return _register_scene(ctx, vendor_ce90_m=10.0)
+
+
+@register(
+    "pipeline.register_fallback",
+    "georeg register, 1 Mpx image that grades D: the default matcher, then its fallback.",
+)
+def register_fallback(ctx: BenchContext) -> Workload:
+    # A 3 px correction is implausible for a 1 mm vendor CE90: grade D, so both run.
+    return _register_scene(ctx, vendor_ce90_m=0.001)
+
+
+def _register_scene(ctx: BenchContext, *, vendor_ce90_m: float) -> Workload:
     from rasterio.crs import CRS  # noqa: PLC0415 (keep suite import light)
     from rasterio.transform import from_origin  # noqa: PLC0415
     from rasterio.warp import transform  # noqa: PLC0415
@@ -52,7 +65,7 @@ def register_scene(ctx: BenchContext) -> Workload:
     params = RegisterParams(tile_px=tile, block_px=128, block_spacing_px=400, buffer_m=20.0)
 
     def run() -> object:
-        return register_image(img, ref, heights, biased, vendor_ce90_m=10.0,
+        return register_image(img, ref, heights, biased, vendor_ce90_m=vendor_ce90_m,
                               params=params, device=ctx.device)  # fmt: skip
 
     def close() -> None:

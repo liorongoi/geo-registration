@@ -97,3 +97,14 @@ def test_fallback_only_when_the_matcher_was_not_chosen(monkeypatch: pytest.Monke
     assert fallback_route(choose_route(CPU, "cpu", "sift")) is None  # sift has no fallback
     monkeypatch.setenv(route_mod.MATCHER_ENV_VAR, "cfog")
     assert fallback_route(choose_route(CPU, "cpu")) is None  # the environment chose it
+
+
+def test_another_routes_matcher_in_the_environment_keeps_the_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(route_mod.MATCHER_ENV_VAR, "lightglue")  # not a CPU matcher
+    job = choose_route(CPU, "cpu")
+    assert job.matcher == "cfog"
+    alt = fallback_route(job)
+    assert alt is not None
+    assert alt.matcher == "sift"
