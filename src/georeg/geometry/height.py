@@ -93,6 +93,10 @@ _sample = cast(Callable[..., None], JIT(_sample_kernel))
 _add_geoid = cast(Callable[..., int], JIT(_add_geoid_kernel))
 
 
+#: Metres per degree of latitude (mean); a degree of longitude is this times cos(lat).
+M_PER_DEG: Final = 111_320.0
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class Grid:
     """A north-up geographic grid (degrees) of float32 values; NaN marks no data."""
@@ -116,6 +120,21 @@ class Grid:
         t = self.transform
         rows, cols = self.values.shape
         return t.c + (np.arange(cols) + 0.5) * t.a, t.f + (np.arange(rows) + 0.5) * t.e
+
+    def steep_share(self, grade: float) -> float:
+        """Share of the posts with data whose slope (rise over run) is past ``grade``; 0
+        for a grid under 2 x 2 posts or with no data."""
+        if min(self.values.shape) < 2:
+            return 0.0
+        t = self.transform
+        lat = t.f + (np.arange(self.values.shape[0]) + 0.5) * t.e
+        gy, gx = cast("list[F32]", np.gradient(self.values))  # per post; NaN by no data
+        gy /= np.float32(abs(t.e) * M_PER_DEG)
+        gx /= (t.a * M_PER_DEG * np.cos(np.radians(lat))).astype(np.float32)[:, None]
+        np.multiply(gx, gx, out=gx)  # squared slope, in place: no full-size temporaries
+        gx += np.multiply(gy, gy, out=gy)
+        n = gx.size - int(np.count_nonzero(np.isnan(gx)))
+        return int(np.count_nonzero(gx > grade * grade)) / n if n else 0.0
 
     def sample(self, lon: ArrayLike, lat: ArrayLike) -> F64:
         """Bilinear values at (lon, lat) in degrees; inputs broadcast together."""

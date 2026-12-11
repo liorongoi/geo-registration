@@ -102,6 +102,7 @@ def report(image: Path, result: RegisterResult) -> dict[str, Any]:
         "sensor": _sensor(result),
         "band": list(result.band) if isinstance(result.band, tuple) else result.band,
         "terrain_error_m": _finite(result.terrain_error_m),
+        "dem_le90_m": _finite(result.dem_le90_m),
         "warnings": list(result.warnings),
     }
 
