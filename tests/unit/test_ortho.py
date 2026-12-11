@@ -340,3 +340,34 @@ def test_read_band_of_a_colour_image(tmp_path: Path) -> None:
     ok[2, 3] = False
     np.testing.assert_allclose(got[ok], want[ok], rtol=1e-6)
     np.testing.assert_array_equal(one, data[2])
+
+
+def test_overviews_that_do_not_match_the_image_are_not_used(tmp_path: Path) -> None:
+    """An external overview of zeros (as a Cartosat-3 sample's .rrd reads) is ignored:
+    reduced reads would otherwise come back empty."""
+    from georeg.geometry import ortho as ortho_mod  # noqa: PLC0415
+
+    rng = np.random.default_rng(1)
+    data = (1000 + 300 * rng.random((1, 256, 256))).astype(np.uint16)
+    good, bad = tmp_path / "good.tif", tmp_path / "bad.tif"
+    profile = {"driver": "GTiff", "width": 256, "height": 256, "count": 1, "dtype": "uint16",
+               "nodata": 0}  # fmt: skip
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        for path in (good, bad):
+            with rasterio.open(path, "w", **profile) as dst:
+                dst.write(data)
+        with rasterio.open(good, "r+") as dst:
+            dst.build_overviews([2, 4], GdalResampling.average)
+        # An external overview of the right size whose pixels are all zero (no data).
+        with rasterio.open(str(bad) + ".ovr", "w", driver="GTiff", width=128, height=128,
+                           count=1, dtype="uint16") as dst:  # fmt: skip
+            dst.write(np.zeros((1, 128, 128), np.uint16))
+        with rasterio.open(good) as g, rasterio.open(bad) as b:
+            assert b.overviews(1) == [2]
+            assert ortho_mod.overviews_agree(g)
+            assert not ortho_mod.overviews_agree(b)
+            line, samp = np.meshgrid(np.arange(0, 256, 4.0), np.arange(0, 256, 4.0), indexing="ij")
+            values, valid = resample(b, line, samp)  # decimated: would read the overview
+            assert valid[2:-2, 2:-2].all()
+            assert np.nanmean(values) > 900

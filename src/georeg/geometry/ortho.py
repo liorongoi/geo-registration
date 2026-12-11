@@ -17,6 +17,7 @@ so this module is tested against GDAL's warper, which the verifier uses.
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -308,8 +309,11 @@ def resample(
     if not (math.isfinite(lo_l) and math.isfinite(lo_s)):
         return _nothing(line.shape)
     # A no-data value the file does not declare is also missing from its overviews,
-    # which average it into its neighbours: such images are read at full resolution.
+    # which average it into its neighbours: such images are read at full resolution, as
+    # are files whose overviews do not match their own pixels.
     k = decimation(line, samp) if nodata is None else 1
+    if k > 1 and not overviews_agree(src, band):
+        k = 1
     pad = 2 if cubic else 1
     r0 = max(math.floor(lo_l) - pad, 0)
     c0 = max(math.floor(lo_s) - pad, 0)
@@ -331,6 +335,52 @@ def resample(
     with np.errstate(all="ignore"):
         _resample(img, 0, 0, lr, ls, cubic, out, valid)
     return out, valid
+
+
+#: Whether a file's overviews match its pixels, by (file name, band): checked once each.
+_OVERVIEWS_AGREE: dict[tuple[str, Band], bool] = {}
+
+
+def overviews_agree(src: DatasetReader, band: Band = 1) -> bool:
+    """Whether the overviews GDAL would read for ``src`` match its full-resolution pixels.
+
+    Some products ship overviews that do not (Cartosat-3 sample: external Erdas
+    ``.rrd`` overviews that read as all zeros, so every reduced tile came back empty).
+    A window at the image centre, up to 512 px, is read at full resolution and averaged
+    by the first overview's factor, and read again reduced (from the overview); they
+    agree when the reduced read has data where the full one does and differs from it
+    by less than half the window's spread. Files without overviews agree (GDAL then
+    averages the pixels itself). Checked once per file and band.
+    """
+    key = (src.name, band)
+    if key not in _OVERVIEWS_AGREE:
+        _OVERVIEWS_AGREE[key] = _check_overviews(src, band)
+    return _OVERVIEWS_AGREE[key]
+
+
+def _check_overviews(src: DatasetReader, band: Band) -> bool:
+    factors = src.overviews(band[0] if isinstance(band, tuple) else band)
+    if not factors:
+        return True
+    f = factors[0]
+    n = min(512, src.height, src.width) // f * f
+    if n < 2 * f:
+        return True  # too small to tell; such images are read at full resolution anyway
+    win = Window((src.width - n) // 2, (src.height - n) // 2, n, n)
+    full = read_band(src, band, win)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN blocks
+        mean = np.nanmean(full.reshape(n // f, f, n // f, f), axis=(1, 3))
+    small = read_band(src, band, win, out_shape=(n // f, n // f))
+    have = np.isfinite(mean)
+    if not have.any():
+        return True  # no data here to compare
+    both = have & np.isfinite(small)
+    if both.sum() < 0.5 * have.sum():
+        return False  # the overview has no data where the image has
+    # A flat window has no spread: then allow a thousandth of its level (at least 1e-3).
+    spread = float(np.std(mean[have])) or 1e-3 * max(abs(float(np.mean(mean[have]))), 1.0)
+    return float(np.median(np.abs(small[both] - mean[both]))) <= 0.5 * spread
 
 
 def _reduced(  # noqa: PLR0917 (private helper of resample)
