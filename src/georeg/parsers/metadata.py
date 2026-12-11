@@ -2,10 +2,12 @@
 
 GDAL reads the vendor files next to the image (WorldView ``.IMD``, Pléiades and Pléiades
 Neo ``DIM_*.XML``) into its ``IMD`` metadata domain, and a normalised summary into
-``IMAGERY``. GDAL does not read the Cartosat ``*_MET.TXT`` (NRSC ``Key=Value`` lines), so
-this module reads that itself. It picks out what the run needs: the satellite, the acquisition
-time, the viewing geometry (an image far off nadir moves with height errors, so its
-accuracy depends on it), the ground sample distance and the colour of each band.
+``IMAGERY``. A Pléiades product opened by its ``DIM_*.XML`` (GDAL's DIMAP driver) has
+neither, so they are read from the image file the DIMAP names. GDAL does not read the
+Cartosat ``*_MET.TXT`` (NRSC ``Key=Value`` lines), so this module reads that itself. It
+picks out what the run needs: the satellite, the acquisition time, the viewing geometry (an
+image far off nadir moves with height errors, so its accuracy depends on it), the ground
+sample distance and the colour of each band.
 
 Values a product does not give are None: nothing is inferred from the sensor's type.
 """
@@ -18,8 +20,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
+import rasterio
 from rasterio._err import CPLE_BaseError
 from rasterio.enums import ColorInterp
+from rasterio.errors import RasterioIOError
 from rasterio.io import DatasetReader
 
 from georeg.geometry.ortho import Band
@@ -34,7 +38,12 @@ _DG_BANDS: Final[dict[str, tuple[tuple[str, ...], ...]]] = {
     "Multi": (("B", "G", "R", "N"), ("C", "B", "G", "Y", "R", "RE", "N", "N2")),
 }
 _COLOURS: Final = {ColorInterp.red: "R", ColorInterp.green: "G", ColorInterp.blue: "B",
-                   ColorInterp.gray: "P", ColorInterp.alpha: "A"}  # fmt: skip
+                   ColorInterp.gray: "P", ColorInterp.pan: "P", ColorInterp.nir: "N",
+                   ColorInterp.alpha: "A"}  # fmt: skip
+#: DIMAP band IDs by their place in the image file, as GDAL's DIMAP driver numbers them:
+#: Pléiades B0..B3 (blue, green, red, near infrared), Pléiades Neo R, G, B, NIR, RE, DB.
+_DIMAP_BAND: Final = {"P": 1, "PAN": 1, "B0": 1, "B1": 2, "B2": 3, "B3": 4,
+                      "R": 1, "G": 2, "B": 3, "NIR": 4, "RE": 5, "DB": 6}  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,9 +103,28 @@ def _worldview(imd: dict[str, str], count: int) -> SensorMetadata:
     )
 
 
-def _dimap(imd: dict[str, str]) -> SensorMetadata:
+def _dimap_bands(imd: dict[str, str], count: int) -> tuple[str, ...] | None:
+    """The band colours from the DIMAP ``Band_Display_Order`` (red, green and blue
+    channels), None when it does not fit a file of ``count`` bands."""
+    ids = {c: next((v.strip().upper() for k, v in imd.items()
+                    if k.endswith(f"Band_Display_Order.{c}_CHANNEL")), None)
+           for c in ("RED", "GREEN", "BLUE")}  # fmt: skip
+    if count == 1 and set(ids.values()) <= {"P", "PAN"} and None not in ids.values():
+        return ("P",)
+    places = [_DIMAP_BAND.get(i or "", 0) for i in ids.values()]
+    if len(set(places)) != 3 or not all(1 <= p <= count for p in places):
+        return None
+    bands = ["?"] * count
+    for colour, place in zip("RGB", places, strict=True):
+        bands[place - 1] = colour
+    return tuple(bands)
+
+
+def _dimap(imd: dict[str, str], count: int) -> SensorMetadata:
     """Pléiades and Pléiades Neo: the angles of the scene centre (the
-    ``Located_Geometric_Values`` block whose ``LOCATION_TYPE`` is "Center")."""
+    ``Located_Geometric_Values`` block whose ``LOCATION_TYPE`` is "Center") and the band
+    colours."""
+    bands = _dimap_bands(imd, count)
     centre = next(
         (k.removesuffix("LOCATION_TYPE") for k, v in imd.items()
          if k.endswith(".LOCATION_TYPE") and "Located_Geometric_Values" in k
@@ -104,7 +132,7 @@ def _dimap(imd: dict[str, str]) -> SensorMetadata:
         None,
     )  # fmt: skip
     if centre is None:
-        return SensorMetadata()
+        return SensorMetadata(bands=bands)
 
     def get(name: str) -> float | None:
         keys = [k for k in imd if k.startswith(centre) and k.endswith(f".{name}")]
@@ -116,6 +144,7 @@ def _dimap(imd: dict[str, str]) -> SensorMetadata:
         incidence_deg=get("INCIDENCE_ANGLE"),
         sun_elevation_deg=get("SUN_ELEVATION"),
         gsd_m=None if along is None or across is None else math.sqrt(along * across),
+        bands=bands,
     )
 
 
@@ -153,11 +182,27 @@ def _nrsc(path: Path) -> SensorMetadata:
     )
 
 
+def _vendor_tags(src: DatasetReader) -> tuple[dict[str, str], dict[str, str]]:
+    """GDAL's ``IMD`` and ``IMAGERY`` metadata of ``src``. GDAL's DIMAP driver (a product
+    opened by its ``DIM_*.XML``) fills neither, so they come from the image file the
+    DIMAP names, whose reader finds the same ``DIM_*.XML``."""
+    imd, imagery = src.tags(ns="IMD"), src.tags(ns="IMAGERY")
+    if imd or src.driver != "DIMAP":
+        return imd, imagery
+    for name in src.files:
+        if not name.upper().endswith(".XML"):
+            try:
+                with rasterio.open(name) as image:
+                    return image.tags(ns="IMD"), image.tags(ns="IMAGERY")
+            except (RasterioIOError, CPLE_BaseError):
+                continue
+    return imd, imagery
+
+
 def read_metadata(src: DatasetReader) -> SensorMetadata:
     """The sensor metadata GDAL found with ``src``, or a Cartosat ``*_MET.TXT`` beside it
     (empty when there is none)."""
-    imagery = src.tags(ns="IMAGERY")
-    imd = src.tags(ns="IMD")
+    imd, imagery = _vendor_tags(src)
     acquired = None
     if "ACQUISITIONDATETIME" in imagery:
         try:
@@ -168,7 +213,7 @@ def read_metadata(src: DatasetReader) -> SensorMetadata:
     if "IMAGE_1.satId" in imd:
         found = _worldview(imd, src.count)
     elif any(k.endswith("Strip_Source.MISSION") for k in imd):
-        found = _dimap(imd)
+        found = _dimap(imd, src.count)
     elif (met := _met_file(Path(src.name))) is not None:
         found = _nrsc(met)
     else:
