@@ -2,10 +2,11 @@
 
 ``georeg register IMAGE ORTHO --dem TILE [TILE ...] --vendor-ce90 M`` runs one image
 through the whole chain (orthorectify, match, fit the RPC bias, verify, grade) and writes
-a JSON report. With ``--rpc-out`` it also writes the corrected RPC as ``_RPC.TXT`` text,
-for grades A to C only (removing any older file there otherwise). The exit status is 0
-for grades A to C, 2 for D and F, and 1 on errors, including a corrected RPC that was
-asked for but could not be written.
+a JSON report. With ``--rpc-out`` it also writes the corrected RPC, in the format its file
+name says (``_RPC.TXT`` or ``.rpc`` text, ``.RPB``, or a GeoTIFF or NITF copy of the image;
+see :mod:`georeg.parsers.rpc_write`), for grades A to C only (removing any older file
+there otherwise). The exit status is 0 for grades A to C, 2 for D and F, and 1 on errors,
+including a corrected RPC that was asked for but could not be written.
 """
 
 from __future__ import annotations
@@ -25,7 +26,8 @@ from georeg.geometry.height import HeightService
 from georeg.geometry.ortho import Band
 from georeg.geometry.rpc import RpcModel
 from georeg.parsers.metadata import image_band, read_metadata
-from georeg.parsers.rpc import RpcFormatError, read_rpc, read_rpc_text, rpc_to_text
+from georeg.parsers.rpc import RpcFormatError, read_rpc, read_rpc_text
+from georeg.parsers.rpc_write import RpcFormat, format_for, write_rpc
 from georeg.pipeline import (
     AoiResult,
     RegisterParams,
@@ -150,6 +152,15 @@ def cmd_register(args: argparse.Namespace) -> int:
         raise ValueError("--rpc-out, --crop-out and --out must be different files")
     if args.crop_out and args.rpc_scope != RpcScope.AOI:
         raise ValueError("--crop-out goes with --rpc-scope aoi")
+    if args.rpc_out and format_for(args.rpc_out) in (RpcFormat.GEOTIFF, RpcFormat.NITF):
+        if args.rpc_scope == RpcScope.AOI:
+            raise ValueError("scope aoi: the image carrying the RPC is the crop (--crop-out); "
+                             "give --rpc-out a .txt, .rpc or .rpb name")  # fmt: skip
+        driver = {RpcFormat.GEOTIFF: "GTiff", RpcFormat.NITF: "NITF"}[format_for(args.rpc_out)]
+        with open_image(args.image) as src:
+            if src.driver != driver:
+                raise ValueError(f"--rpc-out {args.rpc_out.name} is a copy of the image, "
+                                 f"which is {src.driver}, not {driver}")  # fmt: skip
     aoi = Aoi.parse(args.aoi) if args.aoi else None
     for o in outputs:
         # Whatever happens next, no earlier run's output stays there looking current.
@@ -196,6 +207,8 @@ def _write_outputs(
     entry: dict[str, Any] = {
         "path": None,
         "crop_path": None,
+        "format": None,
+        "format_error_px": None,
         "fold_error_px": None,
         "review": result.grade.review,
         "shift_only": result.shift_only,
@@ -211,8 +224,12 @@ def _write_outputs(
         entry["error"] = f"fold is off by {folded.max_error_px:.3g} px"
         return entry
     if args.rpc_out:
-        _atomic(args.rpc_out, lambda p: p.write_text(rpc_to_text(folded.model)))
+        fmt, written = format_for(args.rpc_out), []
+        _atomic(args.rpc_out,
+                lambda p: written.append(write_rpc(folded.model, p, args.image, fmt)))  # fmt: skip
         entry["path"] = str(args.rpc_out)
+        entry["format"] = str(fmt)
+        entry["format_error_px"] = written[0].error_px
     if args.crop_out and crop is not None:
         _atomic(args.crop_out, lambda p: write_crop(args.image, p, crop, folded.model,
                                                     nodata=args.nodata))  # fmt: skip
@@ -252,7 +269,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--rpc-out",
         type=Path,
         metavar="PATH",
-        help="write the corrected RPC (_RPC.TXT text); grades A to C only. Scope aoi: "
+        help="write the corrected RPC, as its name says: _RPC.TXT or .rpc text, .RPB, or a "
+        "copy of a GeoTIFF (.tif) or NITF (.ntf) image; grades A to C only. Scope aoi: "
         "the RPC of the cropped image (see --crop-out), not of the input image",
     )
     sp.add_argument(

@@ -222,16 +222,18 @@ def test_cli_register(cli_args: list[str], tmp_path: Path) -> None:
 
 def test_cli_writes_the_corrected_rpc(cli_args: list[str], tmp_path: Path) -> None:
     """The written RPC projects like the true model: the bias is in its coefficients."""
-    rpc_out, out = tmp_path / "corrected_RPC.TXT", tmp_path / "report.json"
+    # A GeoTIFF copy of the image with the RPC in its tag (the scene image is a GeoTIFF).
+    rpc_out, out = tmp_path / "corrected.tif", tmp_path / "report.json"
     args = [*cli_args, "--vendor-ce90", "10", "--route", "cpu", "--out", str(out)]
     assert cli.main([*args, "--rpc-out", str(rpc_out)]) == 0
     rep = json.loads(out.read_text())
     assert rep["rpc_out"]["fold_error_px"] < cli.MAX_FOLD_ERROR_PX
     assert rep["rpc_out"]["path"] == str(rpc_out)
+    assert (rep["rpc_out"]["format"], rep["rpc_out"]["format_error_px"]) == ("geotiff", 0.0)
     assert not rpc_out.with_name(rpc_out.name + ".tmp").exists()
     lon, lat, h = ground_points(MODEL, 200)
     got, want = (
-        read_rpc_text(rpc_out).ground_to_image(lon, lat, h),
+        read_rpc(rpc_out).ground_to_image(lon, lat, h),
         MODEL.ground_to_image(lon, lat, h),
     )
     assert np.hypot(got[0] - want[0], got[1] - want[1]).max() < 0.1
@@ -343,6 +345,20 @@ def test_cli_refuses_to_overwrite_the_orthophoto(
     assert cli.main([*args, "--crop-out", str(scene[1])]) == 1
     assert "must not overwrite" in capsys.readouterr().err
     assert scene[1].exists()
+
+
+def test_cli_checks_an_image_copy_output_first(
+    cli_args: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = [*cli_args, "--vendor-ce90", "10"]
+    aoi = ["--rpc-scope", "aoi", "--aoi", "0,0,1,1"]
+    for extra, name, message in (
+        (aoi, "out.tif", "the crop"),
+        ([], "out.ntf", "not NITF"),
+        ([], "out.json", "unknown RPC output format"),
+    ):
+        assert cli.main([*args, *extra, "--rpc-out", str(tmp_path / name)]) == 1
+        assert message in capsys.readouterr().err
 
 
 def test_cli_refuses_one_path_for_two_outputs(
