@@ -69,6 +69,24 @@ def height_sample(ctx: BenchContext) -> Workload:
     return Workload(run, items=n / 1e6, unit="Mpt", params={"points": n, "grid": size})
 
 
+@register(
+    "geometry.steep_share",
+    "Share of steep posts (slope past 20%) over a 1-degree GLO-30 grid, once per run.",
+)
+def steep_share(ctx: BenchContext) -> Workload:
+    size = 900 if ctx.quick else 3600  # one GLO-30 tile is 3600 x 3600
+    rng = np.random.default_rng(5)
+    grid = Grid(
+        rng.normal(500.0, 50.0, (size, size)).astype(np.float32),
+        from_origin(35.0, 32.0, 1.0 / size, 1.0 / size),
+    )
+
+    def run() -> object:
+        return grid.steep_share(0.2)
+
+    return Workload(run, items=size * size / 1e6, unit="Mpost", params={"grid": size})
+
+
 def _ortho_workload(ctx: BenchContext, name: str, bands: int, band: Band, seed: int) -> Workload:
     """Orthorectify ``band`` of a 1 m image of ``bands`` bands onto a UTM grid (cubic)."""
     size = 256 if ctx.quick else 1024  # output tile side, pixels

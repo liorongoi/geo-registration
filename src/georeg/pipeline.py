@@ -104,8 +104,15 @@ class RegisterParams:
     max_incidence_deg: float = 30.0
     #: Vertical error of the DEM, 90% linear (metres): GLO-30's specified absolute
     #: accuracy, < 4 m LE90 (Copernicus DEM product handbook). The run predicts the image
-    #: error it causes as ``dem_le90_m * tan(incidence)`` and warns past the CE90 target.
+    #: error it causes as LE90 * tan(incidence) and warns past the CE90 target.
     dem_le90_m: float = 4.0
+    #: The DEM's LE90 on slopes past ``steep_grade`` (rise over run). GLO-30 specifies a
+    #: relative accuracy of < 2 m up to a 20% slope and < 4 m past it; 5.66 m is the 4 m
+    #: absolute and 4 m steep relative errors combined (root sum of squares). Himalaya
+    #: fore (29 degrees incidence, nearly all steep) measured about 5.5 m. The prediction
+    #: uses the root mean square of the two over the footprint's share of steep posts.
+    dem_steep_le90_m: float = 5.66
+    steep_grade: float = 0.2
     grade: GradeParams = field(default_factory=GradeParams)
     verify: VerifyParams = field(default_factory=VerifyParams)
 
@@ -117,6 +124,8 @@ class RegisterParams:
         object.__setattr__(self, "scope", RpcScope(self.scope))
         if not 0.0 <= self.aoi_falloff <= 1.0:
             raise ValueError("aoi_falloff must be in [0, 1]")
+        if self.steep_grade <= 0.0 or min(self.dem_le90_m, self.dem_steep_le90_m) < 0.0:
+            raise ValueError("steep_grade must be positive and the DEM LE90s non-negative")
         if not 0.0 < self.max_held_out <= 1.0:
             raise ValueError("max_held_out must be in (0, 1]")
         if self.block_spacing_px is not None and self.block_spacing_px < self.block_px:
@@ -168,6 +177,9 @@ class RegisterResult:
     #: Predicted image error from the DEM's height error at this view angle, in metres
     #: (90%); None when the metadata gives no usable angle. See :func:`terrain_error_m`.
     terrain_error_m: float | None = None
+    #: The DEM LE90 (metres) behind it: ``dem_le90_m`` and ``dem_steep_le90_m`` weighted
+    #: by the share of steep DEM posts over the scene. See :func:`dem_le90_m`.
+    dem_le90_m: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -620,7 +632,7 @@ def _register_with(
         return RegisterResult(grade(inputs, params.grade), fit.bias if fit else None,
                               shift_only, train.count, int(held.sum()), ver, gsd,
                               job.route.value, job.matcher, aoi_result, sensor, band,
-                              *_notes(sensor, params))  # fmt: skip
+                              *_notes(sensor, params, heights))  # fmt: skip
 
 
 def terrain_error_m(sensor: SensorMetadata, dem_le90_m: float) -> float | None:
@@ -631,14 +643,25 @@ def terrain_error_m(sensor: SensorMetadata, dem_le90_m: float) -> float | None:
     return None if view is None else dem_le90_m * math.tan(math.radians(view[0]))
 
 
-def _notes(sensor: SensorMetadata, params: RegisterParams) -> tuple[tuple[str, ...], float | None]:
-    """The run's warnings and predicted terrain error, in :class:`RegisterResult` order."""
-    predicted = terrain_error_m(sensor, params.dem_le90_m)
-    return _warnings(sensor, params, predicted), predicted
+def dem_le90_m(steep_share: float, params: RegisterParams) -> float:
+    """The DEM's LE90 over an area with ``steep_share`` of its posts past ``steep_grade``:
+    the root mean square of ``dem_le90_m`` and ``dem_steep_le90_m`` so weighted."""
+    flat, steep = params.dem_le90_m, params.dem_steep_le90_m
+    return math.sqrt((1.0 - steep_share) * flat * flat + steep_share * steep * steep)
+
+
+def _notes(
+    sensor: SensorMetadata, params: RegisterParams, heights: HeightService
+) -> tuple[tuple[str, ...], float | None, float]:
+    """The run's warnings, predicted terrain error and DEM LE90, in
+    :class:`RegisterResult` order."""
+    le90 = dem_le90_m(heights.grid.steep_share(params.steep_grade), params)
+    predicted = terrain_error_m(sensor, le90)
+    return _warnings(sensor, params, predicted, le90), predicted, le90
 
 
 def _warnings(
-    sensor: SensorMetadata, params: RegisterParams, predicted: float | None
+    sensor: SensorMetadata, params: RegisterParams, predicted: float | None, le90: float
 ) -> tuple[str, ...]:
     """What the operator should know of beyond the grade: a view angle past
     ``max_incidence_deg``, and a ``predicted`` terrain error past the CE90 target."""
@@ -652,7 +675,7 @@ def _warnings(
         out.append(f"{name} {angle:.1f} degrees is past the {limit:g} degree limit: "
                    "height errors move the image more")  # fmt: skip
     if predicted is not None and predicted > target:
-        out.append(f"terrain: a {params.dem_le90_m:g} m DEM height error (LE90) at this "
+        out.append(f"terrain: a {le90:.1f} m DEM height error (LE90) at this "
                    f"{name} moves the image {predicted:.1f} m, "
                    f"past the {target:g} m target")  # fmt: skip
     return tuple(out)
