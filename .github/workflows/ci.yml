@@ -58,10 +58,11 @@ jobs:
       - name: Unit tests with coverage
         if: ${{ matrix.coverage }}
         # Numba kernels run as plain Python here so coverage can trace them; the other
-        # matrix jobs test the compiled kernels.
+        # matrix jobs test the compiled kernels. That is slow, so the tests run on every
+        # core of the runner (pytest-xdist; coverage combines the workers' data).
         env:
           NUMBA_DISABLE_JIT: "1"
-        run: uv run pytest --cov --cov-report=json --cov-report=term
+        run: uv run pytest -n auto --cov --cov-report=json --cov-report=term
       - name: Coverage gate (80% overall, 95% core)
         if: ${{ matrix.coverage }}
         run: uv run python tools/check_coverage.py coverage.json

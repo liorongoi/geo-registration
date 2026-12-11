@@ -6,7 +6,7 @@ secrets, no in-house details).
 Commands:
 
 - `uv sync` · `uv run pytest` · `uv run ruff format . && uv run ruff check . && uv run mypy`
-- Coverage gate: `NUMBA_DISABLE_JIT=1 uv run pytest --cov --cov-report=json && uv run python tools/check_coverage.py`
+- Coverage gate: `NUMBA_DISABLE_JIT=1 uv run pytest -n auto --cov --cov-report=json && uv run python tools/check_coverage.py`
 - Speed gate: `uv run georeg-bench check` (benchmark machine only; CI runs `run --quick`)
 
 Rules that matter most:
