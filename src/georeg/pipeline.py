@@ -341,13 +341,13 @@ def block_spacing(res_m: float, params: RegisterParams) -> int:
 
 
 def _aoi_blocks(grid: TargetGrid, params: RegisterParams) -> CheckBlocks:
-    """Check blocks over an AOI's grid, denser than the image's: about six per side, but
-    spaced so that the held-out buffer still leaves tie points between them."""
+    """Check blocks over an AOI's grid: about six per side where the image's spacing
+    allows, but always spaced so that the held-out buffers leave a block's width of tie
+    points between them."""
     res = abs(grid.transform.a)
     least = 2 * params.block_px + 2 * math.ceil(params.buffer_m / res)
-    spacing = min(max(min(grid.width, grid.height) // 6, least), block_spacing(res, params))
-    return CheckBlocks.regular(grid, size=params.block_px,
-                               spacing=max(spacing, params.block_px))  # fmt: skip
+    spacing = max(min(min(grid.width, grid.height) // 6, block_spacing(res, params)), least)
+    return CheckBlocks.regular(grid, size=params.block_px, spacing=spacing)
 
 
 def _split_check(
