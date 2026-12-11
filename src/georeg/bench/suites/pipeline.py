@@ -49,12 +49,15 @@ def _register_scene(ctx: BenchContext, *, vendor_ce90_m: float) -> Workload:
     biased = dataclasses.replace(model, line_off=model.line_off + 3.0)
     dem_t = from_origin(35.20, 31.78, 0.0005, 0.0005)
     heights = HeightService.from_dem(Grid(np.full((40, 40), 400.0, np.float32), dem_t), None)
-    data = (1000.0 + 400.0 * texture((1000, 1000), seed=3)).astype(np.float32)
+    # Quick mode (CI smoke run, coverage job without compiled kernels): a quarter scene.
+    n = 500 if ctx.quick else 1000
+    data = (1000.0 + 400.0 * texture((n, n), seed=3)).astype(np.float32)
     img = "/vsimem/georeg-bench/register_eo.tif"
     ref = "/vsimem/georeg-bench/register_ref.tif"
     utm = CRS.from_epsg(32636)
     x, y = transform(CRS.from_epsg(4326), utm, [35.21], [31.77])
-    grid = TargetGrid(utm, from_origin(x[0] - 600, y[0] + 600, 1.0, 1.0), 1200, 1200)
+    half = n // 2 + 100
+    grid = TargetGrid(utm, from_origin(x[0] - half, y[0] + half, 1.0, 1.0), 2 * half, 2 * half)
     with open_rpc_image(img, model, data[np.newaxis]) as src:
         ortho = orthorectify(src, model, heights, grid).values
     profile = {"driver": "GTiff", "count": 1, "dtype": "float32", "crs": utm}
@@ -72,7 +75,9 @@ def _register_scene(ctx: BenchContext, *, vendor_ce90_m: float) -> Workload:
         rasterio.shutil.delete(img)
         rasterio.shutil.delete(ref)
 
-    return Workload(run, items=1.0, unit="images", close=close, params={"mpx": 1.0, "tile": tile})
+    return Workload(
+        run, items=1.0, unit="images", close=close, params={"mpx": n * n / 1e6, "tile": tile}
+    )
 
 
 @register(
