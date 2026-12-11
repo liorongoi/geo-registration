@@ -94,7 +94,7 @@ _add_geoid = cast(Callable[..., int], JIT(_add_geoid_kernel))
 
 
 #: Metres per degree of latitude (mean); a degree of longitude is this times cos(lat).
-_M_PER_DEG: Final = 111_320.0
+M_PER_DEG: Final = 111_320.0
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -127,14 +127,14 @@ class Grid:
         if min(self.values.shape) < 2:
             return 0.0
         t = self.transform
-        _, lat = self.centres()
-        gy, gx = np.gradient(self.values)  # per post, float32
-        gy /= np.float32(abs(t.e) * _M_PER_DEG)
-        gx /= (t.a * _M_PER_DEG * np.cos(np.radians(lat))).astype(np.float32)[:, None]
-        s2 = gx * gx + gy * gy
-        ok = np.isfinite(s2)
-        n = int(ok.sum())
-        return float(np.count_nonzero(s2[ok] > grade * grade)) / n if n else 0.0
+        lat = t.f + (np.arange(self.values.shape[0]) + 0.5) * t.e
+        gy, gx = cast("list[F32]", np.gradient(self.values))  # per post; NaN by no data
+        gy /= np.float32(abs(t.e) * M_PER_DEG)
+        gx /= (t.a * M_PER_DEG * np.cos(np.radians(lat))).astype(np.float32)[:, None]
+        np.multiply(gx, gx, out=gx)  # squared slope, in place: no full-size temporaries
+        gx += np.multiply(gy, gy, out=gy)
+        n = gx.size - int(np.count_nonzero(np.isnan(gx)))
+        return int(np.count_nonzero(gx > grade * grade)) / n if n else 0.0
 
     def sample(self, lon: ArrayLike, lat: ArrayLike) -> F64:
         """Bilinear values at (lon, lat) in degrees; inputs broadcast together."""

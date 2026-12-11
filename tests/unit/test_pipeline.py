@@ -37,12 +37,12 @@ from georeg.pipeline import (
     _tiles,
     _warnings,
     block_spacing,
-    dem_le90_m,
     footprint_bounds,
     footprint_grid,
     gsd_m,
     open_image,
     register,
+    scene_dem_le90_m,
     terrain_error_m,
 )
 from georeg.qa.grade import Action, Grade, GradeInputs, grade
@@ -521,14 +521,14 @@ def test_cli_bands_option(cli_args: list[str], capsys: pytest.CaptureFixture[str
 
 def test_incidence_warning_falls_back_to_off_nadir() -> None:
     p = RegisterParams()
-    assert _warnings(SensorMetadata(off_nadir_deg=28.0, incidence_deg=31.0), p, None, 4.0) == (
+    assert _warnings(SensorMetadata(off_nadir_deg=28.0, incidence_deg=31.0), p, 4.0) == (
         "incidence 31.0 degrees is past the 30 degree limit: height errors move the image more",
     )
-    assert _warnings(SensorMetadata(off_nadir_deg=-31.0), p, None, 4.0)[0].startswith(
+    assert _warnings(SensorMetadata(off_nadir_deg=-31.0), p, 4.0)[0].startswith(
         "off-nadir angle (no incidence given) 31.0 degrees"
     )
-    assert _warnings(SensorMetadata(off_nadir_deg=29.0), p, None, 4.0) == ()
-    assert _warnings(SensorMetadata(), p, None, 4.0) == ()
+    assert _warnings(SensorMetadata(off_nadir_deg=29.0), p, 4.0) == ()
+    assert _warnings(SensorMetadata(), p, 4.0) == ()
 
 
 def test_terrain_error_prediction() -> None:
@@ -541,11 +541,11 @@ def test_terrain_error_prediction() -> None:
     assert terrain_error_m(SensorMetadata(incidence_deg=100.0), 4.0) is None
     # GLO-30's 4 m LE90 passes the 3 m target beyond 36.9 degrees.
     at36 = SensorMetadata(incidence_deg=36.0)
-    assert _warnings(at36, RegisterParams(), terrain_error_m(at36, 4.0), 4.0) == (
+    assert _warnings(at36, RegisterParams(), 4.0) == (
         "incidence 36.0 degrees is past the 30 degree limit: height errors move the image more",
     )
     at20 = SensorMetadata(incidence_deg=20.0)
-    worse = _warnings(at20, RegisterParams(), terrain_error_m(at20, 10.0), 10.0)
+    worse = _warnings(at20, RegisterParams(), 10.0)
     assert worse == (
         "terrain: a 10.0 m DEM height error (LE90) at this incidence moves the image 3.6 m, "
         "past the 3 m target",
@@ -620,12 +620,12 @@ def test_block_spacing_is_set_or_follows_the_resolution() -> None:
 
 def test_dem_le90_weights_flat_and_steep() -> None:
     p = RegisterParams()
-    assert dem_le90_m(0.0, p) == pytest.approx(4.0)
-    assert dem_le90_m(1.0, p) == pytest.approx(5.66)
-    assert dem_le90_m(0.5, p) == pytest.approx(math.sqrt((16.0 + 5.66**2) / 2))
+    assert scene_dem_le90_m(0.0, p) == pytest.approx(4.0)
+    assert scene_dem_le90_m(1.0, p) == pytest.approx(5.66)
+    assert scene_dem_le90_m(0.5, p) == pytest.approx(math.sqrt((16.0 + 5.66**2) / 2))
     # Himalaya fore: nearly all steep at 28.95 degrees incidence passes the 3 m target.
     him = SensorMetadata(incidence_deg=28.95)
-    assert terrain_error_m(him, dem_le90_m(0.95, p)) > 3.0
+    assert terrain_error_m(him, scene_dem_le90_m(0.95, p)) > 3.0
     with pytest.raises(ValueError, match="steep_grade"):
         RegisterParams(steep_grade=0.0)
     with pytest.raises(ValueError, match="LE90"):

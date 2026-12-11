@@ -9,7 +9,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from rasterio.transform import Affine, from_origin
 
-from georeg.geometry.height import Grid, HeightService, read_geoid, read_grid
+from georeg.geometry.height import M_PER_DEG, Grid, HeightService, read_geoid, read_grid
 
 
 def _plane(transform: Affine, rows: int, cols: int, *abc: float) -> np.ndarray:
@@ -228,7 +228,7 @@ def test_steep_share_of_a_plane(grade: float, lat: float) -> None:
     """A plane rising ``grade`` per metre east, with a small margin either side of the line."""
     step = 1.0 / 3600  # GLO-30 posts
     lon = np.arange(40) * step
-    metres_east = lon * 111_320.0 * np.cos(np.radians(lat))
+    metres_east = lon * M_PER_DEG * np.cos(np.radians(lat))
     for rise, steep in ((grade * 1.05, 1.0), (grade * 0.95, 0.0)):
         v = np.tile(rise * metres_east, (40, 1)).astype(np.float32)
         g = Grid(v, from_origin(0.0, lat + 20 * step, step, step))
