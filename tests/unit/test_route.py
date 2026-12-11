@@ -14,12 +14,6 @@ CPU = select_device("cpu")
 FAKE_GPU = replace(CPU, kind=DeviceKind.MPS, name="fake")
 
 
-@pytest.fixture(autouse=True)
-def _no_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv(route_mod.ENV_VAR, raising=False)
-    monkeypatch.delenv(route_mod.MATCHER_ENV_VAR, raising=False)
-
-
 def test_auto_takes_cpu_without_a_gpu_matcher() -> None:
     assert choose_route(CPU).route is Route.CPU
     assert choose_route(FAKE_GPU).route is Route.CPU  # no GPU matcher registered yet
@@ -90,11 +84,10 @@ def test_matcher_choice(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_fallback_only_when_the_matcher_was_not_chosen(monkeypatch: pytest.MonkeyPatch) -> None:
     job = choose_route(CPU, "cpu")
     alt = fallback_route(job)
-    assert (job.matcher, alt.matcher if alt else None) == ("cfog", "sift")
     assert alt is not None
-    assert alt.family == "classical"
-    assert fallback_route(job, "cfog") is None  # the job chose it
-    assert fallback_route(choose_route(CPU, "cpu", "sift")) is None  # sift has no fallback
+    assert (job.matcher, alt.matcher, alt.family) == ("cfog", "sift", "classical")
+    assert fallback_route(alt) is None  # the end of the route's list
+    assert fallback_route(choose_route(CPU, "cpu", "cfog")) is None  # the job chose it
     monkeypatch.setenv(route_mod.MATCHER_ENV_VAR, "cfog")
     assert fallback_route(choose_route(CPU, "cpu")) is None  # the environment chose it
 

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import itertools
 import math
 import warnings
@@ -485,8 +486,8 @@ def register(
     """Register ``image`` (with RPC ``model``) against the orthophoto ``ortho``.
 
     ``route`` is "auto" (the default), "cpu" or "gpu", and ``matcher`` one of the route's
-    matchers (default: its first, and when that grades C or worse its fallback too, keeping
-    the better result); see ``georeg.matching.route``.
+    matchers (default: its first, and when that grades D or F the next ones too, keeping
+    the best result); see ``georeg.matching.route``.
     ``aoi`` is the job's area of interest, used as ``params.scope`` says (see
     :mod:`georeg.aoi`); the grade then rests on the check inside it.
     Paths may be strings, for GDAL virtual paths such as ``/vsimem/`` (a ``Path`` would
@@ -495,23 +496,31 @@ def register(
     if (aoi is None) != (params.scope is RpcScope.IMAGE):
         raise ValueError("an AOI goes with RPC scope 'aoi' or 'aoi-focus', and they need one")
     dev = device or select_device()
+    run = functools.partial(_register_with, image=image, ortho=ortho, heights=heights,
+                            model=model, vendor_ce90_m=vendor_ce90_m, eros_c=eros_c,
+                            params=params, dev=dev, aoi=aoi)  # fmt: skip
     job = choose_route(dev, route, matcher)
-    args = (image, ortho, heights, model, vendor_ce90_m, eros_c, params, dev, aoi)
-    result = _register_with(job, *args)
-    alt = fallback_route(job, matcher) if result.grade.grade >= Grade.C else None
-    if alt is None:
-        return result
-    try:
-        other = _register_with(alt, *args)
-    except Exception as e:  # the first run's result still stands
-        note = (f"matcher {result.matcher} graded {result.grade.grade.name}; its fallback "
-                f"{alt.matcher} failed ({type(e).__name__}: {e}); "
-                f"kept {result.matcher}")  # fmt: skip
-        return dataclasses.replace(result, warnings=(*result.warnings, note))
-    keep = other if _rank(other) < _rank(result) else result
-    note = (f"matcher {result.matcher} graded {result.grade.grade.name}, so {alt.matcher} "
-            f"was also run (graded {other.grade.grade.name}); kept {keep.matcher}")  # fmt: skip
-    return dataclasses.replace(keep, warnings=(*keep.warnings, note))
+    result = run(job)
+    while result.grade.grade >= Grade.D and (alt := fallback_route(job)) is not None:
+        job = alt
+        first = result.grade.grade.name
+        try:
+            other = run(alt)
+        except Exception as e:  # the result so far still stands
+            return _with_warning(result, f"matcher {result.matcher} graded {first}; its "
+                                 f"fallback {alt.matcher} failed ({type(e).__name__}: {e}); "
+                                 f"kept {result.matcher}")  # fmt: skip
+        keep = other if _rank(other) < _rank(result) else result
+        result = _with_warning(
+            keep,
+            f"matcher {result.matcher} graded {first}, so {alt.matcher} was also run "
+            f"(graded {other.grade.grade.name}); kept {keep.matcher}",
+        )
+    return result
+
+
+def _with_warning(result: RegisterResult, note: str) -> RegisterResult:
+    return dataclasses.replace(result, warnings=(*result.warnings, note))
 
 
 def _rank(r: RegisterResult) -> tuple[int, int, float]:
@@ -520,8 +529,9 @@ def _rank(r: RegisterResult) -> tuple[int, int, float]:
     return (int(r.grade.grade), 0 if r.grade.verified else 1, ce90)
 
 
-def _register_with(  # noqa: PLR0917 (register's arguments, passed through)
+def _register_with(
     job: JobRoute,
+    *,
     image: str | Path,
     ortho: str | Path,
     heights: HeightService,

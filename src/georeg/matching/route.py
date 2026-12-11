@@ -17,11 +17,11 @@ variable is a preference, so that setting it for CPU jobs does not break GPU one
 verifier then measures with a family the matcher is not.
 
 The CPU route leads with CFOG and falls back to SIFT: when the job names no matcher (and
-``$GEOREG_MATCHER`` none), a run that grades C or worse is run again with the fallback and
-the better result is kept. On real scenes (La Crau, Kumaon Himalaya, Cartosat-3; 11 Dec)
-CFOG gave a 23-40% better CE90 wherever it solved, and turned SIFT's D into A or B on
-high relief; SIFT still solves on very small grids where CFOG finds nothing. The second
-run costs time only on a poor result. See :func:`fallback_route`.
+``$GEOREG_MATCHER`` none), a run that grades D or F is run again with the next matcher
+on the route's list and the better result is kept. On real scenes (La Crau, Kumaon
+Himalaya, Cartosat-3; 11 Dec) CFOG gave a 23-40% better CE90 wherever it solved, and
+turned SIFT's D into A or B on high relief; SIFT still solves on very small grids where
+CFOG finds nothing. The second run costs time only on a poor result. See :func:`fallback_route`.
 """
 
 from __future__ import annotations
@@ -87,10 +87,6 @@ MATCHERS: dict[Route, dict[str, RouteMatcher]] = {
 }
 
 
-#: The matcher a route falls back to when its default one grades C or worse.
-FALLBACK: Final = {"cfog": "sift"}
-
-
 @dataclass(frozen=True, slots=True)
 class JobRoute:
     """The route a job runs on, fixed for the whole job."""
@@ -102,6 +98,9 @@ class JobRoute:
     #: Matcher family of this job's tie points.
     family: str
     match: TileMatcher
+    #: The matcher to run again with when this one grades poorly: the next one the route
+    #: offers, when the job left the choice to the route (None when it chose one).
+    fallback: str | None = None
 
     def match_tile(
         self, eo: F32, ref: F32, eo_weight: F32 | None = None, ref_weight: F32 | None = None
@@ -126,25 +125,36 @@ def choose_route(
             raise ValueError(f"the GPU route needs a GPU, but the job runs on {device}")
         if route not in MATCHERS:
             raise ValueError(f"the {route.value} route has no matcher yet")
-    offered = MATCHERS[route]
+    offered = list(MATCHERS[route])
     env = os.environ.get(MATCHER_ENV_VAR, "").strip().lower()
-    name = (matcher or "").strip().lower() or (env if env in offered else next(iter(offered)))
+    name = (matcher or "").strip().lower() or (env if env in offered else "")
+    if not name:  # the route's choice: its first matcher, then down its list
+        return _job(route, device, offered[0], _next(route, offered[0]))
     if name not in offered:
         raise ValueError(f"the {route.value} route has no matcher {name!r}; "
                          f"expected {', '.join(offered)}")  # fmt: skip
-    m = offered[name]
-    return JobRoute(route, device, name, m.family, m.build(device))
+    return _job(route, device, name, None)
 
 
-def fallback_route(job: JobRoute, requested: str | None = None) -> JobRoute | None:
-    """The route to run again with when ``job`` grades poorly: its fallback matcher, unless
-    the job (``requested``) or ``$GEOREG_MATCHER`` chose the matcher. (As in
-    :func:`choose_route`, the variable chose it only when the job's route offers it.)"""
-    env = os.environ.get(MATCHER_ENV_VAR, "").strip().lower()
-    if (requested or "").strip() or env in MATCHERS[job.route]:
+def _next(route: Route, name: str) -> str | None:
+    """The matcher after ``name`` on the route's list, if any."""
+    offered = list(MATCHERS[route])
+    i = offered.index(name) + 1
+    return offered[i] if i < len(offered) else None
+
+
+def _job(route: Route, device: ComputeDevice, name: str, fallback: str | None) -> JobRoute:
+    m = MATCHERS[route][name]
+    return JobRoute(route, device, name, m.family, m.build(device), fallback)
+
+
+def fallback_route(job: JobRoute) -> JobRoute | None:
+    """The route to run again with when ``job`` grades poorly (see ``JobRoute.fallback``),
+    with the next fallback after it, if the route has one."""
+    if job.fallback is None:
         return None
-    name = FALLBACK.get(job.matcher)
-    if name is None or name not in MATCHERS[job.route]:
-        return None
-    m = MATCHERS[job.route][name]
-    return JobRoute(job.route, job.device, name, m.family, m.build(job.device))
+    offered = list(MATCHERS[job.route])
+    i = offered.index(job.fallback)
+    return _job(
+        job.route, job.device, job.fallback, offered[i + 1] if i + 1 < len(offered) else None
+    )

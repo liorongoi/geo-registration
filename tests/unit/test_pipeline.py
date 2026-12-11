@@ -26,7 +26,7 @@ from georeg.geometry.synthetic import (
     scene_model,
     texture,
 )
-from georeg.matching import route as route_mod
+from georeg.matching.route import JobRoute
 from georeg.parsers.metadata import SensorMetadata
 from georeg.parsers.rpc import read_rpc, read_rpc_text, rpc_to_text
 from georeg.pipeline import (
@@ -44,14 +44,6 @@ from georeg.pipeline import (
     terrain_error_m,
 )
 from georeg.qa.grade import Action, Grade, GradeInputs, grade
-
-
-@pytest.fixture(autouse=True)
-def _no_route_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The default route and matcher (with its fallback), whatever the shell sets."""
-    monkeypatch.delenv(route_mod.ENV_VAR, raising=False)
-    monkeypatch.delenv(route_mod.MATCHER_ENV_VAR, raising=False)
-
 
 MODEL = scene_model(scene=SMALL_SCENE)
 #: The vendor RPC is off by +3 lines and -2 samples: the run must find (-3, +2).
@@ -574,19 +566,22 @@ def test_terrain_error_properties(angle: float, dh: float, k: float) -> None:
 
 
 def test_a_failing_fallback_keeps_the_first_result(
-    cli_args: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    scene: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from georeg import pipeline  # noqa: PLC0415
 
-    real = pipeline._register_with
+    poor = RegisterResult(grade(GradeInputs.unsolved(5.0)), None, False, 0, 0, None, 1.0,
+                          "cpu", "cfog")  # fmt: skip
 
-    def flaky(job: object, *args: object) -> RegisterResult:
-        if getattr(job, "matcher", None) == "sift":
+    def canned(job: JobRoute, **_: object) -> RegisterResult:
+        if job.matcher == "sift":
             raise RuntimeError("boom")
-        return real(job, *args)  # type: ignore[arg-type]
+        return poor
 
-    monkeypatch.setattr(pipeline, "_register_with", flaky)
-    assert cli.main([*cli_args, "--vendor-ce90", "0.001"]) == 2
-    rep = json.loads(capsys.readouterr().out)
-    assert (rep["grade"], rep["matcher"]) == ("D", "cfog")
-    assert "its fallback sift failed (RuntimeError: boom)" in rep["warnings"][-1]
+    monkeypatch.setattr(pipeline, "_register_with", canned)
+    img, ref = scene
+    r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS)
+    assert (r.grade.grade, r.matcher) == (Grade.F, "cfog")
+    assert r.warnings == (
+        "matcher cfog graded F; its fallback sift failed (RuntimeError: boom); kept cfog",
+    )
