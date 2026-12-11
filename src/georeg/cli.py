@@ -27,7 +27,7 @@ from georeg.geometry.ortho import Band
 from georeg.geometry.rpc import RpcModel
 from georeg.parsers.metadata import image_band, read_metadata
 from georeg.parsers.rpc import RpcFormatError, read_rpc, read_rpc_text
-from georeg.parsers.rpc_write import RpcFormat, format_for, write_rpc
+from georeg.parsers.rpc_write import RpcFormat, check_image_copy, format_for, write_rpc
 from georeg.pipeline import (
     AoiResult,
     RegisterParams,
@@ -156,11 +156,7 @@ def cmd_register(args: argparse.Namespace) -> int:
         if args.rpc_scope == RpcScope.AOI:
             raise ValueError("scope aoi: the image carrying the RPC is the crop (--crop-out); "
                              "give --rpc-out a .txt, .rpc or .rpb name")  # fmt: skip
-        driver = {RpcFormat.GEOTIFF: "GTiff", RpcFormat.NITF: "NITF"}[format_for(args.rpc_out)]
-        with open_image(args.image) as src:
-            if src.driver != driver:
-                raise ValueError(f"--rpc-out {args.rpc_out.name} is a copy of the image, "
-                                 f"which is {src.driver}, not {driver}")  # fmt: skip
+        check_image_copy(format_for(args.rpc_out), args.image)  # before the run, not after
     aoi = Aoi.parse(args.aoi) if args.aoi else None
     for o in outputs:
         # Whatever happens next, no earlier run's output stays there looking current.
@@ -195,7 +191,11 @@ def cmd_register(args: argparse.Namespace) -> int:
 def _atomic(path: Path, write: Callable[[Path], object]) -> None:
     """Write through a temporary file, then rename: never a half-written output."""
     tmp = path.with_name(path.name + ".tmp")
-    write(tmp)
+    try:
+        write(tmp)
+    except BaseException:
+        tmp.unlink(missing_ok=True)  # an image copy can be large
+        raise
     tmp.replace(path)
 
 
@@ -225,8 +225,15 @@ def _write_outputs(
         return entry
     if args.rpc_out:
         fmt, written = format_for(args.rpc_out), []
-        _atomic(args.rpc_out,
-                lambda p: written.append(write_rpc(folded.model, p, args.image, fmt)))  # fmt: skip
+
+        def write(p: Path) -> None:
+            written.append(write_rpc(folded.model, p, args.image, fmt))
+
+        try:
+            _atomic(args.rpc_out, write)
+        except RpcFormatError as e:  # the report still goes out
+            entry["error"] = str(e)
+            return entry
         entry["path"] = str(args.rpc_out)
         entry["format"] = str(fmt)
         entry["format_error_px"] = written[0].error_px

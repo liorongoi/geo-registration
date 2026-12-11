@@ -347,6 +347,26 @@ def test_cli_refuses_to_overwrite_the_orthophoto(
     assert scene[1].exists()
 
 
+def test_cli_reports_an_rpc_it_could_not_write(
+    cli_args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run's report still goes out, and no partial file stays behind."""
+    from georeg.parsers.rpc import RpcFormatError  # noqa: PLC0415
+
+    def fail(model: object, path: Path, *_: object) -> None:
+        path.write_text("partial")
+        raise RpcFormatError("the NITF RPC00B TRE would move the model by 0.2 px")
+
+    monkeypatch.setattr(cli, "write_rpc", fail)
+    rpc_out, out = tmp_path / "corrected_RPC.TXT", tmp_path / "report.json"
+    args = [*cli_args, "--vendor-ce90", "10", "--route", "cpu", "--out", str(out)]
+    assert cli.main([*args, "--rpc-out", str(rpc_out)]) == 1
+    entry = json.loads(out.read_text())["rpc_out"]
+    assert entry["path"] is None
+    assert "would move the model" in entry["error"]
+    assert list(tmp_path.glob("corrected*")) == []
+
+
 def test_cli_checks_an_image_copy_output_first(
     cli_args: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -354,8 +374,7 @@ def test_cli_checks_an_image_copy_output_first(
     aoi = ["--rpc-scope", "aoi", "--aoi", "0,0,1,1"]
     for extra, name, message in (
         (aoi, "out.tif", "the crop"),
-        ([], "out.ntf", "not NITF"),
-        ([], "out.json", "unknown RPC output format"),
+        ([], "out.ntf", "not a NITF"),
     ):
         assert cli.main([*args, *extra, "--rpc-out", str(tmp_path / name)]) == 1
         assert message in capsys.readouterr().err

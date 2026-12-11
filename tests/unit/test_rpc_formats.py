@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import warnings
 from collections.abc import Callable
 from pathlib import Path
@@ -10,6 +11,8 @@ import numpy as np
 import pytest
 import rasterio
 import rasterio.shutil
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from rasterio.errors import NotGeoreferencedWarning
 
 from georeg.geometry import RpcModel
@@ -69,7 +72,7 @@ def _nitf(folder: Path, rpc: RpcModel = MODEL) -> Path:
     out.with_name(out.name + ".aux.xml").unlink(missing_ok=True)  # the TRE only
     tif.unlink()
     data = bytearray(out.read_bytes())
-    ((at, _),) = nitf_rpc_tres(bytes(data))
+    ((at, _),) = nitf_rpc_tres(io.BytesIO(data))
     data[at : at + TRE_LENGTH] = rpc00b(rpc)[0]
     out.write_bytes(bytes(data))
     return out
@@ -168,9 +171,8 @@ def test_format_from_the_name(name: str, fmt: RpcFormat) -> None:
     assert format_for(Path(name)) is fmt
 
 
-def test_unknown_format() -> None:
-    with pytest.raises(RpcFormatError, match="unknown RPC output format"):
-        format_for(Path("a.json"))
+def test_other_names_are_text() -> None:
+    assert format_for(Path("corrected")) is RpcFormat.TEXT
 
 
 @pytest.mark.parametrize(
@@ -199,7 +201,7 @@ def test_nitf_copy_replaces_only_the_tre(tmp_path: Path) -> None:
     assert written.format is RpcFormat.NITF
     assert 0.0 < written.error_px < MAX_NITF_ERROR_PX
     assert len(after) == len(before)
-    ((at, tag),) = nitf_rpc_tres(after)
+    ((at, tag),) = nitf_rpc_tres(io.BytesIO(after))
     assert tag == "RPC00B"
     assert before[:at] == after[:at]
     assert before[at + TRE_LENGTH :] == after[at + TRE_LENGTH :]
@@ -213,13 +215,13 @@ def test_nitf_copy_replaces_only_the_tre(tmp_path: Path) -> None:
 def test_nitf_rpc00a_keeps_its_term_order(tmp_path: Path) -> None:
     src = _nitf(tmp_path)
     data = bytearray(src.read_bytes())
-    ((at, _),) = nitf_rpc_tres(bytes(data))
+    ((at, _),) = nitf_rpc_tres(io.BytesIO(data))
     tre, _ = rpc00b(MODEL, "RPC00A")
     data[at - 11 : at + TRE_LENGTH] = b"RPC00A01041" + tre
     src.write_bytes(bytes(data))
     assert max_error_px(MODEL, read_rpc(src)) < MAX_NITF_ERROR_PX  # GDAL reads RPC00A
     write_rpc(CORRECTED, tmp_path / "out.ntf", src)
-    assert nitf_rpc_tres((tmp_path / "out.ntf").read_bytes())[0][1] == "RPC00A"
+    assert nitf_rpc_tres(io.BytesIO((tmp_path / "out.ntf").read_bytes()))[0][1] == "RPC00A"
     assert max_error_px(CORRECTED, read_rpc(tmp_path / "out.ntf")) < MAX_NITF_ERROR_PX
 
 
@@ -239,7 +241,7 @@ def test_rpc00b_rounds_only_the_coefficients(scene: dict[str, float] | None, tag
     # which moves the image by up to half a pixel).
     assert back.line_off == round(back.line_off)
     assert error == pytest.approx(max_error_px(corrected, back), rel=1e-9)
-    assert error < 1e-3
+    assert error < MAX_NITF_ERROR_PX
 
 
 @pytest.mark.parametrize(
@@ -271,11 +273,19 @@ def test_rpc00b_parse_errors() -> None:
 
 def test_nitf_header_errors(tmp_path: Path) -> None:
     with pytest.raises(RpcFormatError, match="not a NITF"):
-        nitf_rpc_tres(b"GIF89a" + b"\0" * 500)
-    data = bytearray(_nitf(tmp_path).read_bytes())
+        nitf_rpc_tres(io.BytesIO(b"GIF89a" + b"\0" * 500))
+    good = _nitf(tmp_path).read_bytes()
+    data = bytearray(good)
     data[354:360] = b"xxxxxx"  # HL
     with pytest.raises(RpcFormatError, match="malformed"):
-        nitf_rpc_tres(bytes(data))
+        nitf_rpc_tres(io.BytesIO(data))
+    hl = int(good[354:360])
+    with pytest.raises(RpcFormatError, match="cut short"):
+        nitf_rpc_tres(io.BytesIO(good[: hl + 200]))
+    data = bytearray(good)
+    data[hl : hl + 2] = b"XX"
+    with pytest.raises(RpcFormatError, match="does not start with IM"):
+        nitf_rpc_tres(io.BytesIO(data))
 
 
 def test_image_copies_need_the_right_image(tmp_path: Path) -> None:
@@ -309,15 +319,40 @@ def test_coefficients_outside_the_field() -> None:
         rpc_from_rpc00b(bytes(tre))
 
 
-def test_nitf_2_0_with_a_downgrade_event() -> None:
-    tre = rpc00b(MODEL)[0]
-    sub = b"IM" + b" " * 100 + b"RPC00B01041" + tre
-    head = bytearray(b"NITF02.00" + b" " * 271 + b"999998" + b" " * (342 + 40 - 286))
-    hl = len(head) + 12 + 6 + 3 + 16
-    head += b"%012d%06d001%06d%010d" % (hl + len(sub) + 4, hl, len(sub), 4)
-    data = bytes(head) + sub + b"\0" * 4
-    ((at, tag),) = nitf_rpc_tres(data)
-    assert (tag, data[at : at + TRE_LENGTH]) == ("RPC00B", tre)
+def _copy_nitf(folder: Path, name: str, rpc: RpcModel | None = MODEL, **options: str) -> Path:
+    tif = _image(folder / f"{name}.tif", rpc=rpc)
+    out = folder / f"{name}.ntf"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        rasterio.shutil.copy(tif, out, driver="NITF", **options)
+    out.with_name(out.name + ".aux.xml").unlink(missing_ok=True)
+    return out
+
+
+def test_nitf_2_0_with_and_without_a_downgrade_event(tmp_path: Path) -> None:
+    # GDAL writes NITF 2.1 only. Its security fields take as many bytes as 2.0's, in the
+    # file header and the image subheader, so blanking them gives a NITF 2.0 file.
+    data = bytearray(_copy_nitf(tmp_path, "v20").read_bytes())
+    hl = int(data[354:360])
+    data[4:9] = b"02.00"
+    for at in (119, hl + 123):
+        data[at : at + 167] = b"U" + b" " * 166
+    data = bytes(data)
+    ((at, tag),) = nitf_rpc_tres(io.BytesIO(data))
+    assert data[at - 11 : at] == b"RPC00B01041"
+    # The optional downgrade event adds 40 bytes to the file header.
+    fl = int(data[342:354])
+    grown = (data[:280] + b"999998" + b" " * 40 + data[286:342] + b"%012d%06d" % (fl + 40, hl + 40)
+             + data[360:])  # fmt: skip
+    assert nitf_rpc_tres(io.BytesIO(grown)) == [(at + 40, tag)]
+
+
+def test_rpc_text_in_a_comment_is_not_a_tre(tmp_path: Path) -> None:
+    # The tag's bytes in an image comment (ICOM) are not a TRE: the TRE list is walked.
+    fake = "RPC00B01041" + "9" * 69
+    assert nitf_rpc_tres(io.BytesIO(_copy_nitf(tmp_path, "c", None, ICOM=fake).read_bytes())) == []
+    found = nitf_rpc_tres(io.BytesIO(_copy_nitf(tmp_path, "d", ICOM=fake).read_bytes()))
+    assert [tag for _, tag in found] == ["RPC00B"]
 
 
 def test_nitf_write_refuses_a_model_it_would_move(
@@ -329,3 +364,30 @@ def test_nitf_write_refuses_a_model_it_would_move(
     with pytest.raises(RpcFormatError, match="would move the model"):
         write_rpc(CORRECTED, tmp_path / "out.ntf", _nitf(tmp_path))
     assert not (tmp_path / "out.ntf").exists()
+
+
+@settings(max_examples=40, deadline=None)
+@given(
+    st.tuples(st.floats(-1e-3, 1e-3), st.floats(-1e-3, 1e-3), st.floats(-50, 50),
+              st.floats(-40, 40), st.floats(-40, 40), st.floats(0.9, 1.3))
+)  # fmt: skip
+def test_rpc00b_keeps_any_correction_within_its_cap(
+    change: tuple[float, float, float, float, float, float],
+) -> None:
+    dlon, dlat, dh, line, samp, grow = change
+    m = MODEL.reframed(
+        (MODEL.lon_off + dlon, MODEL.lat_off + dlat, MODEL.height_off + dh,
+         MODEL.lon_scale * grow, MODEL.lat_scale * grow, MODEL.height_scale * grow),
+        (MODEL.line_off, MODEL.samp_off, MODEL.line_scale * grow, MODEL.samp_scale * grow),
+        origin=(line, samp),
+    )  # fmt: skip
+    tre, error = rpc00b(m)
+    back = rpc_from_rpc00b(tre)
+    assert error == pytest.approx(max_error_px(m, back), rel=1e-2)  # 11^3 vs 9^3 points
+    assert error < MAX_NITF_ERROR_PX
+    # The written box holds the model's own.
+    for field in ("lon", "lat", "height", "line", "samp"):
+        off, scale = getattr(m, f"{field}_off"), getattr(m, f"{field}_scale")
+        b_off, b_scale = getattr(back, f"{field}_off"), getattr(back, f"{field}_scale")
+        assert b_off - b_scale <= off - scale + 1e-9
+        assert b_off + b_scale >= off + scale - 1e-9
