@@ -144,7 +144,7 @@ class ResidualPattern:
     #: cell it includes their noise, about 2 sigma / sqrt(points per cell)). Moran's I
     #: says whether there is a pattern, not how large; averaging many points per cell
     #: makes a tiny one significant.
-    p90: float = 0.0
+    p90: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,9 +221,8 @@ def residual_pattern(
         mx = (np.bincount(cell, ex[mask], size) / count).reshape(grid, grid)
         my = (np.bincount(cell, ey[mask], size) / count).reshape(grid, grid)
     best = max(rook.moran(mx), rook.moran(my), key=lambda t: t[1])
-    filled = count.reshape(grid, grid) > 0
     p90 = 0.0
-    if filled.any():  # around the mean, as Moran's I is: a uniform offset is no pattern
-        cx, cy = mx[filled] - mx[filled].mean(), my[filled] - my[filled].mean()
-        p90 = float(np.percentile(np.hypot(cx, cy), 90))
+    if rook.n:  # around the mean, as Moran's I is: a uniform offset is no pattern
+        fx, fy = mx[rook.filled], my[rook.filled]
+        p90 = check_error(fx - fx.mean(), fy - fy.mean()).ce90
     return ResidualPattern(best[0], best[1], rook.n, p90)
