@@ -78,13 +78,12 @@ def test_gsd_and_footprint(scene: tuple[Path, Path]) -> None:
     assert 900 <= g.height <= 1200
 
 
-@pytest.mark.parametrize(("matcher", "verifier"), [("sift", "area"), ("cfog", "classical")])
-def test_register_recovers_the_bias(scene: tuple[Path, Path], matcher: str, verifier: str) -> None:
+def test_register_recovers_the_bias(scene: tuple[Path, Path]) -> None:
     img, ref = scene
-    r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS, matcher=matcher)
-    assert r.matcher == matcher
+    r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS)
+    assert r.matcher == "sift"
     assert r.verify is not None
-    assert r.verify.family == verifier  # always a family the matcher is not
+    assert r.verify.family == "area"  # a family the matcher is not
     assert r.bias is not None
     assert not r.shift_only
     assert r.bias.line[0] == pytest.approx(-3.0, abs=0.05)
@@ -160,15 +159,18 @@ def cli_args(
 
 
 def test_cli_register(cli_args: list[str], tmp_path: Path) -> None:
+    """End to end with the other matcher: CFOG (area family), so the verifier is SIFT.
+    (One full run per matcher: the coverage job runs without compiled kernels.)"""
     out = tmp_path / "report.json"
-    code = cli.main([*cli_args, "--vendor-ce90", "10", "--route", "cpu", "--out", str(out)])
+    args = ["--vendor-ce90", "10", "--route", "cpu", "--matcher", "cfog", "--out", str(out)]
+    code = cli.main([*cli_args, *args])
     assert code == 0
     rep = json.loads(out.read_text())
     assert rep["grade"] == "A"
     assert rep["verified"]
-    assert rep["route"] == "cpu"
+    assert (rep["route"], rep["matcher"]) == ("cpu", "cfog")
     assert rep["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
-    assert rep["verifier"]["family"] == "area"
+    assert rep["verifier"]["family"] == "classical"
     assert rep["ce90_m"] < 1.0
 
 
