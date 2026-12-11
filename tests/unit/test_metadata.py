@@ -17,7 +17,7 @@ from rasterio.enums import ColorInterp
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.transform import from_origin
 
-from georeg.parsers.metadata import SensorMetadata, image_band, read_metadata
+from georeg.parsers.metadata import SensorMetadata, _float, image_band, read_metadata
 
 IMD = """version = "28.4";
 generationTime = 2020-01-01T00:00:00.000000Z;
@@ -183,6 +183,23 @@ def test_image_band_override_and_errors() -> None:
         image_band(4, m)
     with pytest.raises(ValueError, match="not in an image of 4 bands"):
         image_band(4, m, (5, 2, 1))
+    # Known colours without a panchromatic band or all of red, green and blue.
+    with pytest.raises(ValueError, match="--bands"):
+        image_band(3, SensorMetadata(bands=("N", "R", "G")))
+
+
+def test_unreadable_values_are_unknown(tmp_path: Path) -> None:
+    assert _float(None) is None
+    assert _float("n/a") is None
+    assert _float("inf") is None
+    assert _float(' "12.5" ') == 12.5
+    img = _image(tmp_path / "bad_time.tif", 1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(img, "r+") as dst:
+            dst.update_tags(ns="IMAGERY", ACQUISITIONDATETIME="yesterday", SATELLITEID="X")
+    m = _read(img)
+    assert (m.satellite, m.acquired) == ("X", None)
 
 
 def test_worldview_band_mismatch_falls_back_to_the_files_colours(tmp_path: Path) -> None:
