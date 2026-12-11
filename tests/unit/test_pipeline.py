@@ -36,6 +36,7 @@ from georeg.pipeline import (
     _fit,
     _tiles,
     _warnings,
+    block_spacing,
     footprint_bounds,
     footprint_grid,
     gsd_m,
@@ -44,6 +45,7 @@ from georeg.pipeline import (
     terrain_error_m,
 )
 from georeg.qa.grade import Action, Grade, GradeInputs, grade
+from georeg.qa.verify import CheckBlocks
 
 MODEL = scene_model(scene=SMALL_SCENE)
 #: The vendor RPC is off by +3 lines and -2 samples: the run must find (-3, +2).
@@ -585,3 +587,33 @@ def test_a_failing_fallback_keeps_the_first_result(
     assert r.warnings == (
         "matcher cfog graded F; its fallback sift failed (RuntimeError: boom); kept cfog",
     )
+
+
+@settings(deadline=None)
+@given(res=st.floats(0.3, 10.0), share=st.floats(0.15, 0.6))
+def test_check_blocks_hold_out_at_most_the_set_share(res: float, share: float) -> None:
+    """Uniform tie points: the share within buffer_m of a block stays under max_held_out."""
+    params = RegisterParams(max_held_out=share)
+    spacing = block_spacing(res, params)
+    side = 6 * spacing + params.block_px
+    grid = TargetGrid(CRS.from_epsg(32631), from_origin(0.0, side * res, res, res), side, side)
+    blocks = CheckBlocks.regular(grid, size=params.block_px, spacing=spacing)
+    rng = np.random.default_rng(0)
+    # Inside the lattice (no edge effects): from the first block's centre to the last's.
+    lo, hi = params.block_px / 2, side - params.block_px / 2
+    x, y = rng.uniform(lo, hi, (2, 20_000)) * res
+    held = blocks.held_out(x, side * res - y, buffer_m=params.buffer_m).mean()
+    assert held <= share + 0.02  # sampling error of 20 000 points
+    # And it is the densest: one pixel closer would hold out more than the share.
+    b = params.buffer_m / res
+    area = params.block_px**2 + 4 * params.block_px * b + math.pi * b * b
+    assert spacing == params.block_px or area / (spacing - 1) ** 2 > share
+
+
+def test_block_spacing_is_set_or_follows_the_resolution() -> None:
+    assert block_spacing(2.0, RegisterParams()) == 755  # La Crau's 2 m orthophoto
+    assert block_spacing(2.0, RegisterParams(block_spacing_px=1024)) == 1024
+    with pytest.raises(ValueError, match="max_held_out"):
+        RegisterParams(max_held_out=0.0)
+    with pytest.raises(ValueError, match="block_spacing_px"):
+        RegisterParams(block_px=256, block_spacing_px=200)
