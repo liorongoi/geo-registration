@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Final
 
+from rasterio._err import CPLE_BaseError
 from rasterio.enums import ColorInterp
 from rasterio.io import DatasetReader
 
@@ -120,7 +121,13 @@ def read_metadata(src: DatasetReader) -> SensorMetadata:
         found = _dimap(imd)
     else:
         found = SensorMetadata()
-    colours = tuple(_COLOURS.get(c, "?") for c in src.colorinterp)
+    try:
+        colours = tuple(_COLOURS.get(c, "?") for c in src.colorinterp)
+    except CPLE_BaseError:
+        # GDAL reports a sidecar it cannot read (a vendor _RPC.TXT in another layout, say)
+        # on the first metadata access. The RPC comes from elsewhere; the colours are
+        # unknown, so a multi-band image then needs its order from the vendor or --bands.
+        colours = ()
     # The file's own colour interpretation, when the vendor's files gave no band order:
     # red, green and blue, or one grey band beside alpha bands. (A lone grey first band
     # is GDAL's default for any multi-band file, so it says nothing on its own.)

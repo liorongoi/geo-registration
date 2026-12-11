@@ -15,6 +15,7 @@ import pytest
 import rasterio
 from rasterio.enums import ColorInterp
 from rasterio.errors import NotGeoreferencedWarning
+from rasterio.transform import from_origin
 
 from georeg.parsers.metadata import SensorMetadata, image_band, read_metadata
 
@@ -206,3 +207,17 @@ def test_grey_band_with_alpha(tmp_path: Path) -> None:
     # A lone grey first band is GDAL's default for any multi-band file: not trusted.
     m = _read(_image(tmp_path / "gu.tif", 2, (ColorInterp.gray, ColorInterp.undefined)))
     assert m.bands is None
+
+
+def test_unreadable_rpc_sidecar(tmp_path: Path) -> None:
+    """A vendor _RPC.TXT that GDAL cannot read does not stop the metadata read."""
+    img = tmp_path / "scene.tif"
+    t = from_origin(35.0, 32.0, 1e-4, 1e-4)
+    with rasterio.open(img, "w", driver="GTiff", width=8, height=8, count=1, dtype="uint8",
+                       crs="EPSG:4326", transform=t) as dst:  # fmt: skip
+        dst.write(np.zeros((1, 8, 8), np.uint8))
+    (tmp_path / "scene_RPC.TXT").write_bytes(b"\x00\x01LINE_OFFSET 12\nfoo: bar\n")
+    with rasterio.open(img) as src:
+        meta = read_metadata(src)
+        assert meta.bands is None
+        assert image_band(src.count, meta) == 1
