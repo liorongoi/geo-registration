@@ -141,8 +141,9 @@ class ResidualPattern:
     cells: int
     #: Size of the coherent part: the 90th percentile length of the per-cell mean
     #: residual vectors about their mean, in the residuals' units (with few points per
-    #: cell it includes their noise, about 2 sigma / sqrt(points per cell)). Moran's I says whether there is a
-    #: pattern, not how large; averaging many points per cell makes a tiny one significant.
+    #: cell it includes their noise, about 2 sigma / sqrt(points per cell)). Moran's I
+    #: says whether there is a pattern, not how large; averaging many points per cell
+    #: makes a tiny one significant.
     p90: float = 0.0
 
 
