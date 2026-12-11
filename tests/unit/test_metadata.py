@@ -1,0 +1,240 @@
+"""Sensor metadata from vendor sidecar files, through GDAL's metadata readers.
+
+The sidecars below follow the vendors' formats (WorldView ``.IMD``; Pléiades Neo DIMAP
+V2) with made-up values: the repository holds no vendor data.
+"""
+
+from __future__ import annotations
+
+import warnings
+from datetime import UTC, datetime
+from pathlib import Path
+
+import numpy as np
+import pytest
+import rasterio
+from rasterio.enums import ColorInterp
+from rasterio.errors import NotGeoreferencedWarning
+from rasterio.transform import from_origin
+
+from georeg.parsers.metadata import SensorMetadata, _float, image_band, read_metadata
+
+IMD = """version = "28.4";
+generationTime = 2020-01-01T00:00:00.000000Z;
+productOrderId = "000000000010_01_P001";
+productCatalogId = "000000000000";
+imageDescriptor = "ORStandard2A";
+bandId = "BGRN";
+panSharpenAlgorithm = "None";
+numRows = 100;
+numColumns = 100;
+productLevel = "LV2A";
+BEGIN_GROUP = IMAGE_1
+	satId = "WV03";
+	CatId = "104001000000";
+	firstLineTime = 2020-01-01T08:30:00.123456Z;
+	meanSunAz = 150.0;
+	meanSunEl = 40.5;
+	meanSatAz = 200.0;
+	meanSatEl = 65.0;
+	meanInTrackViewAngle = 10.0;
+	meanCrossTrackViewAngle = -15.0;
+	meanOffNadirViewAngle = 22.4;
+	meanCollectedGSD = 0.35;
+	cloudCover = 0.05;
+END_GROUP = IMAGE_1
+END;
+"""
+
+DIMAP = """<?xml version="1.0" encoding="UTF-8"?>
+<Dimap_Document>
+  <Dataset_Sources>
+    <Source_Identification>
+      <Strip_Source>
+        <MISSION>PNEO</MISSION>
+        <MISSION_INDEX>3</MISSION_INDEX>
+        <IMAGING_DATE>2023-01-01</IMAGING_DATE>
+        <IMAGING_TIME>10:30:12.3Z</IMAGING_TIME>
+      </Strip_Source>
+    </Source_Identification>
+  </Dataset_Sources>
+  <Geometric_Data>
+    <Use_Area>
+      <Located_Geometric_Values>
+        <LOCATION_TYPE>Top Center</LOCATION_TYPE>
+        <Acquisition_Angles><VIEWING_ANGLE unit="deg">10.0</VIEWING_ANGLE>
+        <INCIDENCE_ANGLE unit="deg">11.0</INCIDENCE_ANGLE>
+        </Acquisition_Angles>
+      </Located_Geometric_Values>
+      <Located_Geometric_Values>
+        <LOCATION_TYPE>Center</LOCATION_TYPE>
+        <Acquisition_Angles><AZIMUTH_ANGLE unit="deg">179.9</AZIMUTH_ANGLE>
+        <VIEWING_ANGLE_ACROSS_TRACK unit="deg">12.0</VIEWING_ANGLE_ACROSS_TRACK>
+        <VIEWING_ANGLE_ALONG_TRACK unit="deg">-1.0</VIEWING_ANGLE_ALONG_TRACK>
+        <VIEWING_ANGLE unit="deg">12.04</VIEWING_ANGLE>
+        <INCIDENCE_ANGLE_ALONG_TRACK>-1.1</INCIDENCE_ANGLE_ALONG_TRACK>
+        <INCIDENCE_ANGLE_ACROSS_TRACK>13.1</INCIDENCE_ANGLE_ACROSS_TRACK>
+        <INCIDENCE_ANGLE>13.2</INCIDENCE_ANGLE>
+        </Acquisition_Angles>
+        <Solar_Incidences><SUN_AZIMUTH unit="deg">160.0</SUN_AZIMUTH>
+        <SUN_ELEVATION unit="deg">35.5</SUN_ELEVATION>
+        </Solar_Incidences>
+        <Ground_Sample_Distance><GSD_ACROSS_TRACK unit="m">0.32</GSD_ACROSS_TRACK>
+        <GSD_ALONG_TRACK unit="m">0.30</GSD_ALONG_TRACK>
+        </Ground_Sample_Distance>
+      </Located_Geometric_Values>
+    </Use_Area>
+  </Geometric_Data>
+</Dimap_Document>
+"""
+
+PNEO = "PNEO3_202301011030123_PMS-FS_ORT_PWOI_000001_1_1_F_1"
+
+
+def _image(path: Path, count: int, colours: tuple[ColorInterp, ...] | None = None) -> Path:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(path, "w", driver="GTiff", width=8, height=8, count=count,
+                           dtype="uint16") as dst:  # fmt: skip
+            dst.write(np.zeros((count, 8, 8), np.uint16))
+            if colours is not None:
+                dst.colorinterp = colours
+    return path
+
+
+def _read(path: Path) -> SensorMetadata:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(path) as src:
+            return read_metadata(src)
+
+
+def test_worldview(tmp_path: Path) -> None:
+    img = _image(tmp_path / "x.tif", 4)
+    (tmp_path / "x.IMD").write_text(IMD)
+    m = _read(img)
+    assert m.satellite == "WV03"
+    assert m.acquired == datetime(2020, 1, 1, 8, 30, tzinfo=UTC)
+    assert (m.off_nadir_deg, m.incidence_deg) == (22.4, 25.0)
+    assert (m.sun_elevation_deg, m.gsd_m) == (40.5, 0.35)
+    assert m.bands == ("B", "G", "R", "N")
+    assert image_band(4, m) == (3, 2, 1)
+
+
+@pytest.mark.parametrize(
+    ("band_id", "count", "bands", "chosen"),
+    [
+        ("P", 1, ("P",), 1),
+        ("RGB", 3, ("R", "G", "B"), (1, 2, 3)),
+        ("Multi", 8, ("C", "B", "G", "Y", "R", "RE", "N", "N2"), (5, 3, 2)),
+        ("Multi", 4, ("B", "G", "R", "N"), (3, 2, 1)),
+        ("BGRN", 3, None, None),  # the file does not match its bandId: not trusted
+    ],
+)
+def test_worldview_bands(
+    tmp_path: Path, band_id: str, count: int, bands: tuple[str, ...] | None, chosen: object
+) -> None:
+    img = _image(tmp_path / "x.tif", count)
+    (tmp_path / "x.IMD").write_text(IMD.replace('"BGRN"', f'"{band_id}"'))
+    m = _read(img)
+    assert m.bands == bands
+    if chosen is None:
+        with pytest.raises(ValueError, match="--bands"):
+            image_band(count, m)
+    else:
+        assert image_band(count, m) == chosen
+
+
+def test_pleiades_neo(tmp_path: Path) -> None:
+    img = _image(tmp_path / f"IMG_{PNEO}_RGB_R1C1.TIF", 3)
+    (tmp_path / f"DIM_{PNEO}.XML").write_text(DIMAP)
+    m = _read(img)
+    assert m.satellite == "PNEO 3"
+    assert m.acquired == datetime(2023, 1, 1, 10, 30, 12, tzinfo=UTC)
+    # The scene centre's values, not the other located values.
+    assert (m.off_nadir_deg, m.incidence_deg, m.sun_elevation_deg) == (12.04, 13.2, 35.5)
+    assert m.gsd_m == pytest.approx((0.32 * 0.30) ** 0.5)
+    assert m.bands is None  # DIMAP band order is not read: the file's colours or --bands
+
+
+def test_pleiades_without_a_centre(tmp_path: Path) -> None:
+    img = _image(tmp_path / f"IMG_{PNEO}_RGB_R1C1.TIF", 3)
+    (tmp_path / f"DIM_{PNEO}.XML").write_text(DIMAP.replace(">Center<", ">Bottom Center<"))
+    m = _read(img)
+    assert m.satellite == "PNEO 3"
+    assert m.off_nadir_deg is None
+
+
+def test_colour_interpretation_and_plain_files(tmp_path: Path) -> None:
+    rgb = (ColorInterp.blue, ColorInterp.green, ColorInterp.red, ColorInterp.undefined)
+    m = _read(_image(tmp_path / "bgr.tif", 4, rgb))
+    assert m.bands == ("B", "G", "R", "?")
+    assert image_band(4, m) == (3, 2, 1)
+    plain = _read(_image(tmp_path / "plain.tif", 1))
+    assert plain == SensorMetadata(bands=None)
+    assert image_band(1, plain) == 1
+
+
+def test_image_band_override_and_errors() -> None:
+    m = SensorMetadata()
+    assert image_band(4, m, 2) == 2
+    assert image_band(4, m, (3, 2, 1)) == (3, 2, 1)
+    with pytest.raises(ValueError, match="--bands"):
+        image_band(4, m)
+    with pytest.raises(ValueError, match="not in an image of 4 bands"):
+        image_band(4, m, (5, 2, 1))
+    # Known colours without a panchromatic band or all of red, green and blue.
+    with pytest.raises(ValueError, match="--bands"):
+        image_band(3, SensorMetadata(bands=("N", "R", "G")))
+
+
+def test_unreadable_values_are_unknown(tmp_path: Path) -> None:
+    assert _float(None) is None
+    assert _float("n/a") is None
+    assert _float("inf") is None
+    assert _float(' "12.5" ') == 12.5
+    img = _image(tmp_path / "bad_time.tif", 1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(img, "r+") as dst:
+            dst.update_tags(ns="IMAGERY", ACQUISITIONDATETIME="yesterday", SATELLITEID="X")
+    m = _read(img)
+    assert (m.satellite, m.acquired) == ("X", None)
+
+
+def test_worldview_band_mismatch_falls_back_to_the_files_colours(tmp_path: Path) -> None:
+    """An IMD band order that does not fit the file leaves the file's own colours."""
+    img = tmp_path / "x.tif"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(img, "w", driver="GTiff", width=8, height=8, count=3,
+                           dtype="uint8", photometric="RGB") as dst:  # fmt: skip
+            dst.write(np.zeros((3, 8, 8), np.uint8))
+    (tmp_path / "x.IMD").write_text(IMD)  # BGRN: four bands
+    m = _read(img)
+    assert m.satellite == "WV03"
+    assert m.bands == ("R", "G", "B")
+    assert image_band(3, m) == (1, 2, 3)
+
+
+def test_grey_band_with_alpha(tmp_path: Path) -> None:
+    m = _read(_image(tmp_path / "ga.tif", 2, (ColorInterp.gray, ColorInterp.alpha)))
+    assert m.bands == ("P", "A")
+    assert image_band(2, m) == 1
+    # A lone grey first band is GDAL's default for any multi-band file: not trusted.
+    m = _read(_image(tmp_path / "gu.tif", 2, (ColorInterp.gray, ColorInterp.undefined)))
+    assert m.bands is None
+
+
+def test_unreadable_rpc_sidecar(tmp_path: Path) -> None:
+    """A vendor _RPC.TXT that GDAL cannot read does not stop the metadata read."""
+    img = tmp_path / "scene.tif"
+    t = from_origin(35.0, 32.0, 1e-4, 1e-4)
+    with rasterio.open(img, "w", driver="GTiff", width=8, height=8, count=1, dtype="uint8",
+                       crs="EPSG:4326", transform=t) as dst:  # fmt: skip
+        dst.write(np.zeros((1, 8, 8), np.uint8))
+    (tmp_path / "scene_RPC.TXT").write_bytes(b"\x00\x01LINE_OFFSET 12\nfoo: bar\n")
+    with rasterio.open(img) as src:
+        meta = read_metadata(src)
+        assert meta.bands is None
+        assert image_band(src.count, meta) == 1

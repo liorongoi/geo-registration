@@ -13,6 +13,7 @@ from rasterio.crs import CRS
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.transform import Affine, from_origin
 from rasterio.warp import Resampling as GdalResampling
+from rasterio.windows import Window
 
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import (
@@ -20,9 +21,11 @@ from georeg.geometry.ortho import (
     TargetGrid,
     ground_coordinates,
     orthorectify,
+    read_band,
     resample,
 )
 from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model
+from georeg.preprocess.radiometry import luminance
 
 MODEL = scene_model(scene=SMALL_SCENE)
 UTM36N = CRS.from_epsg(32636)
@@ -315,3 +318,25 @@ def test_reduced_read_from_overviews(tmp_path: Path, collar: bool) -> None:
     np.testing.assert_allclose(values[valid], line[valid] + 1.0, atol=0.3)
     if collar:
         assert not valid[samp < 300].any()
+
+
+def test_read_band_of_a_colour_image(tmp_path: Path) -> None:
+    """(r, g, b) is read as the luminance of the three, NaN where any band is invalid."""
+    rng = np.random.default_rng(0)
+    data = rng.uniform(100, 200, (4, 6, 6)).astype(np.float32)
+    data[0, 2, 3] = 0.0  # no-data in the blue band (band 1)
+    path = tmp_path / "bgrn.tif"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(path, "w", driver="GTiff", width=6, height=6, count=4,
+                           dtype="float32") as dst:  # fmt: skip
+            dst.write(data)
+        with rasterio.open(path) as src:
+            got = read_band(src, (3, 2, 1), Window(0, 0, 6, 6), nodata=0.0)
+            one = read_band(src, 3, Window(0, 0, 6, 6), nodata=0.0)
+    want = luminance(data[[2, 1, 0]])
+    assert np.isnan(got[2, 3])
+    ok = np.ones((6, 6), bool)
+    ok[2, 3] = False
+    np.testing.assert_allclose(got[ok], want[ok], rtol=1e-6)
+    np.testing.assert_array_equal(one, data[2])

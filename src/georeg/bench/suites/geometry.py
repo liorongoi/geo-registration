@@ -15,7 +15,7 @@ from rasterio.transform import from_origin
 from georeg.bench.registry import BenchContext, Workload, register
 from georeg.geometry.bias import AdjustedRpc, RpcBias, fit_bias
 from georeg.geometry.height import Grid, HeightService
-from georeg.geometry.ortho import Resampling, TargetGrid, orthorectify
+from georeg.geometry.ortho import Band, Resampling, TargetGrid, orthorectify
 from georeg.geometry.synthetic import SMALL_SCENE, ground_points, open_rpc_image, scene_model
 
 
@@ -69,16 +69,13 @@ def height_sample(ctx: BenchContext) -> Workload:
     return Workload(run, items=n / 1e6, unit="Mpt", params={"points": n, "grid": size})
 
 
-@register(
-    "geometry.ortho_tile",
-    "Orthorectify a 1 m image onto a UTM grid: coordinates, heights, RPC and cubic resampling.",
-)
-def ortho_tile(ctx: BenchContext) -> Workload:
+def _ortho_workload(ctx: BenchContext, name: str, bands: int, band: Band, seed: int) -> Workload:
+    """Orthorectify ``band`` of a 1 m image of ``bands`` bands onto a UTM grid (cubic)."""
     size = 256 if ctx.quick else 1024  # output tile side, pixels
     model = scene_model(scene=SMALL_SCENE)
-    rng = np.random.default_rng(4)
-    image = rng.integers(0, 4096, (1, 1100, 1100), dtype=np.uint16)
-    path = "/vsimem/georeg-bench/ortho_tile.tif"
+    rng = np.random.default_rng(seed)
+    image = rng.integers(0, 4096, (bands, 1100, 1100), dtype=np.uint16)
+    path = f"/vsimem/georeg-bench/{name}.tif"
     src = open_rpc_image(path, model, image)
     dem_t = from_origin(35.20, 31.78, 0.0005, 0.0005)
     dem = rng.normal(400.0, 20.0, (40, 40)).astype(np.float32)
@@ -91,7 +88,7 @@ def ortho_tile(ctx: BenchContext) -> Workload:
     grid = TargetGrid(utm, from_origin(x[0], y[0], res, res), size, size)
 
     def run() -> object:
-        return orthorectify(src, model, heights, grid, method=Resampling.CUBIC)
+        return orthorectify(src, model, heights, grid, method=Resampling.CUBIC, band=band)
 
     def close() -> None:
         src.close()
@@ -99,6 +96,22 @@ def ortho_tile(ctx: BenchContext) -> Workload:
 
     return Workload(run, items=size * size / 1e6, unit="Mpx", close=close,
                     params={"tile": size, "res": res})  # fmt: skip
+
+
+@register(
+    "geometry.ortho_tile",
+    "Orthorectify a 1 m image onto a UTM grid: coordinates, heights, RPC and cubic resampling.",
+)
+def ortho_tile(ctx: BenchContext) -> Workload:
+    return _ortho_workload(ctx, "ortho_tile", 1, 1, seed=4)
+
+
+@register(
+    "geometry.ortho_tile_rgb",
+    "geometry.ortho_tile on a pan-sharpened (BGRN) image, matched on the R, G, B luminance.",
+)
+def ortho_tile_rgb(ctx: BenchContext) -> Workload:
+    return _ortho_workload(ctx, "ortho_tile_rgb", 4, (3, 2, 1), seed=6)
 
 
 @register("geometry.bias_fit", "Affine RPC bias fit with Huber reweighting, 20 000 tie points.")

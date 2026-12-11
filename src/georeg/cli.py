@@ -22,7 +22,9 @@ from rasterio.errors import RasterioError
 
 from georeg.aoi import Aoi, RpcScope
 from georeg.geometry.height import HeightService
+from georeg.geometry.ortho import Band
 from georeg.geometry.rpc import RpcModel
+from georeg.parsers.metadata import image_band, read_metadata
 from georeg.parsers.rpc import RpcFormatError, read_rpc, read_rpc_text, rpc_to_text
 from georeg.pipeline import (
     AoiResult,
@@ -97,6 +99,22 @@ def report(image: Path, result: RegisterResult) -> dict[str, Any]:
         "route": result.route,
         "matcher": result.matcher,
         "aoi": _aoi(result.aoi),
+        "sensor": _sensor(result),
+        "band": list(result.band) if isinstance(result.band, tuple) else result.band,
+        "warnings": list(result.warnings),
+    }
+
+
+def _sensor(result: RegisterResult) -> dict[str, Any]:
+    m = result.sensor
+    return {
+        "satellite": m.satellite,
+        "acquired": None if m.acquired is None else m.acquired.isoformat(),
+        "off_nadir_deg": _finite(m.off_nadir_deg),
+        "incidence_deg": _finite(m.incidence_deg),
+        "sun_elevation_deg": _finite(m.sun_elevation_deg),
+        "gsd_m": _finite(m.gsd_m),
+        "bands": None if m.bands is None else list(m.bands),
     }
 
 
@@ -105,6 +123,16 @@ def _positive(text: str) -> float:
     if not (math.isfinite(value) and value > 0):
         raise argparse.ArgumentTypeError(f"must be a positive number, got {text}")
     return value
+
+
+def _bands(text: str) -> Band:
+    try:
+        values = tuple(int(v) for v in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"bands are 1-based integers, got {text}") from None
+    if len(values) not in {1, 3} or min(values) < 1:
+        raise argparse.ArgumentTypeError(f"give one band or three (R,G,B), got {text}")
+    return values[0] if len(values) == 1 else (values[0], values[1], values[2])
 
 
 def cmd_register(args: argparse.Namespace) -> int:
@@ -126,10 +154,12 @@ def cmd_register(args: argparse.Namespace) -> int:
         o.unlink(missing_ok=True)
     model = read_rpc_text(args.rpc) if args.rpc else read_rpc(args.image)
     with open_image(args.image) as src:
+        # Chosen (or refused) here, before the DEM is loaded; register then uses it.
+        band = image_band(src.count, read_metadata(src), args.bands)
         bounds = footprint_bounds(src, model)
     heights = HeightService.from_files(args.dem, args.geoid, bounds)
     params = RegisterParams(tile_px=args.tile_px, nodata=args.nodata, scope=args.rpc_scope,
-                            aoi_falloff=args.aoi_falloff)  # fmt: skip
+                            aoi_falloff=args.aoi_falloff, band=band)  # fmt: skip
     result = register(args.image, args.ortho, heights, model, vendor_ce90_m=args.vendor_ce90,
                       eros_c=args.eros_c, params=params, route=args.route,
                       matcher=args.matcher, aoi=aoi)  # fmt: skip
@@ -204,6 +234,13 @@ def build_parser() -> argparse.ArgumentParser:
                     "default: GEOREG_MATCHER or the route's first")  # fmt: skip
     sp.add_argument("--tile-px", type=int, default=RegisterParams().tile_px)
     sp.add_argument("--nodata", type=float, help="image no-data value")
+    sp.add_argument(
+        "--bands",
+        type=_bands,
+        metavar="N|R,G,B",
+        help="image band to match (1-based), or the red, green and blue bands of a "
+        "colour (pan-sharpened) image; default: from the file and its metadata",
+    )
     sp.add_argument("--out", type=Path, help="write the report here instead of stdout")
     sp.add_argument(
         "--rpc-out",
