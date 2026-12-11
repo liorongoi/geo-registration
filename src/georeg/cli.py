@@ -51,6 +51,8 @@ def report(image: Path, result: RegisterResult) -> dict[str, Any]:
             "family": v.family.value,
             "possible": v.possible,
             "check_blocks": v.error.n,
+            "usable_blocks": v.usable,
+            "rejected_blocks": int(v.rejected.sum()),
             "ce90_m": _finite(v.error.ce90),
             "rmse_m": _finite(v.error.rmse),
         },

@@ -232,9 +232,15 @@ class VerifyParams:
     refine_px: int = 3
     #: SIFT: least inliers to accept a block.
     min_matches: int = 8
-    #: Verification counts as possible only when at least this share of the check
-    #: blocks was measured; otherwise a few easy blocks could stand for the scene.
+    #: Verification counts as possible only when at least this share of the usable check
+    #: blocks (with data in both rasters) was measured and kept; otherwise a few easy
+    #: blocks could stand for the scene.
     min_measured: float = 0.5
+    #: A block whose shift is further from the median shift than ``outlier_mad`` robust
+    #: standard deviations (1.4826 MAD), and at least ``outlier_floor_px``, is a false
+    #: match (repetitive texture: orchards, field grids) and is not counted.
+    outlier_mad: float = 5.0
+    outlier_floor_px: float = 3.0
     sift: SiftParams = field(default_factory=SiftParams)
 
     def __post_init__(self) -> None:
@@ -287,6 +293,32 @@ def _ncc_refine(eo: F32, ref: F32, coarse: F64, params: VerifyParams) -> F64 | N
     return np.array([x0 + ix + fx - mx, y0 + iy + fy - my])
 
 
+def _usable(eo: F32, ref: F32, params: VerifyParams) -> bool:
+    """A block pair can be measured: same shape, big enough, enough valid pixels in both."""
+    return bool(
+        eo.shape == ref.shape
+        and min(eo.shape) >= MIN_BLOCK
+        and np.isfinite(eo).mean() >= params.min_valid
+        and np.isfinite(ref).mean() >= params.min_valid
+    )
+
+
+def outliers(shifts: F64, params: VerifyParams = VerifyParams()) -> Bool:
+    """True for measured blocks whose shift is far from the others' (false matches).
+
+    Robust: distances to the median shift against 1.4826 times their median (MAD), so up
+    to half the blocks may be wrong. Needs three measured blocks; fewer reject nothing.
+    """
+    ok = np.isfinite(shifts).all(axis=1)
+    out = np.zeros(len(shifts), bool)
+    if ok.sum() < 3:
+        return out
+    d = np.hypot(*(shifts[ok] - np.median(shifts[ok], axis=0)).T)
+    limit = max(params.outlier_mad * 1.4826 * float(np.median(d)), params.outlier_floor_px)
+    out[ok] = d > limit
+    return out
+
+
 def block_shifts(
     eo: Sequence[F32],
     ref: Sequence[F32],
@@ -304,14 +336,7 @@ def block_shifts(
     if len(eo) != len(ref):
         raise ValueError("eo and ref must hold the same number of blocks")
     out = np.full((len(eo), 2), np.nan)
-    usable = [
-        k
-        for k, (a, b) in enumerate(zip(eo, ref, strict=True))
-        if a.shape == b.shape
-        and min(a.shape) >= MIN_BLOCK
-        and np.isfinite(a).mean() >= params.min_valid
-        and np.isfinite(b).mean() >= params.min_valid
-    ]
+    usable = [k for k, (a, b) in enumerate(zip(eo, ref, strict=True)) if _usable(a, b, params)]
     if not usable:
         return out
     if family == Family.AREA:
@@ -350,11 +375,15 @@ class VerifyResult:
     #: (n_blocks, 2) residual (east, north) in metres: where the corrected RPC puts the
     #: ground relative to the orthophoto. NaN rows were not measured.
     residuals_m: F64
-    #: Check error in metres over the measured blocks.
+    #: Check error in metres over the measured blocks that are not outliers.
     error: CheckError
     #: Enough blocks were measured (``VerifyParams.min_measured``) for the check error to
     #: stand for the scene. When False, verification is not possible.
     possible: bool
+    #: (n_blocks,) measured blocks rejected as false matches (``outliers``).
+    rejected: Bool
+    #: Blocks with data in both rasters: the base of ``min_measured``.
+    usable: int
 
     @property
     def ce90_m(self) -> float | None:
@@ -390,9 +419,12 @@ def verify(
     rf = [read_reference(ref, s) for s in subs]
     eo = gdal_ortho(src, model, correction, heights, subs, nodata=nodata)
     shifts = block_shifts(eo, rf, family, params, device)
+    rejected = outliers(shifts, params)
     t = grid.transform
     # Pixels to metres on a north-up grid: t.a > 0 east per column, t.e < 0 north per row.
     res_m = shifts * np.array([t.a, t.e])
-    err = check_error(res_m[:, 0], res_m[:, 1])
-    possible = bool(eo) and err.n >= params.min_measured * len(eo)
-    return VerifyResult(family, res_m, err, possible)
+    kept = res_m[~rejected]
+    err = check_error(kept[:, 0], kept[:, 1])
+    usable = sum(_usable(a, b, params) for a, b in zip(eo, rf, strict=True))
+    possible = usable > 0 and err.n >= params.min_measured * usable
+    return VerifyResult(family, res_m, err, possible, rejected, usable)
