@@ -5,7 +5,8 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from georeg.geometry.bias import AdjustedRpc, BiasOrder, RpcBias, fit_bias
+from georeg.geometry.bias import AdjustedRpc, BiasOrder, RpcBias, fit_bias, fold_bias
+from georeg.geometry.rpc import COEFFS, SCALARS, RpcModel
 from georeg.geometry.synthetic import ground_points, scene_model
 
 MODEL = scene_model()
@@ -108,3 +109,39 @@ def test_recovers_any_affine_bias(coef: list[float], seed: int) -> None:
     inv = back.image_to_ground(line, samp, h)
     np.testing.assert_allclose(inv.lon, lon, atol=1e-8)
     np.testing.assert_allclose(inv.lat, lat, atol=1e-8)
+
+
+def _with_denominators(line_den: list[float], samp_den: list[float]) -> RpcModel:
+    c = MODEL.coeffs.copy()
+    c[:, [1, 3]] = 0.0
+    c[0, [1, 3]] = 1.0
+    c[1:4, 1], c[1:4, 3] = line_den, samp_den
+    return RpcModel.from_coefficients(
+        dict(zip(COEFFS, c.T, strict=True)), **{k: getattr(MODEL, k) for k in SCALARS}
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "tol_px"),
+    [
+        # Equal denominators: the corrected model is exactly an RPC.
+        (_with_denominators([2e-3, -1e-3, 5e-4], [2e-3, -1e-3, 5e-4]), 1e-6),
+        # Different denominators: refitted, far below a pixel even for this large bias.
+        (_with_denominators([2e-3, -1e-3, 5e-4], [-1.5e-3, 2e-3, -7e-4]), 0.005),
+    ],
+)
+def test_fold_bias_projects_like_the_corrected_model(model: RpcModel, tol_px: float) -> None:
+    adj = AdjustedRpc(model, TRUE)
+    folded = fold_bias(adj)
+    assert folded.max_error_px < tol_px
+    lon, lat, h = ground_points(model, 500, seed=9)
+    want, got = adj.ground_to_image(lon, lat, h), folded.model.ground_to_image(lon, lat, h)
+    assert np.hypot(got[0] - want[0], got[1] - want[1]).max() < tol_px
+    assert folded.model.line_off == model.line_off  # offsets and scales are kept
+    np.testing.assert_array_equal(folded.model.coeffs[:, 1], model.coeffs[:, 1])
+
+
+def test_fold_without_bias_is_the_model() -> None:
+    folded = fold_bias(AdjustedRpc(MODEL, RpcBias()))
+    np.testing.assert_allclose(folded.model.coeffs, MODEL.coeffs, atol=1e-12)
+    assert folded.max_error_px < 1e-8

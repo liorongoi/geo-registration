@@ -14,9 +14,8 @@ from rasterio.transform import from_origin
 from georeg import cli
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
-from georeg.geometry.rpc import RpcModel
 from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model, texture
-from georeg.parsers.rpc import rpc_to_gdal_metadata
+from georeg.parsers.rpc import read_rpc_text, rpc_to_text
 from georeg.pipeline import (
     RegisterParams,
     RegisterResult,
@@ -149,7 +148,7 @@ def cli_args(
     """``georeg register`` arguments for the test scene, with the test's block layout."""
     img, ref = scene
     rpc = tmp_path / "eo_rpc.txt"
-    rpc.write_text(_rpc_text(BIASED))
+    rpc.write_text(rpc_to_text(BIASED))
     monkeypatch.setattr("georeg.cli.RegisterParams", lambda **kw: dataclasses.replace(PARAMS, **kw))
     return ["register", str(img), str(ref), "--dem", str(dem_file), "--rpc", str(rpc),
             "--tile-px", "512"]  # fmt: skip
@@ -166,6 +165,23 @@ def test_cli_register(cli_args: list[str], tmp_path: Path) -> None:
     assert rep["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
     assert rep["verifier"]["family"] == "area"
     assert rep["ce90_m"] < 1.0
+    assert "rpc_out" not in rep
+
+
+def test_cli_writes_the_corrected_rpc(cli_args: list[str], tmp_path: Path) -> None:
+    """The written RPC projects like the true model: the bias is in its coefficients."""
+    rpc_out, out = tmp_path / "eo_RPC.TXT", tmp_path / "report.json"
+    args = [*cli_args, "--vendor-ce90", "10", "--route", "cpu", "--out", str(out)]
+    assert cli.main([*args, "--rpc-out", str(rpc_out)]) == 0
+    rep = json.loads(out.read_text())
+    assert rep["rpc_out"]["fold_error_px"] < cli.MAX_FOLD_ERROR_PX
+    lon, lat = np.meshgrid(np.linspace(35.205, 35.215, 9), np.linspace(31.765, 31.775, 9))
+    h = np.full(lon.shape, 450.0)
+    got, want = (
+        read_rpc_text(rpc_out).ground_to_image(lon, lat, h),
+        MODEL.ground_to_image(lon, lat, h),
+    )
+    assert np.hypot(got[0] - want[0], got[1] - want[1]).max() < 0.1
 
 
 def test_cli_errors(
@@ -186,17 +202,6 @@ def test_report_without_a_fit() -> None:
     json.dumps(rep, allow_nan=False)
 
 
-def _rpc_text(m: RpcModel) -> str:
-    lines = []
-    for k, v in rpc_to_gdal_metadata(m).items():
-        terms = v.split()
-        if len(terms) == 1:
-            lines.append(f"{k}: {v}")
-        else:
-            lines += [f"{k}_{i}: {t}" for i, t in enumerate(terms, 1)]
-    return "\n".join(lines) + "\n"
-
-
 def test_fit_falls_back_to_shift_only() -> None:
     lon, lat = np.array([35.209, 35.21, 35.211]), np.array([31.769, 31.77, 31.771])
     h = np.full(3, 500.0)
@@ -214,6 +219,12 @@ def test_cli_prints_the_report(cli_args: list[str], capsys: pytest.CaptureFixtur
     # A 3 px correction is implausible for a 1 mm vendor CE90: grade D, exit status 2.
     assert cli.main([*cli_args, "--vendor-ce90", "0.001"]) == 2
     assert json.loads(capsys.readouterr().out)["grade"] == "D"
+
+
+def test_cli_writes_no_rpc_for_a_failed_grade(cli_args: list[str], tmp_path: Path) -> None:
+    rpc_out = tmp_path / "eo_RPC.TXT"
+    assert cli.main([*cli_args, "--vendor-ce90", "0.001", "--rpc-out", str(rpc_out)]) == 2
+    assert not rpc_out.exists()
 
 
 @pytest.mark.parametrize(

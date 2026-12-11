@@ -101,6 +101,19 @@ def rpc_to_gdal_metadata(model: RpcModel) -> dict[str, str]:
     return md
 
 
+def rpc_to_text(model: RpcModel) -> str:
+    """The model as ``_RPC.TXT`` text, which :func:`parse_rpc_text` and GDAL read back.
+
+    Values are written at full precision and without units; a missing vendor error is
+    ``-1``, as GDAL writes it.
+    """
+    md = rpc_to_gdal_metadata(model)
+    lines = [f"{k}: {md[k]}" for k in (*_GDAL_KEYS.values(), "ERR_BIAS", "ERR_RAND")]
+    for k in _COEFF_KEYS.values():
+        lines += [f"{k}_{i}: {x}" for i, x in enumerate(md[k].split(), start=1)]
+    return "\n".join(lines) + "\n"
+
+
 def parse_rpc_text(text: str) -> RpcModel:
     """Parse an ``_RPC.TXT``-style file: one ``KEY: value [unit]`` per line.
 

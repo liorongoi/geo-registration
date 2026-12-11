@@ -2,7 +2,9 @@
 
 ``georeg register IMAGE ORTHO --dem TILE [TILE ...] --vendor-ce90 M`` runs one image
 through the whole chain (orthorectify, match, fit the RPC bias, verify, grade) and writes
-a JSON report. The exit status is 0 for grades A to C, 2 for D and F, and 1 on errors.
+a JSON report. With ``--rpc-out`` it also writes the corrected RPC as ``_RPC.TXT`` text,
+for grades A to C only. The exit status is 0 for grades A to C, 2 for D and F, and 1 on
+errors.
 """
 
 from __future__ import annotations
@@ -17,8 +19,9 @@ from typing import Any
 
 from rasterio.errors import RasterioError
 
+from georeg.geometry.bias import AdjustedRpc, fold_bias
 from georeg.geometry.height import HeightService
-from georeg.parsers.rpc import RpcFormatError, read_rpc, read_rpc_text
+from georeg.parsers.rpc import RpcFormatError, read_rpc, read_rpc_text, rpc_to_text
 from georeg.pipeline import (
     RegisterParams,
     RegisterResult,
@@ -27,6 +30,9 @@ from georeg.pipeline import (
     register,
 )
 from georeg.qa.grade import Grade
+
+#: A folded RPC must project within this of the corrected model (pixels) to be written.
+MAX_FOLD_ERROR_PX = 0.01
 
 
 def _finite(x: float | None) -> float | None:
@@ -82,12 +88,20 @@ def cmd_register(args: argparse.Namespace) -> int:
     params = RegisterParams(tile_px=args.tile_px, nodata=args.nodata)
     result = register(args.image, args.ortho, heights, model, vendor_ce90_m=args.vendor_ce90,
                       eros_c=args.eros_c, params=params, route=args.route)  # fmt: skip
-    text = json.dumps(report(args.image, result), indent=2)
+    out = report(args.image, result)
+    passed = result.grade.grade < Grade.D
+    if args.rpc_out and passed and result.bias is not None:
+        folded = fold_bias(AdjustedRpc(model, result.bias))
+        if not folded.max_error_px <= MAX_FOLD_ERROR_PX:
+            raise ValueError(f"corrected RPC fold is off by {folded.max_error_px:.3g} px")
+        args.rpc_out.write_text(rpc_to_text(folded.model))
+        out["rpc_out"] = {"path": str(args.rpc_out), "fold_error_px": folded.max_error_px}
+    text = json.dumps(out, indent=2)
     if args.out:
         args.out.write_text(text + "\n")
     else:
         print(text)
-    return 2 if result.grade.grade >= Grade.D else 0
+    return 0 if passed else 2
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -106,6 +120,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--tile-px", type=int, default=RegisterParams().tile_px)
     sp.add_argument("--nodata", type=float, help="image no-data value")
     sp.add_argument("--out", type=Path, help="write the report here instead of stdout")
+    sp.add_argument("--rpc-out", type=Path, metavar="PATH",
+                    help="write the corrected RPC (_RPC.TXT text); grades A to C only")  # fmt: skip
     sp.set_defaults(fn=cmd_register)
     return p
 
