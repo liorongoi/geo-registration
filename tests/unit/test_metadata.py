@@ -158,28 +158,31 @@ def test_pleiades_neo(tmp_path: Path) -> None:
 
 
 PHR = "PHR1B_MS_202001011030000_SEN_0000000001-2"
+#: Pléiades spectral ranges, nanometres (made-up values near the published ones).
+P, B0, B1, B2, B3 = (("P", 470, 830), ("B0", 430, 550), ("B1", 490, 610), ("B2", 600, 720),
+                     ("B3", 750, 950))  # fmt: skip
+MS = (B0, B1, B2, B3)
 
 
-def _phr(
-    folder: Path, display: tuple[str, str, str], ids: tuple[str, ...] = ("B0", "B1", "B2", "B3")
-) -> Path:
-    """A Pléiades primary product GDAL's DIMAP driver opens: one image of the bands
-    ``ids`` (in file order), its DIM_*.XML."""
-    count = len(ids)
+def _phr(folder: Path, bands: tuple[tuple[str, float, float], ...] = MS) -> Path:
+    """A Pléiades primary product GDAL's DIMAP driver opens: one image of ``bands`` (ID
+    and spectral range in nanometres, in file order) and its DIM_*.XML."""
+    count = len(bands)
     _image(folder / f"IMG_{PHR}_R1C1.TIF", count)
-    red, green, blue = display
-    radiance = "".join(f"<Band_Radiance><BAND_ID>{i}</BAND_ID><GAIN>1.0</GAIN></Band_Radiance>"
-                       for i in ids)  # fmt: skip
+    ranges = "".join(
+        f"<Band_Spectral_Range><BAND_ID>{i}</BAND_ID><MEASURE_UNIT>nanometer</MEASURE_UNIT>"
+        f"<MIN>{lo}</MIN><MAX>{hi}</MAX></Band_Spectral_Range>"
+        for i, lo, hi in bands
+    )
     raster = f"""<Raster_Data><Data_Access><DATA_FILE_FORMAT>image/tiff</DATA_FILE_FORMAT>
       <Data_Files><Data_File tile_R="1" tile_C="1">
       <DATA_FILE_PATH href="IMG_{PHR}_R1C1.TIF"/></Data_File></Data_Files></Data_Access>
       <Raster_Dimensions><NROWS>8</NROWS><NCOLS>8</NCOLS><NBANDS>{count}</NBANDS>
       </Raster_Dimensions><Raster_Display><Band_Display_Order>
-      <RED_CHANNEL>{red}</RED_CHANNEL><GREEN_CHANNEL>{green}</GREEN_CHANNEL>
-      <BLUE_CHANNEL>{blue}</BLUE_CHANNEL><ALPHA_CHANNEL>B3</ALPHA_CHANNEL>
-      </Band_Display_Order></Raster_Display></Raster_Data>
+      <RED_CHANNEL>B2</RED_CHANNEL><GREEN_CHANNEL>B1</GREEN_CHANNEL>
+      <BLUE_CHANNEL>B0</BLUE_CHANNEL></Band_Display_Order></Raster_Display></Raster_Data>
       <Radiometric_Data><Radiometric_Calibration><Instrument_Calibration>
-      <Band_Measurement_List>{radiance}</Band_Measurement_List>
+      <Band_Measurement_List>{ranges}</Band_Measurement_List>
       </Instrument_Calibration></Radiometric_Calibration></Radiometric_Data>"""
     doc = (
         DIMAP.replace("<Dataset_Sources>", '<Metadata_Identification><METADATA_FORMAT '
@@ -195,48 +198,57 @@ def _phr(
 
 def test_pleiades_through_its_dimap(tmp_path: Path) -> None:
     # Opened by its DIM_*.XML (GDAL's DIMAP driver) or by its image, the same metadata.
-    dim = _phr(tmp_path, ("B2", "B1", "B0"))
+    dim = _phr(tmp_path)
     for path in (dim, tmp_path / f"IMG_{PHR}_R1C1.TIF"):
         m = _read(path)
         assert m.satellite == "PHR 1B"
         assert (m.off_nadir_deg, m.incidence_deg, m.sun_elevation_deg) == (12.04, 13.2, 35.5)
-        assert m.bands == ("B", "G", "R", "?")  # B3, shown as alpha, is near infrared
+        assert m.bands == ("B", "G", "R", "N")
         assert image_band(4, m) == (3, 2, 1)
 
 
-B = ("B2", "B1", "B0")
-
-
 @pytest.mark.parametrize(
-    ("ids", "display", "bands"),
+    ("bands", "colours"),
     [
-        (("P",), ("P", "P", "P"), ("P",)),
-        (("B2", "B1", "B0"), B, ("R", "G", "B")),  # natural colour, stored red first
-        (("B3", "B2", "B1"), ("B3", "B2", "B1"), ("R", "G", "B")),  # false colour
-        (("R", "G", "B"), ("R", "G", "B"), ("R", "G", "B")),  # Pléiades Neo
-        (("B0", "B1", "B3"), B, None),  # a shown band is not in the file
-        (("B0", "B1", "B2", "B3"), ("B2", "B2", "B0"), None),  # one band shown twice
-        (("B0", "B0", "B2", "B3"), B, None),  # one band listed twice
-        (("B0",), ("B0", "B0", "B0"), None),  # one band that is not panchromatic
+        ((P,), ("P",)),
+        ((B2, B1, B0), ("R", "G", "B")),  # natural colour, stored red first
+        ((B3, B2, B1), ("N", "R", "G")),  # false colour: no blue, so --bands
+        (  # Pléiades Neo
+            (
+                ("R", 620, 690),
+                ("G", 490, 610),
+                ("B", 450, 520),
+                ("NIR", 765, 880),
+                ("RE", 700, 750),
+                ("DB", 400, 450),
+            ),
+            ("R", "G", "B", "N", "RE", "C"),
+        ),
+        ((B0,), None),  # one band that is not panchromatic
     ],
 )
-def test_dimap_band_order(
+def test_dimap_band_colours(
     tmp_path: Path,
-    ids: tuple[str, ...],
-    display: tuple[str, str, str],
-    bands: tuple[str, ...] | None,
+    bands: tuple[tuple[str, float, float], ...],
+    colours: tuple[str, ...] | None,
 ) -> None:
-    assert _read(_phr(tmp_path, display, ids)).bands == bands
+    assert _read(_phr(tmp_path, bands)).bands == colours
 
 
 def test_dimap_band_list_must_fit_the_file(tmp_path: Path) -> None:
-    _phr(tmp_path, B)
+    _phr(tmp_path)
     _image(tmp_path / f"IMG_{PHR}_R1C1.TIF", 3)  # the DIMAP lists 4 bands
     assert _read(tmp_path / f"IMG_{PHR}_R1C1.TIF").bands is None
 
 
+def test_dimap_band_without_a_range(tmp_path: Path) -> None:
+    dim = _phr(tmp_path)
+    dim.write_text(dim.read_text().replace("<MAX>720</MAX>", ""))
+    assert _read(dim).bands is None
+
+
 def test_dimap_with_an_unreadable_image(tmp_path: Path) -> None:
-    dim = _phr(tmp_path, B)
+    dim = _phr(tmp_path)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", NotGeoreferencedWarning)
         with rasterio.open(dim) as src:

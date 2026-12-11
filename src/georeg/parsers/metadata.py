@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 import re
+import warnings
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,6 +25,7 @@ from typing import Final
 import rasterio
 from rasterio._err import CPLE_BaseError
 from rasterio.enums import ColorInterp
+from rasterio.errors import NotGeoreferencedWarning
 from rasterio.io import DatasetReader
 
 from georeg.geometry.ortho import Band
@@ -99,28 +101,35 @@ def _worldview(imd: dict[str, str], count: int) -> SensorMetadata:
     )
 
 
-_BAND_ID: Final = re.compile(r"Band_Measurement_List\.Band_Radiance(?:_(\d+))?\.BAND_ID$")
+_SPECTRAL: Final = re.compile(r"Band_Measurement_List\.Band_Spectral_Range(?:_(\d+))?\.(\w+)$")
+#: Colours by the centre of a band's spectral range, micrometres (upper bounds): deep
+#: blue ("C", as WorldView's coastal), blue, green, red, red edge, near infrared.
+_BY_WAVELENGTH: Final = ((0.45, "C"), (0.52, "B"), (0.59, "G"), (0.70, "R"), (0.75, "RE"),
+                         (1.0, "N"))  # fmt: skip
 
 
 def _dimap_bands(imd: dict[str, str], count: int) -> tuple[str, ...] | None:
-    """The band colours from the DIMAP: the band IDs in file order (``Band_Radiance``
-    blocks, one per band of the file, in order; so on the Pléiades 1B MS sample, B0..B3,
-    which matched as blue, green, red) and the IDs ``Band_Display_Order`` shows as red,
-    green and blue. None when they do not fit a file of ``count`` bands."""
-    numbered = sorted((int(m[1] or 1), v.strip().upper())
-                      for k, v in imd.items() if (m := _BAND_ID.search(k)))  # fmt: skip
-    ids = [i for _, i in numbered]
-    if len(ids) != count or len(set(ids)) != count:
+    """The band colours from the DIMAP's ``Band_Spectral_Range`` blocks, one per band of
+    the file in file order (as GDAL's DIMAP driver reads them; on the Pléiades 1B MS
+    sample B0..B3, blue, green, red, near infrared, which matched as such): the centre of
+    each band's range gives its colour. None when the blocks do not fit a file of
+    ``count`` bands."""
+    blocks: dict[int, dict[str, str]] = {}
+    for k, v in imd.items():
+        if m := _SPECTRAL.search(k):
+            blocks.setdefault(int(m[1] or 1), {})[m[2]] = v.strip()
+    if sorted(blocks) != list(range(1, count + 1)):
         return None
     if count == 1:
-        return ("P",) if ids[0] in ("P", "PAN") else None
-    shown = [next((v.strip().upper() for k, v in imd.items()
-                   if k.endswith(f"Band_Display_Order.{c}_CHANNEL")), None)
-             for c in ("RED", "GREEN", "BLUE")]  # fmt: skip
-    if len(set(shown)) != 3 or not all(i in ids for i in shown):
-        return None
-    colour = dict(zip(shown, "RGB", strict=True))
-    return tuple(colour.get(i, "?") for i in ids)
+        return ("P",) if blocks[1].get("BAND_ID", "").upper() in ("P", "PAN") else None
+    colours = []
+    for block in (blocks[i] for i in range(1, count + 1)):
+        low, high = _float(block.get("MIN")), _float(block.get("MAX"))
+        if low is None or high is None:
+            return None
+        centre = (low + high) / 2 * (1e-3 if block.get("MEASURE_UNIT") == "nanometer" else 1)
+        colours.append(next((c for top, c in _BY_WAVELENGTH if centre < top), "?"))
+    return tuple(colours)
 
 
 def _dimap(imd: dict[str, str], count: int) -> SensorMetadata:
@@ -188,17 +197,19 @@ def _nrsc(path: Path) -> SensorMetadata:
 def _vendor_tags(src: DatasetReader) -> tuple[dict[str, str], dict[str, str]]:
     """GDAL's ``IMD`` and ``IMAGERY`` metadata of ``src``. GDAL's DIMAP driver (a product
     opened by its ``DIM_*.XML``) fills neither, so they come from the first image file the
-    DIMAP names that has them: its reader finds the same ``DIM_*.XML``. An image file
-    that does not open raises (the run could not read its pixels either)."""
+    DIMAP names: its reader finds the same ``DIM_*.XML`` (every tile's does). An image
+    file that does not open raises (the run could not read its pixels either)."""
     imd, imagery = src.tags(ns="IMD"), src.tags(ns="IMAGERY")
     if imd or src.driver != "DIMAP":
         return imd, imagery
-    for name in src.files:
-        if not name.upper().endswith(".XML"):
-            with rasterio.open(name) as image:
-                if tags := image.tags(ns="IMD"):
-                    return tags, image.tags(ns="IMAGERY")
-    return imd, imagery
+    image_file = next((n for n in src.files if not n.upper().endswith(".XML")), None)
+    if image_file is None:
+        return imd, imagery
+    with warnings.catch_warnings():
+        # Raw (Level-1) imagery has no geotransform, which is expected here.
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(image_file) as image:
+            return image.tags(ns="IMD"), image.tags(ns="IMAGERY")
 
 
 def read_metadata(src: DatasetReader) -> SensorMetadata:
