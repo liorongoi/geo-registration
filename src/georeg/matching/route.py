@@ -38,7 +38,7 @@ from georeg.geometry._kernels import F32
 from georeg.matching import roma
 from georeg.matching.classical import TileMatches
 from georeg.matching.cpu_route import match_tile_cfog, match_tile_cpu
-from georeg.matching.learned import MANIFEST, LearnedModels, match_tile_learned, weights_root
+from georeg.matching.learned import LearnedModels, match_tile_learned, weights_missing
 
 ENV_VAR: Final = "GEOREG_ROUTE"
 MATCHER_ENV_VAR: Final = "GEOREG_MATCHER"
@@ -64,13 +64,11 @@ class RouteMatcher:
     #: Builds the tile matcher for the job's device, so a GPU matcher runs where the job
     #: runs (``cuda:1`` stays ``cuda:1``).
     build: Callable[[ComputeDevice], TileMatcher]
-    #: Whether it can run here (a learned matcher needs its fetched weights).
-    available: Callable[[], bool] = lambda: True
+    #: What it lacks to run here (a learned matcher needs its fetched weights), or None.
+    missing: Callable[[], str | None] = lambda: None
     #: Whether the route may take it on its own (first choice or fallback); if not, it
     #: runs only when named, or as the pipeline's steep-terrain fallback.
     automatic: bool = True
-    #: The weights manifest it needs, next to ``georeg/matching/learned.py``, if any.
-    weights: str = ""
 
 
 def _sift_matcher(_: ComputeDevice) -> TileMatcher:
@@ -118,16 +116,14 @@ MATCHERS: dict[Route, dict[str, RouteMatcher]] = {
         "aliked-lightglue": RouteMatcher(
             "learned",
             _aliked_matcher,
-            available=lambda: weights_root() is not None,
-            weights=MANIFEST,
+            missing=weights_missing,
         ),
         # Steep terrain only: about twenty times slower than CFOG (see georeg.matching.roma).
         ROMA: RouteMatcher(
             "learned",
             _roma_matcher,
-            available=lambda: roma.installed() and weights_root(roma.MANIFEST) is not None,
+            missing=roma.missing,
             automatic=False,
-            weights=roma.MANIFEST,
         ),
     },
 }
@@ -138,7 +134,7 @@ AUTO_GPU: bool = False
 
 def _available(route: Route) -> bool:
     """Whether the route can run here: its default (first) matcher can."""
-    return next(iter(MATCHERS[route].values())).available()
+    return next(iter(MATCHERS[route].values())).missing() is None
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +151,8 @@ class JobRoute:
     #: The matcher to run again with when this one grades poorly: the next one the route
     #: offers, when the job left the choice to the route (None when it chose one).
     fallback: str | None = None
+    #: Whether the job named its route or matcher (else ``auto`` chose both).
+    requested: bool = False
 
     def match_tile(
         self, eo: F32, ref: F32, eo_weight: F32 | None = None, ref_weight: F32 | None = None
@@ -184,11 +182,11 @@ def choose_route(
     env = os.environ.get(MATCHER_ENV_VAR, "").strip().lower()
     name = (matcher or "").strip().lower() or (env if env in offered else "")
     if not name:  # the route's choice: its first matcher, then down its list
-        return _job(route, device, offered[0], _next(route, offered[0]))
+        return _job(route, device, offered[0], _next(route, offered[0]), request != "auto")
     if name not in offered:
         raise ValueError(f"the {route.value} route has no matcher {name!r}; "
                          f"expected {', '.join(offered)}")  # fmt: skip
-    return _job(route, device, name, None)
+    return _job(route, device, name, None, requested=True)
 
 
 def _next(route: Route, name: str) -> str | None:
@@ -198,15 +196,13 @@ def _next(route: Route, name: str) -> str | None:
     return next((n for n in later if MATCHERS[route][n].automatic), None)
 
 
-def _job(route: Route, device: ComputeDevice, name: str, fallback: str | None) -> JobRoute:
+def _job(
+    route: Route, device: ComputeDevice, name: str, fallback: str | None, requested: bool
+) -> JobRoute:
     m = MATCHERS[route][name]
-    if name == ROMA and not roma.installed():
-        raise ValueError("the matcher 'roma' needs its optional package: pip install georeg[roma]")
-    if not m.available():
-        raise ValueError(f"the {route.value} route's matcher {name!r} needs the matcher "
-                         f"weights: fetch georeg/matching/{m.weights} and set GEOREG_WEIGHTS "
-                         "to their root")  # fmt: skip
-    return JobRoute(route, device, name, m.family, m.build(device), fallback)
+    if (lacks := m.missing()) is not None:
+        raise ValueError(f"the {route.value} route's matcher {name!r} needs {lacks}")
+    return JobRoute(route, device, name, m.family, m.build(device), fallback, requested)
 
 
 def fallback_route(job: JobRoute) -> JobRoute | None:
@@ -214,4 +210,4 @@ def fallback_route(job: JobRoute) -> JobRoute | None:
     with the next fallback after it, if the route has one."""
     if job.fallback is None:
         return None
-    return _job(job.route, job.device, job.fallback, _next(job.route, job.fallback))
+    return _job(job.route, job.device, job.fallback, _next(job.route, job.fallback), job.requested)

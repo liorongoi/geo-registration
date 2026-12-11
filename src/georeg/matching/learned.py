@@ -84,6 +84,15 @@ def weights_root(manifest: str = MANIFEST) -> Path | None:
     return root if all(item_path(root, m, it).is_file() for it in m.items) else None
 
 
+def weights_missing(manifest: str = MANIFEST) -> str | None:
+    """What a matcher with the weights of ``manifest`` lacks here, or None."""
+    if weights_root(manifest) is not None:
+        return None
+    return (
+        f"the matcher weights: fetch georeg/matching/{manifest} and set {WEIGHTS_ENV} to their root"
+    )
+
+
 def load_weights(
     item_id: str, root: Path | None = None, manifest: str = MANIFEST
 ) -> dict[str, torch.Tensor]:
@@ -125,9 +134,6 @@ class LearnedModels:
         cls, device: ComputeDevice, root: Path | None = None, params: LearnedParams | None = None
     ) -> LearnedModels:
         """Load the weights from ``root`` (default ``$GEOREG_WEIGHTS``) onto ``device``."""
-        root = root.expanduser() if root is not None else _env_root()
-        if root is None:
-            raise RuntimeError(f"set {WEIGHTS_ENV} to the matcher weights' root directory")
         p = params or LearnedParams()
         aliked = ALIKED(model_name="aliked-n16", max_num_keypoints=p.max_keypoints)
         aliked.load_state_dict(load_weights("aliked-n16", root))

@@ -14,7 +14,7 @@ import torch
 
 from georeg.compute import select_device
 from georeg.geometry.synthetic import texture
-from georeg.matching import learned, roma
+from georeg.matching import roma
 from georeg.matching.roma import RomaParams, match_tile_roma
 
 
@@ -106,7 +106,7 @@ def test_load_passes_the_checksummed_weights(
     def load_weights(item: str, root: Path, manifest: str) -> dict[str, str]:
         return {"item": item, "manifest": manifest}
 
-    monkeypatch.setattr(learned, "load_weights", load_weights)
+    monkeypatch.setattr(roma, "load_weights", load_weights)
     assert roma.load(select_device("cpu"), tmp_path) == "model"
     assert seen["weights"] == {"item": "roma-outdoor", "manifest": roma.MANIFEST}
     assert seen["dinov2_weights"] == {"item": "dinov2-vitl14", "manifest": roma.MANIFEST}
@@ -127,3 +127,13 @@ def test_installed_tracks_the_optional_package(monkeypatch: pytest.MonkeyPatch) 
     assert not roma.installed()
     monkeypatch.setattr(roma.importlib.util, "find_spec", lambda name: object())
     assert roma.installed()
+
+
+def test_missing_names_the_package_then_the_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(roma, "installed", lambda: False)
+    assert "pip install georeg[roma]" in (roma.missing() or "")
+    monkeypatch.setattr(roma, "installed", lambda: True)
+    monkeypatch.setattr(roma, "weights_missing", lambda manifest: f"fetch {manifest}")
+    assert roma.missing() == f"fetch {roma.MANIFEST}"
+    monkeypatch.setattr(roma, "weights_missing", lambda manifest: None)
+    assert roma.missing() is None

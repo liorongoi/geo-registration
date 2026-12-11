@@ -137,7 +137,7 @@ def stretch(tile: F32, weight: F32 | None, min_weight: float) -> tuple[F32, Bool
     return out, valid
 
 
-def _to_u8(
+def to_u8(
     tile: F32, weight: F32 | None, min_weight: float
 ) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]:
     """8-bit image (:func:`stretch` to the full 8-bit range) and the detection mask
@@ -299,7 +299,7 @@ def detect_features(
     tile: F32, weight: F32 | None = None, params: SiftParams = SiftParams()
 ) -> TileFeatures:
     """SIFT keypoints of a tile, away from pixels whose weight is below ``min_weight``."""
-    img, mask = _to_u8(tile, weight, params.min_weight)
+    img, mask = to_u8(tile, weight, params.min_weight)
     return TileFeatures(*_detect(cv2.SIFT.create(nfeatures=params.max_features), img, mask))
 
 

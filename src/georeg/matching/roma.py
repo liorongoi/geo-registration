@@ -25,7 +25,8 @@ import torch
 
 from georeg.compute.device import ComputeDevice
 from georeg.geometry._kernels import F32
-from georeg.matching.classical import MIN_FIT, TileMatches, fit_local_affine, no_matches, stretch
+from georeg.matching.classical import MIN_FIT, TileMatches, fit_local_affine, no_matches, to_u8
+from georeg.matching.learned import load_weights, weights_missing
 
 MANIFEST = "weights-roma.toml"
 
@@ -67,12 +68,17 @@ def installed() -> bool:
     return importlib.util.find_spec("romatch") is not None
 
 
+def missing() -> str | None:
+    """What RoMa lacks here (its package or its weights), or None."""
+    if not installed():
+        return "its optional package: pip install georeg[roma]"
+    return weights_missing(MANIFEST)
+
+
 def load(device: ComputeDevice, root: Path | None = None) -> RomaModel:
     """RoMa outdoor on ``device``, its weights from ``root`` (default ``$GEOREG_WEIGHTS``)
     after their checksums."""
     from romatch import roma_outdoor  # noqa: PLC0415 (optional dependency)
-
-    from georeg.matching.learned import load_weights  # noqa: PLC0415 (import cycle)
 
     dev = device.torch_device
     model: RomaModel = roma_outdoor(
@@ -102,12 +108,13 @@ def match_tile_roma(
 
     if np.shape(eo) != np.shape(ref):
         raise ValueError("eo and ref tiles must have the same shape")
-    a, va = stretch(eo, eo_weight, params.min_weight)
-    b, vb = stretch(ref, ref_weight, params.min_weight)
+    a, ma = to_u8(eo, eo_weight, params.min_weight)
+    b, mb = to_u8(ref, ref_weight, params.min_weight)
+    va, vb = ma.view(bool), mb.view(bool)
     if not (va.any() and vb.any()):
         return no_matches()
-    # RoMa resizes, normalises and converts to RGB itself from 8-bit images.
-    ia, ib = (Image.fromarray(np.round(x * 255).astype(np.uint8)).convert("RGB") for x in (a, b))
+    # RoMa resizes and normalises 8-bit RGB images itself.
+    ia, ib = (Image.fromarray(x).convert("RGB") for x in (a, b))
     h, w = a.shape
     gpu = [] if device.type == "cpu" else [device.index or 0]
     with torch.inference_mode():

@@ -19,7 +19,6 @@ import dataclasses
 import functools
 import itertools
 import math
-import os
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields
@@ -47,9 +46,7 @@ from georeg.geometry.bias import (
 from georeg.geometry.height import M_PER_DEG, HeightService
 from georeg.geometry.ortho import WGS84, Band, TargetGrid, orthorectify, read_reference
 from georeg.geometry.rpc import RpcModel
-from georeg.matching.route import ENV_VAR as ROUTE_ENV_VAR
 from georeg.matching.route import (
-    MATCHER_ENV_VAR,
     MATCHERS,
     ROMA,
     JobRoute,
@@ -551,59 +548,44 @@ def register(
                             params=params, dev=dev, aoi=aoi, le90=le90)  # fmt: skip
     job = choose_route(dev, route, matcher)
     result = run(job)
+    notes: list[str] = []  # how the result came to be, added to its own warnings
     while result.grade.grade >= Grade.D and (alt := fallback_route(job)) is not None:
         job = alt
-        first = result.grade.grade.name
-        try:
-            other = run(alt)
-        except Exception as e:  # the result so far still stands
-            result = _with_warning(result, f"matcher {result.matcher} graded {first}; its "
-                                   f"fallback {alt.matcher} failed ({type(e).__name__}: {e}); "
-                                   f"kept {result.matcher}")  # fmt: skip
-            break
-        keep = other if _rank(other) < _rank(result) else result
-        result = _with_warning(
-            keep,
-            f"matcher {result.matcher} graded {first}, so {alt.matcher} was also run "
-            f"(graded {other.grade.grade.name}); kept {keep.matcher}",
-        )
-    asked = (route or os.environ.get(ROUTE_ENV_VAR, "")).strip().lower() not in ("", "auto")
+        why = f"matcher {result.matcher} graded {result.grade.grade.name}"
+        result = _also_run(result, run, alt, why, notes)
     if (
         params.steep_fallback_share is not None
         and steep >= params.steep_fallback_share
         and result.grade.grade >= Grade.B
         and dev.is_gpu
-        and not asked  # neither a route nor a matcher asked for
-        and not (matcher or os.environ.get(MATCHER_ENV_VAR, "").strip())
-        and MATCHERS[Route.GPU][ROMA].available()
+        and not job.requested
+        and MATCHERS[Route.GPU][ROMA].missing() is None
     ):
-        result = _steep_fallback(result, run, dev, steep)
-    return result
+        why = f"{steep:.0%} of the DEM is steep and matcher {result.matcher} graded "
+        why += result.grade.grade.name
+        result = _also_run(result, run, choose_route(dev, Route.GPU.value, ROMA), why, notes)
+    return dataclasses.replace(result, warnings=(*result.warnings, *notes)) if notes else result
 
 
-def _steep_fallback(
+def _also_run(
     result: RegisterResult,
     run: Callable[[JobRoute], RegisterResult],
-    dev: ComputeDevice,
-    steep: float,
+    alt: JobRoute,
+    why: str,
+    notes: list[str],
 ) -> RegisterResult:
-    """``result``, or RoMa's on the GPU route if it ranks better (steep terrain)."""
-    first = result.grade.grade.name
-    why = f"{steep:.0%} of the DEM is steep and matcher {result.matcher} graded {first}"
+    """``result``, or ``alt``'s if it ranks better; adds a note saying ``why`` it ran and
+    which was kept. A failed ``alt`` leaves ``result`` standing."""
     try:
-        other = run(choose_route(dev, Route.GPU.value, ROMA))
+        other = run(alt)
     except Exception as e:  # the result so far still stands
-        return _with_warning(result, f"{why}; RoMa failed ({type(e).__name__}: {e}); "
-                             f"kept {result.matcher}")  # fmt: skip
-    keep = result
-    if _rank(other) < _rank(result):  # keep the notes on how it came to RoMa
-        keep = dataclasses.replace(other, warnings=(*result.warnings, *other.warnings))
-    return _with_warning(keep, f"{why}, so RoMa was also run (graded "
-                         f"{other.grade.grade.name}); kept {keep.matcher}")  # fmt: skip
-
-
-def _with_warning(result: RegisterResult, note: str) -> RegisterResult:
-    return dataclasses.replace(result, warnings=(*result.warnings, note))
+        notes.append(f"{why}; {alt.matcher} failed ({type(e).__name__}: {e}); "
+                     f"kept {result.matcher}")  # fmt: skip
+        return result
+    keep = other if _rank(other) < _rank(result) else result
+    notes.append(f"{why}, so {alt.matcher} was also run (graded {other.grade.grade.name}); "
+                 f"kept {keep.matcher}")  # fmt: skip
+    return keep
 
 
 def _rank(r: RegisterResult) -> tuple[int, int, float]:

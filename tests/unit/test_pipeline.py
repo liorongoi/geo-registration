@@ -615,9 +615,7 @@ def test_a_failing_fallback_keeps_the_first_result(
     img, ref = scene
     r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS)
     assert (r.grade.grade, r.matcher) == (Grade.F, "cfog")
-    assert r.warnings == (
-        "matcher cfog graded F; its fallback sift failed (RuntimeError: boom); kept cfog",
-    )
+    assert r.warnings == ("matcher cfog graded F; sift failed (RuntimeError: boom); kept cfog",)
 
 
 @settings(deadline=None)
@@ -690,7 +688,6 @@ def test_steep_scenes_try_roma_after_a_poor_grade(
     monkeypatch.setattr(pipeline, "_register_with", canned)
     roma = route_mod.RouteMatcher("learned", build, automatic=False)
     monkeypatch.setitem(route_mod.MATCHERS[Route.GPU], "roma", roma)
-    monkeypatch.setattr(route_mod.roma, "installed", lambda: True)
     gpu = dataclasses.replace(select_device("cpu"), kind=DeviceKind.MPS)
     img, ref = scene
     steep = dataclasses.replace(PARAMS, steep_fallback_share=0.0)  # the test DEM is gentle
@@ -698,7 +695,7 @@ def test_steep_scenes_try_roma_after_a_poor_grade(
     assert r.matcher == kept
     (note,) = r.warnings
     assert note.startswith("0% of the DEM is steep and matcher cfog graded B")
-    assert ("RoMa failed (RuntimeError: boom)" in note) == (roma_grade is None)
+    assert ("roma failed (RuntimeError: boom)" in note) == (roma_grade is None)
     # Not on a CPU, a scene under the share, with it off, or a route or matcher asked for.
     off = dataclasses.replace(PARAMS, steep_fallback_share=None)
     for device, params, route, matcher in (
@@ -729,7 +726,6 @@ def test_roma_follows_a_failed_fallback_on_steep_scenes(
     monkeypatch.setattr(pipeline, "_register_with", canned)
     roma = route_mod.RouteMatcher("learned", lambda _: lambda *_: no_matches(), automatic=False)
     monkeypatch.setitem(route_mod.MATCHERS[Route.GPU], "roma", roma)
-    monkeypatch.setattr(route_mod.roma, "installed", lambda: True)
     gpu = dataclasses.replace(select_device("cpu"), kind=DeviceKind.MPS)
     img, ref = scene
     steep = dataclasses.replace(PARAMS, steep_fallback_share=0.0)
