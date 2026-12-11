@@ -91,8 +91,8 @@ def test_residual_pattern_finds_coherent_error() -> None:
     p = residual_pattern(line, samp, dx, dy, (10_000, 10_000))
     assert p.z > 5.0
     assert p.moran_i > 0.5
-    # Its size: 0.8 sin(.) peaks at 0.8; the 90th percentile cell is near that.
-    assert 0.6 < p.p90 < 0.95
+    # Its size about the mean: 0.8 sin(.) over the scene swings about +-0.45 around it.
+    assert 0.3 < p.p90 < 0.6
 
 
 def test_a_tiny_pattern_is_significant_but_small() -> None:
@@ -149,6 +149,7 @@ GOOD = GradeInputs(
     correction_m=8.0,
     vendor_ce90_m=5.0,
     pattern_z=0.5,
+    pattern_m=0.0,
 )
 
 
@@ -241,7 +242,13 @@ def test_params_are_configurable() -> None:
 
 _BAD_NUMBERS = [
     ({field: value}, field)
-    for field in ("estimated_ce90_m", "correction_m", "vendor_ce90_m", "verifier_ce90_m")
+    for field in (
+        "estimated_ce90_m",
+        "correction_m",
+        "vendor_ce90_m",
+        "verifier_ce90_m",
+        "pattern_m",
+    )
     for value in (math.nan, math.inf, -1.0)
 ]
 

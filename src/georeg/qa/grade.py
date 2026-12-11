@@ -94,7 +94,7 @@ class GradeInputs:
     #: Moran's I z-score of the residuals (``metrics.residual_pattern``).
     pattern_z: float
     #: Size of that pattern on the ground, metres (``ResidualPattern.p90`` times the GSD).
-    pattern_m: float = 0.0
+    pattern_m: float
     #: EROS C images are never published with their raw RPC (architecture).
     eros_c: bool = False
 
@@ -110,6 +110,7 @@ class GradeInputs:
             correction_m=0.0,
             vendor_ce90_m=vendor_ce90_m,
             pattern_z=0.0,
+            pattern_m=0.0,
             eros_c=eros_c,
         )
 
@@ -136,7 +137,7 @@ _ACTIONS = {
 
 
 def _check(m: GradeInputs) -> None:
-    for name in ("estimated_ce90_m", "correction_m", "verifier_ce90_m"):
+    for name in ("estimated_ce90_m", "correction_m", "verifier_ce90_m", "pattern_m"):
         value = getattr(m, name)
         if value is not None and not (math.isfinite(value) and value >= 0.0):
             raise ValueError(f"{name} must be finite and non-negative")
