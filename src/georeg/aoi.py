@@ -123,20 +123,23 @@ class Aoi:
             float(xy[:, 1].max()),
         )
 
-    def raster(self, grid: TargetGrid) -> AoiRaster:
-        """Rasterise onto ``grid``: membership, and distance to the AOI in metres."""
+    def raster(self, grid: TargetGrid, *, distance: bool = True) -> AoiRaster:
+        """Rasterise onto ``grid``: membership and, with ``distance``, the distance to the
+        AOI in metres (a float32 raster the size of the grid: only weights need it)."""
         shapes = [rasterio.warp.transform_geom(_WGS84, grid.crs, g) for g in self.geometries]
         inside = rasterio.features.rasterize(
             ((s, 1) for s in shapes), out_shape=(grid.height, grid.width),
             transform=grid.transform, fill=0, dtype="uint8", all_touched=True,
         ).astype(bool)  # fmt: skip
         res = math.sqrt(abs(grid.transform.a * grid.transform.e))
-        if inside.any():
-            dist = cv2.distanceTransform((~inside).astype(np.uint8), cv2.DIST_L2, 5) * res
-        else:
+        dist: F32 | None = None
+        if distance and inside.any():
+            dist = cv2.distanceTransform((~inside).astype(np.uint8), cv2.DIST_L2, 5)
+            dist *= np.float32(res)
+        elif distance:
             dist = np.full(inside.shape, np.inf, np.float32)
         width = math.sqrt(float(inside.sum())) * res
-        return AoiRaster(grid, inside, dist.astype(np.float32), width)
+        return AoiRaster(grid, inside, dist, width)
 
 
 def _points(coords: Any) -> list[list[float]]:
@@ -155,8 +158,9 @@ class AoiRaster:
     grid: TargetGrid
     #: (H, W) True inside the AOI.
     inside: np.ndarray
-    #: (H, W) distance to the AOI in metres, 0 inside (inf when the AOI misses the grid).
-    distance_m: F32
+    #: (H, W) distance to the AOI in metres, 0 inside (inf when the AOI misses the grid);
+    #: None when rasterised without it.
+    distance_m: F32 | None
     #: The AOI's size on the grid: the square root of its area, metres (0 when it misses).
     width_m: float
 
@@ -178,6 +182,8 @@ class AoiRaster:
         """Fit weights of map points: 1 inside, ``falloff ** (d / width)`` outside."""
         if not 0.0 <= falloff <= 1.0:
             raise ValueError("falloff must be in [0, 1]")
+        if self.distance_m is None:
+            raise ValueError("weights need an AOI rasterised with its distance")
         ok, r, c = self._index(x, y)
         d = np.where(ok, self.distance_m[r, c], np.inf).astype(np.float64)
         if self.width_m <= 0.0:

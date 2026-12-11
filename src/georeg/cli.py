@@ -108,12 +108,16 @@ def _positive(text: str) -> float:
 
 
 def cmd_register(args: argparse.Namespace) -> int:
-    inputs = [p for p in (args.image, args.rpc) if p is not None and p.exists()]
+    given = (args.image, args.rpc, args.ortho, *args.dem, args.geoid)
+    inputs = [p for p in given if p is not None and p.exists()]
     outputs = [p for p in (args.rpc_out, args.crop_out) if p is not None]
     for o in outputs:
         # samefile, not path equality: macOS and Windows file names ignore case.
         if o.exists() and any(o.samefile(p) for p in inputs):
-            raise ValueError("--rpc-out and --crop-out must not overwrite the input image or RPC")
+            raise ValueError("--rpc-out and --crop-out must not overwrite an input file")
+    written = [p.resolve() for p in (*outputs, args.out) if p is not None]
+    if len(set(written)) < len(written):
+        raise ValueError("--rpc-out, --crop-out and --out must be different files")
     if args.crop_out and args.rpc_scope != RpcScope.AOI:
         raise ValueError("--crop-out goes with --rpc-scope aoi")
     aoi = Aoi.parse(args.aoi) if args.aoi else None
@@ -184,7 +188,8 @@ def _write_outputs(
         _atomic(args.rpc_out, lambda p: p.write_text(rpc_to_text(folded.model)))
         entry["path"] = str(args.rpc_out)
     if args.crop_out and crop is not None:
-        _atomic(args.crop_out, lambda p: write_crop(args.image, p, crop, folded.model))
+        _atomic(args.crop_out, lambda p: write_crop(args.image, p, crop, folded.model,
+                                                    nodata=args.nodata))  # fmt: skip
         entry["crop_path"] = str(args.crop_out)
     return entry
 
@@ -211,7 +216,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--rpc-out",
         type=Path,
         metavar="PATH",
-        help="write the corrected RPC (_RPC.TXT text); grades A to C only",
+        help="write the corrected RPC (_RPC.TXT text); grades A to C only. Scope aoi: "
+        "the RPC of the cropped image (see --crop-out), not of the input image",
     )
     sp.add_argument(
         "--aoi",

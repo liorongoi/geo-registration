@@ -76,7 +76,7 @@ class RegisterParams:
     #: Image no-data value, if the product has one.
     nodata: float | None = None
     #: What the corrected RPC is for, when the job has an area of interest (see
-    #: :mod:`georeg.aoi`): ``image`` ignores it, ``aoi`` fits and outputs for it only,
+    #: :mod:`georeg.aoi`): ``image`` takes none, ``aoi`` fits and outputs for it only,
     #: ``aoi-focus`` favours it and outputs for the whole image. Operator parameter.
     scope: RpcScope = RpcScope.IMAGE
     #: ``aoi-focus``: tie points one AOI width outside the AOI weigh this much in the fit.
@@ -158,10 +158,16 @@ def open_image(path: str | Path) -> DatasetReader:
 
 
 def write_crop(
-    image: str | Path, out: str | Path, crop: tuple[int, int, int, int], rpc: RpcModel
+    image: str | Path,
+    out: str | Path,
+    crop: tuple[int, int, int, int],
+    rpc: RpcModel,
+    *,
+    nodata: float | None = None,
 ) -> None:
     """Write the ``crop`` (row0, col0, rows, cols) of ``image`` as a GeoTIFF carrying
-    ``rpc``, the crop's own RPC (pixel (0, 0) at the crop's corner)."""
+    ``rpc``, the crop's own RPC (pixel (0, 0) at the crop's corner). ``nodata`` is the
+    image's no-data value when its file does not declare it."""
     from rasterio.rpc import RPC  # noqa: PLC0415 (only this writer needs it)
 
     from georeg.parsers.rpc import rpc_to_gdal_metadata  # noqa: PLC0415 (parsers import us)
@@ -170,8 +176,9 @@ def write_crop(
     with open_image(image) as src:
         data = src.read(window=Window(c0, r0, cols, rows))
         profile = {"driver": "GTiff", "width": cols, "height": rows, "count": src.count,
-                   "dtype": src.dtypes[0], "nodata": src.nodata, "compress": "deflate",
-                   "tiled": True, "rpcs": RPC.from_gdal(rpc_to_gdal_metadata(rpc))}  # fmt: skip
+                   "dtype": src.dtypes[0], "compress": "deflate", "tiled": True,
+                   "nodata": nodata if src.nodata is None else src.nodata,
+                   "rpcs": RPC.from_gdal(rpc_to_gdal_metadata(rpc))}  # fmt: skip
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", NotGeoreferencedWarning)
         with rasterio.open(out, "w", **profile) as dst:
@@ -309,12 +316,13 @@ def _aoi_blocks(grid: TargetGrid, params: RegisterParams) -> CheckBlocks:
 def _aoi_grid(aoi: Aoi, grid: TargetGrid, params: RegisterParams) -> tuple[TargetGrid, AoiRaster]:
     """The AOI on the job's grid; for scope ``aoi``, the grid shrinks to the AOI (plus the
     tile overlap), so only tiles there are matched."""
-    ar = aoi.raster(grid)
+    focus = params.scope is RpcScope.AOI_FOCUS  # only its weights need the distance
+    ar = aoi.raster(grid, distance=focus)
     if not ar.inside.any():
         raise ValueError("the AOI does not overlap the image")
     if params.scope is RpcScope.AOI:
         grid = _sub_grid(grid, ar.inside, margin=params.tile_overlap_px)
-        ar = aoi.raster(grid)
+        ar = aoi.raster(grid, distance=False)
     return grid, ar
 
 
@@ -336,6 +344,11 @@ def _crop(
     and the ground box its RPC is valid for (the AOI's lon/lat box, heights in it)."""
     rows, cols = np.nonzero(ar.inside)
     pick = np.linspace(0, rows.size - 1, min(rows.size, 4096)).astype(np.intp)
+    # Plus each row's first and last AOI pixel: the projection is near affine over an AOI,
+    # so the crop's extremes lie there, and an even sample in raster order can miss them.
+    first = np.flatnonzero(np.r_[True, rows[1:] != rows[:-1]])
+    last = np.r_[first[1:] - 1, rows.size - 1]
+    pick = np.unique(np.concatenate([pick, first, last]))
     t = ar.grid.transform
     x, y = t.c + (cols[pick] + 0.5) * t.a, t.f + (rows[pick] + 0.5) * t.e
     lon, lat = (np.asarray(v) for v in rasterio.warp.transform(ar.grid.crs, WGS84, x, y))
@@ -479,7 +492,10 @@ def register(
             if ar is not None and in_aoi is not None:
                 inside, outside = _split_check(ar, blocks, ver, params.verify)
                 if dense is not None and family is not None:
-                    inside = check(dense, family)
+                    # The dense blocks span the AOI's box: only those in the AOI count.
+                    inside = (
+                        _split_check(ar, dense, check(dense, family), params.verify)[0] or inside
+                    )
                 crop = ground = None
                 if scope is RpcScope.AOI:
                     crop, ground = _crop(src, AdjustedRpc(model, fit.bias), heights, ar)

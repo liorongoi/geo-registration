@@ -295,6 +295,24 @@ def test_cli_refuses_to_overwrite_the_input_rpc(
     assert rpc_in.read_text().startswith("LINE_OFF")
 
 
+def test_cli_refuses_to_overwrite_the_orthophoto(
+    cli_args: list[str], scene: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = [*cli_args, "--vendor-ce90", "10", "--rpc-scope", "aoi", "--aoi", "0,0,1,1"]
+    assert cli.main([*args, "--crop-out", str(scene[1])]) == 1
+    assert "must not overwrite" in capsys.readouterr().err
+    assert scene[1].exists()
+
+
+def test_cli_refuses_one_path_for_two_outputs(
+    cli_args: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    same = str(tmp_path / "out.tif")
+    args = [*cli_args, "--vendor-ce90", "10", "--rpc-scope", "aoi", "--aoi", "0,0,1,1"]
+    assert cli.main([*args, "--rpc-out", same, "--crop-out", same]) == 1
+    assert "different files" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     ("n", "size", "overlap"), [(100, 512, 64), (512, 512, 0), (1100, 512, 64), (2108, 1024, 64)]
 )

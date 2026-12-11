@@ -108,5 +108,15 @@ def test_raster_of_an_aoi_off_the_grid() -> None:
     ar = Aoi.box(150.0, 0.0, 160.0, 10.0).raster(GRID)
     assert not ar.inside.any()
     assert ar.width_m == 0.0
+    assert ar.distance_m is not None
     assert np.isinf(ar.distance_m).all()
     np.testing.assert_array_equal(ar.weights([15.0], [5.0], 0.1), [0.0])
+
+
+def test_raster_without_distance() -> None:
+    ar = BOX.raster(GRID, distance=False)
+    assert ar.distance_m is None
+    assert ar.inside.sum() == BOX.raster(GRID).inside.sum()
+    np.testing.assert_array_equal(ar.contains([15.0], [5.0]), [True])
+    with pytest.raises(ValueError, match="distance"):
+        ar.weights([15.0], [5.0], 0.1)
