@@ -17,6 +17,7 @@ so this module is tested against GDAL's warper, which the verifier uses.
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -333,6 +334,75 @@ def resample(
     return out, valid
 
 
+#: Whether a file's overviews match its pixels, by (file name, band, size): checked once
+#: each. The size is in the key so a reused path (a /vsimem benchmark file rewritten at
+#: another size) is checked again.
+_OVERVIEWS_AGREE: dict[tuple[str, Band, int, int], bool] = {}
+
+#: Where windows are tried, as fractions of the image (row, column): the centre first.
+_PROBES = ((0.5, 0.5), (0.25, 0.25), (0.25, 0.75), (0.75, 0.25), (0.75, 0.75))
+
+
+def overviews_agree(src: DatasetReader, band: Band = 1) -> bool:
+    """Whether the overviews GDAL would read for ``src`` match its full-resolution pixels.
+
+    Some products ship overviews that do not (Cartosat-3 sample: external Erdas
+    ``.rrd`` overviews that read as all zeros, so every reduced tile came back empty).
+    A window of up to 512 px, at the image centre or, if that has no data, at the first
+    of four other places that has, is read at full resolution and averaged by each
+    overview's factor, and read again reduced (from that overview). They disagree when an
+    overview has data in fewer than half the places the image has, or is flat where the
+    image is not; nothing finer is judged, since overviews made by nearest-neighbour
+    sampling differ from block means by design. Files without overviews agree (GDAL then
+    averages the pixels itself). Checked once per file and band. :func:`resample` reduces
+    the pixels of a file whose overviews disagree itself.
+    """
+    key = (src.name, band, src.width, src.height)
+    if key not in _OVERVIEWS_AGREE:
+        factors = tuple(src.overviews(band[0] if isinstance(band, tuple) else band))
+        _OVERVIEWS_AGREE[key] = _check_overviews(src, band, factors)
+    return _OVERVIEWS_AGREE[key]
+
+
+def _check_overviews(src: DatasetReader, band: Band, factors: tuple[int, ...]) -> bool:
+    n = min(512, src.height, src.width)
+    usable = [f for f in factors if n // f >= 2]
+    if not usable:
+        return True  # too small to tell; such images are read at full resolution anyway
+    for fr, fc in _PROBES:
+        r = min(max(int(fr * src.height) - n // 2, 0), src.height - n)
+        c = min(max(int(fc * src.width) - n // 2, 0), src.width - n)
+        full = read_band(src, band, Window(c, r, n, n))
+        if np.isfinite(full).any():
+            return all(_overview_agrees(src, band, (r, c), full, f) for f in usable)
+    return True  # no data in any window to compare
+
+
+def _overview_agrees(
+    src: DatasetReader, band: Band, corner: tuple[int, int], full: F32, f: int
+) -> bool:
+    """Whether the ``f`` overview matches ``full`` (read at ``corner``) averaged by ``f``."""
+    m = full.shape[0] // f * f
+    mean = _block_mean(full[:m, :m], f)
+    small = read_band(src, band, Window(corner[1], corner[0], m, m), out_shape=(m // f, m // f))
+    have = np.isfinite(mean)
+    if not have.any():
+        return True  # no data in the part this factor compares
+    both = have & np.isfinite(small)
+    if both.sum() < 0.5 * have.sum():
+        return False  # the overview has no data where the image has
+    return bool(np.ptp(small[both]) > 0 or np.ptp(mean[have]) == 0)  # flat only if the image is
+
+
+def _block_mean(img: F32, k: int) -> F32:
+    """Means of the ``k`` x ``k`` blocks of ``img`` over their valid pixels (NaN where none),
+    as GDAL's average reduction does. The shape must be a multiple of ``k``."""
+    rows, cols = img.shape[0] // k, img.shape[1] // k
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN blocks
+        return np.nanmean(img.reshape(rows, k, cols, k), axis=(1, 3)).astype(np.float32)
+
+
 def _reduced(  # noqa: PLR0917 (private helper of resample)
     src: DatasetReader,
     band: Band,
@@ -362,7 +432,16 @@ def _reduced(  # noqa: PLR0917 (private helper of resample)
     if min(shape) < 2:
         return None
     r1, c1 = r0 + shape[0] * k, c0 + shape[1] * k
-    img = read_band(src, band, Window(c0, r0, c1 - c0, r1 - r0), out_shape=shape)
+    win = Window(c0, r0, c1 - c0, r1 - r0)
+    if overviews_agree(src, band):
+        img = read_band(src, band, win, out_shape=shape)
+    else:  # average the pixels here, in strips, so memory stays near the reduced tile's
+        img = np.empty(shape, np.float32)
+        step = max(1, (1 << 22) // (k * k * shape[1]))  # reduced rows per ~16 MB strip
+        for i in range(0, shape[0], step):
+            rows = min(step, shape[0] - i)
+            strip = Window(c0, r0 + i * k, c1 - c0, rows * k)
+            img[i : i + rows] = _block_mean(read_band(src, band, strip), k)
     bad = ~np.isfinite(img)
     if bad.any():
         from georeg.preprocess.masks import dilate  # noqa: PLC0415 (layering)
