@@ -104,3 +104,17 @@ def test_another_routes_matcher_in_the_environment_keeps_the_fallback(
     alt = fallback_route(job)
     assert alt is not None
     assert alt.matcher == "sift"
+
+
+def test_superpoint_runs_only_when_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    gpu = route_mod.MATCHERS[Route.GPU]
+    assert not gpu["superpoint-lightglue"].automatic
+    assert route_mod._next(Route.GPU, "aliked-lightglue") is None  # not a fallback
+
+    def build(_: object) -> route_mod.TileMatcher:
+        raise AssertionError("not built")
+
+    # The route's default can run (as if ALIKED's weights were fetched); SuperPoint's cannot.
+    monkeypatch.setitem(gpu, "aliked-lightglue", route_mod.RouteMatcher("learned", build))
+    with pytest.raises(ValueError, match="needs its weights"):  # none fetched here
+        choose_route(FAKE_GPU, "gpu", "superpoint-lightglue")

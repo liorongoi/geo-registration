@@ -1,0 +1,35 @@
+# SuperPoint and the LightGlue matcher trained for it: an opt-in comparison for the GPU
+# route, kept apart from weights.toml so the default bundle stays permissive.
+#
+# SuperPoint's weights are licensed by Magic Leap for academic or non-profit organisation
+# noncommercial research use only (github.com/magicleap/SuperPointPretrainedNetwork,
+# LICENSE). Fetch them only where that licence applies:
+#
+#   georeg-data fetch src/georeg/matching/weights-noncommercial.toml --root <dir>
+#
+# into the same root as weights.toml ($GEOREG_WEIGHTS). Checksummed in the cloud sandbox
+# on 2026-12-11.
+
+[dataset]
+name = "weights-noncommercial"
+version = "1.0.0"
+description = "SuperPoint v1 keypoints and the LightGlue matcher trained for them."
+frozen = true
+
+[[item]]
+id = "superpoint-v1"
+role = "model"
+url = "https://github.com/cvg/LightGlue/releases/download/v0.1_arxiv/superpoint_v1.pth"
+licence = "Magic Leap SuperPoint licence: academic or non-profit noncommercial research only"
+source = "The released SuperPoint v1 weights, as mirrored in LightGlue release v0.1_arxiv"
+sha256 = "52b6708629640ca883673b5d5c097c4ddad37d8048b33f09c8ca0d69db12c40e"
+size = 5206086
+
+[[item]]
+id = "superpoint-lightglue"
+role = "model"
+url = "https://github.com/cvg/LightGlue/releases/download/v0.1_arxiv/superpoint_lightglue.pth"
+licence = "Apache-2.0 (LightGlue code and weights)"
+source = "LightGlue official release v0.1_arxiv, github.com/cvg/LightGlue"
+sha256 = "6ff7040d0a497fc6639337946d7538dae07428c18f77a067a0b5a960e7cc551a"
+size = 47500279

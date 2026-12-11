@@ -63,6 +63,9 @@ class RouteMatcher:
     build: Callable[[ComputeDevice], TileMatcher]
     #: Whether it can run here (a learned matcher needs its fetched weights).
     available: Callable[[], bool] = lambda: True
+    #: Whether the route may take it on its own (first choice or fallback); if not, it
+    #: runs only when named.
+    automatic: bool = True
 
 
 def _sift_matcher(_: ComputeDevice) -> TileMatcher:
@@ -81,13 +84,16 @@ def _cfog_matcher(device: ComputeDevice) -> TileMatcher:
     return match
 
 
-def _aliked_matcher(device: ComputeDevice) -> TileMatcher:
-    models = LearnedModels.load(device)  # once per job
+def _learned_matcher(features: str) -> Callable[[ComputeDevice], TileMatcher]:
+    def build(device: ComputeDevice) -> TileMatcher:
+        models = LearnedModels.load(device, features=features)  # once per job
 
-    def match(eo: F32, ref: F32, eo_weight: F32 | None, ref_weight: F32 | None) -> TileMatches:
-        return match_tile_learned(eo, ref, eo_weight, ref_weight, models=models)
+        def match(eo: F32, ref: F32, eo_weight: F32 | None, ref_weight: F32 | None) -> TileMatches:
+            return match_tile_learned(eo, ref, eo_weight, ref_weight, models=models)
 
-    return match
+        return match
+
+    return build
 
 
 #: Matchers by route and name; a route's first is its default.
@@ -98,8 +104,15 @@ MATCHERS: dict[Route, dict[str, RouteMatcher]] = {
     },
     Route.GPU: {
         "aliked-lightglue": RouteMatcher(
-            "learned", _aliked_matcher, available=lambda: weights_root() is not None
-        )
+            "learned", _learned_matcher("aliked"), available=lambda: weights_root() is not None
+        ),
+        # Non-commercial weights (see weights-noncommercial.toml): only when named.
+        "superpoint-lightglue": RouteMatcher(
+            "learned",
+            _learned_matcher("superpoint"),
+            available=lambda: weights_root("superpoint") is not None,
+            automatic=False,
+        ),
     },
 }
 
@@ -166,14 +179,17 @@ def choose_route(
 
 
 def _next(route: Route, name: str) -> str | None:
-    """The matcher after ``name`` on the route's list, if any."""
+    """The automatic matcher after ``name`` on the route's list, if any."""
     offered = list(MATCHERS[route])
-    i = offered.index(name) + 1
-    return offered[i] if i < len(offered) else None
+    later = offered[offered.index(name) + 1 :]
+    return next((n for n in later if MATCHERS[route][n].automatic), None)
 
 
 def _job(route: Route, device: ComputeDevice, name: str, fallback: str | None) -> JobRoute:
     m = MATCHERS[route][name]
+    if not m.available():
+        raise ValueError(f"matcher {name!r} needs its weights: set GEOREG_WEIGHTS "
+                         "(see georeg/matching/weights*.toml)")  # fmt: skip
     return JobRoute(route, device, name, m.family, m.build(device), fallback)
 
 
