@@ -48,6 +48,13 @@ from georeg.preprocess.radiometry import percentile_stretch
 from georeg.qa.metrics import CheckError, check_error
 
 
+class Similarity(StrEnum):
+    """What the area family correlates (``VerifyParams.similarity``)."""
+
+    INTENSITY = "intensity"
+    EDGES = "edges"
+
+
 class Family(StrEnum):
     """Matcher families, as the architecture groups them for method diversity."""
 
@@ -85,8 +92,6 @@ class ImageCorrection(Protocol):
 MIN_BLOCK = 16
 #: Median absolute deviation to standard deviation, for normal errors.
 MAD_TO_SIGMA = 1.4826
-#: Area-family similarity measures (``VerifyParams.similarity``).
-SIMILARITIES = ("intensity", "edges")
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,14 +234,15 @@ class VerifyParams:
 
     #: A block needs at least this share of valid pixels in both rasters.
     min_valid: float = 0.9
-    #: Area family: what is correlated. "edges" compares gradient magnitude, which
+    #: Area family: what is correlated (``Similarity``). "edges" compares gradient magnitude, which
     #: ignores brightness, contrast and contrast reversal between sensors and years;
     #: "intensity" compares grey values. On synthetic cross-sensor pairs (tone curve,
     #: partly reversed contrast, changed fields, blur) intensity accepted wrong peaks on
     #: most blocks it measured, edges on almost none, and measured 2-3 times more blocks.
-    similarity: str = "edges"
+    similarity: Similarity = Similarity.EDGES
     #: Area family: least normalised cross-correlation at the refined peak, for
-    #: intensity and for edges (gradient magnitudes correlate lower on the same ground).
+    #: intensity and for edges (gradient magnitudes correlate lower on the same ground);
+    #: ``ncc_floor`` picks the one for ``similarity``.
     min_ncc: float = 0.7
     min_ncc_edges: float = 0.4
     #: Area family: the NCC search reaches this far, in pixels, around the phase
@@ -265,8 +271,9 @@ class VerifyParams:
     def __post_init__(self) -> None:
         if self.refine_px < 1:
             raise ValueError("refine_px must be at least 1")
-        if self.similarity not in SIMILARITIES:
-            raise ValueError(f"similarity must be one of {', '.join(SIMILARITIES)}")
+        object.__setattr__(self, "similarity", Similarity(self.similarity))
+        if not (-1.0 <= self.min_ncc <= 1.0 and -1.0 <= self.min_ncc_edges <= 1.0):
+            raise ValueError("min_ncc and min_ncc_edges must be in [-1, 1]")
         if not 0.0 < self.min_measured <= 1.0:
             raise ValueError("min_measured must be in (0, 1]")
         if self.min_blocks < 1 or self.outlier_mad <= 0.0 or self.outlier_floor_m < 0.0:
@@ -274,13 +281,35 @@ class VerifyParams:
         if not 0.0 <= self.max_rejected <= 1.0:
             raise ValueError("max_rejected must be in [0, 1]")
 
+    @property
+    def ncc_floor(self) -> float:
+        """The NCC threshold for ``similarity``."""
+        return self.min_ncc_edges if self.similarity == Similarity.EDGES else self.min_ncc
+
+
+#: Pixels of an edge image that a NaN pixel reaches through the blur and the Sobel.
+_EDGE_REACH = 4
+
 
 def _edges(a: F32) -> F32:
-    """Gradient magnitude after a light blur: the structure of a block, not its tones."""
-    b = cv2.GaussianBlur(a, (0, 0), 1.0)
+    """Gradient magnitude after a light blur: the structure of a block, not its tones.
+
+    NaN pixels (no data, up to ``1 - min_valid``) are filled for the filters, and the
+    edge pixels they reach are then set to the mean edge, so a hole's rim, which only
+    one raster has, does not become the strongest structure in the block.
+    """
+    b = cv2.GaussianBlur(_filled(a), (0, 0), 1.0)
     gx = cv2.Sobel(b, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(b, cv2.CV_32F, 0, 1, ksize=3)
-    return cast(F32, cv2.magnitude(gx, gy))
+    out = cast(F32, cv2.magnitude(gx, gy))
+    hole = ~np.isfinite(a)
+    if hole.any():
+        from georeg.preprocess.masks import dilate  # noqa: PLC0415 (layering)
+
+        near = dilate(hole, _EDGE_REACH)
+        if not near.all():
+            out[near] = out[~near].mean()
+    return out
 
 
 def _filled(a: F32) -> F32:
@@ -319,8 +348,7 @@ def _ncc_refine(eo: F32, ref: F32, coarse: F64, params: VerifyParams) -> F64 | N
         cv2.TM_CCOEFF_NORMED,
     )
     _, best, _, (ix, iy) = cv2.minMaxLoc(score)
-    least = params.min_ncc_edges if params.similarity == "edges" else params.min_ncc
-    if best < least or not (0 < ix < 2 * r and 0 < iy < 2 * r):
+    if best < params.ncc_floor or not (0 < ix < 2 * r and 0 < iy < 2 * r):
         return None  # weak, or the peak sits on the search edge
     fx = _parabola(score[iy, ix - 1], score[iy, ix], score[iy, ix + 1])
     fy = _parabola(score[iy - 1, ix], score[iy, ix], score[iy + 1, ix])
@@ -376,14 +404,15 @@ def block_shifts(
     if not usable:
         return out
     if family == Family.AREA:
-        filled_eo = [_filled(eo[k]) for k in usable]
-        filled_ref = [_filled(ref[k]) for k in usable]
-        if params.similarity == "edges":
-            filled_eo = [_edges(a) for a in filled_eo]
-            filled_ref = [_edges(a) for a in filled_ref]
+        edges = params.similarity == Similarity.EDGES
+        prep = _edges if edges else _filled
+        filled_eo = [prep(eo[k]) for k in usable]
+        filled_ref = [prep(ref[k]) for k in usable]
         # Coarse: phase correlation, all blocks in one batched FFT. A light blur keeps
-        # the whitening from weighting resampling noise at the highest frequencies.
-        blur = [cv2.GaussianBlur(a, (0, 0), 1.0) for a in filled_ref + filled_eo]
+        # the whitening from weighting resampling noise at the highest frequencies
+        # (edges are already blurred).
+        both = filled_ref + filled_eo
+        blur = both if edges else [cv2.GaussianBlur(a, (0, 0), 1.0) for a in both]
         n = len(usable)
         dev = (device or select_device()).torch_device
         batch = torch.from_numpy(np.stack(blur)).to(dev)

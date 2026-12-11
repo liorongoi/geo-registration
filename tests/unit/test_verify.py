@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import dataclasses
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -260,7 +259,11 @@ def test_verify_measures_errors_beyond_the_ncc_range(
     assert 35.0 < res.error.ce90 < 50.0
 
 
-def test_verify_counts_only_usable_blocks(scene: tuple[Path, Path, TargetGrid]) -> None:
+def test_verify_counts_only_usable_blocks(
+    scene: tuple[Path, Path, TargetGrid], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import georeg.qa.verify as v  # noqa: PLC0415
+
     img, ref, grid = scene
     # Blocks over a grid much wider than the image: those past its edge have no data and
     # do not count against min_measured.
@@ -277,11 +280,10 @@ def test_verify_counts_only_usable_blocks(scene: tuple[Path, Path, TargetGrid]) 
         few = VerifyParams(min_blocks=3)
         res = verify(src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA,
                      params=few)  # fmt: skip
-        # A similarity cut no block meets: usable blocks go unmeasured, so not possible.
-        strict = verify(
-            src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA,
-            params=dataclasses.replace(few, min_ncc=1.01, min_ncc_edges=1.01),
-        )  # fmt: skip
+        # No usable block measured (all below the similarity cut): not possible.
+        monkeypatch.setattr(v, "block_shifts", lambda eo, *_a, **_k: np.full((len(eo), 2), np.nan))
+        strict = verify(src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA,
+                        params=few)  # fmt: skip
     mem.close()
     assert 0 < res.usable < 0.5 * len(blocks.windows)
     assert res.error.n == res.usable
@@ -408,16 +410,25 @@ def test_edges_measure_across_sensors_where_intensity_fails() -> None:
     eo, ref = [p[0] for p in pairs], [p[1] for p in pairs]
     truth = np.array([p[2] for p in pairs])
 
-    def good(similarity: str) -> int:
+    def errors(similarity: str) -> np.ndarray:
         got = block_shifts(eo, ref, Family.AREA, VerifyParams(similarity=similarity))
-        err = np.hypot(*(got - truth).T)
-        assert not (err[np.isfinite(err)] > 1.0).any() or similarity == "intensity"
-        return int((err <= 1.0).sum())
+        return np.hypot(*(got - truth).T)
 
-    assert good("edges") >= 9
-    assert good("edges") > 2 * good("intensity")
+    edges, intensity = errors("edges"), errors("intensity")
+    assert not (edges[np.isfinite(edges)] > 1.0).any()  # no wrong peak accepted
+    assert (edges <= 1.0).sum() >= 9
+    assert (edges <= 1.0).sum() > 2 * (intensity <= 1.0).sum()
+
+
+def test_edges_ignore_the_rim_of_a_no_data_hole() -> None:
+    eo, ref, truth = _cross_sensor(300)
+    eo[50:58, 60:70] = np.nan  # a hole in one raster only, inside the NCC template
+    got = block_shifts([eo], [ref], Family.AREA)[0]
+    np.testing.assert_allclose(got, truth, atol=0.5)
 
 
 def test_similarity_is_checked() -> None:
-    with pytest.raises(ValueError, match="similarity"):
-        VerifyParams(similarity="phase")
+    with pytest.raises(ValueError, match="phase"):
+        VerifyParams(similarity="phase")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="min_ncc"):
+        VerifyParams(min_ncc_edges=1.5)
