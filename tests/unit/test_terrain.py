@@ -18,7 +18,7 @@ from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
 from georeg.geometry.rpc import RpcModel
 from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model, texture
-from georeg.pipeline import RegisterParams, open_image, register
+from georeg.pipeline import RegisterParams, RegisterResult, open_image, register
 from georeg.qa.grade import Grade
 
 #: DEM posts of about 50 m over the 1 km scene; 700 m of relief.
@@ -59,18 +59,24 @@ def steep_scene(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, R
     return d / "eo.tif", d / "ref.tif", vendor
 
 
-@pytest.mark.parametrize("dem_error_m", [0.0, 15.0])
-def test_relief_and_dem_error(steep_scene: tuple[Path, Path, RpcModel], dem_error_m: float) -> None:
-    img, ref, vendor = steep_scene
-    # A smooth height error, as a DEM's is: +-dem_error_m across the scene.
+def _register(scene: tuple[Path, Path, RpcModel], dem_error_m: float) -> RegisterResult:
+    """Register the steep scene with a smooth DEM height error of +-dem_error_m."""
+    img, ref, vendor = scene
     error = dem_error_m * np.sin(2 * np.pi * (2.1 * _i - 1.7 * _j))
     heights = HeightService.from_dem(Grid((RELIEF + error).astype(np.float32), DEM_T), None)
-    r = register(img, ref, heights, vendor, vendor_ce90_m=10.0, route="cpu", params=PARAMS)
+    return register(img, ref, heights, vendor, vendor_ce90_m=10.0, route="cpu", params=PARAMS)
+
+
+def test_exact_dem_grades_a(steep_scene: tuple[Path, Path, RpcModel]) -> None:
+    r = _register(steep_scene, 0.0)
+    assert r.grade.grade is Grade.A, r.grade.reasons
     assert r.verify is not None
-    if dem_error_m == 0.0:
-        assert r.grade.grade is Grade.A, r.grade.reasons
-        assert r.verify.error.ce90 < 0.1
-    else:
-        # 15 m * tan(30 deg) is 8.7 m at the worst: well past the 3 m target, and graded so.
-        assert r.grade.grade >= Grade.B
-        assert r.verify.error.ce90 > PARAMS.grade.target_m
+    assert r.verify.error.ce90 < 0.1
+
+
+def test_dem_error_is_graded_down(steep_scene: tuple[Path, Path, RpcModel]) -> None:
+    """15 m * tan(30 deg) is 8.7 m at the worst: well past the 3 m target, and graded so."""
+    r = _register(steep_scene, 15.0)
+    assert r.grade.grade >= Grade.B
+    assert r.verify is not None
+    assert r.verify.error.ce90 > PARAMS.grade.target_m

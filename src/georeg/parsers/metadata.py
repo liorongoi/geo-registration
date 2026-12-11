@@ -52,6 +52,19 @@ class SensorMetadata:
     #: if known.
     bands: tuple[str, ...] | None = None
 
+    @property
+    def view_angle(self) -> tuple[float, str] | None:
+        """The incidence angle (degrees, unsigned) and its name; the off-nadir angle, a
+        little smaller, when the product gives no incidence. None when neither is given,
+        or the angle is not below 90 degrees (broken metadata: no view of the ground)."""
+        if self.incidence_deg is not None:
+            angle, name = abs(self.incidence_deg), "incidence"
+        elif self.off_nadir_deg is not None:
+            angle, name = abs(self.off_nadir_deg), "off-nadir angle (no incidence given)"
+        else:
+            return None
+        return (angle, name) if angle < 90.0 else None
+
 
 def _float(text: str | None) -> float | None:
     if text is None:
