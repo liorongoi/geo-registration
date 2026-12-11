@@ -77,9 +77,13 @@ class RegisterParams:
     #: Provisional, to be tuned on the benchmark.
     tile_overlap_px: int = 64
     #: Check blocks: side and spacing in orthophoto pixels, and the tie-point buffer.
+    #: With no spacing given, it is the densest whose blocks and buffers cover at most
+    #: ``max_held_out`` of the scene (755 px on a 2 m orthophoto): the check gets as
+    #: many blocks as the fit can spare tie points for, at any orthophoto resolution.
     block_px: int = 256
-    block_spacing_px: int = 1024
+    block_spacing_px: int | None = None
     buffer_m: float = 200.0
+    max_held_out: float = 0.35
     #: Huber threshold of the bias fit, in image pixels.
     huber_px: float = 1.0
     #: Image no-data value, if the product has one.
@@ -113,6 +117,10 @@ class RegisterParams:
         object.__setattr__(self, "scope", RpcScope(self.scope))
         if not 0.0 <= self.aoi_falloff <= 1.0:
             raise ValueError("aoi_falloff must be in [0, 1]")
+        if not 0.0 < self.max_held_out <= 1.0:
+            raise ValueError("max_held_out must be in (0, 1]")
+        if self.block_spacing_px is not None and self.block_spacing_px < self.block_px:
+            raise ValueError("block_spacing_px must be at least block_px")
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,14 +329,23 @@ def _sample(a: F64, x: F64, y: F64) -> F64:
     return out
 
 
+def block_spacing(res_m: float, params: RegisterParams) -> int:
+    """Check-block spacing in pixels of a ``res_m`` grid: ``params.block_spacing_px``, else
+    the densest that holds out at most ``max_held_out`` of the scene."""
+    if params.block_spacing_px is not None:
+        return params.block_spacing_px
+    return CheckBlocks.spacing_for(params.block_px, params.buffer_m / res_m, params.max_held_out)
+
+
 def _aoi_blocks(grid: TargetGrid, params: RegisterParams) -> CheckBlocks:
-    """Check blocks over an AOI's grid, denser than the image's: about six per side, but
-    spaced so that the held-out buffer still leaves tie points between them."""
+    """Check blocks over an AOI's grid: about six per side where the image's spacing
+    allows, but always spaced so that the held-out buffers leave a block's width of tie
+    points between them."""
     res = abs(grid.transform.a)
     least = 2 * params.block_px + 2 * math.ceil(params.buffer_m / res)
-    spacing = min(max(min(grid.width, grid.height) // 6, least), params.block_spacing_px)
-    return CheckBlocks.regular(grid, size=params.block_px,
-                               spacing=max(spacing, params.block_px))  # fmt: skip
+    six = min(grid.width, grid.height) // 6
+    spacing = max(min(six, block_spacing(res, params)), least)
+    return CheckBlocks.regular(grid, size=params.block_px, spacing=spacing)
 
 
 def _split_check(
@@ -557,8 +574,8 @@ def _register_with(
         tp = collect_tie_points(src, model, heights, ref, grid, job, params)
         if scope is RpcScope.AOI:
             tp = tp.subset(ar.contains(tp.map_x, tp.map_y))  # type: ignore[union-attr]
-        regular = CheckBlocks.regular(grid, size=params.block_px,
-                                      spacing=params.block_spacing_px)  # fmt: skip
+        spacing = block_spacing(abs(grid.transform.a), params)
+        regular = CheckBlocks.regular(grid, size=params.block_px, spacing=spacing)
         # Check blocks: the image's, and for an AOI denser ones over it; scope aoi has
         # only those.
         dense = _aoi_blocks(ar.sub_grid(), params) if ar is not None else None
