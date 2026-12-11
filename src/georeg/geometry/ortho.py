@@ -28,6 +28,7 @@ import rasterio
 import rasterio.warp
 from numpy.typing import NDArray
 from rasterio.crs import CRS
+from rasterio.enums import Resampling as RioResampling
 from rasterio.io import DatasetReader
 from rasterio.transform import Affine
 from rasterio.windows import Window
@@ -208,13 +209,25 @@ def ground_coordinates(grid: TargetGrid, step: int = 32) -> tuple[F64, F64]:
     return lon, lat
 
 
-def read_band(src: DatasetReader, band: int, window: Window, *, nodata: float | None = None) -> F32:
+def read_band(
+    src: DatasetReader,
+    band: int,
+    window: Window,
+    *,
+    nodata: float | None = None,
+    out_shape: tuple[int, int] | None = None,
+) -> F32:
     """One band of ``src`` over ``window`` as float32, NaN where masked or equal to ``nodata``.
 
     NaN at the read, before any resampling, so every interpolation that touches a no-data
     pixel is invalid too. ``nodata`` is for products whose files do not declare theirs.
+    With a smaller ``out_shape`` the window is read reduced by averaging, from the file's
+    overviews when it has them.
     """
-    img: F32 = src.read(band, window=window, out_dtype="float32", masked=True).filled(np.nan)
+    avg = RioResampling.average  # used only when out_shape reduces the window
+    data = src.read(band, window=window, out_dtype="float32", masked=True, out_shape=out_shape,
+                    resampling=avg)  # fmt: skip
+    img: F32 = data.filled(np.nan)
     if nodata is not None:
         img[img == np.float32(nodata)] = np.nan
     return img
@@ -278,6 +291,9 @@ def resample(
     hi_l, hi_s = rows[:, 1].max(), rows[:, 3].max()
     if not (math.isfinite(lo_l) and math.isfinite(lo_s)):
         return _nothing(line.shape)
+    # A no-data value the file does not declare is also missing from its overviews,
+    # which average it into its neighbours: such images are read at full resolution.
+    k = decimation(line, samp) if nodata is None else 1
     pad = 2 if cubic else 1
     r0 = max(math.floor(lo_l) - pad, 0)
     c0 = max(math.floor(lo_s) - pad, 0)
@@ -287,11 +303,88 @@ def resample(
         return _nothing(line.shape)
     out = np.empty(line.shape, dtype=np.float32)
     valid = np.empty(line.shape, dtype=bool)
-    window = Window(c0, r0, c1 - c0, r1 - r0)
-    img = read_band(src, band, window, nodata=nodata)
+    if k == 1:
+        img = read_band(src, band, Window(c0, r0, c1 - c0, r1 - r0), nodata=nodata)
+        with np.errstate(all="ignore"):
+            _resample(img, r0, c0, line, samp, cubic, out, valid)
+        return out, valid
+    reduced = _reduced(src, band, k, (r0, c0, r1, c1), line, samp, pad)
+    if reduced is None:
+        return _nothing(line.shape)
+    img, (lr, ls) = reduced
     with np.errstate(all="ignore"):
-        _resample(img, r0, c0, line, samp, cubic, out, valid)
+        _resample(img, 0, 0, lr, ls, cubic, out, valid)
     return out, valid
+
+
+def _reduced(  # noqa: PLR0917 (private helper of resample)
+    src: DatasetReader,
+    band: int,
+    k: int,
+    span: tuple[int, int, int, int],
+    line: F64,
+    samp: F64,
+    pad: int,
+) -> tuple[F32, tuple[F64, F64]] | None:
+    """The image under ``span`` reduced by ``k``, and (line, samp) in its pixels.
+
+    The window is aligned to multiples of ``k``, so each reduced pixel is one overview
+    pixel when the file has a ``k`` overview (otherwise GDAL averages ``k`` x ``k``
+    blocks). A reduced pixel that is partly masked averages only its valid part; any
+    pixel next to an invalid one is set invalid too, so a partly covered edge pixel does
+    not pass as data. Positions inside the read area but beyond its outer reduced centres
+    are clamped to them, so the image keeps (nearly) its full valid extent.
+    """
+    r0, c0, r1, c1 = span
+    r0, c0 = max((r0 // k - pad) * k, 0), max((c0 // k - pad) * k, 0)
+    # Whole reduced pixels only: at the image's last rows or columns a strip narrower
+    # than k is left out (and positions there are invalid), so the reduction is exact.
+    shape = (
+        (min(-(-r1 // k) * k + pad * k, src.height) - r0) // k,
+        (min(-(-c1 // k) * k + pad * k, src.width) - c0) // k,
+    )
+    if min(shape) < 2:
+        return None
+    r1, c1 = r0 + shape[0] * k, c0 + shape[1] * k
+    img = read_band(src, band, Window(c0, r0, c1 - c0, r1 - r0), out_shape=shape)
+    bad = ~np.isfinite(img)
+    if bad.any():
+        from georeg.preprocess.masks import dilate  # noqa: PLC0415 (layering)
+
+        img[dilate(bad, 1)] = np.nan
+    with np.errstate(invalid="ignore"):
+        lr = (line - r0 + 0.5) / k - 0.5
+        ls = (samp - c0 + 0.5) / k - 0.5
+        inside = (line >= r0) & (line <= r1 - 1) & (samp >= c0) & (samp <= c1 - 1)
+    lr = np.where(inside, np.clip(lr, 0.0, shape[0] - 1.0), lr)
+    ls = np.where(inside, np.clip(ls, 0.0, shape[1] - 1.0), ls)
+    return img, (lr, ls)
+
+
+#: Rows sampled to estimate how many image pixels one output pixel spans.
+_STEP_ROWS = 16
+
+
+def decimation(line: F64, samp: F64) -> int:
+    """Power-of-two reduction to read the image at, for output positions (line, samp).
+
+    When one output pixel spans ``s`` image pixels (``s`` >= 2), reading the image at
+    full resolution wastes ``s``^2 of the I/O and memory and aliases. The image is read
+    reduced by the largest power of two not above ``s`` (from overviews when the file has
+    them), so the bilinear or cubic kernel still sees at least one sample per output pixel.
+    """
+    if line.shape[0] < 2 or line.shape[1] < 2:
+        return 1
+    step = max(line.shape[0] // _STEP_ROWS, 1)
+    ln, sm = line[::step], samp[::step]
+    with np.errstate(invalid="ignore"):
+        along = np.hypot(np.diff(ln, axis=1), np.diff(sm, axis=1))
+        across = np.hypot(np.diff(ln, axis=0), np.diff(sm, axis=0)) / step
+    finite = [a[np.isfinite(a)] for a in (along, across)]
+    if not all(f.size for f in finite):
+        return 1
+    s = min(float(np.median(f)) for f in finite)
+    return 1 << int(math.log2(s)) if s >= 2.0 else 1
 
 
 def _nothing(shape: tuple[int, ...]) -> tuple[F32, NDArray[np.bool_]]:

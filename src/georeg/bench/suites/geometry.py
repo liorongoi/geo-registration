@@ -84,7 +84,9 @@ def ortho_tile(ctx: BenchContext) -> Workload:
     dem = rng.normal(400.0, 20.0, (40, 40)).astype(np.float32)
     heights = HeightService.from_dem(Grid(dem, dem_t), None)
     utm = CRS.from_epsg(32636)
-    res = 900.0 / size  # the tile spans ~900 m of the ~1 km scene
+    # The full tile spans ~900 m of the ~1 km scene; the quick one keeps 1 m pixels, so
+    # both measure the full-resolution path (coarser grids read the image reduced).
+    res = 1.0 if ctx.quick else 900.0 / size
     x, y = rasterio.warp.transform(CRS.from_epsg(4326), utm, [35.2055], [31.7745])
     grid = TargetGrid(utm, from_origin(x[0], y[0], res, res), size, size)
 
@@ -96,7 +98,7 @@ def ortho_tile(ctx: BenchContext) -> Workload:
         rasterio.shutil.delete(path)
 
     return Workload(run, items=size * size / 1e6, unit="Mpx", close=close,
-                    params={"tile": size})  # fmt: skip
+                    params={"tile": size, "res": res})  # fmt: skip
 
 
 @register("geometry.bias_fit", "Affine RPC bias fit with Huber reweighting, 20 000 tie points.")
@@ -115,3 +117,37 @@ def bias_fit(ctx: BenchContext) -> Workload:
         return fit_bias(model, lon, lat, h, line, samp)
 
     return Workload(run, items=n / 1e3, unit="k points", params={"points": n})
+
+
+@register(
+    "geometry.ortho_coarse",
+    "Orthorectify a 0.12 m image onto a 2 m grid: the read comes reduced from overviews.",
+)
+def ortho_coarse(ctx: BenchContext) -> Workload:
+    side = 4096 if ctx.quick else 8192  # image side, pixels; the scene stays ~1 km
+    scene = SMALL_SCENE | {
+        "line_off": side / 2, "samp_off": side / 2, "line_scale": side / 2, "samp_scale": side / 2,
+    }  # fmt: skip
+    model = scene_model(scene=scene)
+    rng = np.random.default_rng(5)
+    image = rng.integers(0, 4096, (1, side, side), dtype=np.uint16)
+    path = "/vsimem/georeg-bench/ortho_coarse.tif"
+    open_rpc_image(path, model, image).close()
+    with rasterio.open(path, "r+") as dst:
+        dst.build_overviews([2, 4, 8, 16, 32], rasterio.enums.Resampling.average)
+    src = rasterio.open(path)
+    dem_t = from_origin(35.20, 31.78, 0.0005, 0.0005)
+    heights = HeightService.from_dem(Grid(np.full((40, 40), 400.0, np.float32), dem_t), None)
+    utm = CRS.from_epsg(32636)
+    x, y = rasterio.warp.transform(CRS.from_epsg(4326), utm, [35.2055], [31.7745])
+    grid = TargetGrid(utm, from_origin(x[0], y[0], 2.0, 2.0), 450, 450)
+
+    def run() -> object:
+        return orthorectify(src, model, heights, grid)
+
+    def close() -> None:
+        src.close()
+        rasterio.shutil.delete(path)
+
+    return Workload(run, items=grid.width * grid.height / 1e6, unit="Mpx", close=close,
+                    params={"image": side, "grid": 450})  # fmt: skip

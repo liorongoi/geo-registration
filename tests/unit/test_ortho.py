@@ -11,7 +11,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from rasterio.crs import CRS
 from rasterio.errors import NotGeoreferencedWarning
-from rasterio.transform import from_origin
+from rasterio.transform import Affine, from_origin
 from rasterio.warp import Resampling as GdalResampling
 
 from georeg.geometry.height import Grid, HeightService
@@ -237,3 +237,81 @@ def test_lattice_across_the_antimeridian() -> None:
     assert (lon > 0).any()
     diff = (lon - d_lon + 180.0) % 360.0 - 180.0
     assert np.abs(diff).max() < 1e-8  # ~1 mm; without unwrapping it is ~360
+
+
+# ---------------------------------------------------------------- reduced reads
+
+
+@pytest.mark.parametrize(("res", "k"), [(1.0, 1), (2.5, 2), (5.0, 4), (9.0, 8)])
+def test_coarse_grids_read_the_image_reduced(
+    ramps: Path, res: float, k: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a ramp, the reduced read still lands each value on the right image position."""
+    from georeg.geometry import ortho  # noqa: PLC0415
+
+    shapes: list[object] = []
+    real = ortho.read_band
+
+    def spy(*args: object, **kw: object) -> object:
+        shapes.append(kw.get("out_shape"))
+        return real(*args, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ortho, "read_band", spy)
+    grid = _utm_grid(int(300 / res), int(280 / res), res)
+    with _open(ramps) as src:
+        line, samp = MODEL.ground_to_image(*ground_coordinates(grid), 500.0)
+        assert ortho.decimation(line, samp) == k
+        values, valid = resample(src, line, samp)
+    assert valid.mean() > 0.9
+    np.testing.assert_allclose(values[valid], line[valid], atol=0.05 * k)
+    assert (shapes[0] is None) == (k == 1)
+
+
+def test_decimation_edge_cases() -> None:
+    from georeg.geometry.ortho import decimation  # noqa: PLC0415
+
+    assert decimation(np.zeros((1, 5)), np.zeros((1, 5))) == 1
+    assert decimation(np.full((4, 4), np.nan), np.full((4, 4), np.nan)) == 1
+    rows, cols = np.mgrid[0:64, 0:64].astype(np.float64)
+    assert decimation(rows * 3.0, cols * 3.0) == 2
+    assert decimation(rows * 0.5, cols * 0.5) == 1
+    assert decimation(rows * 16.0, cols * 40.0) == 16  # the finer axis decides
+
+
+def test_reduced_read_keeps_nodata_exact(tmp_path: Path) -> None:
+    data = np.full((1, SIZE, SIZE), 500.0, np.float32)
+    data[:, :, :300] = 0.0
+    with _open(_image(tmp_path / "collar.tif", data)) as src:
+        grid = _utm_grid(60, 56, 5.0)
+        line, samp = MODEL.ground_to_image(*ground_coordinates(grid), 500.0)
+        values, valid = resample(src, line, samp, nodata=0.0)
+    # Nearest-neighbour reduction: every valid value is the image value, none blended.
+    assert valid.any()
+    np.testing.assert_array_equal(values[valid], 500.0)
+    assert not valid[samp < 280].any()
+
+
+@pytest.mark.parametrize("collar", [False, True])
+def test_reduced_read_from_overviews(tmp_path: Path, collar: bool) -> None:
+    """Overview pixels land on the right positions; partly masked ones are not data."""
+    rows = np.mgrid[0:SIZE, 0:SIZE][0].astype(np.float32) + 1.0  # off the no-data value 0
+    path = tmp_path / "ovr.tif"
+    if collar:
+        rows[:, :301] = 0.0
+    _image(path, rows[np.newaxis])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(path, "r+") as dst:
+            if collar:
+                dst.nodata = 0.0
+            dst.build_overviews([2, 4, 8, 16], rasterio.enums.Resampling.average)
+    # An origin off the 8-pixel lattice, so the read window must be aligned.
+    grid = _utm_grid(33, 31, 9.0)
+    grid = TargetGrid(grid.crs, grid.transform @ Affine.translation(0.37, 0.61), 33, 31)
+    with _open(path) as src:
+        line, samp = MODEL.ground_to_image(*ground_coordinates(grid), 500.0)
+        values, valid = resample(src, line, samp)
+    assert valid.mean() > (0.5 if collar else 0.9)
+    np.testing.assert_allclose(values[valid], line[valid] + 1.0, atol=0.3)
+    if collar:
+        assert not valid[samp < 300].any()

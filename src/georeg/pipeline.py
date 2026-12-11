@@ -62,6 +62,10 @@ class RegisterParams:
 
     #: Matching tile side on the orthophoto grid, in pixels.
     tile_px: int = 1024
+    #: Tiles overlap by this on each side, so features at a tile's border are matched with
+    #: their surroundings; matches in the overlap count once, for the tile owning them.
+    #: Provisional, to be tuned on the benchmark.
+    tile_overlap_px: int = 64
     #: Check blocks: side and spacing in orthophoto pixels, and the tie-point buffer.
     block_px: int = 256
     block_spacing_px: int = 1024
@@ -76,6 +80,8 @@ class RegisterParams:
     def __post_init__(self) -> None:
         if self.tile_px < 64:
             raise ValueError("tile_px must be at least 64")
+        if not 0 <= self.tile_overlap_px <= self.tile_px // 4:
+            raise ValueError("tile_overlap_px must be 0 to a quarter of tile_px")
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,20 +182,45 @@ def footprint_grid(
     )
 
 
-def _tiles(width: int, height: int, size: int) -> list[Window]:
-    """Non-overlapping tiles of at most ``size`` covering the grid, nearly equal in size.
+@dataclass(frozen=True, slots=True)
+class _Tile:
+    """A matching tile: the window processed and, inside it, the core it owns."""
 
-    Each axis is split into as few tiles as fit, so there is no thin remainder strip.
+    window: Window
+    #: The core as (col0, row0, col1, row1) in the window's own pixels. Matches are kept
+    #: only when they fall in the core, so a match in an overlap counts once.
+    core: tuple[int, int, int, int]
+
+    def owns(self, x: F64, y: F64) -> np.ndarray:
+        c0, r0, c1, r1 = self.core
+        own: np.ndarray = (x >= c0 - 0.5) & (x < c1 - 0.5) & (y >= r0 - 0.5) & (y < r1 - 0.5)
+        return own
+
+
+def _tiles(width: int, height: int, size: int, overlap: int = 0) -> list[_Tile]:
+    """Tiles of at most ``size`` covering the grid, overlapping by ``overlap`` on each side.
+
+    Each tile owns a core and processes the core plus ``overlap`` on every side, clipped
+    to the grid. Each axis is split into as few cores as fit, nearly equal, so there is no
+    thin remainder strip; at the grid's edges the core reaches the border, since there is
+    nothing to overlap. Windows stay within ``size``, so
+    a power-of-two ``size`` keeps the matchers' FFTs fast.
     """
+    core = size - 2 * overlap
 
-    def edges(n: int) -> list[int]:
-        k = -(-n // size)
-        return [round(i * n / k) for i in range(k + 1)]
+    def spans(n: int) -> list[tuple[int, int, int, int]]:
+        # The grid's border clips the outer overlap, so the first and last cores take it in:
+        # only the interior n - 2 * overlap is split into cores.
+        k = max(-(-(n - 2 * overlap) // core), 1)
+        e = [overlap + round(i * (n - 2 * overlap) / k) for i in range(k + 1)]
+        e[0], e[-1] = 0, n
+        return [(max(a - overlap, 0), min(b + overlap, n), a, b) for a, b in itertools.pairwise(e)]
 
-    rows, cols = edges(height), edges(width)
-    return [Window(c0, r0, c1 - c0, r1 - r0)
-            for r0, r1 in itertools.pairwise(rows)
-            for c0, c1 in itertools.pairwise(cols)]  # fmt: skip
+    return [
+        _Tile(Window(w0, h0, w1 - w0, h1 - h0), (a - w0, c - h0, b - w0, d - h0))
+        for h0, h1, c, d in spans(height)
+        for w0, w1, a, b in spans(width)
+    ]
 
 
 def _sample(a: F64, x: F64, y: F64) -> F64:
@@ -215,7 +246,8 @@ def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
 ) -> TiePoints:
     """Orthorectify, harmonise and match every tile of ``grid``; return the tie points."""
     parts: list[tuple[F64, ...]] = []
-    for win in _tiles(grid.width, grid.height, params.tile_px):
+    for t in _tiles(grid.width, grid.height, params.tile_px, params.tile_overlap_px):
+        win = t.window
         tt = window_transform(win, grid.transform)
         tile = TargetGrid(grid.crs, tt, int(win.width), int(win.height))
         ortho = orthorectify(src, model, heights, tile, nodata=params.nodata)
@@ -226,15 +258,16 @@ def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
         rw = nodata_weight(rt)
         e, o = harmonise(ortho.values, rt, ew, rw)
         m = route.match_tile(e, o, ew, rw)
-        if not m.count:
+        own = t.owns(m.ref_xy[:, 0], m.ref_xy[:, 1])
+        if not own.any():
             continue
-        ex, ey = m.eo_xy[:, 0], m.eo_xy[:, 1]
-        rx, ry = m.ref_xy[:, 0], m.ref_xy[:, 1]
+        eo, rf = m.eo_xy[own], m.ref_xy[own]
+        ex, ey, rx, ry = eo[:, 0], eo[:, 1], rf[:, 0], rf[:, 1]
         line = _sample(ortho.line, ex, ey)
         samp = _sample(ortho.samp, ex, ey)
         mx = tt.c + (rx + 0.5) * tt.a
         my = tt.f + (ry + 0.5) * tt.e
-        parts.append((line, samp, mx, my, m.score))
+        parts.append((line, samp, mx, my, m.score[own]))
     if not parts:
         empty = np.zeros(0)
         return TiePoints(*([empty] * 8))
