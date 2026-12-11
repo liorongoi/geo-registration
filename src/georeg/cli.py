@@ -51,8 +51,8 @@ def report(image: Path, result: RegisterResult) -> dict[str, Any]:
             "family": v.family.value,
             "possible": v.possible,
             "usable_blocks": v.usable,
-            "measured_blocks": v.error.n + int(v.rejected.sum()),
-            "rejected_blocks": int(v.rejected.sum()),
+            "measured_blocks": v.measured,
+            "rejected_blocks": v.measured - v.error.n,
             "check_blocks": v.error.n,  # measured and kept: the CE90's sample
             "ce90_m": _finite(v.error.ce90),
             "rmse_m": _finite(v.error.rmse),

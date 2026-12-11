@@ -83,6 +83,8 @@ class ImageCorrection(Protocol):
 
 #: Smallest block side the matchers can measure, in pixels.
 MIN_BLOCK = 16
+#: Median absolute deviation to standard deviation, for normal errors.
+MAD_TO_SIGMA = 1.4826
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +257,10 @@ class VerifyParams:
             raise ValueError("refine_px must be at least 1")
         if not 0.0 < self.min_measured <= 1.0:
             raise ValueError("min_measured must be in (0, 1]")
+        if self.min_blocks < 1 or self.outlier_mad <= 0.0 or self.outlier_floor_m < 0.0:
+            raise ValueError("min_blocks, outlier_mad and outlier_floor_m must be positive")
+        if not 0.0 <= self.max_rejected <= 1.0:
+            raise ValueError("max_rejected must be in [0, 1]")
 
 
 def _filled(a: F32) -> F32:
@@ -321,8 +327,9 @@ def outliers(residuals_m: F64, params: VerifyParams = VerifyParams()) -> Bool:
     out = np.zeros(len(residuals_m), bool)
     if ok.sum() < 3:
         return out
-    d = np.hypot(*(residuals_m[ok] - np.median(residuals_m[ok], axis=0)).T)
-    limit = max(params.outlier_mad * 1.4826 * float(np.median(d)), params.outlier_floor_m)
+    r = residuals_m[ok]
+    d = np.hypot(*(r - np.median(r, axis=0)).T)
+    limit = max(params.outlier_mad * MAD_TO_SIGMA * float(np.median(d)), params.outlier_floor_m)
     out[ok] = d > limit
     return out
 
@@ -386,13 +393,19 @@ class VerifyResult:
     residuals_m: F64
     #: Check error in metres over the measured blocks that are not outliers.
     error: CheckError
-    #: Enough blocks were measured (``VerifyParams.min_measured``) for the check error to
-    #: stand for the scene. When False, verification is not possible.
+    #: Enough usable blocks were measured and kept (``min_measured``, ``min_blocks``) and
+    #: few were rejected (``max_rejected``) for the check error to stand for the scene.
+    #: When False, verification is not possible.
     possible: bool
     #: (n_blocks,) measured blocks rejected as false matches (``outliers``).
     rejected: Bool
     #: Blocks with data in both rasters: the base of ``min_measured``.
     usable: int
+
+    @property
+    def measured(self) -> int:
+        """Blocks measured, kept or rejected."""
+        return self.error.n + int(self.rejected.sum())
 
     @property
     def ce90_m(self) -> float | None:
