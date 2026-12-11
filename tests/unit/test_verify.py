@@ -432,3 +432,25 @@ def test_similarity_is_checked() -> None:
         VerifyParams(similarity="phase")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="min_ncc"):
         VerifyParams(min_ncc_edges=1.5)
+
+
+@pytest.mark.parametrize(
+    ("kept", "rejected", "usable", "possible"),
+    [
+        (108, 10, 216, True),  # half of the usable blocks
+        (81, 12, 216, True),  # La Crau fore: under half, but 50 or more kept
+        (49, 0, 216, False),  # under half and under 50
+        (30, 0, 50, True),  # small scene: over half
+        (4, 0, 6, False),  # fewer than min_blocks, however large the share
+        (60, 30, 100, False),  # too many false matches rejected
+    ],
+)
+def test_check_possible(kept: int, rejected: int, usable: int, possible: bool) -> None:
+    from georeg.qa.verify import check_possible  # noqa: PLC0415
+
+    assert check_possible(kept, rejected, usable, VerifyParams()) is possible
+
+
+def test_enough_kept_is_checked() -> None:
+    with pytest.raises(ValueError, match="enough_kept"):
+        VerifyParams(enough_kept=0)
