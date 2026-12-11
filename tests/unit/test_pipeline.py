@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 from pathlib import Path
 
 import numpy as np
 import pytest
 import rasterio
 import rasterio.warp
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from rasterio.crs import CRS
 from rasterio.transform import from_origin
 
@@ -37,6 +40,7 @@ from georeg.pipeline import (
     gsd_m,
     open_image,
     register,
+    terrain_error_m,
 )
 from georeg.qa.grade import Action, Grade, GradeInputs, grade
 
@@ -488,8 +492,11 @@ def test_cli_registers_a_pan_sharpened_image(
     assert rep["band"] == [3, 2, 1]
     assert (sensor["off_nadir_deg"], sensor["incidence_deg"]) == (34.5, 38.0)
     assert sensor["acquired"] == "2020-01-01T08:30:00+00:00"
+    assert rep["terrain_error_m"] == pytest.approx(4.0 * math.tan(math.radians(38.0)))
     assert rep["warnings"] == [
-        "incidence 38.0 degrees is past the 30 degree limit: height errors move the image more"
+        "incidence 38.0 degrees is past the 30 degree limit: height errors move the image more",
+        "terrain: a 4 m DEM height error (LE90) at this incidence moves the image 3.1 m, "
+        "past the 3 m target",
     ]
 
 
@@ -504,11 +511,51 @@ def test_cli_bands_option(cli_args: list[str], capsys: pytest.CaptureFixture[str
 
 
 def test_incidence_warning_falls_back_to_off_nadir() -> None:
-    assert _warnings(SensorMetadata(off_nadir_deg=28.0, incidence_deg=31.0), 30.0) == (
+    p = RegisterParams()
+    assert _warnings(SensorMetadata(off_nadir_deg=28.0, incidence_deg=31.0), p, None) == (
         "incidence 31.0 degrees is past the 30 degree limit: height errors move the image more",
     )
-    assert _warnings(SensorMetadata(off_nadir_deg=-31.0), 30.0)[0].startswith(
+    assert _warnings(SensorMetadata(off_nadir_deg=-31.0), p, None)[0].startswith(
         "off-nadir angle (no incidence given) 31.0 degrees"
     )
-    assert _warnings(SensorMetadata(off_nadir_deg=29.0), 30.0) == ()
-    assert _warnings(SensorMetadata(), 30.0) == ()
+    assert _warnings(SensorMetadata(off_nadir_deg=29.0), p, None) == ()
+    assert _warnings(SensorMetadata(), p, None) == ()
+
+
+def test_terrain_error_prediction() -> None:
+    """A DEM height error dh moves the image dh * tan(incidence); past the target, a warning."""
+    assert terrain_error_m(SensorMetadata(), 4.0) is None
+    assert terrain_error_m(SensorMetadata(incidence_deg=45.0), 4.0) == pytest.approx(4.0)
+    assert terrain_error_m(SensorMetadata(off_nadir_deg=-45.0), 2.0) == pytest.approx(2.0)
+    # Corrupt metadata (no view of the ground) gives no prediction, not a negative or huge one.
+    assert terrain_error_m(SensorMetadata(incidence_deg=90.0), 4.0) is None
+    assert terrain_error_m(SensorMetadata(incidence_deg=100.0), 4.0) is None
+    # GLO-30's 4 m LE90 passes the 3 m target beyond 36.9 degrees.
+    at36 = SensorMetadata(incidence_deg=36.0)
+    assert _warnings(at36, RegisterParams(), terrain_error_m(at36, 4.0)) == (
+        "incidence 36.0 degrees is past the 30 degree limit: height errors move the image more",
+    )
+    at20 = SensorMetadata(incidence_deg=20.0)
+    worse = _warnings(at20, RegisterParams(dem_le90_m=10.0), terrain_error_m(at20, 10.0))
+    assert worse == (
+        "terrain: a 10 m DEM height error (LE90) at this incidence moves the image 3.6 m, "
+        "past the 3 m target",
+    )
+
+
+@settings(deadline=None)
+@given(
+    angle=st.floats(-89.0, 89.0),
+    dh=st.floats(0.1, 50.0),
+    k=st.floats(0.1, 10.0),
+)
+def test_terrain_error_properties(angle: float, dh: float, k: float) -> None:
+    """Non-negative, even in the angle, linear in the DEM error and growing with the angle."""
+    e = terrain_error_m(SensorMetadata(incidence_deg=angle), dh)
+    assert e is not None
+    assert e >= 0.0
+    assert terrain_error_m(SensorMetadata(incidence_deg=-angle), dh) == pytest.approx(e)
+    assert terrain_error_m(SensorMetadata(incidence_deg=angle), k * dh) == pytest.approx(k * e)
+    steeper = terrain_error_m(SensorMetadata(incidence_deg=min(abs(angle) + 0.5, 89.5)), dh)
+    assert steeper is not None
+    assert steeper >= e

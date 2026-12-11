@@ -101,6 +101,7 @@ def report(image: Path, result: RegisterResult) -> dict[str, Any]:
         "aoi": _aoi(result.aoi),
         "sensor": _sensor(result),
         "band": list(result.band) if isinstance(result.band, tuple) else result.band,
+        "terrain_error_m": _finite(result.terrain_error_m),
         "warnings": list(result.warnings),
     }
 
@@ -159,7 +160,8 @@ def cmd_register(args: argparse.Namespace) -> int:
         bounds = footprint_bounds(src, model)
     heights = HeightService.from_files(args.dem, args.geoid, bounds)
     params = RegisterParams(tile_px=args.tile_px, nodata=args.nodata, scope=args.rpc_scope,
-                            aoi_falloff=args.aoi_falloff, band=band)  # fmt: skip
+                            aoi_falloff=args.aoi_falloff, band=band,
+                            dem_le90_m=args.dem_le90)  # fmt: skip
     result = register(args.image, args.ortho, heights, model, vendor_ce90_m=args.vendor_ce90,
                       eros_c=args.eros_c, params=params, route=args.route,
                       matcher=args.matcher, aoi=aoi)  # fmt: skip
@@ -225,6 +227,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("ortho", type=Path, help="reference orthophoto (GeoTIFF, projected)")
     sp.add_argument("--dem", type=Path, nargs="+", required=True, help="DEM tiles (WGS 84)")
     sp.add_argument("--geoid", type=Path, help="geoid grid; omit only for ellipsoidal DEMs")
+    sp.add_argument("--dem-le90", type=_positive, default=RegisterParams().dem_le90_m,
+                    metavar="M", help="DEM height error, LE90 (m); default: GLO-30's")  # fmt: skip
     sp.add_argument("--vendor-ce90", type=_positive, required=True, metavar="M",
                     help="the vendor's stated CE90 for the image, in metres")  # fmt: skip
     sp.add_argument("--rpc", type=Path, help="RPC text file, if not found with the image")

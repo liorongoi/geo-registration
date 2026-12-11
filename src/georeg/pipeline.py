@@ -97,6 +97,10 @@ class RegisterParams:
     #: a height error dh moves them by dh * tan(incidence). About 30 degrees with a GLO-30
     #: DEM (plan, Phase 1 gate; incidence rather than off-nadir by Lior's choice, 11 Dec).
     max_incidence_deg: float = 30.0
+    #: Vertical error of the DEM, 90% linear (metres): GLO-30's specified absolute
+    #: accuracy, < 4 m LE90 (Copernicus DEM product handbook). The run predicts the image
+    #: error it causes as ``dem_le90_m * tan(incidence)`` and warns past the CE90 target.
+    dem_le90_m: float = 4.0
     grade: GradeParams = field(default_factory=GradeParams)
     verify: VerifyParams = field(default_factory=VerifyParams)
 
@@ -152,6 +156,9 @@ class RegisterResult:
     band: Band = 1
     #: Conditions the operator should know of that the grade does not cover.
     warnings: tuple[str, ...] = ()
+    #: Predicted image error from the DEM's height error at this view angle, in metres
+    #: (90%); None when the metadata gives no usable angle. See :func:`terrain_error_m`.
+    terrain_error_m: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -548,19 +555,42 @@ def register(
         return RegisterResult(grade(inputs, params.grade), fit.bias if fit else None,
                               shift_only, train.count, int(held.sum()), ver, gsd,
                               job.route.value, job.matcher, aoi_result, sensor, band,
-                              _warnings(sensor, params.max_incidence_deg))  # fmt: skip
+                              *_notes(sensor, params))  # fmt: skip
 
 
-def _warnings(sensor: SensorMetadata, limit: float) -> tuple[str, ...]:
-    """What the operator should know of beyond the grade: an incidence angle past
-    ``limit`` (the off-nadir angle, a little smaller, when the product gives no incidence)."""
-    angle, name = sensor.incidence_deg, "incidence"
-    if angle is None:
-        angle, name = sensor.off_nadir_deg, "off-nadir angle (no incidence given)"
-    if angle is not None and abs(angle) > limit:
-        return (f"{name} {abs(angle):.1f} degrees is past the {limit:g} degree limit: "
-                "height errors move the image more",)  # fmt: skip
-    return ()
+def terrain_error_m(sensor: SensorMetadata, dem_le90_m: float) -> float | None:
+    """Image error (metres, 90%) that the DEM's height error causes at the image's view
+    angle (:attr:`SensorMetadata.view_angle`): a height error dh moves the image by
+    dh * tan(incidence) on the ground. None when the metadata gives no usable angle."""
+    view = sensor.view_angle
+    return None if view is None else dem_le90_m * math.tan(math.radians(view[0]))
+
+
+def _notes(sensor: SensorMetadata, params: RegisterParams) -> tuple[tuple[str, ...], float | None]:
+    """The run's warnings and predicted terrain error, in :class:`RegisterResult` order."""
+    predicted = terrain_error_m(sensor, params.dem_le90_m)
+    return _warnings(sensor, params, predicted), predicted
+
+
+def _warnings(
+    sensor: SensorMetadata, params: RegisterParams, predicted: float | None
+) -> tuple[str, ...]:
+    """What the operator should know of beyond the grade: a view angle past
+    ``max_incidence_deg``, and a ``predicted`` terrain error past the CE90 target."""
+    view = sensor.view_angle
+    if view is None:
+        return ()
+    angle, name = view
+    out = []
+    limit, target = params.max_incidence_deg, params.grade.target_m
+    if angle > limit:
+        out.append(f"{name} {angle:.1f} degrees is past the {limit:g} degree limit: "
+                   "height errors move the image more")  # fmt: skip
+    if predicted is not None and predicted > target:
+        out.append(f"terrain: a {params.dem_le90_m:g} m DEM height error (LE90) at this "
+                   f"{name} moves the image {predicted:.1f} m, "
+                   f"past the {target:g} m target")  # fmt: skip
+    return tuple(out)
 
 
 def _measure(
