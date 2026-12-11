@@ -14,24 +14,28 @@ import argparse
 import json
 import math
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 from rasterio.errors import RasterioError
 
+from georeg.aoi import Aoi, RpcScope
 from georeg.geometry.bias import AdjustedRpc, fold_bias
 from georeg.geometry.height import HeightService
 from georeg.geometry.rpc import RpcModel
 from georeg.parsers.rpc import RpcFormatError, read_rpc, read_rpc_text, rpc_to_text
 from georeg.pipeline import (
+    AoiResult,
     RegisterParams,
     RegisterResult,
     footprint_bounds,
     open_image,
     register,
+    write_crop,
 )
 from georeg.qa.grade import Grade
+from georeg.qa.verify import VerifyResult
 
 #: A folded RPC must project within this of the corrected model (pixels) to be written.
 MAX_FOLD_ERROR_PX = 0.01
@@ -42,9 +46,39 @@ def _finite(x: float | None) -> float | None:
     return x if x is not None and math.isfinite(x) else None
 
 
+def _check(v: VerifyResult | None) -> dict[str, Any] | None:
+    """The report entry of an independent check."""
+    if v is None:
+        return None
+    return {
+        "family": v.family.value,
+        "possible": v.possible,
+        "usable_blocks": v.usable,
+        "measured_blocks": v.measured,
+        "rejected_blocks": v.measured - v.error.n,
+        "check_blocks": v.error.n,  # measured and kept: the CE90's sample
+        "ce90_m": _finite(v.error.ce90),
+        "rmse_m": _finite(v.error.rmse),
+    }
+
+
+def _aoi(a: AoiResult | None) -> dict[str, Any] | None:
+    if a is None:
+        return None
+    return {
+        "scope": a.scope.value,
+        "tie_points": a.tie_points,
+        "inside": _check(a.inside),
+        "outside": _check(a.outside),
+        "crop": None
+        if a.crop is None
+        else dict(zip(("row0", "col0", "rows", "cols"), a.crop, strict=True)),
+    }
+
+
 def report(image: Path, result: RegisterResult) -> dict[str, Any]:
     """The JSON report of one run."""
-    g, v, b = result.grade, result.verify, result.bias
+    g, b = result.grade, result.bias
     return {
         "image": image.name,
         "grade": g.grade.name,
@@ -53,18 +87,7 @@ def report(image: Path, result: RegisterResult) -> dict[str, Any]:
         "review": g.review,
         "ce90_m": _finite(g.ce90_m),
         "verified": g.verified,
-        "verifier": None
-        if v is None
-        else {
-            "family": v.family.value,
-            "possible": v.possible,
-            "usable_blocks": v.usable,
-            "measured_blocks": v.measured,
-            "rejected_blocks": v.measured - v.error.n,
-            "check_blocks": v.error.n,  # measured and kept: the CE90's sample
-            "ce90_m": _finite(v.error.ce90),
-            "rmse_m": _finite(v.error.rmse),
-        },
+        "verifier": _check(result.verify),
         "bias": None
         if b is None
         else {"shift_only": result.shift_only, "line": list(b.line), "samp": list(b.samp)},
@@ -72,6 +95,7 @@ def report(image: Path, result: RegisterResult) -> dict[str, Any]:
         "held_out": result.held_out,
         "gsd_m": _finite(result.gsd_m),
         "route": result.route,
+        "aoi": _aoi(result.aoi),
     }
 
 
@@ -84,25 +108,31 @@ def _positive(text: str) -> float:
 
 def cmd_register(args: argparse.Namespace) -> int:
     inputs = [p for p in (args.image, args.rpc) if p is not None and p.exists()]
-    # samefile, not path equality: macOS and Windows file names ignore case.
-    if args.rpc_out and args.rpc_out.exists() and any(args.rpc_out.samefile(p) for p in inputs):
-        raise ValueError("--rpc-out must not overwrite the input image or RPC")
-    if args.rpc_out:
-        # Whatever happens next, no earlier run's correction stays there looking current.
-        args.rpc_out.unlink(missing_ok=True)
+    outputs = [p for p in (args.rpc_out, args.crop_out) if p is not None]
+    for o in outputs:
+        # samefile, not path equality: macOS and Windows file names ignore case.
+        if o.exists() and any(o.samefile(p) for p in inputs):
+            raise ValueError("--rpc-out and --crop-out must not overwrite the input image or RPC")
+    if args.crop_out and args.rpc_scope != RpcScope.AOI:
+        raise ValueError("--crop-out goes with --rpc-scope aoi")
+    aoi = Aoi.parse(args.aoi) if args.aoi else None
+    for o in outputs:
+        # Whatever happens next, no earlier run's output stays there looking current.
+        o.unlink(missing_ok=True)
     model = read_rpc_text(args.rpc) if args.rpc else read_rpc(args.image)
     with open_image(args.image) as src:
         bounds = footprint_bounds(src, model)
     heights = HeightService.from_files(args.dem, args.geoid, bounds)
-    params = RegisterParams(tile_px=args.tile_px, nodata=args.nodata)
+    params = RegisterParams(tile_px=args.tile_px, nodata=args.nodata, scope=args.rpc_scope,
+                            aoi_falloff=args.aoi_falloff)  # fmt: skip
     result = register(args.image, args.ortho, heights, model, vendor_ce90_m=args.vendor_ce90,
-                      eros_c=args.eros_c, params=params, route=args.route)  # fmt: skip
+                      eros_c=args.eros_c, params=params, route=args.route, aoi=aoi)  # fmt: skip
     out = report(args.image, result)
     passed = result.grade.grade < Grade.D
     status = 0 if passed else 2
-    if args.rpc_out:
-        out["rpc_out"] = _write_rpc(args.rpc_out, model, result) if passed else None
-        if passed and out["rpc_out"]["path"] is None:
+    if outputs:
+        out["rpc_out"] = _write_outputs(args, model, result) if passed else None
+        if passed and out["rpc_out"]["error"] is not None:
             status = 1  # asked for a corrected RPC and did not get one
     text = json.dumps(out, indent=2)
     if args.out:
@@ -112,26 +142,48 @@ def cmd_register(args: argparse.Namespace) -> int:
     return status
 
 
-def _write_rpc(path: Path, model: RpcModel, result: RegisterResult) -> dict[str, Any]:
-    """Write the corrected RPC atomically; the report's ``rpc_out`` entry."""
+def _atomic(path: Path, write: Callable[[Path], object]) -> None:
+    """Write through a temporary file, then rename: never a half-written output."""
+    tmp = path.with_name(path.name + ".tmp")
+    write(tmp)
+    tmp.replace(path)
+
+
+def _write_outputs(
+    args: argparse.Namespace, model: RpcModel, result: RegisterResult
+) -> dict[str, Any]:
+    """Write the corrected RPC (and, for scope ``aoi``, the cropped image carrying it);
+    the report's ``rpc_out`` entry. ``error`` is None when everything asked was written."""
     entry: dict[str, Any] = {
         "path": None,
+        "crop_path": None,
         "fold_error_px": None,
         "review": result.grade.review,
         "shift_only": result.shift_only,
+        "error": None,
     }
     if result.bias is None:
         entry["error"] = "no bias was fitted"
         return entry
-    folded = fold_bias(AdjustedRpc(model, result.bias))
+    adjusted = AdjustedRpc(model, result.bias)
+    crop = result.aoi.crop if result.aoi is not None else None
+    if crop is not None and result.aoi is not None and result.aoi.ground is not None:
+        r0, c0, rows, cols = crop
+        image = ((rows - 1) / 2, (cols - 1) / 2, rows / 2, cols / 2)
+        frame = model.reframed(result.aoi.ground, image, (r0, c0))
+        folded = fold_bias(adjusted, frame=frame, origin=(r0, c0))
+    else:
+        folded = fold_bias(adjusted)
     entry["fold_error_px"] = _finite(folded.max_error_px)
     if not folded.max_error_px <= MAX_FOLD_ERROR_PX:
         entry["error"] = f"fold is off by {folded.max_error_px:.3g} px"
         return entry
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(rpc_to_text(folded.model))
-    tmp.replace(path)
-    entry["path"] = str(path)
+    if args.rpc_out:
+        _atomic(args.rpc_out, lambda p: p.write_text(rpc_to_text(folded.model)))
+        entry["path"] = str(args.rpc_out)
+    if args.crop_out and crop is not None:
+        _atomic(args.crop_out, lambda p: write_crop(args.image, p, crop, folded.model))
+        entry["crop_path"] = str(args.crop_out)
     return entry
 
 
@@ -151,8 +203,34 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--tile-px", type=int, default=RegisterParams().tile_px)
     sp.add_argument("--nodata", type=float, help="image no-data value")
     sp.add_argument("--out", type=Path, help="write the report here instead of stdout")
-    sp.add_argument("--rpc-out", type=Path, metavar="PATH",
-                    help="write the corrected RPC (_RPC.TXT text); grades A to C only")  # fmt: skip
+    sp.add_argument(
+        "--rpc-out",
+        type=Path,
+        metavar="PATH",
+        help="write the corrected RPC (_RPC.TXT text); grades A to C only",
+    )
+    sp.add_argument(
+        "--aoi",
+        metavar="AOI",
+        help="area of interest: a GeoJSON polygon file or lon0,lat0,lon1,lat1",
+    )
+    sp.add_argument(
+        "--rpc-scope",
+        choices=[s.value for s in RpcScope],
+        default="image",
+        help="image: fit the whole image; aoi: fit and output for the AOI only "
+        "(a cropped image and its RPC); aoi-focus: favour the AOI, output "
+        "for the whole image",
+    )
+    sp.add_argument(
+        "--aoi-falloff",
+        type=float,
+        default=RegisterParams().aoi_falloff,
+        metavar="W",
+        help="aoi-focus: fit weight one AOI width outside the AOI",
+    )
+    sp.add_argument("--crop-out", type=Path, metavar="PATH",
+                    help="scope aoi: write the cropped AOI image (GeoTIFF with RPC)")  # fmt: skip
     sp.set_defaults(fn=cmd_register)
     return p
 

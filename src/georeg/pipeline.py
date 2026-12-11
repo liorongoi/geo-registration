@@ -30,9 +30,10 @@ from rasterio.io import DatasetReader
 from rasterio.windows import Window, from_bounds
 from rasterio.windows import transform as window_transform
 
+from georeg.aoi import Aoi, AoiRaster, RpcScope
 from georeg.compute.device import ComputeDevice, select_device
 from georeg.geometry._kernels import F64
-from georeg.geometry.bias import BiasFit, BiasOrder, RpcBias, fit_bias
+from georeg.geometry.bias import AdjustedRpc, BiasFit, BiasOrder, RpcBias, fit_bias
 from georeg.geometry.height import HeightService
 from georeg.geometry.ortho import WGS84, TargetGrid, orthorectify, read_reference
 from georeg.geometry.rpc import RpcModel
@@ -74,6 +75,13 @@ class RegisterParams:
     huber_px: float = 1.0
     #: Image no-data value, if the product has one.
     nodata: float | None = None
+    #: What the corrected RPC is for, when the job has an area of interest (see
+    #: :mod:`georeg.aoi`): ``image`` ignores it, ``aoi`` fits and outputs for it only,
+    #: ``aoi-focus`` favours it and outputs for the whole image. Operator parameter.
+    scope: RpcScope = RpcScope.IMAGE
+    #: ``aoi-focus``: tie points one AOI width outside the AOI weigh this much in the fit.
+    #: Operator parameter.
+    aoi_falloff: float = 0.1
     grade: GradeParams = field(default_factory=GradeParams)
     verify: VerifyParams = field(default_factory=VerifyParams)
 
@@ -82,6 +90,9 @@ class RegisterParams:
             raise ValueError("tile_px must be at least 64")
         if not 0 <= self.tile_overlap_px <= self.tile_px // 4:
             raise ValueError("tile_overlap_px must be 0 to a quarter of tile_px")
+        object.__setattr__(self, "scope", RpcScope(self.scope))
+        if not 0.0 <= self.aoi_falloff <= 1.0:
+            raise ValueError("aoi_falloff must be in [0, 1]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +128,24 @@ class RegisterResult:
     #: Ground size of one image pixel at the scene centre, in metres.
     gsd_m: float
     route: str
+    #: The area-of-interest part of the run, when it had one.
+    aoi: AoiResult | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AoiResult:
+    scope: RpcScope
+    #: The independent check on the blocks inside and outside the AOI (None when the
+    #: check did not run, or no block lies there).
+    inside: VerifyResult | None
+    outside: VerifyResult | None
+    #: Tie points in the AOI used in the fit.
+    tie_points: int
+    #: ``aoi`` scope: the image crop the output RPC is for, (row0, col0, rows, cols), and
+    #: the ground box of its validity, (lon_off, lat_off, height_off, lon_scale,
+    #: lat_scale, height_scale). None otherwise, or when nothing was fitted.
+    crop: tuple[int, int, int, int] | None = None
+    ground: tuple[float, float, float, float, float, float] | None = None
 
 
 def open_image(path: str | Path) -> DatasetReader:
@@ -124,6 +153,27 @@ def open_image(path: str | Path) -> DatasetReader:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", NotGeoreferencedWarning)
         return rasterio.open(path)
+
+
+def write_crop(
+    image: str | Path, out: str | Path, crop: tuple[int, int, int, int], rpc: RpcModel
+) -> None:
+    """Write the ``crop`` (row0, col0, rows, cols) of ``image`` as a GeoTIFF carrying
+    ``rpc``, the crop's own RPC (pixel (0, 0) at the crop's corner)."""
+    from rasterio.rpc import RPC  # noqa: PLC0415 (only this writer needs it)
+
+    from georeg.parsers.rpc import rpc_to_gdal_metadata  # noqa: PLC0415 (parsers import us)
+
+    r0, c0, rows, cols = crop
+    with open_image(image) as src:
+        data = src.read(window=Window(c0, r0, cols, rows))
+        profile = {"driver": "GTiff", "width": cols, "height": rows, "count": src.count,
+                   "dtype": src.dtypes[0], "nodata": src.nodata, "compress": "deflate",
+                   "tiled": True, "rpcs": RPC.from_gdal(rpc_to_gdal_metadata(rpc))}  # fmt: skip
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(out, "w", **profile) as dst:
+            dst.write(data)
 
 
 def gsd_m(model: RpcModel, height: float) -> float:
@@ -235,6 +285,73 @@ def _sample(a: F64, x: F64, y: F64) -> F64:
     return out
 
 
+def _sub_grid(grid: TargetGrid, mask: np.ndarray, margin: int = 0) -> TargetGrid:
+    """The window of ``grid`` around the True pixels of ``mask``, plus ``margin``."""
+    rows, cols = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
+    r0, r1 = max(int(rows[0]) - margin, 0), min(int(rows[-1]) + 1 + margin, grid.height)
+    c0, c1 = max(int(cols[0]) - margin, 0), min(int(cols[-1]) + 1 + margin, grid.width)
+    win = Window(c0, r0, c1 - c0, r1 - r0)
+    return TargetGrid(grid.crs, window_transform(win, grid.transform), c1 - c0, r1 - r0)
+
+
+def _aoi_blocks(grid: TargetGrid, params: RegisterParams) -> CheckBlocks:
+    """Check blocks over an AOI's grid, denser than the image's: about six per side, but
+    spaced so that the held-out buffer still leaves tie points between them."""
+    res = abs(grid.transform.a)
+    least = 2 * params.block_px + 2 * math.ceil(params.buffer_m / res)
+    spacing = min(max(min(grid.width, grid.height) // 6, least), params.block_spacing_px)
+    return CheckBlocks.regular(grid, size=params.block_px,
+                               spacing=max(spacing, params.block_px))  # fmt: skip
+
+
+def _aoi_grid(aoi: Aoi, grid: TargetGrid, params: RegisterParams) -> tuple[TargetGrid, AoiRaster]:
+    """The AOI on the job's grid; for scope ``aoi``, the grid shrinks to the AOI (plus the
+    tile overlap), so only tiles there are matched."""
+    ar = aoi.raster(grid)
+    if not ar.inside.any():
+        raise ValueError("the AOI does not overlap the image")
+    if params.scope is RpcScope.AOI:
+        grid = _sub_grid(grid, ar.inside, margin=params.tile_overlap_px)
+        ar = aoi.raster(grid)
+    return grid, ar
+
+
+def _split_check(
+    ar: AoiRaster, blocks: CheckBlocks, ver: VerifyResult | None, params: VerifyParams
+) -> tuple[VerifyResult | None, VerifyResult | None]:
+    """The check on the blocks inside and outside the AOI (None where there are none)."""
+    if ver is None:
+        return None, None
+    inside = ar.contains(*blocks.centres())
+    return (ver.within(inside, params) if inside.any() else None,
+            ver.within(~inside, params) if (~inside).any() else None)  # fmt: skip
+
+
+def _crop(
+    src: DatasetReader, corrected: AdjustedRpc, heights: HeightService, ar: AoiRaster
+) -> tuple[tuple[int, int, int, int], tuple[float, float, float, float, float, float]]:
+    """The image crop covering the AOI under the corrected RPC, with a 16-pixel margin,
+    and the ground box its RPC is valid for (the AOI's lon/lat box, heights in it)."""
+    rows, cols = np.nonzero(ar.inside)
+    pick = np.linspace(0, rows.size - 1, min(rows.size, 4096)).astype(np.intp)
+    t = ar.grid.transform
+    x, y = t.c + (cols[pick] + 0.5) * t.a, t.f + (rows[pick] + 0.5) * t.e
+    lon, lat = (np.asarray(v) for v in rasterio.warp.transform(ar.grid.crs, WGS84, x, y))
+    h = heights.heights(lon, lat)
+    line, samp = corrected.ground_to_image(lon, lat, h)
+    r0 = max(math.floor(np.nanmin(line)) - 16, 0)
+    c0 = max(math.floor(np.nanmin(samp)) - 16, 0)
+    r1 = min(math.ceil(np.nanmax(line)) + 17, src.height)
+    c1 = min(math.ceil(np.nanmax(samp)) + 17, src.width)
+    if r1 <= r0 or c1 <= c0:
+        raise ValueError("the AOI falls outside the image under the corrected RPC")
+    hs = max((float(np.nanmax(h)) - float(np.nanmin(h))) / 2, 1.0) + 50.0  # a margin for heights
+    mid = [(float(np.nanmin(a)) + float(np.nanmax(a))) / 2 for a in (lon, lat, h)]
+    half = [max(float(np.nanmax(a)) - float(np.nanmin(a)), 2e-5) / 2 * 1.05 for a in (lon, lat)]
+    ground = (mid[0], mid[1], mid[2], half[0], half[1], hs)
+    return (r0, c0, r1 - r0, c1 - c0), ground
+
+
 def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
     src: DatasetReader,
     model: RpcModel,
@@ -300,52 +417,101 @@ def register(
     params: RegisterParams = RegisterParams(),
     device: ComputeDevice | None = None,
     route: str | None = None,
+    aoi: Aoi | None = None,
 ) -> RegisterResult:
     """Register ``image`` (with RPC ``model``) against the orthophoto ``ortho``.
 
     ``route`` is "auto" (the default), "cpu" or "gpu"; see ``georeg.matching.route``.
+    ``aoi`` is the job's area of interest, used as ``params.scope`` says (see
+    :mod:`georeg.aoi`); the grade then rests on the check inside it.
     Paths may be strings, for GDAL virtual paths such as ``/vsimem/`` (a ``Path`` would
     turn their slashes into backslashes on Windows).
     """
+    scope = params.scope
+    if (aoi is None) != (scope is RpcScope.IMAGE):
+        raise ValueError("an AOI goes with RPC scope 'aoi' or 'aoi-focus', and they need one")
     dev = device or select_device()
     job = choose_route(dev, route)
     with open_image(image) as src, rasterio.open(ortho) as ref:
         h0 = model.height_off
         grid = footprint_grid(src, model, ref, h0)
         gsd = gsd_m(model, h0)
+        dense = None
+        grid, ar = _aoi_grid(aoi, grid, params) if aoi is not None else (grid, None)
         tp = collect_tie_points(src, model, heights, ref, grid, job, params)
-        blocks = CheckBlocks.regular(grid, size=params.block_px,
-                                     spacing=params.block_spacing_px)  # fmt: skip
+        if ar is not None and scope is RpcScope.AOI:
+            tp = tp.subset(ar.contains(tp.map_x, tp.map_y))
+            blocks = _aoi_blocks(grid, params)
+        else:
+            blocks = CheckBlocks.regular(grid, size=params.block_px,
+                                         spacing=params.block_spacing_px)  # fmt: skip
+            if ar is not None:  # aoi-focus: denser blocks in the AOI as well
+                dense = _aoi_blocks(_sub_grid(grid, ar.inside), params)
         held = blocks.held_out(tp.map_x, tp.map_y, buffer_m=params.buffer_m)
+        if dense is not None:
+            held |= dense.held_out(tp.map_x, tp.map_y, buffer_m=params.buffer_m)
         train = tp.subset(~held)
+        if ar is not None and scope is RpcScope.AOI_FOCUS:
+            w = ar.weights(train.map_x, train.map_y, params.aoi_falloff)
+            train = dataclasses.replace(train, score=train.score * w)
         fitted = _fit(model, train, params.huber_px) if train.count else None
         fit = ver = None
         shift_only = False
         inputs = GradeInputs.unsolved(vendor_ce90_m, eros_c=eros_c)
+        aoi_result = None
         if fitted is not None:
             fit, shift_only = fitted
             family = verifier_family([Family(job.family)])
-            if family is not None:
-                ver = verify(src, model, heights, ref, blocks, correction=fit.bias,
-                             family=family, params=params.verify, device=dev,
-                             nodata=params.nodata)  # fmt: skip
-            measured = _measure(fit, train, (src.height, src.width), gsd, params.huber_px)
+
+            def check(b: CheckBlocks, fam: Family) -> VerifyResult:
+                return verify(src, model, heights, ref, b, correction=fit.bias, family=fam,
+                              params=params.verify, device=dev, nodata=params.nodata)  # fmt: skip
+
+            ver = check(blocks, family) if family is not None else None
+            in_aoi = None if ar is None else ar.contains(train.map_x, train.map_y)
+            measured = _measure(fit, train, (src.height, src.width), gsd, params.huber_px,
+                                keep=in_aoi)  # fmt: skip
+            graded = ver
+            if ar is not None and in_aoi is not None:
+                inside, outside = _split_check(ar, blocks, ver, params.verify)
+                if dense is not None and family is not None:
+                    inside = check(dense, family)
+                crop = ground = None
+                if scope is RpcScope.AOI:
+                    crop, ground = _crop(src, AdjustedRpc(model, fit.bias), heights, ar)
+                aoi_result = AoiResult(scope, inside, outside, int(in_aoi.sum()), crop, ground)
+                graded = inside
             inputs = dataclasses.replace(
                 measured, shift_only=shift_only, vendor_ce90_m=vendor_ce90_m, eros_c=eros_c,
-                verifier_ce90_m=ver.ce90_m if ver is not None else None,
+                verifier_ce90_m=graded.ce90_m if graded is not None else None,
             )  # fmt: skip
         return RegisterResult(grade(inputs, params.grade), fit.bias if fit else None,
                               shift_only, train.count, int(held.sum()), ver, gsd,
-                              job.route.value)  # fmt: skip
+                              job.route.value, aoi_result)  # fmt: skip
 
 
 def _measure(
-    fit: BiasFit, tp: TiePoints, shape: tuple[int, int], gsd: float, huber_px: float
+    fit: BiasFit,
+    tp: TiePoints,
+    shape: tuple[int, int],
+    gsd: float,
+    huber_px: float,
+    *,
+    keep: np.ndarray | None = None,
 ) -> GradeInputs:
-    """The grade inputs the run measures itself; the caller fills in the rest."""
+    """The grade inputs the run measures itself; the caller fills in the rest.
+
+    ``keep`` limits them to some tie points (an AOI's): coverage is then over the image
+    area those points span.
+    """
     res = fit.residuals
     inlier = np.isfinite(res).all(axis=1) & (np.hypot(*res.T) <= 3.0 * huber_px)
+    if keep is not None:
+        inlier &= keep
     line, samp, dl, ds = tp.line[inlier], tp.samp[inlier], res[inlier, 0], res[inlier, 1]
+    if keep is not None and line.size:
+        line, samp = line - line.min(), samp - samp.min()
+        shape = (math.ceil(line.max()) + 1, math.ceil(samp.max()) + 1)
     # The run's own estimate: inlier residual CE90, at least the fit's RMSE as CE90.
     own = check_error(ds * gsd, dl * gsd)
     est = own.ce90 if own.n else math.inf

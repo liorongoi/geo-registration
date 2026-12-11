@@ -131,6 +131,14 @@ class CheckBlocks:
             for j in range(self.cols)
         ]
 
+    def centres(self) -> tuple[F64, F64]:
+        """Map (x, y) of each block's centre, in the order of :attr:`windows`."""
+        t = self.grid.transform
+        w = self.windows
+        col = np.array([b.col_off + b.width / 2 for b in w], np.float64)
+        row = np.array([b.row_off + b.height / 2 for b in w], np.float64)
+        return t.c + col * t.a, t.f + row * t.e
+
     def held_out(self, x: ArrayLike, y: ArrayLike, *, buffer_m: float = 200.0) -> Bool:
         """True for points (map coordinates in the grid's CRS) within ``buffer_m`` of a block.
 
@@ -459,8 +467,13 @@ class VerifyResult:
     possible: bool
     #: (n_blocks,) measured blocks rejected as false matches (``outliers``).
     rejected: Bool
-    #: Blocks with data in both rasters: the base of ``min_measured``.
-    usable: int
+    #: (n_blocks,) blocks with data in both rasters: the base of ``min_measured``.
+    usable_mask: Bool
+
+    @property
+    def usable(self) -> int:
+        """Blocks with data in both rasters."""
+        return int(self.usable_mask.sum())
 
     @property
     def measured(self) -> int:
@@ -471,6 +484,17 @@ class VerifyResult:
     def ce90_m(self) -> float | None:
         """The grade's verifier CE90: None when verification was not possible."""
         return self.error.ce90 if self.possible else None
+
+    def within(self, mask: Bool, params: VerifyParams) -> VerifyResult:
+        """The check restricted to the blocks in ``mask`` (for example those in an area of
+        interest), with its error and possibility recomputed there. False matches stay
+        as the whole check flagged them."""
+        res, rej = self.residuals_m[mask], self.rejected[mask]
+        kept = res[~rej]
+        err = check_error(kept[:, 0], kept[:, 1])
+        usable = self.usable_mask[mask]
+        possible = check_possible(err.n, int(rej.sum()), int(usable.sum()), params)
+        return VerifyResult(self.family, res, err, possible, rej, usable)
 
 
 def verify(
@@ -507,9 +531,8 @@ def verify(
     rejected = outliers(res_m, params)
     kept = res_m[~rejected]
     err = check_error(kept[:, 0], kept[:, 1])
-    usable = sum(_usable(a, b, params) for a, b in zip(eo, rf, strict=True))
-    n_rejected = int(rejected.sum())
-    possible = check_possible(err.n, n_rejected, usable, params)
+    usable = np.array([_usable(a, b, params) for a, b in zip(eo, rf, strict=True)], bool)
+    possible = check_possible(err.n, int(rejected.sum()), int(usable.sum()), params)
     return VerifyResult(family, res_m, err, possible, rejected, usable)
 
 

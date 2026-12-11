@@ -110,7 +110,12 @@ class Aoi:
         )
         if xy.ndim != 2 or xy.shape[1] < 2 or not np.isfinite(xy[:, :2]).all():
             raise ValueError("AOI: coordinates must be finite (lon, lat) pairs")
-        return float(xy[:, 0].min()), float(xy[:, 1].min()), float(xy[:, 0].max()), float(xy[:, 1].max())
+        return (
+            float(xy[:, 0].min()),
+            float(xy[:, 1].min()),
+            float(xy[:, 0].max()),
+            float(xy[:, 1].max()),
+        )
 
     def raster(self, grid: TargetGrid) -> AoiRaster:
         """Rasterise onto ``grid``: membership, and distance to the AOI in metres."""
