@@ -4,7 +4,7 @@ pair. Needs the fetched weights (``$GEOREG_WEIGHTS``, see georeg/matching/weight
 from __future__ import annotations
 
 from georeg.bench.registry import BenchContext, Workload, register
-from georeg.geometry.synthetic import texture
+from georeg.geometry.synthetic import shifted_pair
 from georeg.matching.learned import LearnedModels, LearnedParams, match_tile_learned
 
 
@@ -15,9 +15,7 @@ from georeg.matching.learned import LearnedModels, LearnedParams, match_tile_lea
 )
 def learned_tile(ctx: BenchContext) -> Workload:
     size = 256 if ctx.quick else 1024
-    big = texture((size + 64, size + 64), seed=7)
-    eo = big[32 : 32 + size, 32 : 32 + size]
-    ref = big[37 : 37 + size, 29 : 29 + size]  # a (3, -5) px offset
+    eo, ref = shifted_pair(size, 3, -5, seed=7)
     params = LearnedParams()
     models = LearnedModels.load(ctx.device, params=params)
 

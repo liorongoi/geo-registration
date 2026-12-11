@@ -61,6 +61,8 @@ class RouteMatcher:
     #: Builds the tile matcher for the job's device, so a GPU matcher runs where the job
     #: runs (``cuda:1`` stays ``cuda:1``).
     build: Callable[[ComputeDevice], TileMatcher]
+    #: Whether it can run here (a learned matcher needs its fetched weights).
+    available: Callable[[], bool] = lambda: True
 
 
 def _sift_matcher(_: ComputeDevice) -> TileMatcher:
@@ -94,17 +96,20 @@ MATCHERS: dict[Route, dict[str, RouteMatcher]] = {
         "cfog": RouteMatcher("area", _cfog_matcher),
         "sift": RouteMatcher("classical", _sift_matcher),
     },
-    Route.GPU: {"aliked-lightglue": RouteMatcher("learned", _aliked_matcher)},
+    Route.GPU: {
+        "aliked-lightglue": RouteMatcher(
+            "learned", _aliked_matcher, available=lambda: weights_root() is not None
+        )
+    },
 }
-
 
 #: Whether ``auto`` may take the GPU route (see :func:`choose_route`).
 AUTO_GPU: bool = False
 
 
 def _available(route: Route) -> bool:
-    """Whether ``route`` can run here: the GPU route needs its fetched weights."""
-    return route is not Route.GPU or weights_root() is not None
+    """Whether the route can run here: its default (first) matcher can."""
+    return next(iter(MATCHERS[route].values())).available()
 
 
 @dataclass(frozen=True, slots=True)

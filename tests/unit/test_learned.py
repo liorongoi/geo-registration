@@ -5,7 +5,6 @@ import os
 import shutil
 from pathlib import Path
 
-import cv2
 import numpy as np
 import pytest
 import torch
@@ -13,6 +12,7 @@ import torch
 from georeg.compute import select_device
 from georeg.compute.device import DeviceKind
 from georeg.data.fetch import item_path
+from georeg.geometry.synthetic import shifted_pair, texture
 from georeg.matching import learned
 from georeg.matching.learned import LearnedModels, LearnedParams, match_tile_learned
 
@@ -30,16 +30,10 @@ def models() -> LearnedModels:
     return LearnedModels.load(select_device("cpu"), ROOT)
 
 
-def _texture(size: int, seed: int = 0) -> np.ndarray:
-    img = cv2.GaussianBlur(np.random.default_rng(seed).random((size, size)), (0, 0), 2)
-    return ((img - img.min()) / (img.max() - img.min())).astype(np.float32)
-
-
 @needs_weights
 def test_recovers_a_shift_across_a_tone_curve(models: LearnedModels) -> None:
-    eo = _texture(512)
-    ref = np.roll(eo, (3, -5), axis=(0, 1)) ** 0.7  # content 5 px left and 3 px down
-    m = match_tile_learned(eo, ref, models=models)
+    eo, ref = shifted_pair(512, -5, 3)
+    m = match_tile_learned(eo, ref**0.7, models=models)
     assert m.count > 100
     assert np.median(m.ref_xy - m.eo_xy, axis=0) == pytest.approx([-5.0, 3.0], abs=0.1)
     assert m.affine is not None
@@ -48,7 +42,7 @@ def test_recovers_a_shift_across_a_tone_curve(models: LearnedModels) -> None:
 
 @needs_weights
 def test_no_keypoints_on_invalid_pixels(models: LearnedModels) -> None:
-    eo = _texture(384, 1)
+    eo = texture((384, 384), seed=1)
     w = np.ones_like(eo)
     w[:, :192] = 0.0
     m = match_tile_learned(eo, eo.copy(), w, None, models=models)
@@ -66,10 +60,8 @@ def test_no_keypoints_on_invalid_pixels(models: LearnedModels) -> None:
 def test_runs_under_autocast_on_a_gpu_device(models: LearnedModels) -> None:
     """The GPU path (autocast at the device's half precision), here on the CPU in bf16."""
     gpu = dataclasses.replace(models.device, kind=DeviceKind.MPS, half_dtype=torch.bfloat16)
-    eo = _texture(256, 2)
-    m = match_tile_learned(
-        eo, np.roll(eo, 2, axis=1), models=dataclasses.replace(models, device=gpu)
-    )
+    eo, ref = shifted_pair(256, 2, 0, seed=2)
+    m = match_tile_learned(eo, ref, models=dataclasses.replace(models, device=gpu))
     assert m.count > 20
     assert np.median(m.ref_xy[:, 0] - m.eo_xy[:, 0]) == pytest.approx(2.0, abs=0.25)
 
@@ -79,17 +71,14 @@ def test_runs_under_autocast_on_a_gpu_device(models: LearnedModels) -> None:
 def test_matches_on_the_gpu() -> None:
     assert ROOT is not None
     dev = select_device("auto")
-    m = match_tile_learned(
-        _texture(512, 3),
-        np.roll(_texture(512, 3), -4, axis=0),
-        models=LearnedModels.load(dev, ROOT),
-    )
+    eo, ref = shifted_pair(512, 0, -4, seed=3)
+    m = match_tile_learned(eo, ref, models=LearnedModels.load(dev, ROOT))
     assert m.count > 100
     assert np.median(m.ref_xy[:, 1] - m.eo_xy[:, 1]) == pytest.approx(-4.0, abs=0.1)
 
 
 def _fake_root(tmp_path: Path, content: bytes) -> Path:
-    m = learned._manifest()
+    m, _ = learned._manifest()
     for it in m.items:
         p = item_path(tmp_path, m, it)
         p.parent.mkdir(parents=True)

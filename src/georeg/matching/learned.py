@@ -15,8 +15,9 @@ MAGSAC++ keeps the matches that fit one local affine, as the classical matcher d
 
 from __future__ import annotations
 
+import functools
 import os
-from contextlib import nullcontext
+import re
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -25,13 +26,13 @@ from typing import Final
 import numpy as np
 import torch
 from kornia.feature import LightGlue
-from kornia.feature.aliked.aliked import ALIKED
+from kornia.feature.aliked.aliked import ALIKED, ALIKEDFeatures
 
 from georeg.compute.device import ComputeDevice
 from georeg.data import manifest as mf
-from georeg.data.fetch import hash_file, item_path
-from georeg.geometry._kernels import F32, F64
-from georeg.matching.classical import TileMatches, fit_local_affine, no_matches
+from georeg.data.fetch import FetchError, check, hash_file, item_path
+from georeg.geometry._kernels import F32
+from georeg.matching.classical import TileMatches, fit_local_affine, no_matches, stretch
 
 #: Root directory of the fetched weights (``georeg-data fetch ... --root``).
 WEIGHTS_ENV: Final = "GEOREG_WEIGHTS"
@@ -59,35 +60,46 @@ class LearnedParams:
             raise ValueError("min_weight must be in [0, 1] and min_score in (0, 1]")
 
 
-def _manifest() -> mf.Manifest:
-    return mf.loads(resources.files(__package__).joinpath("weights.toml").read_text("utf-8"))
+@functools.cache
+def _manifest() -> tuple[mf.Manifest, dict[str, mf.Item]]:
+    m = mf.loads(resources.files(__package__).joinpath("weights.toml").read_text("utf-8"))
+    return m, {it.id: it for it in m.items}
+
+
+def _env_root() -> Path | None:
+    env = os.environ.get(WEIGHTS_ENV, "")
+    return Path(env).expanduser() if env else None
 
 
 def weights_root() -> Path | None:
     """``$GEOREG_WEIGHTS`` when it holds every weights file (checksums are checked at
-    load), else None: the GPU route is then not available to ``auto``."""
-    env = os.environ.get(WEIGHTS_ENV, "")
-    if not env:
+    load), else None: the learned matcher is then not available."""
+    root, (m, _) = _env_root(), _manifest()
+    if root is None:
         return None
-    root, m = Path(env).expanduser(), _manifest()
     return root if all(item_path(root, m, it).is_file() for it in m.items) else None
 
 
 def _weights(item_id: str, root: Path) -> dict[str, torch.Tensor]:
     """The state dict of manifest item ``item_id`` under ``root``, after its checksum."""
-    m = _manifest()
-    item = next(it for it in m.items if it.id == item_id)
-    path = item_path(root, m, item)
+    m, items = _manifest()
+    path = item_path(root, m, items[item_id])
     if not path.is_file():
         raise FileNotFoundError(
             f"{path} is missing: fetch the matcher weights with "
             f"'georeg-data fetch <georeg>/matching/weights.toml --root {root}'"
         )
-    sha, size = hash_file(path)
-    if (sha, size) != (item.sha256, item.size):
-        raise ValueError(f"{path} does not match its pinned checksum; fetch it again")
+    try:
+        check(items[item_id], *hash_file(path))
+    except FetchError as e:
+        raise ValueError(f"{path} does not match its pinned checksum; fetch it again") from e
     sd: dict[str, torch.Tensor] = torch.load(path, map_location="cpu", weights_only=True)
     return sd
+
+
+#: The LightGlue release names its attention layers ``self_attn.<i>.``; kornia,
+#: ``transformers.<i>.self_attn.``.
+_RENAME = re.compile(r"^(self_attn|cross_attn)\.(\d+)\.")
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -103,22 +115,16 @@ class LearnedModels:
         cls, device: ComputeDevice, root: Path | None = None, params: LearnedParams | None = None
     ) -> LearnedModels:
         """Load the weights from ``root`` (default ``$GEOREG_WEIGHTS``) onto ``device``."""
+        root = root.expanduser() if root is not None else _env_root()
         if root is None:
-            env = os.environ.get(WEIGHTS_ENV, "")
-            if not env:
-                raise RuntimeError(f"set {WEIGHTS_ENV} to the matcher weights' root directory")
-            root = Path(env)
-        root = root.expanduser()
+            raise RuntimeError(f"set {WEIGHTS_ENV} to the matcher weights' root directory")
         p = params or LearnedParams()
         aliked = ALIKED(model_name="aliked-n16", max_num_keypoints=p.max_keypoints)
         aliked.load_state_dict(_weights("aliked-n16", root))
         # LightGlue runs its own autocast (``mp``), at the precision kornia picks per device.
         lightglue = LightGlue(features=None, input_dim=128, mp=device.is_gpu)
-        sd = _weights("aliked-lightglue", root)
-        for i in range(lightglue.conf.n_layers):  # the release's names, as kornia renames them
-            for kind in ("self_attn", "cross_attn"):
-                old, new = f"{kind}.{i}.", f"transformers.{i}.{kind}."
-                sd = {k.replace(old, new): v for k, v in sd.items()}
+        sd = {_RENAME.sub(r"transformers.\2.\1.", k): v
+              for k, v in _weights("aliked-lightglue", root).items()}  # fmt: skip
         missing = lightglue.load_state_dict(sd, strict=False).missing_keys
         if any(k != "confidence_thresholds" for k in missing):  # a derived buffer
             raise ValueError(f"LightGlue weights are missing {missing}")
@@ -126,31 +132,14 @@ class LearnedModels:
         return cls(aliked.eval().to(dev), lightglue.eval().to(dev), device)
 
 
-def _prepare(tile: F32, weight: F32 | None, min_weight: float) -> tuple[F32, np.ndarray]:
-    """The tile stretched to [0, 1] over its valid pixels (0 elsewhere), and the valid mask."""
-    t = np.asarray(tile, dtype=np.float32)
-    if t.ndim != 2:
-        raise ValueError(f"tiles must be 2-D (one band), got shape {t.shape}")
-    valid = np.isfinite(t)
-    if weight is not None:
-        if np.shape(weight) != t.shape:
-            raise ValueError("tile and weight must have the same shape")
-        valid &= np.asarray(weight) >= min_weight
-    if not valid.any():
-        return np.zeros(t.shape, np.float32), valid
-    lo = float(np.min(t, where=valid, initial=np.inf))
-    hi = float(np.max(t, where=valid, initial=-np.inf))
-    gain = 1.0 / (hi - lo) if hi > lo else 0.0
-    out: F32 = np.where(valid, (t - lo) * gain, 0.0).astype(np.float32)
-    return out, valid
-
-
-def _on_valid(xy: torch.Tensor, valid: np.ndarray) -> torch.Tensor:
-    """Which keypoints (x, y) fall on valid pixels."""
+def _side(f: ALIKEDFeatures, valid: torch.Tensor, size: torch.Tensor) -> dict[str, torch.Tensor]:
+    """LightGlue's input for one tile: its keypoints on valid pixels (``valid`` on the
+    device), as float32."""
     h, w = valid.shape
-    ij = xy.round().long().cpu().numpy()
-    x, y = np.clip(ij[:, 0], 0, w - 1), np.clip(ij[:, 1], 0, h - 1)
-    return torch.from_numpy(valid[y, x]).to(xy.device)
+    xy = f.keypoints.round().long()
+    keep = valid[xy[:, 1].clamp(0, h - 1), xy[:, 0].clamp(0, w - 1)]
+    return {"keypoints": f.keypoints[keep][None].float(),
+            "descriptors": f.descriptors[keep][None].float(), "image_size": size}  # fmt: skip
 
 
 def match_tile_learned(
@@ -166,34 +155,28 @@ def match_tile_learned(
     MAGSAC++ inliers. Tiles and weights are as for :func:`~georeg.matching.classical.sift_match`."""
     if np.shape(eo) != np.shape(ref):
         raise ValueError("eo and ref tiles must have the same shape")
-    (a, va), (b, vb) = (
-        _prepare(eo, eo_weight, params.min_weight),
-        _prepare(ref, ref_weight, params.min_weight),
-    )
+    a, va = stretch(eo, eo_weight, params.min_weight)
+    b, vb = stretch(ref, ref_weight, params.min_weight)
     if not (va.any() and vb.any()):
         return no_matches()
     dev = models.device
+    td = dev.torch_device
     h, w = a.shape
-    size = torch.tensor([[w, h]], device=dev.torch_device)
-    amp = (
-        torch.autocast(dev.torch_device.type, dtype=dev.half_dtype) if dev.is_gpu else nullcontext()
-    )
     with torch.inference_mode():
-        x = torch.from_numpy(np.stack([a, b]))[:, None].to(dev.torch_device)
-        with amp:
+        x = torch.from_numpy(np.stack([a, b]))[:, None].to(td)
+        valid = torch.from_numpy(np.stack([va, vb])).to(td)
+        with torch.autocast(td.type, dtype=dev.half_dtype, enabled=dev.is_gpu):
             fa, fb = models.aliked(x)
-        sides = []
-        for f, v in ((fa, va), (fb, vb)):
-            keep = _on_valid(f.keypoints, v)
-            kp, desc = f.keypoints[keep][None].float(), f.descriptors[keep][None].float()
-            sides.append({"keypoints": kp, "descriptors": desc, "image_size": size})
-        if min(s["keypoints"].shape[1] for s in sides) < params.min_inliers:
+        size = torch.tensor([[w, h]], device=td)
+        s0, s1 = _side(fa, valid[0], size), _side(fb, valid[1], size)
+        if min(s0["keypoints"].shape[1], s1["keypoints"].shape[1]) < params.min_inliers:
             return no_matches()
-        out = models.lightglue({"image0": sides[0], "image1": sides[1]})
-    pairs = out["matches"][0].cpu().numpy()
-    score: F64 = out["scores"][0].float().cpu().numpy().astype(np.float64)
-    good = score >= params.min_score
-    pa: F64 = sides[0]["keypoints"][0].float().cpu().numpy().astype(np.float64)[pairs[good, 0]]
-    pb: F64 = sides[1]["keypoints"][0].float().cpu().numpy().astype(np.float64)[pairs[good, 1]]
-    return fit_local_affine(pa, pb, score[good], ransac_px=params.ransac_px,
+        out = models.lightglue({"image0": s0, "image1": s1})
+        pairs, score = out["matches"][0], out["scores"][0].float()
+        good = score >= params.min_score
+        pairs = pairs[good]
+        rows = torch.cat([s0["keypoints"][0][pairs[:, 0]], s1["keypoints"][0][pairs[:, 1]],
+                          score[good][:, None]], dim=1)  # fmt: skip
+    r = rows.cpu().numpy().astype(np.float64)  # one copy back per tile
+    return fit_local_affine(r[:, 0:2], r[:, 2:4], r[:, 4], ransac_px=params.ransac_px,
                             min_inliers=params.min_inliers)  # fmt: skip
