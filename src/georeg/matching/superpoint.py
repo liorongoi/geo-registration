@@ -67,14 +67,19 @@ class SuperPoint(nn.Module):
         inside[:, e : h - e, e : w - e] = True
         score = torch.where(peak & inside & (prob > self.threshold), prob, 0.0)
         out = []
+        dh, dw = desc.shape[-2:]
+        # Where LightGlue's SuperPoint (whose matcher weights these are) samples the 1/8
+        # descriptor map: pixel x at (x - 3.5) / (8 dw - 4.5) in [-1, 1], corners aligned.
+        span = desc.new_tensor([8 * dw - 4.5, 8 * dh - 4.5])
         for i in range(b):  # a batch of two tiles: the EO and the orthophoto
             k = min(self.max_keypoints, int((score[i] > 0).sum()))
-            top = score[i].flatten().topk(k).indices
+            top = score[i].flatten().topk(k).indices  # strongest first
             xy = torch.stack([top % w, torch.div(top, w, rounding_mode="floor")], 1).float()
-            # Bilinear in the 1/8 descriptor map, pixel x at x / 8 - 0.5 there (as the
-            # released demo samples it).
-            dh, dw = desc.shape[-2:]
-            grid = (xy / 8.0 - 0.5) / xy.new_tensor([max(dw - 1, 1), max(dh - 1, 1)]) * 2 - 1
+            # Equal neighbours (half-precision logits) all pass the max test: keep the
+            # first of any pair closer than the NMS radius.
+            near = torch.cdist(xy, xy) <= r
+            xy = xy[~near.tril(-1).any(1)]
+            grid = (xy - 3.5) / span * 2 - 1
             d = F.grid_sample(desc[i : i + 1], grid[None, None], align_corners=True)
             out.append(Features(xy, F.normalize(d[0, :, 0].T, dim=1)))
         return out

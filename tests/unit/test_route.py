@@ -116,5 +116,5 @@ def test_superpoint_runs_only_when_named(monkeypatch: pytest.MonkeyPatch) -> Non
 
     # The route's default can run (as if ALIKED's weights were fetched); SuperPoint's cannot.
     monkeypatch.setitem(gpu, "aliked-lightglue", route_mod.RouteMatcher("learned", build))
-    with pytest.raises(ValueError, match="needs its weights"):  # none fetched here
+    with pytest.raises(ValueError, match=r"weights-noncommercial\.toml"):  # none fetched here
         choose_route(FAKE_GPU, "gpu", "superpoint-lightglue")

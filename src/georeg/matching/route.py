@@ -37,7 +37,7 @@ from georeg.compute import ComputeDevice
 from georeg.geometry._kernels import F32
 from georeg.matching.classical import TileMatches
 from georeg.matching.cpu_route import match_tile_cfog, match_tile_cpu
-from georeg.matching.learned import LearnedModels, match_tile_learned, weights_root
+from georeg.matching.learned import MANIFESTS, LearnedModels, match_tile_learned, weights_root
 
 ENV_VAR: Final = "GEOREG_ROUTE"
 MATCHER_ENV_VAR: Final = "GEOREG_MATCHER"
@@ -66,6 +66,8 @@ class RouteMatcher:
     #: Whether the route may take it on its own (first choice or fallback); if not, it
     #: runs only when named.
     automatic: bool = True
+    #: The weights manifest it needs, next to ``georeg/matching/learned.py``, if any.
+    weights: str = ""
 
 
 def _sift_matcher(_: ComputeDevice) -> TileMatcher:
@@ -104,7 +106,10 @@ MATCHERS: dict[Route, dict[str, RouteMatcher]] = {
     },
     Route.GPU: {
         "aliked-lightglue": RouteMatcher(
-            "learned", _learned_matcher("aliked"), available=lambda: weights_root() is not None
+            "learned",
+            _learned_matcher("aliked"),
+            available=lambda: weights_root() is not None,
+            weights=MANIFESTS["aliked"],
         ),
         # Non-commercial weights (see weights-noncommercial.toml): only when named.
         "superpoint-lightglue": RouteMatcher(
@@ -112,6 +117,7 @@ MATCHERS: dict[Route, dict[str, RouteMatcher]] = {
             _learned_matcher("superpoint"),
             available=lambda: weights_root("superpoint") is not None,
             automatic=False,
+            weights=MANIFESTS["superpoint"],
         ),
     },
 }
@@ -164,9 +170,6 @@ def choose_route(
             raise ValueError(f"unknown route {request!r}; expected auto, {choices}") from None
         if route is Route.GPU and not device.is_gpu:
             raise ValueError(f"the GPU route needs a GPU, but the job runs on {device}")
-        if not _available(route):
-            raise ValueError(f"the {route.value} route needs the matcher weights: "
-                             "set GEOREG_WEIGHTS (see georeg/matching/weights.toml)")  # fmt: skip
     offered = list(MATCHERS[route])
     env = os.environ.get(MATCHER_ENV_VAR, "").strip().lower()
     name = (matcher or "").strip().lower() or (env if env in offered else "")
@@ -188,8 +191,9 @@ def _next(route: Route, name: str) -> str | None:
 def _job(route: Route, device: ComputeDevice, name: str, fallback: str | None) -> JobRoute:
     m = MATCHERS[route][name]
     if not m.available():
-        raise ValueError(f"matcher {name!r} needs its weights: set GEOREG_WEIGHTS "
-                         "(see georeg/matching/weights*.toml)")  # fmt: skip
+        raise ValueError(f"the {route.value} route's matcher {name!r} needs the matcher "
+                         f"weights: fetch georeg/matching/{m.weights} and set GEOREG_WEIGHTS "
+                         "to their root")  # fmt: skip
     return JobRoute(route, device, name, m.family, m.build(device), fallback)
 
 
@@ -198,8 +202,4 @@ def fallback_route(job: JobRoute) -> JobRoute | None:
     with the next fallback after it, if the route has one."""
     if job.fallback is None:
         return None
-    offered = list(MATCHERS[job.route])
-    i = offered.index(job.fallback)
-    return _job(
-        job.route, job.device, job.fallback, offered[i + 1] if i + 1 < len(offered) else None
-    )
+    return _job(job.route, job.device, job.fallback, _next(job.route, job.fallback))

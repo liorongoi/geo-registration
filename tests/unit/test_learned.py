@@ -117,3 +117,16 @@ def test_weights_are_checked_before_loading(
 def test_params_are_validated(bad: dict[str, float]) -> None:
     with pytest.raises(ValueError, match="must be"):
         LearnedParams(**bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.skipif(
+    ROOT is None or not (ROOT / "weights-noncommercial").is_dir(),
+    reason="SuperPoint's non-commercial weights are not fetched",
+)
+def test_superpoint_with_its_released_weights() -> None:
+    assert ROOT is not None
+    models = LearnedModels.load(select_device("cpu"), ROOT, features="superpoint")
+    eo, ref = shifted_pair(512, -5, 3)
+    m = match_tile_learned(eo, ref**0.7, models=models)
+    assert m.count > 50
+    assert np.median(m.ref_xy - m.eo_xy, axis=0) == pytest.approx([-5.0, 3.0], abs=0.1)
