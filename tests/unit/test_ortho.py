@@ -135,7 +135,6 @@ def test_partly_outside_is_invalid(ramps: Path) -> None:
         res = orthorectify(src, MODEL, HEIGHTS, grid)
     assert 0 < res.valid.mean() < 1
     assert np.isnan(res.values[~res.valid]).all()
-
     inside = (res.line >= 0) & (res.line <= SIZE - 1) & (res.samp >= 0) & (res.samp <= SIZE - 1)
     np.testing.assert_array_equal(res.valid, inside)
 

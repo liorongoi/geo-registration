@@ -200,16 +200,20 @@ class _Tile:
 def _tiles(width: int, height: int, size: int, overlap: int = 0) -> list[_Tile]:
     """Tiles of at most ``size`` covering the grid, overlapping by ``overlap`` on each side.
 
-    Each tile owns a core of at most ``size - 2 * overlap`` (each axis split into as few
-    cores as fit, nearly equal, so there is no thin remainder strip) and processes the core
-    plus ``overlap`` on every side, clipped to the grid. Windows stay within ``size``, so
+    Each tile owns a core and processes the core plus ``overlap`` on every side, clipped
+    to the grid. Each axis is split into as few cores as fit, nearly equal, so there is no
+    thin remainder strip; at the grid's edges the core reaches the border, since there is
+    nothing to overlap. Windows stay within ``size``, so
     a power-of-two ``size`` keeps the matchers' FFTs fast.
     """
     core = size - 2 * overlap
 
     def spans(n: int) -> list[tuple[int, int, int, int]]:
-        k = -(-n // core) if n > size else 1
-        e = [round(i * n / k) for i in range(k + 1)]
+        # The grid's border clips the outer overlap, so the first and last cores take it in:
+        # only the interior n - 2 * overlap is split into cores.
+        k = max(-(-(n - 2 * overlap) // core), 1)
+        e = [overlap + round(i * (n - 2 * overlap) / k) for i in range(k + 1)]
+        e[0], e[-1] = 0, n
         return [(max(a - overlap, 0), min(b + overlap, n), a, b) for a, b in itertools.pairwise(e)]
 
     return [
@@ -257,8 +261,8 @@ def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
         own = t.owns(m.ref_xy[:, 0], m.ref_xy[:, 1])
         if not own.any():
             continue
-        ex, ey = m.eo_xy[own, 0], m.eo_xy[own, 1]
-        rx, ry = m.ref_xy[own, 0], m.ref_xy[own, 1]
+        eo, rf = m.eo_xy[own], m.ref_xy[own]
+        ex, ey, rx, ry = eo[:, 0], eo[:, 1], rf[:, 0], rf[:, 1]
         line = _sample(ortho.line, ex, ey)
         samp = _sample(ortho.samp, ex, ey)
         mx = tt.c + (rx + 0.5) * tt.a

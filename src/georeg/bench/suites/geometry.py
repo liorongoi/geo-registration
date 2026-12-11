@@ -98,7 +98,7 @@ def ortho_tile(ctx: BenchContext) -> Workload:
         rasterio.shutil.delete(path)
 
     return Workload(run, items=size * size / 1e6, unit="Mpx", close=close,
-                    params={"tile": size})  # fmt: skip
+                    params={"tile": size, "res": res})  # fmt: skip
 
 
 @register("geometry.bias_fit", "Affine RPC bias fit with Huber reweighting, 20 000 tie points.")

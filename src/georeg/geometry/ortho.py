@@ -224,10 +224,10 @@ def read_band(
     With a smaller ``out_shape`` the window is read reduced by averaging, from the file's
     overviews when it has them.
     """
-    kw: dict[str, object] = {}
-    if out_shape is not None and out_shape != (int(window.height), int(window.width)):
-        kw = {"out_shape": out_shape, "resampling": RioResampling.average}
-    img: F32 = src.read(band, window=window, out_dtype="float32", masked=True, **kw).filled(np.nan)
+    avg = RioResampling.average  # used only when out_shape reduces the window
+    data = src.read(band, window=window, out_dtype="float32", masked=True, out_shape=out_shape,
+                    resampling=avg)  # fmt: skip
+    img: F32 = data.filled(np.nan)
     if nodata is not None:
         img[img == np.float32(nodata)] = np.nan
     return img
@@ -308,7 +308,10 @@ def resample(
         with np.errstate(all="ignore"):
             _resample(img, r0, c0, line, samp, cubic, out, valid)
         return out, valid
-    img, (lr, ls) = _reduced(src, band, k, (r0, c0, r1, c1), line, samp, pad)
+    reduced = _reduced(src, band, k, (r0, c0, r1, c1), line, samp, pad)
+    if reduced is None:
+        return _nothing(line.shape)
+    img, (lr, ls) = reduced
     with np.errstate(all="ignore"):
         _resample(img, 0, 0, lr, ls, cubic, out, valid)
     return out, valid
@@ -322,7 +325,7 @@ def _reduced(  # noqa: PLR0917 (private helper of resample)
     line: F64,
     samp: F64,
     pad: int,
-) -> tuple[F32, tuple[F64, F64]]:
+) -> tuple[F32, tuple[F64, F64]] | None:
     """The image under ``span`` reduced by ``k``, and (line, samp) in its pixels.
 
     The window is aligned to multiples of ``k``, so each reduced pixel is one overview
@@ -341,17 +344,14 @@ def _reduced(  # noqa: PLR0917 (private helper of resample)
         (min(-(-c1 // k) * k + pad * k, src.width) - c0) // k,
     )
     if min(shape) < 2:
-        return np.full((1, 1), np.nan, np.float32), (line * np.nan, samp * np.nan)
+        return None
     r1, c1 = r0 + shape[0] * k, c0 + shape[1] * k
     img = read_band(src, band, Window(c0, r0, c1 - c0, r1 - r0), out_shape=shape)
     bad = ~np.isfinite(img)
     if bad.any():
-        grown = bad.copy()
-        grown[1:] |= bad[:-1]
-        grown[:-1] |= bad[1:]
-        grown[:, 1:] |= bad[:, :-1]
-        grown[:, :-1] |= bad[:, 1:]
-        img[grown] = np.nan
+        from georeg.preprocess.masks import dilate  # noqa: PLC0415 (layering)
+
+        img[dilate(bad, 1)] = np.nan
     with np.errstate(invalid="ignore"):
         lr = (line - r0 + 0.5) / k - 0.5
         ls = (samp - c0 + 0.5) / k - 0.5

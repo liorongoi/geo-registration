@@ -222,7 +222,7 @@ def test_cli_prints_the_report(cli_args: list[str], capsys: pytest.CaptureFixtur
 def test_tiles_overlap_and_own_each_pixel_once(n: int, size: int, overlap: int) -> None:
     owner = np.zeros((n, n), np.int32)
     tiles = _tiles(n, n, size, overlap)
-    per_axis = 1 if n <= size else -(-n // (size - 2 * overlap))
+    per_axis = max(-(-(n - 2 * overlap) // (size - 2 * overlap)), 1)
     assert len(tiles) == per_axis**2
     ys, xs = np.mgrid[0:n, 0:n].astype(np.float64)
     for t in tiles:
