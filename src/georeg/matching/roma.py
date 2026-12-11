@@ -42,6 +42,8 @@ class RomaParams:
     ransac_px: float = 1.5
     #: Fewest MAGSAC++ inliers for the tile to give tie points.
     min_inliers: int = 8
+    #: Seed of RoMa's random sampling of the warp, so a run repeats exactly.
+    seed: int = 0
 
     def __post_init__(self) -> None:
         if self.samples < 1 or self.ransac_px <= 0.0 or self.min_inliers < MIN_FIT:
@@ -107,11 +109,16 @@ def match_tile_roma(
     # RoMa resizes, normalises and converts to RGB itself from 8-bit images.
     ia, ib = (Image.fromarray(np.round(x * 255).astype(np.uint8)).convert("RGB") for x in (a, b))
     h, w = a.shape
+    gpu = [] if device.type == "cpu" else [device.index or 0]
     with torch.inference_mode():
         warp, certainty = model.match(ia, ib, device=device)
-        m, c = model.sample(warp, certainty, num=params.samples)
+        # Seeded here only: the caller's random state is left as it was.
+        with torch.random.fork_rng(devices=gpu, device_type=device.type):
+            torch.manual_seed(params.seed)
+            m, c = model.sample(warp, certainty, num=params.samples)
         ka, kb = model.to_pixel_coordinates(m, h, w, h, w)
-        rows = torch.cat([ka.float(), kb.float(), c.float()[:, None]], dim=1)
+        # RoMa puts pixel i's centre at i + 0.5; georeg at i.
+        rows = torch.cat([ka.float() - 0.5, kb.float() - 0.5, c.float()[:, None]], dim=1)
     r = rows.cpu().numpy().astype(np.float64)  # one copy back per tile
     lim = np.array([w - 1, h - 1])
     pa = np.clip(np.round(r[:, 0:2]).astype(np.intp), 0, lim)

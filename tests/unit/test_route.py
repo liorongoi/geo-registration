@@ -104,3 +104,20 @@ def test_another_routes_matcher_in_the_environment_keeps_the_fallback(
     alt = fallback_route(job)
     assert alt is not None
     assert alt.matcher == "sift"
+
+
+def test_roma_runs_only_when_named_and_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    gpu = route_mod.MATCHERS[Route.GPU]
+    assert not gpu["roma"].automatic
+    assert route_mod._next(Route.GPU, "aliked-lightglue") is None  # not a fallback
+
+    def build(_: object) -> route_mod.TileMatcher:
+        raise AssertionError("not built")
+
+    monkeypatch.setitem(gpu, "aliked-lightglue", route_mod.RouteMatcher("learned", build))
+    monkeypatch.setattr(route_mod.roma, "installed", lambda: False)
+    with pytest.raises(ValueError, match=r"pip install georeg\[roma\]"):
+        choose_route(FAKE_GPU, "gpu", "roma")
+    monkeypatch.setattr(route_mod.roma, "installed", lambda: True)
+    with pytest.raises(ValueError, match=r"weights-roma\.toml"):  # no weights here
+        choose_route(FAKE_GPU, "gpu", "roma")

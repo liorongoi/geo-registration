@@ -33,7 +33,8 @@ class Shifted:
         return "warp", "certainty"
 
     def sample(self, warp: Any, certainty: Any, num: int) -> tuple[Any, Any]:
-        return torch.cat([self.a, self.b], 1)[:num], self.cert[:num]
+        order = torch.randperm(len(self.a))  # RoMa samples at random too
+        return torch.cat([self.a, self.b], 1)[order][:num], self.cert[order][:num]
 
     def to_pixel_coordinates(
         self, coords: Any, h_a: int, w_a: int, h_b: int, w_b: int
@@ -55,6 +56,27 @@ def test_matches_fit_and_carry_their_certainty() -> None:
     assert few.count == 0  # under min_inliers
 
 
+def test_sampling_repeats_and_leaves_the_callers_random_state() -> None:
+    eo = texture((256, 256), seed=4)
+    model = Shifted(1.0, 1.0, 256, 256)
+    params = RomaParams(samples=100)
+    torch.manual_seed(123)
+    before = torch.random.get_rng_state()
+    runs = [match_tile_roma(eo, eo, model=model, device=torch.device("cpu"), params=params)
+            for _ in range(2)]  # fmt: skip
+    np.testing.assert_array_equal(runs[0].eo_xy, runs[1].eo_xy)
+    assert torch.equal(torch.random.get_rng_state(), before)
+
+
+def test_pixel_centres_follow_georeg() -> None:
+    eo = texture((64, 64), seed=5)
+    model = Shifted(0.0, 0.0, 64, 64, n=20)
+    model.a = model.b = torch.floor(model.a) + 0.5  # pixel centres, as RoMa places them
+    m = match_tile_roma(eo, eo, model=model, device=torch.device("cpu"))
+    assert m.count == 20
+    np.testing.assert_array_equal(m.eo_xy, np.round(m.eo_xy))  # at georeg's centres
+
+
 def test_no_matches_on_invalid_pixels() -> None:
     eo = texture((256, 256), seed=2)
     w = np.ones_like(eo)
@@ -62,7 +84,7 @@ def test_no_matches_on_invalid_pixels() -> None:
     model = Shifted(0.0, 0.0, 256, 256)
     m = match_tile_roma(eo, eo, w, None, model=model, device=torch.device("cpu"))
     assert 0 < m.count < 500
-    assert (m.eo_xy[:, 0] >= 127.5).all()
+    assert (m.eo_xy[:, 0] >= 127.0).all()
     none = match_tile_roma(eo, eo, np.zeros_like(eo), None, model=model,
                            device=torch.device("cpu"))  # fmt: skip
     assert none.count == 0

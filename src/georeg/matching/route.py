@@ -200,11 +200,12 @@ def _next(route: Route, name: str) -> str | None:
 
 def _job(route: Route, device: ComputeDevice, name: str, fallback: str | None) -> JobRoute:
     m = MATCHERS[route][name]
+    if name == ROMA and not roma.installed():
+        raise ValueError("the matcher 'roma' needs its optional package: pip install georeg[roma]")
     if not m.available():
-        extra = " (and pip install georeg[roma])" if name == ROMA else ""
         raise ValueError(f"the {route.value} route's matcher {name!r} needs the matcher "
                          f"weights: fetch georeg/matching/{m.weights} and set GEOREG_WEIGHTS "
-                         f"to their root{extra}")  # fmt: skip
+                         "to their root")  # fmt: skip
     return JobRoute(route, device, name, m.family, m.build(device), fallback)
 
 

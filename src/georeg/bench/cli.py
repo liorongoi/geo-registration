@@ -128,8 +128,13 @@ def cmd_compare(args: argparse.Namespace) -> int:
 def cmd_check(args: argparse.Namespace) -> int:
     device = select_device(args.device)
     cfg = _config(args)
-    run = _run(select(args.filter), device, quick=False, cfg=cfg)
+    benches = select(args.filter)
+    run = _run(benches, device, quick=False, cfg=cfg)
     baseline = Baseline.load(args.baselines, run.key)
+    # A benchmark in the baseline that cannot run here (an optional extra or weights
+    # missing) would pass the gate unmeasured: that fails it.
+    known = baseline.entries if baseline else {}
+    unmeasured = [b.name for b in benches if b.name in known and b.missing() is not None]
     comps = compare(run, baseline, args.threshold)
     run, comps = _retry_regressions(
         run,
@@ -144,7 +149,9 @@ def cmd_check(args: argparse.Namespace) -> int:
     print(results_table(run))
     print()
     print(comparison_table(comps, args.threshold))
-    failed = bool(regressions(comps))
+    for name in unmeasured:
+        print(f"FAIL  {name} is in the baseline but could not run here", file=sys.stderr)
+    failed = bool(regressions(comps)) or bool(unmeasured)
     if args.update and not failed:
         path = ratchet(run, baseline).save(args.baselines)
         print(f"\nbaseline updated: {path}", file=sys.stderr)

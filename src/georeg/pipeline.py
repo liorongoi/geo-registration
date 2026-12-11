@@ -47,6 +47,7 @@ from georeg.geometry.bias import (
 from georeg.geometry.height import M_PER_DEG, HeightService
 from georeg.geometry.ortho import WGS84, Band, TargetGrid, orthorectify, read_reference
 from georeg.geometry.rpc import RpcModel
+from georeg.matching.route import ENV_VAR as ROUTE_ENV_VAR
 from georeg.matching.route import (
     MATCHER_ENV_VAR,
     MATCHERS,
@@ -124,11 +125,12 @@ class RegisterParams:
     #: uses the root mean square of the two over the footprint's share of steep posts.
     dem_steep_le90_m: float = 5.66
     steep_grade: float = 0.2
-    #: A run on a GPU whose matcher grades B or worse on a scene with at least this share
-    #: of steep posts runs RoMa too (if installed with its weights) and keeps the better
-    #: result; 1 turns it off. RoMa gave Himalaya aft A, 1.64 m against CFOG's B, 2.93 m,
-    #: and is no better on flat La Crau; 0.5 is provisional (Himalaya is about 0.9 steep).
-    steep_fallback_share: float = 0.5
+    #: A run on a GPU, with no route or matcher asked for, whose matcher grades B or worse
+    #: on a scene with at least this share of steep posts runs RoMa too (if installed with
+    #: its weights) and keeps the better result; None turns it off. RoMa gave Himalaya aft
+    #: A, 1.64 m against CFOG's B, 2.93 m, and nothing on flat La Crau. The share sits
+    #: between the steepest flat scene and Himalaya (Salon about 0.1, Himalaya about 0.9).
+    steep_fallback_share: float | None = 0.5
     grade: GradeParams = field(default_factory=GradeParams)
     verify: VerifyParams = field(default_factory=VerifyParams)
 
@@ -142,8 +144,8 @@ class RegisterParams:
             raise ValueError("aoi_falloff must be in [0, 1]")
         if self.steep_grade <= 0.0 or min(self.dem_le90_m, self.dem_steep_le90_m) < 0.0:
             raise ValueError("steep_grade must be positive and the DEM LE90s non-negative")
-        if not 0.0 <= self.steep_fallback_share <= 1.0:
-            raise ValueError("steep_fallback_share must be in [0, 1]")
+        if self.steep_fallback_share is not None and not 0.0 <= self.steep_fallback_share <= 1:
+            raise ValueError("steep_fallback_share must be in [0, 1] or None")
         if not 0.0 < self.max_held_out <= 1.0:
             raise ValueError("max_held_out must be in (0, 1]")
         if self.block_spacing_px is not None and self.block_spacing_px < self.block_px:
@@ -555,20 +557,24 @@ def register(
         try:
             other = run(alt)
         except Exception as e:  # the result so far still stands
-            return _with_warning(result, f"matcher {result.matcher} graded {first}; its "
-                                 f"fallback {alt.matcher} failed ({type(e).__name__}: {e}); "
-                                 f"kept {result.matcher}")  # fmt: skip
+            result = _with_warning(result, f"matcher {result.matcher} graded {first}; its "
+                                   f"fallback {alt.matcher} failed ({type(e).__name__}: {e}); "
+                                   f"kept {result.matcher}")  # fmt: skip
+            break
         keep = other if _rank(other) < _rank(result) else result
         result = _with_warning(
             keep,
             f"matcher {result.matcher} graded {first}, so {alt.matcher} was also run "
             f"(graded {other.grade.grade.name}); kept {keep.matcher}",
         )
+    asked = (route or os.environ.get(ROUTE_ENV_VAR, "")).strip().lower() not in ("", "auto")
     if (
-        result.grade.grade >= Grade.B
+        params.steep_fallback_share is not None
         and steep >= params.steep_fallback_share
+        and result.grade.grade >= Grade.B
         and dev.is_gpu
-        and not (matcher or os.environ.get(MATCHER_ENV_VAR, "").strip())  # none named
+        and not asked  # neither a route nor a matcher asked for
+        and not (matcher or os.environ.get(MATCHER_ENV_VAR, "").strip())
         and MATCHERS[Route.GPU][ROMA].available()
     ):
         result = _steep_fallback(result, run, dev, steep)
@@ -589,7 +595,9 @@ def _steep_fallback(
     except Exception as e:  # the result so far still stands
         return _with_warning(result, f"{why}; RoMa failed ({type(e).__name__}: {e}); "
                              f"kept {result.matcher}")  # fmt: skip
-    keep = other if _rank(other) < _rank(result) else result
+    keep = result
+    if _rank(other) < _rank(result):  # keep the notes on how it came to RoMa
+        keep = dataclasses.replace(other, warnings=(*result.warnings, *other.warnings))
     return _with_warning(keep, f"{why}, so RoMa was also run (graded "
                          f"{other.grade.grade.name}); kept {keep.matcher}")  # fmt: skip
 

@@ -308,6 +308,21 @@ def test_cli_skips_benchmarks_missing_an_optional_part(
     assert json.loads(out.read_text())["results"] == []
 
 
+def test_check_fails_a_baseline_benchmark_that_cannot_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "baselines"
+    first = tmp_path / "first.json"
+    args = ["--filter", "match.phasecorr_256", "--baselines", str(base), "--min-time", "0.01"]
+    assert cli.main(["check", "--device", "cpu", "--out", str(first), "--update", *args]) == 0
+    bench = next(b for b in select() if b.name == "match.phasecorr_256")
+    monkeypatch.setitem(registry._REGISTRY, bench.name, replace(bench, missing=lambda: "X"))
+    assert cli.main(["check", "--device", "cpu", "--out", str(first), *args]) == 1
+    assert f"FAIL  {bench.name} is in the baseline but could not run here" in (
+        capsys.readouterr().err
+    )
+
+
 @pytest.mark.parametrize("bench", [b for b in select() if not b.requires_gpu], ids=lambda b: b.name)
 def test_every_cpu_benchmark_runs_in_quick_mode(bench: Benchmark) -> None:
 
