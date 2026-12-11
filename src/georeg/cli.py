@@ -83,8 +83,9 @@ def _positive(text: str) -> float:
 
 
 def cmd_register(args: argparse.Namespace) -> int:
-    if args.rpc_out and args.rpc_out.resolve() in {args.rpc and args.rpc.resolve(),
-                                                   args.image.resolve()}:  # fmt: skip
+    inputs = [p for p in (args.image, args.rpc) if p is not None and p.exists()]
+    # samefile, not path equality: macOS and Windows file names ignore case.
+    if args.rpc_out and args.rpc_out.exists() and any(args.rpc_out.samefile(p) for p in inputs):
         raise ValueError("--rpc-out must not overwrite the input image or RPC")
     if args.rpc_out:
         # Whatever happens next, no earlier run's correction stays there looking current.

@@ -176,7 +176,7 @@ def test_cli_register(cli_args: list[str], tmp_path: Path) -> None:
 
 def test_cli_writes_the_corrected_rpc(cli_args: list[str], tmp_path: Path) -> None:
     """The written RPC projects like the true model: the bias is in its coefficients."""
-    rpc_out, out = tmp_path / "eo_RPC.TXT", tmp_path / "report.json"
+    rpc_out, out = tmp_path / "corrected_RPC.TXT", tmp_path / "report.json"
     args = [*cli_args, "--vendor-ce90", "10", "--route", "cpu", "--out", str(out)]
     assert cli.main([*args, "--rpc-out", str(rpc_out)]) == 0
     rep = json.loads(out.read_text())
@@ -231,7 +231,7 @@ def test_cli_prints_the_report(cli_args: list[str], capsys: pytest.CaptureFixtur
 def test_cli_writes_no_rpc_for_a_failed_grade(
     cli_args: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    rpc_out = tmp_path / "eo_RPC.TXT"
+    rpc_out = tmp_path / "corrected_RPC.TXT"
     rpc_out.write_text("an earlier run's correction")
     assert cli.main([*cli_args, "--vendor-ce90", "0.001", "--rpc-out", str(rpc_out)]) == 2
     assert not rpc_out.exists()  # the stale file is removed
@@ -244,7 +244,7 @@ def test_cli_reports_a_failed_fold(
 ) -> None:  # fmt: skip
     """A passing run whose RPC cannot be folded keeps its report and exits 1."""
     monkeypatch.setattr(cli, "MAX_FOLD_ERROR_PX", 0.0)
-    rpc_out = tmp_path / "eo_RPC.TXT"
+    rpc_out = tmp_path / "corrected_RPC.TXT"
     assert cli.main([*cli_args, "--vendor-ce90", "10", "--rpc-out", str(rpc_out)]) == 1
     rep = json.loads(capsys.readouterr().out)
     assert rep["grade"] == "A"
@@ -256,9 +256,11 @@ def test_cli_reports_a_failed_fold(
 def test_cli_refuses_to_overwrite_the_input_rpc(
     cli_args: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    rpc_in = cli_args[cli_args.index("--rpc") + 1]
-    assert cli.main([*cli_args, "--vendor-ce90", "10", "--rpc-out", rpc_in]) == 1
-    assert "must not overwrite" in capsys.readouterr().err
+    rpc_in = Path(cli_args[cli_args.index("--rpc") + 1])
+    for target in (rpc_in, rpc_in.parent / "." / rpc_in.name):
+        assert cli.main([*cli_args, "--vendor-ce90", "10", "--rpc-out", str(target)]) == 1
+        assert "must not overwrite" in capsys.readouterr().err
+    assert rpc_in.read_text().startswith("LINE_OFF")
 
 
 @pytest.mark.parametrize(
