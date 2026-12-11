@@ -1,5 +1,6 @@
 """CPU-route matcher benchmarks on one 1024 x 1024 tile pair: SIFT with MAGSAC++,
-phase-correlation pre-alignment, the two together, and the same with CFOG templates.
+phase-correlation pre-alignment, the two together, the same with CFOG templates, and CFOG
+sub-pixel refinement of given matches.
 
 The CPU route (plan, Phase 1) is measured on the Windows VMs with 8 and 16 threads; this is
 the classical step of it.
@@ -13,6 +14,7 @@ import torch
 from georeg.bench.registry import BenchContext, Workload, register
 from georeg.geometry._kernels import F32
 from georeg.geometry.synthetic import shifted_pair, texture
+from georeg.matching.cfog import describe, refine
 from georeg.matching.classical import sift_match
 from georeg.matching.cpu_route import match_tile_cfog, match_tile_cpu
 from georeg.matching.prealign import prealign
@@ -91,4 +93,33 @@ def cfog_route_tile(ctx: BenchContext) -> Workload:
         items=size * size / 1e6,
         unit="Mpx",
         params={"tile": size, "device": str(device), "threads": torch.get_num_threads()},
+    )
+
+
+@register(
+    "matching.cfog_refine",
+    "Sub-pixel CFOG refinement of 2,000 matches on described tiles (job device).",
+)
+def cfog_refine(ctx: BenchContext) -> Workload:
+    size, n = (256, 200) if ctx.quick else (1024, 2000)
+    eo, ref = shifted_pair(size, 3, -5, seed=7)
+    device = ctx.device.torch_device
+    tiles = describe(eo, ref, device=device)
+    gen = torch.Generator().manual_seed(0)
+    pa = (torch.rand(n, 2, generator=gen) * (size - 64) + 32).to(device)
+    pb = pa + torch.tensor([3.0, -5.0], device=device)
+
+    def run() -> object:
+        return refine(tiles, pa, pb)
+
+    return Workload(
+        run,
+        items=n / 1e3,
+        unit="kmatch",
+        params={
+            "tile": size,
+            "matches": n,
+            "device": str(device),
+            "threads": torch.get_num_threads(),
+        },
     )

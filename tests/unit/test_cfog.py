@@ -4,17 +4,10 @@ import numpy as np
 import pytest
 import torch
 
-from georeg.geometry.synthetic import shifted_pair, texture
+from georeg.geometry.synthetic import fourier_shift, shifted_pair, texture
 from georeg.matching import cfog
 from georeg.matching.cfog import CfogParams, cfog_match, descriptor
 from georeg.matching.cpu_route import CpuRouteParams, match_tile_cfog
-
-
-def _fourier_shift(img: np.ndarray, dx: float, dy: float) -> np.ndarray:
-    """``img`` moved so that orthophoto position = EO position + (dx, dy), sub-pixel."""
-    ky, kx = np.fft.fftfreq(img.shape[0])[:, None], np.fft.fftfreq(img.shape[1])[None, :]
-    out = np.fft.ifft2(np.fft.fft2(img) * np.exp(2j * np.pi * (kx * dx + ky * dy))).real
-    return out.astype(np.float32)
 
 
 def test_descriptor_ignores_contrast_sign_and_gain() -> None:
@@ -46,7 +39,7 @@ def test_descriptor_has_no_edge_at_no_data() -> None:
 @pytest.mark.parametrize(("dx", "dy"), [(3.0, -3.0), (3.3, -2.7), (-5.5, 1.25)])
 def test_sub_pixel_shift_across_reversed_contrast(dx: float, dy: float) -> None:
     ref = texture((512, 512), seed=3)
-    eo = _fourier_shift(ref, dx, dy)
+    eo = fourier_shift(ref, -dx, -dy)
     eo[:, 256:] = 1 - eo[:, 256:]  # the right half has its contrast reversed
     m = cfog_match(eo, ref)
     assert m.count > 50
@@ -122,7 +115,7 @@ def test_blurred_imagery_with_broad_peaks_still_matches() -> None:
     import cv2  # noqa: PLC0415
 
     ref = texture((512, 512), seed=11)
-    eo = cv2.GaussianBlur(_fourier_shift(ref, 2.4, -1.6), (0, 0), 2.5)
+    eo = cv2.GaussianBlur(fourier_shift(ref, -2.4, 1.6), (0, 0), 2.5)
     m = cfog_match(eo, ref)
     assert m.count > 40
     assert np.abs(np.median((m.ref_xy - m.eo_xy) - [2.4, -1.6], axis=0)).max() < 0.1
@@ -140,3 +133,32 @@ def test_cpu_and_device_blur_agree() -> None:
     torch.testing.assert_close(
         cfog._blur(ch, 0.8, opencv=True), cfog._blur(ch, 0.8, opencv=False), atol=1e-5, rtol=0
     )
+
+
+def test_refine_moves_matches_to_the_sub_pixel_peak() -> None:
+    eo = texture((256, 256), seed=4)
+    ref = fourier_shift(eo, -5.3, 2.4)
+    tiles = cfog.describe(eo, ref)
+    g = torch.arange(40.0, 216.0, 16.0)
+    pa = torch.cartesian_prod(g, g) + 0.3  # (x, y), not on the pixel grid
+    pb = pa + torch.tensor([-5.0, 3.0])  # a pixel-level guess
+    pb[0] += 6.0  # off by more than the radius: dropped
+    ra, rb, score = cfog.refine(tiles, pa, pb)
+    assert ra.shape[0] == pa.shape[0] - 1
+    assert ((ra - pa[1:]).abs() <= 0.5).all()
+    d = (rb - ra).numpy()
+    assert np.median(d, axis=0) == pytest.approx([-5.3, 2.4], abs=0.05)
+    assert ((score >= CfogParams().min_score) & (score <= 1.0)).all()
+
+
+def test_refine_drops_matches_near_edges_or_no_data() -> None:
+    eo = texture((128, 128), seed=5)
+    valid = np.ones_like(eo)
+    valid[:, 64:] = 0.0
+    tiles = cfog.describe(eo, eo, None, valid)
+    pa = torch.tensor([[3.0, 60.0], [40.0, 60.0], [100.0, 60.0], [40.0, 126.0]])
+    ra, rb, _ = cfog.refine(tiles, pa, pa.clone())
+    torch.testing.assert_close(ra, torch.tensor([[39.5, 59.5]]))  # at its template centre
+    torch.testing.assert_close(rb, ra, atol=0.02, rtol=0)
+    none = cfog.refine(tiles, pa[:1], pa[:1])
+    assert [x.shape[0] for x in none] == [0, 0, 0]

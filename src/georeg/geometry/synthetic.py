@@ -102,6 +102,15 @@ def texture(shape: tuple[int, int], seed: int = 0) -> F32:
     return out
 
 
+def fourier_shift(img: F32, dx: float, dy: float) -> F32:
+    """``img`` with its content moved by (``dx``, ``dy``) pixels, sub-pixel and wrapping
+    round: what is at (x, y) in ``img`` is at (x + dx, y + dy) in the result."""
+    ky, kx = np.fft.fftfreq(img.shape[0])[:, None], np.fft.fftfreq(img.shape[1])[None, :]
+    out = np.fft.ifft2(np.fft.fft2(img) * np.exp(-2j * np.pi * (kx * dx + ky * dy))).real
+    moved: F32 = out.astype(np.float32)
+    return moved
+
+
 def shifted_pair(size: int, dx: int, dy: int, seed: int = 0) -> tuple[F32, F32]:
     """Two ``size`` x ``size`` crops of one texture, an EO tile and an orthophoto tile, with
     orthophoto position = EO position + (dx, dy)."""

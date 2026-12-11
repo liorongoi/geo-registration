@@ -306,6 +306,45 @@ def search(tiles: CfogTiles, prior: tuple[float, float] | None = None) -> TileMa
     )
 
 
+def refine(
+    tiles: CfogTiles, pa: Tensor, pb: Tensor, *, template_px: int = 32, radius: int = 3
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Refine matches to sub-pixel by CFOG ZNCC: a ``template_px`` template round each
+    EO point ``pa``, searched ``radius`` pixels round its orthophoto point ``pb`` ((N, 2)
+    x, y tensors on the tiles' device). Returns ``(pa, pb, score)`` of the matches that
+    pass the tiles' ``min_score``, ``ratio`` and ``min_valid``, with ``pa`` moved to its
+    template's centre (within half a pixel) and ``pb`` to the ZNCC peak. A peak on the
+    search's edge (the match is off by more than ``radius``) is dropped."""
+    p = tiles.params
+    t, r = template_px, radius
+    ws, c = t + 2 * r, (t - 1) / 2
+    h, w = tiles.eo.shape[-2:]
+    a0 = torch.round(pa - c).long()
+    b0 = torch.round(pb - c).long() - r
+    inside = ((a0 >= 0) & (a0[:, :1] <= w - t) & (a0[:, 1:] <= h - t)).all(1)
+    inside &= ((b0 >= 0) & (b0[:, :1] <= w - ws) & (b0[:, 1:] <= h - ws)).all(1)
+    a0, b0 = a0[inside], b0[inside]
+    empty = pa.new_zeros((0, 2))
+    if a0.shape[0] == 0:
+        return empty, empty, pa.new_zeros(0)
+
+    def crop(x: Tensor, origin: Tensor, size: int) -> Tensor:
+        ar = torch.arange(size, device=x.device)
+        ys, xs = origin[:, 1:] + ar, origin[:, :1] + ar  # (N, size)
+        return x[..., ys[:, :, None], xs[:, None, :]]  # (..., N, size, size)
+
+    templates, windows = crop(tiles.eo, a0, t).movedim(1, 0), crop(tiles.ref, b0, ws).movedim(1, 0)
+    valid = (crop(tiles.eo_valid, a0, t).mean((1, 2)) >= p.min_valid) & (
+        crop(tiles.ref_valid, b0, ws).mean((1, 2)) >= p.min_valid
+    )
+    s1, s2 = _box(windows.sum(1), t), _box((windows * windows).sum(1), t)
+    ok, dy, dx, best = _peaks(_zncc(templates, windows, s1, s2), p)
+    keep = ok & valid
+    pa_out = a0[keep].to(pa.dtype) + c
+    pb_out = b0[keep].to(pa.dtype) + c + torch.stack([dx[keep], dy[keep]], 1).to(pa.dtype)
+    return pa_out, pb_out, best[keep].clamp(max=1.0).to(pa.dtype)  # ZNCC, rounding aside
+
+
 def cfog_match(
     eo: F32,
     ref: F32,

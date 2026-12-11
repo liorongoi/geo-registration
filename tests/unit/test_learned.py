@@ -12,7 +12,7 @@ import torch
 from georeg.compute import select_device
 from georeg.compute.device import DeviceKind
 from georeg.data.fetch import item_path
-from georeg.geometry.synthetic import shifted_pair, texture
+from georeg.geometry.synthetic import fourier_shift, shifted_pair, texture
 from georeg.matching import learned
 from georeg.matching.learned import LearnedModels, LearnedParams, match_tile_learned
 
@@ -38,6 +38,22 @@ def test_recovers_a_shift_across_a_tone_curve(models: LearnedModels) -> None:
     assert np.median(m.ref_xy - m.eo_xy, axis=0) == pytest.approx([-5.0, 3.0], abs=0.1)
     assert m.affine is not None
     assert ((m.score > 0.0) & (m.score <= 1.0)).all()
+
+
+@needs_weights
+def test_refinement_brings_matches_to_sub_pixel(models: LearnedModels) -> None:
+    eo = texture((512, 512), seed=3)
+    ref = fourier_shift(eo, -5.3, 2.4).clip(0.0, 1.0) ** 0.7
+    errors = []
+    for template_px in (0, 32):
+        m = match_tile_learned(eo, ref, models=models,
+                               params=LearnedParams(refine_template_px=template_px))  # fmt: skip
+        d = m.ref_xy - m.eo_xy - [-5.3, 2.4]
+        errors.append(float(np.sqrt((d**2).sum(1).mean())))
+        assert m.count > 100
+    # About 0.27 px without refinement and 0.05 px with it (ALIKED keypoints sit on the
+    # pixel grid only roughly; CFOG ZNCC finds the peak).
+    assert errors[1] < 0.1 < errors[0]
 
 
 @needs_weights
@@ -112,6 +128,9 @@ def test_weights_are_checked_before_loading(
         {"ransac_px": 0.0},
         {"min_weight": 2.0},
         {"min_score": 0.0},
+        {"refine_template_px": 7},
+        {"refine_template_px": -1},
+        {"refine_px": 0},
     ],
 )
 def test_params_are_validated(bad: dict[str, float]) -> None:

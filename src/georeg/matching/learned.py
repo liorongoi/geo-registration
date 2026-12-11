@@ -10,7 +10,10 @@ checksum before it is loaded, and loaded with ``torch.load(weights_only=True)``.
 
 Per tile: both tiles are stretched to [0, 1] over their valid pixels, ALIKED finds up to
 ``max_keypoints`` keypoints in each (none on invalid pixels), LightGlue matches them, and
-MAGSAC++ keeps the matches that fit one local affine, as the classical matcher does.
+each match is refined to sub-pixel by CFOG ZNCC round it (:func:`georeg.matching.cfog.refine`;
+the plan's refinement step after the learned matchers: their keypoints sit within about
+a pixel), and MAGSAC++ keeps the matches that fit one local affine, as the classical
+matcher does.
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ from __future__ import annotations
 import functools
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 from typing import Final
@@ -32,6 +35,7 @@ from georeg.compute.device import ComputeDevice
 from georeg.data import manifest as mf
 from georeg.data.fetch import FetchError, check, hash_file, item_path
 from georeg.geometry._kernels import F32
+from georeg.matching.cfog import CfogParams, describe, refine
 from georeg.matching.classical import TileMatches, fit_local_affine, no_matches, stretch
 
 #: Root directory of the fetched weights (``georeg-data fetch ... --root``).
@@ -52,10 +56,17 @@ class LearnedParams:
     ransac_px: float = 1.5
     #: Fewest MAGSAC++ inliers for the tile to give tie points.
     min_inliers: int = 8
+    #: Sub-pixel refinement: CFOG template side round each match, pixels (0: none), and
+    #: search radius. A refined match's weight is its ZNCC, as on the CPU route.
+    refine_template_px: int = 32
+    refine_px: int = 3
+    refine: CfogParams = field(default_factory=CfogParams)
 
     def __post_init__(self) -> None:
         if self.max_keypoints < 1 or self.min_inliers < 3 or self.ransac_px <= 0.0:
             raise ValueError("max_keypoints, min_inliers (>= 3) and ransac_px must be positive")
+        if 0 < self.refine_template_px < 8 or self.refine_template_px < 0 or self.refine_px < 1:
+            raise ValueError("refine_template_px must be 0 or >= 8, and refine_px >= 1")
         if not (0.0 <= self.min_weight <= 1.0 and 0.0 < self.min_score <= 1.0):
             raise ValueError("min_weight must be in [0, 1] and min_score in (0, 1]")
 
@@ -175,8 +186,13 @@ def match_tile_learned(
         pairs, score = out["matches"][0], out["scores"][0].float()
         good = score >= params.min_score
         pairs = pairs[good]
-        rows = torch.cat([s0["keypoints"][0][pairs[:, 0]], s1["keypoints"][0][pairs[:, 1]],
-                          score[good][:, None]], dim=1)  # fmt: skip
+        pa, pb = s0["keypoints"][0][pairs[:, 0]].float(), s1["keypoints"][0][pairs[:, 1]].float()
+        score = score[good]
+        if params.refine_template_px:
+            tiles = describe(eo, ref, eo_weight, ref_weight, params=params.refine, device=td)
+            pa, pb, score = refine(tiles, pa, pb, template_px=params.refine_template_px,
+                                   radius=params.refine_px)  # fmt: skip
+        rows = torch.cat([pa, pb, score[:, None]], dim=1)
     r = rows.cpu().numpy().astype(np.float64)  # one copy back per tile
     return fit_local_affine(r[:, 0:2], r[:, 2:4], r[:, 4], ransac_px=params.ransac_px,
                             min_inliers=params.min_inliers)  # fmt: skip
