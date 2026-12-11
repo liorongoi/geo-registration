@@ -238,3 +238,49 @@ def test_unreadable_rpc_sidecar(tmp_path: Path) -> None:
         meta = read_metadata(src)
         assert meta.bands is None
         assert image_band(src.count, meta) == 1
+
+
+#: A Cartosat-1 *_MET.TXT, shortened: the lines the reader uses and their neighbours.
+CARTOSAT_MET = """ProductID=221886521
+SatID=CARTOSAT-1
+Sensor=PAN_FORE
+DateOfPass=30NOV14
+PassType=PLD
+SunAzimuth=160.45833327
+SunElevation=36.63626047
+SatelliteHeading=192.42126200
+AngleIncidence=28.94782225
+DEMCorrection=NONE
+"""
+
+
+def test_cartosat_met(tmp_path: Path) -> None:
+    img = _image(tmp_path / "221886521_F_BAND.tif", 1)
+    (tmp_path / "221886521_F_MET.TXT").write_text(CARTOSAT_MET)
+    (tmp_path / "221886521_A_MET.TXT").write_text(CARTOSAT_MET.replace("28.94", "5.69"))
+    m = _read(img)
+    assert (m.satellite, m.acquired) == ("CARTOSAT-1", datetime(2014, 11, 30, tzinfo=UTC))
+    assert (m.incidence_deg, m.sun_elevation_deg) == (28.94782225, 36.63626047)
+    assert m.off_nadir_deg is None
+    # An image whose name says nothing takes the only MET file in its folder.
+    other = tmp_path / "solo"
+    other.mkdir()
+    (other / "x_MET.txt").write_text(CARTOSAT_MET.replace("30NOV14", "bad"))
+    m = _read(_image(other / "BAND.tif", 1))
+    assert (m.incidence_deg, m.acquired) == (28.94782225, None)
+    # Two that do not match the name: unknown, not a guess.
+    (other / "y_MET.TXT").write_text(CARTOSAT_MET)
+    assert _read(other / "BAND.tif") == SensorMetadata()
+
+
+def test_met_lookup_needs_a_real_folder(tmp_path: Path) -> None:
+    """An in-memory image has no folder to look in; an unreadable MET file is no MET."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open("/vsimem/georeg-test/m.tif", "w", driver="GTiff", width=8,
+                           height=8, count=1, dtype="uint8") as dst:  # fmt: skip
+            dst.write(np.zeros((1, 8, 8), np.uint8))
+        with rasterio.open("/vsimem/georeg-test/m.tif") as src:
+            assert read_metadata(src) == SensorMetadata()
+    (tmp_path / "x_MET.TXT").mkdir()
+    assert _read(_image(tmp_path / "x.tif", 1)) == SensorMetadata()

@@ -2,7 +2,8 @@
 
 GDAL reads the vendor files next to the image (WorldView ``.IMD``, Pléiades and Pléiades
 Neo ``DIM_*.XML``) into its ``IMD`` metadata domain, and a normalised summary into
-``IMAGERY``; this module picks out what the run needs: the satellite, the acquisition
+``IMAGERY``. GDAL does not read the Cartosat ``*_MET.TXT`` (NRSC ``Key=Value`` lines), so
+this module reads that itself. It picks out what the run needs: the satellite, the acquisition
 time, the viewing geometry (an image far off nadir moves with height errors, so its
 accuracy depends on it), the ground sample distance and the colour of each band.
 
@@ -14,6 +15,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Final
 
 from rasterio._err import CPLE_BaseError
@@ -117,8 +119,42 @@ def _dimap(imd: dict[str, str]) -> SensorMetadata:
     )
 
 
+def _met_file(image: Path) -> Path | None:
+    """The NRSC ``*_MET.TXT`` of an image: the one whose prefix starts the image's name
+    (``221886521_F_MET.TXT`` for ``221886521_F_BAND.tif``), else the only one there."""
+    try:
+        mets = [f for f in image.parent.iterdir() if f.name.upper().endswith("_MET.TXT")]
+    except OSError:
+        return None
+    named = [f for f in mets if image.stem.upper().startswith(f.name[:-8].upper())]
+    if len(named) == 1:
+        return named[0]
+    return mets[0] if len(mets) == 1 else None
+
+
+def _nrsc(path: Path) -> SensorMetadata:
+    """Cartosat (NRSC) ``*_MET.TXT``: satellite, pass date, incidence and sun elevation."""
+    try:
+        text = path.read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return SensorMetadata()
+    # Whole keys only: SatelliteHeading sits next to SunElevation.
+    met = dict(line.strip().partition("=")[::2] for line in text.splitlines() if "=" in line)
+    try:
+        acquired = datetime.strptime(met.get("DateOfPass", ""), "%d%b%y").replace(tzinfo=UTC)
+    except ValueError:
+        acquired = None
+    return SensorMetadata(
+        satellite=met.get("SatID") or None,
+        acquired=acquired,
+        incidence_deg=_float(met.get("AngleIncidence")),
+        sun_elevation_deg=_float(met.get("SunElevation")),
+    )
+
+
 def read_metadata(src: DatasetReader) -> SensorMetadata:
-    """The sensor metadata GDAL found with ``src`` (empty when it found none)."""
+    """The sensor metadata GDAL found with ``src``, or a Cartosat ``*_MET.TXT`` beside it
+    (empty when there is none)."""
     imagery = src.tags(ns="IMAGERY")
     imd = src.tags(ns="IMD")
     acquired = None
@@ -132,6 +168,8 @@ def read_metadata(src: DatasetReader) -> SensorMetadata:
         found = _worldview(imd, src.count)
     elif any(k.endswith("Strip_Source.MISSION") for k in imd):
         found = _dimap(imd)
+    elif (met := _met_file(Path(src.name))) is not None:
+        found = _nrsc(met)
     else:
         found = SensorMetadata()
     try:
@@ -147,7 +185,8 @@ def read_metadata(src: DatasetReader) -> SensorMetadata:
     rgb = len(set(colours) & {"R", "G", "B"}) == 3
     grey = "A" in colours and [c for c in colours if c != "A"] == ["P"]
     bands = found.bands if found.bands is not None or not (rgb or grey) else colours
-    return replace(found, satellite=imagery.get("SATELLITEID"), acquired=acquired, bands=bands)
+    return replace(found, satellite=imagery.get("SATELLITEID", found.satellite),
+                   acquired=acquired or found.acquired, bands=bands)  # fmt: skip
 
 
 def image_band(count: int, meta: SensorMetadata, override: Band | None = None) -> Band:
