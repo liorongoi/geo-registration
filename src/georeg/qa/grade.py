@@ -68,9 +68,10 @@ class GradeParams:
     #: Residual pattern: Moran's I z-score (the higher of the two axes) at or above this
     #: counts as a pattern.
     pattern_z: float = 3.0
-    #: A pattern smaller than this (metres) does not lower the grade. At 0 every
-    #: significant pattern counts.
-    pattern_min_m: float = 0.0
+    #: A pattern smaller than this (metres) does not lower the grade: half the 3 m CE90
+    #: target. Thousands of tie points make sub-metre drifts significant; higher-order
+    #: bias terms gave no cross-validated gain on them. At 0 every significant one counts.
+    pattern_min_m: float = 1.5
 
 
 @dataclass(frozen=True, slots=True)

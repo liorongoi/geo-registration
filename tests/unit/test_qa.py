@@ -178,7 +178,7 @@ def test_grade_a() -> None:
         ({"coverage": _cov(7)}, Grade.C, "coverage under minimum"),
         ({"coverage": Coverage(48, 64, 0.9)}, Grade.A, None),
         ({"shift_only": True}, Grade.C, "shift-only model"),
-        ({"pattern_z": 3.0, "pattern_m": 0.25}, Grade.B, "residual pattern (0.25 m)"),
+        ({"pattern_z": 3.0, "pattern_m": 1.5}, Grade.B, "residual pattern (1.50 m)"),
         ({"correction_m": 15.0}, Grade.A, None),
         ({"correction_m": 15.1}, Grade.D, "correction implausible"),
         ({"verifier_ce90_m": None}, Grade.B, "verification not possible"),
@@ -191,15 +191,15 @@ def test_grade_criteria(changes: dict[str, object], expected: Grade, reason: str
 
 
 def test_grade_takes_the_worst_and_lists_every_reason() -> None:
-    r = _r(coverage=_cov(9), shift_only=True, pattern_z=9.0)
+    r = _r(coverage=_cov(9), shift_only=True, pattern_z=9.0, pattern_m=2.0)
     assert r.grade == Grade.C
-    assert r.reasons == ("coverage below grade A", "shift-only model", "residual pattern (0.00 m)")
+    assert r.reasons == ("coverage below grade A", "shift-only model", "residual pattern (2.00 m)")
 
 
 def test_a_pattern_under_the_minimum_size_does_not_count() -> None:
-    small = {"pattern_z": 9.0, "pattern_m": 0.1}
-    assert _r(**small).grade == Grade.B  # the default counts every significant pattern
-    assert _r(**small, params=GradeParams(pattern_min_m=0.3)).grade == Grade.A
+    small = {"pattern_z": 9.0, "pattern_m": 1.04}  # La Crau aft's size
+    assert _r(**small).grade == Grade.A  # under the 1.5 m default
+    assert _r(**small, params=GradeParams(pattern_min_m=0.0)).grade == Grade.B
 
 
 def test_unverified_grades_on_the_estimate() -> None:
