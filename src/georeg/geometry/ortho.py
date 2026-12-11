@@ -242,13 +242,15 @@ def read_band(
     img: F32 = data.filled(np.nan)
     if nodata is not None:
         img[img == np.float32(nodata)] = np.nan
-    if img.ndim == 3:
-        from georeg.preprocess.radiometry import luminance  # noqa: PLC0415 (layering)
+    return _luminance(img) if img.ndim == 3 else img
 
-        ok = np.isfinite(img)
-        img = luminance(np.where(ok, img, np.float32(0.0)))
-        img[~ok.all(axis=0)] = np.nan
-    return img
+
+def _luminance(rgb: F32) -> F32:
+    """The pan-like luminance of (3, rows, cols) RGB, NaN where any band is NaN (the
+    kernel is a weighted sum, so NaN carries through). One rule for image and reference."""
+    from georeg.preprocess.radiometry import luminance  # noqa: PLC0415 (layering)
+
+    return luminance(rgb)
 
 
 def reference_window(ref: DatasetReader, grid: TargetGrid) -> Window:
@@ -267,17 +269,13 @@ def read_reference(ref: DatasetReader, grid: TargetGrid) -> F32:
 
     An RGB orthophoto is read as its pan-like luminance, so it compares with a pan image.
     """
-    from georeg.preprocess.radiometry import luminance  # noqa: PLC0415 (layering)
-
     win = reference_window(ref, grid)
     # Boundless reads go through a VRT and are slower: only for windows past the edge.
     edge = (win.col_off < 0 or win.row_off < 0 or win.col_off + win.width > ref.width
             or win.row_off + win.height > ref.height)  # fmt: skip
     if ref.count >= 3:
         rgb = ref.read((1, 2, 3), window=win, out_dtype="float32", masked=True, boundless=edge)
-        out = luminance(rgb.filled(0.0))
-        out[np.ma.getmaskarray(rgb).any(axis=0)] = np.nan
-        return out
+        return _luminance(rgb.filled(np.nan))
     band: F32 = ref.read(1, window=win, out_dtype="float32", masked=True, boundless=edge)
     return np.ma.filled(band, np.nan)
 

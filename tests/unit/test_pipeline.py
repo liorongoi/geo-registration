@@ -23,6 +23,7 @@ from georeg.geometry.synthetic import (
     scene_model,
     texture,
 )
+from georeg.parsers.metadata import SensorMetadata
 from georeg.parsers.rpc import read_rpc, read_rpc_text, rpc_to_text
 from georeg.pipeline import (
     RegisterParams,
@@ -30,6 +31,7 @@ from georeg.pipeline import (
     TiePoints,
     _fit,
     _tiles,
+    _warnings,
     footprint_bounds,
     footprint_grid,
     gsd_m,
@@ -483,11 +485,11 @@ def test_cli_registers_a_pan_sharpened_image(
     assert rep["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
     sensor = rep["sensor"]
     assert (sensor["satellite"], sensor["bands"]) == ("WV03", ["B", "G", "R", "N"])
-    assert sensor["matched_band"] == [3, 2, 1]
+    assert rep["band"] == [3, 2, 1]
     assert (sensor["off_nadir_deg"], sensor["incidence_deg"]) == (34.5, 38.0)
     assert sensor["acquired"] == "2020-01-01T08:30:00+00:00"
     assert rep["warnings"] == [
-        "viewed 34.5 degrees off nadir, past the 30 degree limit: height errors move it more"
+        "incidence 38.0 degrees is past the 30 degree limit: height errors move the image more"
     ]
 
 
@@ -499,3 +501,14 @@ def test_cli_bands_option(cli_args: list[str], capsys: pytest.CaptureFixture[str
     # A band the image does not have is refused before any work.
     assert cli.main([*cli_args, "--vendor-ce90", "10", "--bands", "2"]) == 1
     assert "not in an image of 1 bands" in capsys.readouterr().err
+
+
+def test_incidence_warning_falls_back_to_off_nadir() -> None:
+    assert _warnings(SensorMetadata(off_nadir_deg=28.0, incidence_deg=31.0), 30.0) == (
+        "incidence 31.0 degrees is past the 30 degree limit: height errors move the image more",
+    )
+    assert _warnings(SensorMetadata(off_nadir_deg=-31.0), 30.0)[0].startswith(
+        "off-nadir angle (no incidence given) 31.0 degrees"
+    )
+    assert _warnings(SensorMetadata(off_nadir_deg=29.0), 30.0) == ()
+    assert _warnings(SensorMetadata(), 30.0) == ()

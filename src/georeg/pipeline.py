@@ -93,9 +93,10 @@ class RegisterParams:
     #: The image band to match (see :data:`georeg.geometry.ortho.Band`); None picks it
     #: from the file and its metadata (:func:`georeg.parsers.metadata.image_band`).
     band: Band | None = None
-    #: Images viewed further off nadir than this (degrees) are reported, because height
-    #: errors move them more: about 30 degrees with a GLO-30 DEM (plan, Phase 1 gate).
-    max_off_nadir_deg: float = 30.0
+    #: Images whose incidence angle on the ground is past this (degrees) are reported:
+    #: a height error dh moves them by dh * tan(incidence). About 30 degrees with a GLO-30
+    #: DEM (plan, Phase 1 gate; incidence rather than off-nadir by Lior's choice, 11 Dec).
+    max_incidence_deg: float = 30.0
     grade: GradeParams = field(default_factory=GradeParams)
     verify: VerifyParams = field(default_factory=VerifyParams)
 
@@ -413,11 +414,10 @@ def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
     grid: TargetGrid,
     route: JobRoute,
     params: RegisterParams,
-    *,
-    band: Band = 1,
 ) -> TiePoints:
-    """Orthorectify ``band`` of the image, harmonise and match every tile of ``grid``;
-    return the tie points."""
+    """Orthorectify the image (``params.band``, band 1 if None), harmonise and match every
+    tile of ``grid``; return the tie points."""
+    band = 1 if params.band is None else params.band
     parts: list[tuple[F64, ...]] = []
     for t in _tiles(grid.width, grid.height, params.tile_px, params.tile_overlap_px):
         tile = grid.window(t.window)
@@ -492,13 +492,14 @@ def register(
     with open_image(image) as src, rasterio.open(ortho) as ref:
         sensor = read_metadata(src)
         band = image_band(src.count, sensor, params.band)
+        params = dataclasses.replace(params, band=band)
         h0 = model.height_off
         grid = footprint_grid(src, model, ref, h0)
         gsd = gsd_m(model, h0)
         ar = aoi.raster(grid) if aoi is not None else None
         if ar is not None and scope is RpcScope.AOI:
             grid = ar.sub_grid(margin=params.tile_overlap_px)  # match only around the AOI
-        tp = collect_tie_points(src, model, heights, ref, grid, job, params, band=band)
+        tp = collect_tie_points(src, model, heights, ref, grid, job, params)
         if scope is RpcScope.AOI:
             tp = tp.subset(ar.contains(tp.map_x, tp.map_y))  # type: ignore[union-attr]
         regular = CheckBlocks.regular(grid, size=params.block_px,
@@ -547,16 +548,18 @@ def register(
         return RegisterResult(grade(inputs, params.grade), fit.bias if fit else None,
                               shift_only, train.count, int(held.sum()), ver, gsd,
                               job.route.value, job.matcher, aoi_result, sensor, band,
-                              _warnings(sensor, params))  # fmt: skip
+                              _warnings(sensor, params.max_incidence_deg))  # fmt: skip
 
 
-def _warnings(sensor: SensorMetadata, params: RegisterParams) -> tuple[str, ...]:
-    """What the operator should know of beyond the grade."""
-    off = sensor.off_nadir_deg
-    if off is not None and abs(off) > params.max_off_nadir_deg:
-        limit = params.max_off_nadir_deg
-        return (f"viewed {abs(off):.1f} degrees off nadir, past the {limit:g} degree "
-                "limit: height errors move it more",)  # fmt: skip
+def _warnings(sensor: SensorMetadata, limit: float) -> tuple[str, ...]:
+    """What the operator should know of beyond the grade: an incidence angle past
+    ``limit`` (the off-nadir angle, a little smaller, when the product gives no incidence)."""
+    angle, name = sensor.incidence_deg, "incidence"
+    if angle is None:
+        angle, name = sensor.off_nadir_deg, "off-nadir angle (no incidence given)"
+    if angle is not None and abs(angle) > limit:
+        return (f"{name} {abs(angle):.1f} degrees is past the {limit:g} degree limit: "
+                "height errors move the image more",)  # fmt: skip
     return ()
 
 

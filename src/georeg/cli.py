@@ -100,6 +100,7 @@ def report(image: Path, result: RegisterResult) -> dict[str, Any]:
         "matcher": result.matcher,
         "aoi": _aoi(result.aoi),
         "sensor": _sensor(result),
+        "band": list(result.band) if isinstance(result.band, tuple) else result.band,
         "warnings": list(result.warnings),
     }
 
@@ -114,7 +115,6 @@ def _sensor(result: RegisterResult) -> dict[str, Any]:
         "sun_elevation_deg": _finite(m.sun_elevation_deg),
         "gsd_m": _finite(m.gsd_m),
         "bands": None if m.bands is None else list(m.bands),
-        "matched_band": list(result.band) if isinstance(result.band, tuple) else result.band,
     }
 
 
@@ -154,11 +154,12 @@ def cmd_register(args: argparse.Namespace) -> int:
         o.unlink(missing_ok=True)
     model = read_rpc_text(args.rpc) if args.rpc else read_rpc(args.image)
     with open_image(args.image) as src:
-        image_band(src.count, read_metadata(src), args.bands)  # refuse a bad --bands early
+        # Chosen (or refused) here, before the DEM is loaded; register then uses it.
+        band = image_band(src.count, read_metadata(src), args.bands)
         bounds = footprint_bounds(src, model)
     heights = HeightService.from_files(args.dem, args.geoid, bounds)
     params = RegisterParams(tile_px=args.tile_px, nodata=args.nodata, scope=args.rpc_scope,
-                            aoi_falloff=args.aoi_falloff, band=args.bands)  # fmt: skip
+                            aoi_falloff=args.aoi_falloff, band=band)  # fmt: skip
     result = register(args.image, args.ortho, heights, model, vendor_ce90_m=args.vendor_ce90,
                       eros_c=args.eros_c, params=params, route=args.route,
                       matcher=args.matcher, aoi=aoi)  # fmt: skip

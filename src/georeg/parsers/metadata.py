@@ -12,7 +12,7 @@ Values a product does not give are None: nothing is inferred from the sensor's t
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Final
 
@@ -21,15 +21,14 @@ from rasterio.io import DatasetReader
 
 from georeg.geometry.ortho import Band
 
-#: WorldView band orders by the ``.IMD`` ``bandId`` (and band count, for "Multi"), as
-#: the files store them: "P" panchromatic, "C" coastal, "Y" yellow, "RE" red edge.
-_DG_BANDS: Final[dict[tuple[str, int | None], tuple[str, ...]]] = {
-    ("P", None): ("P",),
-    ("RGB", None): ("R", "G", "B"),
-    ("BGRN", None): ("B", "G", "R", "N"),
-    ("NRG", None): ("N", "R", "G"),
-    ("Multi", 4): ("B", "G", "R", "N"),
-    ("Multi", 8): ("C", "B", "G", "Y", "R", "RE", "N", "N2"),
+#: WorldView band orders by the ``.IMD`` ``bandId`` ("Multi" has 4 or 8 bands), as the
+#: files store them: "P" panchromatic, "C" coastal, "Y" yellow, "RE" red edge.
+_DG_BANDS: Final[dict[str, tuple[tuple[str, ...], ...]]] = {
+    "P": (("P",),),
+    "RGB": (("R", "G", "B"),),
+    "BGRN": (("B", "G", "R", "N"),),
+    "NRG": (("N", "R", "G"),),
+    "Multi": (("B", "G", "R", "N"), ("C", "B", "G", "Y", "R", "RE", "N", "N2")),
 }
 _COLOURS: Final = {ColorInterp.red: "R", ColorInterp.green: "G", ColorInterp.blue: "B",
                    ColorInterp.gray: "P", ColorInterp.alpha: "A"}  # fmt: skip
@@ -64,23 +63,22 @@ def _float(text: str | None) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def _worldview(imd: dict[str, str], count: int) -> dict[str, object]:
+def _worldview(imd: dict[str, str], count: int) -> SensorMetadata:
     def get(key: str) -> float | None:
         return _float(imd.get(f"IMAGE_1.{key}"))
 
     sat_el = get("meanSatEl")
-    band_id = imd.get("bandId", "").strip('"')
-    bands = _DG_BANDS.get((band_id, None)) or _DG_BANDS.get((band_id, count))
-    return {
-        "off_nadir_deg": get("meanOffNadirViewAngle"),
-        "incidence_deg": None if sat_el is None else 90.0 - sat_el,
-        "sun_elevation_deg": get("meanSunEl"),
-        "gsd_m": get("meanCollectedGSD"),
-        "bands": bands if bands is not None and len(bands) == count else None,
-    }
+    orders = _DG_BANDS.get(imd.get("bandId", "").strip('"'), ())
+    return SensorMetadata(
+        off_nadir_deg=get("meanOffNadirViewAngle"),
+        incidence_deg=None if sat_el is None else 90.0 - sat_el,
+        sun_elevation_deg=get("meanSunEl"),
+        gsd_m=get("meanCollectedGSD"),
+        bands=next((b for b in orders if len(b) == count), None),  # one that fits the file
+    )
 
 
-def _dimap(imd: dict[str, str]) -> dict[str, object]:
+def _dimap(imd: dict[str, str]) -> SensorMetadata:
     """Pléiades and Pléiades Neo: the angles of the scene centre (the
     ``Located_Geometric_Values`` block whose ``LOCATION_TYPE`` is "Center")."""
     centre = next(
@@ -90,19 +88,19 @@ def _dimap(imd: dict[str, str]) -> dict[str, object]:
         None,
     )  # fmt: skip
     if centre is None:
-        return {}
+        return SensorMetadata()
 
     def get(name: str) -> float | None:
         keys = [k for k in imd if k.startswith(centre) and k.endswith(f".{name}")]
         return _float(imd[keys[0]]) if len(keys) == 1 else None
 
     along, across = get("GSD_ALONG_TRACK"), get("GSD_ACROSS_TRACK")
-    return {
-        "off_nadir_deg": get("VIEWING_ANGLE"),
-        "incidence_deg": get("INCIDENCE_ANGLE"),
-        "sun_elevation_deg": get("SUN_ELEVATION"),
-        "gsd_m": None if along is None or across is None else math.sqrt(along * across),
-    }
+    return SensorMetadata(
+        off_nadir_deg=get("VIEWING_ANGLE"),
+        incidence_deg=get("INCIDENCE_ANGLE"),
+        sun_elevation_deg=get("SUN_ELEVATION"),
+        gsd_m=None if along is None or across is None else math.sqrt(along * across),
+    )
 
 
 def read_metadata(src: DatasetReader) -> SensorMetadata:
@@ -121,16 +119,15 @@ def read_metadata(src: DatasetReader) -> SensorMetadata:
     elif any(k.endswith("Strip_Source.MISSION") for k in imd):
         found = _dimap(imd)
     else:
-        found = {}
+        found = SensorMetadata()
     colours = tuple(_COLOURS.get(c, "?") for c in src.colorinterp)
     # The file's own colour interpretation, when the vendor's files gave no band order:
     # red, green and blue, or one grey band beside alpha bands. (A lone grey first band
     # is GDAL's default for any multi-band file, so it says nothing on its own.)
     rgb = len(set(colours) & {"R", "G", "B"}) == 3
     grey = "A" in colours and [c for c in colours if c != "A"] == ["P"]
-    if found.get("bands") is None and (rgb or grey):
-        found["bands"] = colours
-    return SensorMetadata(imagery.get("SATELLITEID"), acquired, **found)  # type: ignore[arg-type]
+    bands = found.bands if found.bands is not None or not (rgb or grey) else colours
+    return replace(found, satellite=imagery.get("SATELLITEID"), acquired=acquired, bands=bands)
 
 
 def image_band(count: int, meta: SensorMetadata, override: Band | None = None) -> Band:
