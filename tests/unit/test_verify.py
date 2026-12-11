@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,7 @@ from georeg.qa.verify import (
     VerifyParams,
     block_shifts,
     gdal_ortho,
+    outliers,
     verifier_family,
     verify,
 )
@@ -258,11 +260,10 @@ def test_verify_measures_errors_beyond_the_ncc_range(
     assert 35.0 < res.error.ce90 < 50.0
 
 
-def test_verify_not_possible_when_few_blocks_measure(
-    scene: tuple[Path, Path, TargetGrid],
-) -> None:
+def test_verify_counts_only_usable_blocks(scene: tuple[Path, Path, TargetGrid]) -> None:
     img, ref, grid = scene
-    # Blocks over the whole grid: those past the image edge are not measured.
+    # Blocks over a grid much wider than the image: those past its edge have no data and
+    # do not count against min_measured.
     wide = TargetGrid(grid.crs, grid.transform @ Affine.translation(-450, -450), 1500, 1500)
     blocks = CheckBlocks.regular(wide, size=128, spacing=192)
     mem = rasterio.io.MemoryFile()
@@ -273,16 +274,59 @@ def test_verify_not_possible_when_few_blocks_measure(
         big[450:1050, 450:1050] = r.read(1)
         dst.write(big, 1)
     with _open(img) as src, mem.open() as r2:
-        res = verify(src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA)
+        few = VerifyParams(min_blocks=3)
+        res = verify(src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA,
+                     params=few)  # fmt: skip
+        # A similarity cut no block meets: usable blocks go unmeasured, so not possible.
         strict = verify(
             src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA,
-            params=VerifyParams(min_measured=0.05),
+            params=dataclasses.replace(few, min_ncc=1.01),
         )  # fmt: skip
     mem.close()
-    assert 0 < res.error.n < 0.5 * len(blocks.windows)
-    assert not res.possible
-    assert res.ce90_m is None
-    assert strict.possible
+    assert 0 < res.usable < 0.5 * len(blocks.windows)
+    assert res.error.n == res.usable
+    assert res.possible
+    assert (strict.error.n, strict.usable) == (0, res.usable)
+    assert not strict.possible
+    assert strict.ce90_m is None
+
+
+def test_outliers_reject_false_matches() -> None:
+    rng = np.random.default_rng(0)
+    res = rng.normal(0.3, 0.5, (30, 2))
+    res[[3, 17]] = [[200.0, -150.0], [-300.0, 12.0]]  # locks on repeated texture
+    res[5] = np.nan
+    bad = outliers(res)
+    assert set(np.flatnonzero(bad)) == {3, 17}
+    # A residual within the accuracy target is never called false, however tight the rest.
+    tight = np.array([[0.0, 0.0], [0.01, 0.0], [0.0, 0.01], [2.9, 0.0]])
+    assert not outliers(tight).any()
+    assert not outliers(res[:2]).any()  # too few to judge
+
+
+def test_verify_drops_false_matches_from_ce90(
+    scene: tuple[Path, Path, TargetGrid], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import georeg.qa.verify as v  # noqa: PLC0415
+
+    real = v.block_shifts
+
+    def one_false_lock(*args: object, **kw: object) -> np.ndarray:
+        out = real(*args, **kw)  # type: ignore[arg-type]
+        out[0] = [150.0, -120.0]  # pixels: a 1 m grid, so 192 m
+        return out
+
+    img, ref, grid = scene
+    blocks = CheckBlocks.regular(grid, size=64, spacing=128)
+    with _open(img) as src, _open(ref) as r:
+        clean = verify(src, MODEL, HEIGHTS, r, blocks, correction=None, family=Family.AREA)
+        monkeypatch.setattr(v, "block_shifts", one_false_lock)
+        res = verify(src, MODEL, HEIGHTS, r, blocks, correction=None, family=Family.AREA)
+    assert not clean.rejected.any()
+    assert np.flatnonzero(res.rejected).tolist() == [0]
+    assert res.error.n == clean.error.n - 1
+    assert res.ce90_m is not None
+    assert res.ce90_m < 0.3
 
 
 def test_verify_needs_the_orthophoto_grid(scene: tuple[Path, Path, TargetGrid]) -> None:
@@ -316,3 +360,28 @@ def test_read_reference_rgb(scene: tuple[Path, Path, TargetGrid], tmp_path: Path
     expect = pan * (w @ [1.0, 0.5, 2.0]) / w.sum()
     np.testing.assert_allclose(lum, expect, rtol=1e-5, equal_nan=True)
     assert np.isnan(lum).any() == np.isnan(pan).any()
+
+
+def test_verify_needs_enough_blocks_and_few_rejections(
+    scene: tuple[Path, Path, TargetGrid], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import georeg.qa.verify as v  # noqa: PLC0415
+
+    img, ref, grid = scene
+    blocks = CheckBlocks.regular(grid, size=64, spacing=128)
+    real = v.block_shifts
+
+    def region_off(*args: object, **kw: object) -> np.ndarray:
+        out = real(*args, **kw)  # type: ignore[arg-type]
+        out[: len(out) // 2] += 6.0  # half the scene 6 m off: a miss, not false matches
+        return out
+
+    with _open(img) as src, _open(ref) as r:
+        few = verify(src, MODEL, HEIGHTS, r, blocks, correction=None, family=Family.AREA,
+                     params=VerifyParams(min_blocks=100))  # fmt: skip
+        monkeypatch.setattr(v, "block_shifts", region_off)
+        miss = verify(src, MODEL, HEIGHTS, r, blocks, correction=None, family=Family.AREA)
+    assert few.error.n > 5
+    assert not few.possible  # fewer kept blocks than min_blocks
+    # The off half is not thrown away as false matches: the check sees the miss.
+    assert miss.ce90_m is None or miss.ce90_m > 3.0
