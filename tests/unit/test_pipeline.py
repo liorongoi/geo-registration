@@ -9,6 +9,8 @@ import numpy as np
 import pytest
 import rasterio
 import rasterio.warp
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from rasterio.crs import CRS
 from rasterio.transform import from_origin
 
@@ -525,6 +527,9 @@ def test_terrain_error_prediction() -> None:
     assert terrain_error_m(SensorMetadata(), 4.0) is None
     assert terrain_error_m(SensorMetadata(incidence_deg=45.0), 4.0) == pytest.approx(4.0)
     assert terrain_error_m(SensorMetadata(off_nadir_deg=-45.0), 2.0) == pytest.approx(2.0)
+    # Corrupt metadata (no view of the ground) gives no prediction, not a negative or huge one.
+    assert terrain_error_m(SensorMetadata(incidence_deg=90.0), 4.0) is None
+    assert terrain_error_m(SensorMetadata(incidence_deg=100.0), 4.0) is None
     # GLO-30's 4 m LE90 passes the 3 m target beyond 36.9 degrees.
     assert _warnings(SensorMetadata(incidence_deg=36.0), RegisterParams()) == (
         "incidence 36.0 degrees is past the 30 degree limit: height errors move the image more",
@@ -534,3 +539,21 @@ def test_terrain_error_prediction() -> None:
         "terrain: a 10 m DEM height error (LE90) at this incidence moves the image 3.6 m, "
         "past the 3 m target",
     )
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    angle=st.floats(-89.0, 89.0),
+    dh=st.floats(0.1, 50.0),
+    k=st.floats(0.1, 10.0),
+)
+def test_terrain_error_properties(angle: float, dh: float, k: float) -> None:
+    """Non-negative, even in the angle, linear in the DEM error and growing with the angle."""
+    e = terrain_error_m(SensorMetadata(incidence_deg=angle), dh)
+    assert e is not None
+    assert e >= 0.0
+    assert terrain_error_m(SensorMetadata(incidence_deg=-angle), dh) == pytest.approx(e)
+    assert terrain_error_m(SensorMetadata(incidence_deg=angle), k * dh) == pytest.approx(k * e)
+    steeper = terrain_error_m(SensorMetadata(incidence_deg=min(abs(angle) + 0.5, 89.5)), dh)
+    assert steeper is not None
+    assert steeper >= e

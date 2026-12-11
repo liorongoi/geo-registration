@@ -154,11 +154,11 @@ class RegisterResult:
     #: What the vendor's metadata says about the image, and the band the run matched.
     sensor: SensorMetadata = field(default_factory=SensorMetadata)
     band: Band = 1
-    #: Predicted image error from the DEM's height error at this view angle, in metres
-    #: (90%); None when the metadata gives no angle. See :func:`terrain_error_m`.
-    terrain_error_m: float | None = None
     #: Conditions the operator should know of that the grade does not cover.
     warnings: tuple[str, ...] = ()
+    #: Predicted image error from the DEM's height error at this view angle, in metres
+    #: (90%); None when the metadata gives no usable angle. See :func:`terrain_error_m`.
+    terrain_error_m: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -555,8 +555,8 @@ def register(
         return RegisterResult(grade(inputs, params.grade), fit.bias if fit else None,
                               shift_only, train.count, int(held.sum()), ver, gsd,
                               job.route.value, job.matcher, aoi_result, sensor, band,
-                              terrain_error_m(sensor, params.dem_le90_m),
-                              _warnings(sensor, params))  # fmt: skip
+                              _warnings(sensor, params),
+                              terrain_error_m(sensor, params.dem_le90_m))  # fmt: skip
 
 
 def _view_angle(sensor: SensorMetadata) -> tuple[float, str] | None:
@@ -571,9 +571,12 @@ def _view_angle(sensor: SensorMetadata) -> tuple[float, str] | None:
 
 def terrain_error_m(sensor: SensorMetadata, dem_le90_m: float) -> float | None:
     """Image error (metres, 90%) that the DEM's height error causes at the image's view
-    angle: a height error dh moves the image by dh * tan(incidence) on the ground."""
+    angle: a height error dh moves the image by dh * tan(incidence) on the ground. None
+    when the metadata gives no angle, or one of 90 degrees or more (no ground view)."""
     view = _view_angle(sensor)
-    return None if view is None else dem_le90_m * math.tan(math.radians(view[0]))
+    if view is None or not view[0] < 90.0:
+        return None
+    return dem_le90_m * math.tan(math.radians(view[0]))
 
 
 def _warnings(sensor: SensorMetadata, params: RegisterParams) -> tuple[str, ...]:
