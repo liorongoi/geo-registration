@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import dataclasses
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -260,7 +259,11 @@ def test_verify_measures_errors_beyond_the_ncc_range(
     assert 35.0 < res.error.ce90 < 50.0
 
 
-def test_verify_counts_only_usable_blocks(scene: tuple[Path, Path, TargetGrid]) -> None:
+def test_verify_counts_only_usable_blocks(
+    scene: tuple[Path, Path, TargetGrid], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import georeg.qa.verify as v  # noqa: PLC0415
+
     img, ref, grid = scene
     # Blocks over a grid much wider than the image: those past its edge have no data and
     # do not count against min_measured.
@@ -277,11 +280,10 @@ def test_verify_counts_only_usable_blocks(scene: tuple[Path, Path, TargetGrid]) 
         few = VerifyParams(min_blocks=3)
         res = verify(src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA,
                      params=few)  # fmt: skip
-        # A similarity cut no block meets: usable blocks go unmeasured, so not possible.
-        strict = verify(
-            src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA,
-            params=dataclasses.replace(few, min_ncc=1.01),
-        )  # fmt: skip
+        # No usable block measured (all below the similarity cut): not possible.
+        monkeypatch.setattr(v, "block_shifts", lambda eo, *_a, **_k: np.full((len(eo), 2), np.nan))
+        strict = verify(src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA,
+                        params=few)  # fmt: skip
     mem.close()
     assert 0 < res.usable < 0.5 * len(blocks.windows)
     assert res.error.n == res.usable
@@ -385,3 +387,48 @@ def test_verify_needs_enough_blocks_and_few_rejections(
     assert not few.possible  # fewer kept blocks than min_blocks
     # The off half is not thrown away as false matches: the check sees the miss.
     assert miss.ce90_m is None or miss.ce90_m > 3.0
+
+
+def _cross_sensor(seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """A block pair as from two sensors years apart: tone curve, contrast reversed over
+    part of the block, blur and noise; the EO block is shifted by a known (dx, dy)."""
+    rng = np.random.default_rng(seed)
+    ref = texture((128, 128), seed=seed)
+    dx, dy = rng.uniform(-2, 2, 2)
+    eo = cv2.warpAffine(ref, np.float32([[1, 0, dx], [0, 1, dy]]), (128, 128),
+                        flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT)  # fmt: skip
+    eo = np.clip(eo, 0, None) ** 0.6
+    half = cv2.GaussianBlur((np.arange(128) < 64).astype(np.float32)[None, :].repeat(128, 0),
+                            (0, 0), 3)  # fmt: skip
+    eo = eo * half + (eo.max() + eo.min() - eo) * (1 - half)
+    eo = cv2.GaussianBlur(eo, (0, 0), 1.2) + rng.normal(0, 0.02, eo.shape)
+    return eo.astype(np.float32), ref, np.array([dx, dy])
+
+
+def test_edges_measure_across_sensors_where_intensity_fails() -> None:
+    pairs = [_cross_sensor(200 + i) for i in range(12)]
+    eo, ref = [p[0] for p in pairs], [p[1] for p in pairs]
+    truth = np.array([p[2] for p in pairs])
+
+    def errors(similarity: str) -> np.ndarray:
+        got = block_shifts(eo, ref, Family.AREA, VerifyParams(similarity=similarity))
+        return np.hypot(*(got - truth).T)
+
+    edges, intensity = errors("edges"), errors("intensity")
+    assert not (edges[np.isfinite(edges)] > 1.0).any()  # no wrong peak accepted
+    assert (edges <= 1.0).sum() >= 9
+    assert (edges <= 1.0).sum() > 2 * (intensity <= 1.0).sum()
+
+
+def test_edges_ignore_the_rim_of_a_no_data_hole() -> None:
+    eo, ref, truth = _cross_sensor(300)
+    eo[50:58, 60:70] = np.nan  # a hole in one raster only, inside the NCC template
+    got = block_shifts([eo], [ref], Family.AREA)[0]
+    np.testing.assert_allclose(got, truth, atol=0.5)
+
+
+def test_similarity_is_checked() -> None:
+    with pytest.raises(ValueError, match="phase"):
+        VerifyParams(similarity="phase")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="min_ncc"):
+        VerifyParams(min_ncc_edges=1.5)
