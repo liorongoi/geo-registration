@@ -15,6 +15,7 @@ Values a product does not give are None: nothing is inferred from the sensor's t
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,7 +24,6 @@ from typing import Final
 import rasterio
 from rasterio._err import CPLE_BaseError
 from rasterio.enums import ColorInterp
-from rasterio.errors import RasterioIOError
 from rasterio.io import DatasetReader
 
 from georeg.geometry.ortho import Band
@@ -40,10 +40,6 @@ _DG_BANDS: Final[dict[str, tuple[tuple[str, ...], ...]]] = {
 _COLOURS: Final = {ColorInterp.red: "R", ColorInterp.green: "G", ColorInterp.blue: "B",
                    ColorInterp.gray: "P", ColorInterp.pan: "P", ColorInterp.nir: "N",
                    ColorInterp.alpha: "A"}  # fmt: skip
-#: DIMAP band IDs by their place in the image file, as GDAL's DIMAP driver numbers them:
-#: Pléiades B0..B3 (blue, green, red, near infrared), Pléiades Neo R, G, B, NIR, RE, DB.
-_DIMAP_BAND: Final = {"P": 1, "PAN": 1, "B0": 1, "B1": 2, "B2": 3, "B3": 4,
-                      "R": 1, "G": 2, "B": 3, "NIR": 4, "RE": 5, "DB": 6}  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,21 +99,28 @@ def _worldview(imd: dict[str, str], count: int) -> SensorMetadata:
     )
 
 
+_BAND_ID: Final = re.compile(r"Band_Measurement_List\.Band_Radiance(?:_(\d+))?\.BAND_ID$")
+
+
 def _dimap_bands(imd: dict[str, str], count: int) -> tuple[str, ...] | None:
-    """The band colours from the DIMAP ``Band_Display_Order`` (red, green and blue
-    channels), None when it does not fit a file of ``count`` bands."""
-    ids = {c: next((v.strip().upper() for k, v in imd.items()
-                    if k.endswith(f"Band_Display_Order.{c}_CHANNEL")), None)
-           for c in ("RED", "GREEN", "BLUE")}  # fmt: skip
-    if count == 1 and set(ids.values()) <= {"P", "PAN"} and None not in ids.values():
-        return ("P",)
-    places = [_DIMAP_BAND.get(i or "", 0) for i in ids.values()]
-    if len(set(places)) != 3 or not all(1 <= p <= count for p in places):
+    """The band colours from the DIMAP: the band IDs in file order (``Band_Radiance``
+    blocks, one per band of the file, in order; so on the Pléiades 1B MS sample, B0..B3,
+    which matched as blue, green, red) and the IDs ``Band_Display_Order`` shows as red,
+    green and blue. None when they do not fit a file of ``count`` bands."""
+    numbered = sorted((int(m[1] or 1), v.strip().upper())
+                      for k, v in imd.items() if (m := _BAND_ID.search(k)))  # fmt: skip
+    ids = [i for _, i in numbered]
+    if len(ids) != count or len(set(ids)) != count:
         return None
-    bands = ["?"] * count
-    for colour, place in zip("RGB", places, strict=True):
-        bands[place - 1] = colour
-    return tuple(bands)
+    if count == 1:
+        return ("P",) if ids[0] in ("P", "PAN") else None
+    shown = [next((v.strip().upper() for k, v in imd.items()
+                   if k.endswith(f"Band_Display_Order.{c}_CHANNEL")), None)
+             for c in ("RED", "GREEN", "BLUE")]  # fmt: skip
+    if len(set(shown)) != 3 or not all(i in ids for i in shown):
+        return None
+    colour = dict(zip(shown, "RGB", strict=True))
+    return tuple(colour.get(i, "?") for i in ids)
 
 
 def _dimap(imd: dict[str, str], count: int) -> SensorMetadata:
@@ -184,18 +187,17 @@ def _nrsc(path: Path) -> SensorMetadata:
 
 def _vendor_tags(src: DatasetReader) -> tuple[dict[str, str], dict[str, str]]:
     """GDAL's ``IMD`` and ``IMAGERY`` metadata of ``src``. GDAL's DIMAP driver (a product
-    opened by its ``DIM_*.XML``) fills neither, so they come from the image file the
-    DIMAP names, whose reader finds the same ``DIM_*.XML``."""
+    opened by its ``DIM_*.XML``) fills neither, so they come from the first image file the
+    DIMAP names that has them: its reader finds the same ``DIM_*.XML``. An image file
+    that does not open raises (the run could not read its pixels either)."""
     imd, imagery = src.tags(ns="IMD"), src.tags(ns="IMAGERY")
     if imd or src.driver != "DIMAP":
         return imd, imagery
     for name in src.files:
         if not name.upper().endswith(".XML"):
-            try:
-                with rasterio.open(name) as image:
-                    return image.tags(ns="IMD"), image.tags(ns="IMAGERY")
-            except (RasterioIOError, CPLE_BaseError):
-                continue
+            with rasterio.open(name) as image:
+                if tags := image.tags(ns="IMD"):
+                    return tags, image.tags(ns="IMAGERY")
     return imd, imagery
 
 
