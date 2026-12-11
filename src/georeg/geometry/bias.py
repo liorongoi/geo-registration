@@ -239,9 +239,14 @@ def fold_bias(adjusted: AdjustedRpc) -> FoldedRpc:
     The corrected normalised line is ``L + (a0 + a1 L + a2 S) / line_scale``. When the
     line and sample denominators are equal this is exactly an RPC with the same
     denominator; otherwise the ``S`` term is not, and each numerator is refitted (linear
-    least squares, denominator kept) on a grid over the model's normalised ground cube.
-    The bias is metres over a scene, so the refit stays far below a pixel;
-    ``max_error_px`` reports it so callers can refuse a poor fold.
+    least squares, denominator kept, rows weighted by ``1 / den`` so that the fit
+    minimises the image error) on a grid over the model's normalised ground cube. The
+    bias is metres over a scene, so the refit stays far below a pixel; ``max_error_px``
+    reports it (infinite where only one model projects) so callers can refuse a poor fold.
+
+    The vendor's error estimates describe the uncorrected model, so the folded model
+    carries none (``ERR_BIAS`` and ``ERR_RAND`` are written as unknown); the run's own
+    CE90 is the accuracy of the corrected one.
     """
     m, (a, b) = adjusted.model, (adjusted.bias.line, adjusted.bias.samp)
     c = m.coeffs
@@ -252,12 +257,11 @@ def fold_bias(adjusted: AdjustedRpc) -> FoldedRpc:
     new_l = big_l + (a[0] + a[1] * big_l + a[2] * big_s) / m.line_scale
     new_s = big_s + (b[0] + b[1] * big_l + b[2] * big_s) / m.samp_scale
     coeffs = c.copy()
-    coeffs[:, 0] = np.linalg.lstsq(t, new_l * num[:, 1], rcond=None)[0]
-    coeffs[:, 2] = np.linalg.lstsq(t, new_s * num[:, 3], rcond=None)[0]
+    for col, target in ((0, new_l), (2, new_s)):
+        den = num[:, col + 1, None]
+        coeffs[:, col] = np.linalg.lstsq(t / den, target, rcond=None)[0]
     folded = RpcModel.from_coefficients(
-        dict(zip(COEFFS, coeffs.T, strict=True)),
-        err_rand=m.err_rand,
-        **{k: getattr(m, k) for k in SCALARS},
+        dict(zip(COEFFS, coeffs.T, strict=True)), **{k: getattr(m, k) for k in SCALARS}
     )
     # Check between the fit points, in pixels, against the corrected model itself.
     cu, cv, cw = _cube(_FOLD_GRID, mid=True)
@@ -267,4 +271,4 @@ def fold_bias(adjusted: AdjustedRpc) -> FoldedRpc:
     l0, s0 = adjusted.ground_to_image(lon, lat, h)
     l1, s1 = folded.ground_to_image(lon, lat, h)
     err = np.hypot(l1 - l0, s1 - s0)
-    return FoldedRpc(folded, float(np.nanmax(err)) if np.isfinite(err).any() else math.nan)
+    return FoldedRpc(folded, float(np.where(np.isfinite(err), err, np.inf).max()))

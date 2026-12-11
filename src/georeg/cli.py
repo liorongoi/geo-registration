@@ -3,8 +3,9 @@
 ``georeg register IMAGE ORTHO --dem TILE [TILE ...] --vendor-ce90 M`` runs one image
 through the whole chain (orthorectify, match, fit the RPC bias, verify, grade) and writes
 a JSON report. With ``--rpc-out`` it also writes the corrected RPC as ``_RPC.TXT`` text,
-for grades A to C only. The exit status is 0 for grades A to C, 2 for D and F, and 1 on
-errors.
+for grades A to C only (removing any older file there otherwise). The exit status is 0
+for grades A to C, 2 for D and F, and 1 on errors, including a corrected RPC that was
+asked for but could not be written.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from rasterio.errors import RasterioError
 
 from georeg.geometry.bias import AdjustedRpc, fold_bias
 from georeg.geometry.height import HeightService
+from georeg.geometry.rpc import RpcModel
 from georeg.parsers.rpc import RpcFormatError, read_rpc, read_rpc_text, rpc_to_text
 from georeg.pipeline import (
     RegisterParams,
@@ -81,6 +83,9 @@ def _positive(text: str) -> float:
 
 
 def cmd_register(args: argparse.Namespace) -> int:
+    if args.rpc_out and args.rpc_out.resolve() in {args.rpc and args.rpc.resolve(),
+                                                   args.image.resolve()}:  # fmt: skip
+        raise ValueError("--rpc-out must not overwrite the input image or RPC")
     model = read_rpc_text(args.rpc) if args.rpc else read_rpc(args.image)
     with open_image(args.image) as src:
         bounds = footprint_bounds(src, model)
@@ -90,18 +95,49 @@ def cmd_register(args: argparse.Namespace) -> int:
                       eros_c=args.eros_c, params=params, route=args.route)  # fmt: skip
     out = report(args.image, result)
     passed = result.grade.grade < Grade.D
-    if args.rpc_out and passed and result.bias is not None:
-        folded = fold_bias(AdjustedRpc(model, result.bias))
-        if not folded.max_error_px <= MAX_FOLD_ERROR_PX:
-            raise ValueError(f"corrected RPC fold is off by {folded.max_error_px:.3g} px")
-        args.rpc_out.write_text(rpc_to_text(folded.model))
-        out["rpc_out"] = {"path": str(args.rpc_out), "fold_error_px": folded.max_error_px}
+    status = 0 if passed else 2
+    if args.rpc_out:
+        if passed:
+            out["rpc_out"] = entry = _write_rpc(args.rpc_out, model, result)
+            if entry["path"] is None:
+                status = 1  # asked for a corrected RPC and did not get one
+        else:
+            args.rpc_out.unlink(missing_ok=True)
+            out["rpc_out"] = None
     text = json.dumps(out, indent=2)
     if args.out:
         args.out.write_text(text + "\n")
     else:
         print(text)
-    return 0 if passed else 2
+    return status
+
+
+def _write_rpc(path: Path, model: RpcModel, result: RegisterResult) -> dict[str, Any]:
+    """Write the corrected RPC atomically; the report's ``rpc_out`` entry.
+
+    A file left at ``path`` by an earlier run is removed whenever this run writes none,
+    so a stale correction never sits next to the image looking current.
+    """
+    entry: dict[str, Any] = {
+        "path": None,
+        "fold_error_px": None,
+        "review": result.grade.review,
+        "shift_only": result.shift_only,
+    }
+    path.unlink(missing_ok=True)
+    if result.bias is None:
+        entry["error"] = "no bias was fitted"
+        return entry
+    folded = fold_bias(AdjustedRpc(model, result.bias))
+    entry["fold_error_px"] = _finite(folded.max_error_px)
+    if not folded.max_error_px <= MAX_FOLD_ERROR_PX:
+        entry["error"] = f"fold is off by {folded.max_error_px:.3g} px"
+        return entry
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(rpc_to_text(folded.model))
+    tmp.replace(path)
+    entry["path"] = str(path)
+    return entry
 
 
 def build_parser() -> argparse.ArgumentParser:
