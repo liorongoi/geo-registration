@@ -11,7 +11,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from rasterio.crs import CRS
 from rasterio.errors import NotGeoreferencedWarning
-from rasterio.transform import from_origin
+from rasterio.transform import Affine, from_origin
 from rasterio.warp import Resampling as GdalResampling
 
 from georeg.geometry.height import Grid, HeightService
@@ -136,14 +136,8 @@ def test_partly_outside_is_invalid(ramps: Path) -> None:
     assert 0 < res.valid.mean() < 1
     assert np.isnan(res.values[~res.valid]).all()
 
-    def inside(m: float) -> np.ndarray:
-        lo, hi = m, SIZE - 1 - m
-        return (res.line >= lo) & (res.line <= hi) & (res.samp >= lo) & (res.samp <= hi)
-
-    # 2 m pixels read the image reduced by 2, whose outer centres sit half a source pixel
-    # inside the edge: positions between them and the edge are invalid too.
-    assert not (res.valid & ~inside(0.0)).any()
-    assert res.valid[inside(1.0)].all()
+    inside = (res.line >= 0) & (res.line <= SIZE - 1) & (res.samp >= 0) & (res.samp <= SIZE - 1)
+    np.testing.assert_array_equal(res.valid, inside)
 
 
 def test_fully_outside_reads_nothing(ramps: Path) -> None:
@@ -296,3 +290,29 @@ def test_reduced_read_keeps_nodata_exact(tmp_path: Path) -> None:
     assert valid.any()
     np.testing.assert_array_equal(values[valid], 500.0)
     assert not valid[samp < 280].any()
+
+
+@pytest.mark.parametrize("collar", [False, True])
+def test_reduced_read_from_overviews(tmp_path: Path, collar: bool) -> None:
+    """Overview pixels land on the right positions; partly masked ones are not data."""
+    rows = np.mgrid[0:SIZE, 0:SIZE][0].astype(np.float32) + 1.0  # off the no-data value 0
+    path = tmp_path / "ovr.tif"
+    if collar:
+        rows[:, :301] = 0.0
+    _image(path, rows[np.newaxis])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(path, "r+") as dst:
+            if collar:
+                dst.nodata = 0.0
+            dst.build_overviews([2, 4, 8, 16], rasterio.enums.Resampling.average)
+    # An origin off the 8-pixel lattice, so the read window must be aligned.
+    grid = _utm_grid(33, 31, 9.0)
+    grid = TargetGrid(grid.crs, grid.transform @ Affine.translation(0.37, 0.61), 33, 31)
+    with _open(path) as src:
+        line, samp = MODEL.ground_to_image(*ground_coordinates(grid), 500.0)
+        values, valid = resample(src, line, samp)
+    assert valid.mean() > (0.5 if collar else 0.9)
+    np.testing.assert_allclose(values[valid], line[valid] + 1.0, atol=0.3)
+    if collar:
+        assert not valid[samp < 300].any()

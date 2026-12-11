@@ -62,8 +62,9 @@ class RegisterParams:
 
     #: Matching tile side on the orthophoto grid, in pixels.
     tile_px: int = 1024
-    #: Each tile is widened by this on every side, so features at its border are matched
-    #: with their surroundings; matches in the overlap count once, for the tile owning them.
+    #: Tiles overlap by this on each side, so features at a tile's border are matched with
+    #: their surroundings; matches in the overlap count once, for the tile owning them.
+    #: Provisional, to be tuned on the benchmark.
     tile_overlap_px: int = 64
     #: Check blocks: side and spacing in orthophoto pixels, and the tie-point buffer.
     block_px: int = 256
@@ -79,8 +80,8 @@ class RegisterParams:
     def __post_init__(self) -> None:
         if self.tile_px < 64:
             raise ValueError("tile_px must be at least 64")
-        if not 0 <= self.tile_overlap_px <= self.tile_px // 2:
-            raise ValueError("tile_overlap_px must be 0 to half of tile_px")
+        if not 0 <= self.tile_overlap_px <= self.tile_px // 4:
+            raise ValueError("tile_overlap_px must be 0 to a quarter of tile_px")
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,15 +198,17 @@ class _Tile:
 
 
 def _tiles(width: int, height: int, size: int, overlap: int = 0) -> list[_Tile]:
-    """Tiles covering the grid: cores of at most ``size``, each widened by ``overlap``.
+    """Tiles of at most ``size`` covering the grid, overlapping by ``overlap`` on each side.
 
-    Each axis is split into as few cores as fit, nearly equal, so there is no thin
-    remainder strip. The processed window adds ``overlap`` pixels on every side (clipped
-    to the grid), so features at a core's border are matched with their surroundings.
+    Each tile owns a core of at most ``size - 2 * overlap`` (each axis split into as few
+    cores as fit, nearly equal, so there is no thin remainder strip) and processes the core
+    plus ``overlap`` on every side, clipped to the grid. Windows stay within ``size``, so
+    a power-of-two ``size`` keeps the matchers' FFTs fast.
     """
+    core = size - 2 * overlap
 
     def spans(n: int) -> list[tuple[int, int, int, int]]:
-        k = -(-n // size)
+        k = -(-n // core) if n > size else 1
         e = [round(i * n / k) for i in range(k + 1)]
         return [(max(a - overlap, 0), min(b + overlap, n), a, b) for a, b in itertools.pairwise(e)]
 

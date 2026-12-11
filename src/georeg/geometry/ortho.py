@@ -222,13 +222,11 @@ def read_band(
     NaN at the read, before any resampling, so every interpolation that touches a no-data
     pixel is invalid too. ``nodata`` is for products whose files do not declare theirs.
     With a smaller ``out_shape`` the window is read reduced by averaging, from the file's
-    overviews when it has them; with ``nodata`` it is read by nearest neighbour instead,
-    so no-data pixels keep their exact value and are not blended into their neighbours.
+    overviews when it has them.
     """
     kw: dict[str, object] = {}
     if out_shape is not None and out_shape != (int(window.height), int(window.width)):
-        avg = RioResampling.nearest if nodata is not None else RioResampling.average
-        kw = {"out_shape": out_shape, "resampling": avg}
+        kw = {"out_shape": out_shape, "resampling": RioResampling.average}
     img: F32 = src.read(band, window=window, out_dtype="float32", masked=True, **kw).filled(np.nan)
     if nodata is not None:
         img[img == np.float32(nodata)] = np.nan
@@ -293,8 +291,10 @@ def resample(
     hi_l, hi_s = rows[:, 1].max(), rows[:, 3].max()
     if not (math.isfinite(lo_l) and math.isfinite(lo_s)):
         return _nothing(line.shape)
-    k = decimation(line, samp)
-    pad = (2 if cubic else 1) * k
+    # A no-data value the file does not declare is also missing from its overviews,
+    # which average it into its neighbours: such images are read at full resolution.
+    k = decimation(line, samp) if nodata is None else 1
+    pad = 2 if cubic else 1
     r0 = max(math.floor(lo_l) - pad, 0)
     c0 = max(math.floor(lo_s) - pad, 0)
     r1 = min(math.ceil(hi_l) + pad + 1, src.height)
@@ -303,20 +303,62 @@ def resample(
         return _nothing(line.shape)
     out = np.empty(line.shape, dtype=np.float32)
     valid = np.empty(line.shape, dtype=bool)
-    window = Window(c0, r0, c1 - c0, r1 - r0)
     if k == 1:
-        img = read_band(src, band, window, nodata=nodata)
+        img = read_band(src, band, Window(c0, r0, c1 - c0, r1 - r0), nodata=nodata)
         with np.errstate(all="ignore"):
             _resample(img, r0, c0, line, samp, cubic, out, valid)
         return out, valid
-    shape = (-(-(r1 - r0) // k), -(-(c1 - c0) // k))
-    img = read_band(src, band, window, nodata=nodata, out_shape=shape)
-    # Reduced pixel i covers source rows r0 + [i, i + 1) * fy: centres map accordingly.
-    fy, fx = (r1 - r0) / shape[0], (c1 - c0) / shape[1]
+    img, (lr, ls) = _reduced(src, band, k, (r0, c0, r1, c1), line, samp, pad)
     with np.errstate(all="ignore"):
-        _resample(img, 0, 0, (line - r0 + 0.5) / fy - 0.5, (samp - c0 + 0.5) / fx - 0.5,
-                  cubic, out, valid)  # fmt: skip
+        _resample(img, 0, 0, lr, ls, cubic, out, valid)
     return out, valid
+
+
+def _reduced(  # noqa: PLR0917 (private helper of resample)
+    src: DatasetReader,
+    band: int,
+    k: int,
+    span: tuple[int, int, int, int],
+    line: F64,
+    samp: F64,
+    pad: int,
+) -> tuple[F32, tuple[F64, F64]]:
+    """The image under ``span`` reduced by ``k``, and (line, samp) in its pixels.
+
+    The window is aligned to multiples of ``k``, so each reduced pixel is one overview
+    pixel when the file has a ``k`` overview (otherwise GDAL averages ``k`` x ``k``
+    blocks). A reduced pixel that is partly masked averages only its valid part; any
+    pixel next to an invalid one is set invalid too, so a partly covered edge pixel does
+    not pass as data. Positions inside the read area but beyond its outer reduced centres
+    are clamped to them, so the image keeps (nearly) its full valid extent.
+    """
+    r0, c0, r1, c1 = span
+    r0, c0 = max((r0 // k - pad) * k, 0), max((c0 // k - pad) * k, 0)
+    # Whole reduced pixels only: at the image's last rows or columns a strip narrower
+    # than k is left out (and positions there are invalid), so the reduction is exact.
+    shape = (
+        (min(-(-r1 // k) * k + pad * k, src.height) - r0) // k,
+        (min(-(-c1 // k) * k + pad * k, src.width) - c0) // k,
+    )
+    if min(shape) < 2:
+        return np.full((1, 1), np.nan, np.float32), (line * np.nan, samp * np.nan)
+    r1, c1 = r0 + shape[0] * k, c0 + shape[1] * k
+    img = read_band(src, band, Window(c0, r0, c1 - c0, r1 - r0), out_shape=shape)
+    bad = ~np.isfinite(img)
+    if bad.any():
+        grown = bad.copy()
+        grown[1:] |= bad[:-1]
+        grown[:-1] |= bad[1:]
+        grown[:, 1:] |= bad[:, :-1]
+        grown[:, :-1] |= bad[:, 1:]
+        img[grown] = np.nan
+    with np.errstate(invalid="ignore"):
+        lr = (line - r0 + 0.5) / k - 0.5
+        ls = (samp - c0 + 0.5) / k - 0.5
+        inside = (line >= r0) & (line <= r1 - 1) & (samp >= c0) & (samp <= c1 - 1)
+    lr = np.where(inside, np.clip(lr, 0.0, shape[0] - 1.0), lr)
+    ls = np.where(inside, np.clip(ls, 0.0, shape[1] - 1.0), ls)
+    return img, (lr, ls)
 
 
 #: Rows sampled to estimate how many image pixels one output pixel spans.

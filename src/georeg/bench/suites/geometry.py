@@ -84,7 +84,9 @@ def ortho_tile(ctx: BenchContext) -> Workload:
     dem = rng.normal(400.0, 20.0, (40, 40)).astype(np.float32)
     heights = HeightService.from_dem(Grid(dem, dem_t), None)
     utm = CRS.from_epsg(32636)
-    res = 900.0 / size  # the tile spans ~900 m of the ~1 km scene
+    # The full tile spans ~900 m of the ~1 km scene; the quick one keeps 1 m pixels, so
+    # both measure the full-resolution path (coarser grids read the image reduced).
+    res = 1.0 if ctx.quick else 900.0 / size
     x, y = rasterio.warp.transform(CRS.from_epsg(4326), utm, [35.2055], [31.7745])
     grid = TargetGrid(utm, from_origin(x[0], y[0], res, res), size, size)
 

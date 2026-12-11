@@ -127,7 +127,7 @@ def test_tile_params() -> None:
     with pytest.raises(ValueError, match="tile_px"):
         RegisterParams(tile_px=32)
     with pytest.raises(ValueError, match="tile_overlap_px"):
-        RegisterParams(tile_px=256, tile_overlap_px=200)
+        RegisterParams(tile_px=256, tile_overlap_px=65)
 
 
 # ---------------------------------------------------------------- command line
@@ -222,17 +222,18 @@ def test_cli_prints_the_report(cli_args: list[str], capsys: pytest.CaptureFixtur
 def test_tiles_overlap_and_own_each_pixel_once(n: int, size: int, overlap: int) -> None:
     owner = np.zeros((n, n), np.int32)
     tiles = _tiles(n, n, size, overlap)
-    assert len(tiles) == (-(-n // size)) ** 2
+    per_axis = 1 if n <= size else -(-n // (size - 2 * overlap))
+    assert len(tiles) == per_axis**2
     ys, xs = np.mgrid[0:n, 0:n].astype(np.float64)
     for t in tiles:
         w = t.window
         c0, r0 = int(w.col_off), int(w.row_off)
         sub = np.s_[r0 : r0 + int(w.height), c0 : c0 + int(w.width)]
         owner[sub] += t.owns(xs[sub] - c0, ys[sub] - r0)
-        cc0, _, cc1, _ = t.core
+        cc0 = t.core[0]
         # The window reaches ``overlap`` past the core wherever the grid allows.
         assert cc0 == min(overlap, c0 + cc0)
-        assert cc1 - cc0 <= size
+        assert max(w.width, w.height) <= size
     assert (owner == 1).all()
 
 
