@@ -236,11 +236,18 @@ class VerifyParams:
     #: blocks (with data in both rasters) was measured and kept; otherwise a few easy
     #: blocks could stand for the scene.
     min_measured: float = 0.5
-    #: A block whose shift is further from the median shift than ``outlier_mad`` robust
-    #: standard deviations (1.4826 MAD), and at least ``outlier_floor_px``, is a false
-    #: match (repetitive texture: orchards, field grids) and is not counted.
+    #: And at least this many blocks must be kept, so a few blocks cannot stand for a
+    #: mostly masked scene.
+    min_blocks: int = 5
+    #: A block whose residual is further from the median residual than ``outlier_mad``
+    #: robust standard deviations (1.4826 MAD), and more than ``outlier_floor_m``, is a
+    #: false match (repetitive texture: orchards, field grids) and is not counted. The
+    #: floor is the accuracy target, so a residual within it is never called false.
     outlier_mad: float = 5.0
-    outlier_floor_px: float = 3.0
+    outlier_floor_m: float = 3.0
+    #: More rejected than this share of the measured blocks is not a few false matches
+    #: but a region the correction misses: verification is then not possible.
+    max_rejected: float = 0.25
     sift: SiftParams = field(default_factory=SiftParams)
 
     def __post_init__(self) -> None:
@@ -303,18 +310,19 @@ def _usable(eo: F32, ref: F32, params: VerifyParams) -> bool:
     )
 
 
-def outliers(shifts: F64, params: VerifyParams = VerifyParams()) -> Bool:
-    """True for measured blocks whose shift is far from the others' (false matches).
+def outliers(residuals_m: F64, params: VerifyParams = VerifyParams()) -> Bool:
+    """True for measured blocks whose residual (metres) is far from the others' (false matches).
 
-    Robust: distances to the median shift against 1.4826 times their median (MAD), so up
-    to half the blocks may be wrong. Needs three measured blocks; fewer reject nothing.
+    Robust: distances to the median residual against 1.4826 times their median (MAD).
+    Needs three measured blocks; fewer reject nothing. ``max_rejected`` in ``verify``
+    keeps this from hiding a region the correction misses.
     """
-    ok = np.isfinite(shifts).all(axis=1)
-    out = np.zeros(len(shifts), bool)
+    ok = np.isfinite(residuals_m).all(axis=1)
+    out = np.zeros(len(residuals_m), bool)
     if ok.sum() < 3:
         return out
-    d = np.hypot(*(shifts[ok] - np.median(shifts[ok], axis=0)).T)
-    limit = max(params.outlier_mad * 1.4826 * float(np.median(d)), params.outlier_floor_px)
+    d = np.hypot(*(residuals_m[ok] - np.median(residuals_m[ok], axis=0)).T)
+    limit = max(params.outlier_mad * 1.4826 * float(np.median(d)), params.outlier_floor_m)
     out[ok] = d > limit
     return out
 
@@ -373,7 +381,8 @@ def block_shifts(
 class VerifyResult:
     family: Family
     #: (n_blocks, 2) residual (east, north) in metres: where the corrected RPC puts the
-    #: ground relative to the orthophoto. NaN rows were not measured.
+    #: ground relative to the orthophoto. NaN rows were not measured; rows flagged in
+    #: ``rejected`` are false matches, left out of ``error``.
     residuals_m: F64
     #: Check error in metres over the measured blocks that are not outliers.
     error: CheckError
@@ -419,12 +428,15 @@ def verify(
     rf = [read_reference(ref, s) for s in subs]
     eo = gdal_ortho(src, model, correction, heights, subs, nodata=nodata)
     shifts = block_shifts(eo, rf, family, params, device)
-    rejected = outliers(shifts, params)
     t = grid.transform
     # Pixels to metres on a north-up grid: t.a > 0 east per column, t.e < 0 north per row.
     res_m = shifts * np.array([t.a, t.e])
+    rejected = outliers(res_m, params)
     kept = res_m[~rejected]
     err = check_error(kept[:, 0], kept[:, 1])
     usable = sum(_usable(a, b, params) for a, b in zip(eo, rf, strict=True))
-    possible = usable > 0 and err.n >= params.min_measured * usable
+    n_rejected = int(rejected.sum())
+    possible = err.n >= max(
+        params.min_blocks, params.min_measured * usable
+    ) and n_rejected <= params.max_rejected * (err.n + n_rejected)
     return VerifyResult(family, res_m, err, possible, rejected, usable)

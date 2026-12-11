@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -273,11 +274,13 @@ def test_verify_counts_only_usable_blocks(scene: tuple[Path, Path, TargetGrid]) 
         big[450:1050, 450:1050] = r.read(1)
         dst.write(big, 1)
     with _open(img) as src, mem.open() as r2:
-        res = verify(src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA)
+        few = VerifyParams(min_blocks=3)
+        res = verify(src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA,
+                     params=few)  # fmt: skip
         # A similarity cut no block meets: usable blocks go unmeasured, so not possible.
         strict = verify(
             src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA,
-            params=VerifyParams(min_ncc=1.01),
+            params=dataclasses.replace(few, min_ncc=1.01),
         )  # fmt: skip
     mem.close()
     assert 0 < res.usable < 0.5 * len(blocks.windows)
@@ -290,15 +293,15 @@ def test_verify_counts_only_usable_blocks(scene: tuple[Path, Path, TargetGrid]) 
 
 def test_outliers_reject_false_matches() -> None:
     rng = np.random.default_rng(0)
-    shifts = rng.normal(0.3, 0.2, (30, 2))
-    shifts[[3, 17]] = [[80.0, -60.0], [-120.0, 5.0]]  # locks on repeated texture
-    shifts[5] = np.nan
-    bad = outliers(shifts)
+    res = rng.normal(0.3, 0.5, (30, 2))
+    res[[3, 17]] = [[200.0, -150.0], [-300.0, 12.0]]  # locks on repeated texture
+    res[5] = np.nan
+    bad = outliers(res)
     assert set(np.flatnonzero(bad)) == {3, 17}
-    # The floor keeps tight sets from rejecting sub-pixel scatter.
-    tight = np.array([[0.0, 0.0], [0.01, 0.0], [0.0, 0.01], [2.0, 0.0]])
+    # A residual within the accuracy target is never called false, however tight the rest.
+    tight = np.array([[0.0, 0.0], [0.01, 0.0], [0.0, 0.01], [2.9, 0.0]])
     assert not outliers(tight).any()
-    assert not outliers(shifts[:2]).any()  # too few to judge
+    assert not outliers(res[:2]).any()  # too few to judge
 
 
 def test_verify_drops_false_matches_from_ce90(
@@ -310,7 +313,7 @@ def test_verify_drops_false_matches_from_ce90(
 
     def one_false_lock(*args: object, **kw: object) -> np.ndarray:
         out = real(*args, **kw)  # type: ignore[arg-type]
-        out[0] = [150.0, -120.0]
+        out[0] = [150.0, -120.0]  # pixels: a 1 m grid, so 192 m
         return out
 
     img, ref, grid = scene
@@ -357,3 +360,28 @@ def test_read_reference_rgb(scene: tuple[Path, Path, TargetGrid], tmp_path: Path
     expect = pan * (w @ [1.0, 0.5, 2.0]) / w.sum()
     np.testing.assert_allclose(lum, expect, rtol=1e-5, equal_nan=True)
     assert np.isnan(lum).any() == np.isnan(pan).any()
+
+
+def test_verify_needs_enough_blocks_and_few_rejections(
+    scene: tuple[Path, Path, TargetGrid], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import georeg.qa.verify as v  # noqa: PLC0415
+
+    img, ref, grid = scene
+    blocks = CheckBlocks.regular(grid, size=64, spacing=128)
+    real = v.block_shifts
+
+    def region_off(*args: object, **kw: object) -> np.ndarray:
+        out = real(*args, **kw)  # type: ignore[arg-type]
+        out[: len(out) // 2] += 6.0  # half the scene 6 m off: a miss, not false matches
+        return out
+
+    with _open(img) as src, _open(ref) as r:
+        few = verify(src, MODEL, HEIGHTS, r, blocks, correction=None, family=Family.AREA,
+                     params=VerifyParams(min_blocks=100))  # fmt: skip
+        monkeypatch.setattr(v, "block_shifts", region_off)
+        miss = verify(src, MODEL, HEIGHTS, r, blocks, correction=None, family=Family.AREA)
+    assert few.error.n > 5
+    assert not few.possible  # fewer kept blocks than min_blocks
+    # The off half is not thrown away as false matches: the check sees the miss.
+    assert miss.ce90_m is None or miss.ce90_m > 3.0
