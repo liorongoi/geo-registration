@@ -14,7 +14,13 @@ from rasterio.transform import from_origin
 from georeg import cli
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
-from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model, texture
+from georeg.geometry.synthetic import (
+    SMALL_SCENE,
+    ground_points,
+    open_rpc_image,
+    scene_model,
+    texture,
+)
 from georeg.parsers.rpc import read_rpc_text, rpc_to_text
 from georeg.pipeline import (
     RegisterParams,
@@ -177,8 +183,7 @@ def test_cli_writes_the_corrected_rpc(cli_args: list[str], tmp_path: Path) -> No
     assert rep["rpc_out"]["fold_error_px"] < cli.MAX_FOLD_ERROR_PX
     assert rep["rpc_out"]["path"] == str(rpc_out)
     assert not rpc_out.with_name(rpc_out.name + ".tmp").exists()
-    lon, lat = np.meshgrid(np.linspace(35.205, 35.215, 9), np.linspace(31.765, 31.775, 9))
-    h = np.full(lon.shape, 450.0)
+    lon, lat, h = ground_points(MODEL, 200)
     got, want = (
         read_rpc_text(rpc_out).ground_to_image(lon, lat, h),
         MODEL.ground_to_image(lon, lat, h),

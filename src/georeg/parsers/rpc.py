@@ -36,10 +36,11 @@ MAX_TEXT_BYTES: Final = 256 * 1024
 _GDAL_KEYS: Final = {s: s.replace("lon_", "long_").upper() for s in SCALARS}
 #: Coefficient field -> GDAL key (``line_num`` -> ``LINE_NUM_COEFF``).
 _COEFF_KEYS: Final = {c: f"{c.upper()}_COEFF" for c in COEFFS}
+#: Single-value keys of ``_RPC.TXT`` text, in the order it is written.
+_SCALAR_TEXT_KEYS: Final = (*_GDAL_KEYS.values(), "ERR_BIAS", "ERR_RAND")
 #: Keys read from ``_RPC.TXT`` text; anything else is ignored.
 _TEXT_KEYS: Final = frozenset(
-    [*_GDAL_KEYS.values(), "ERR_BIAS", "ERR_RAND"]
-    + [f"{k}_{i}" for k in _COEFF_KEYS.values() for i in range(1, N_TERMS + 1)]
+    [*_SCALAR_TEXT_KEYS] + [f"{k}_{i}" for k in _COEFF_KEYS.values() for i in range(1, N_TERMS + 1)]
 )
 _LINE_RE: Final = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*?)\s*$")
 _BAND_RE: Final = re.compile(r"^band\d+$", re.IGNORECASE)
@@ -108,7 +109,7 @@ def rpc_to_text(model: RpcModel) -> str:
     ``-1``, as GDAL writes it.
     """
     md = rpc_to_gdal_metadata(model)
-    lines = [f"{k}: {md[k]}" for k in (*_GDAL_KEYS.values(), "ERR_BIAS", "ERR_RAND")]
+    lines = [f"{k}: {md[k]}" for k in _SCALAR_TEXT_KEYS]
     for k in _COEFF_KEYS.values():
         lines += [f"{k}_{i}: {x}" for i, x in enumerate(md[k].split(), start=1)]
     return "\n".join(lines) + "\n"

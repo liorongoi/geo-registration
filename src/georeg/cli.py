@@ -86,6 +86,9 @@ def cmd_register(args: argparse.Namespace) -> int:
     if args.rpc_out and args.rpc_out.resolve() in {args.rpc and args.rpc.resolve(),
                                                    args.image.resolve()}:  # fmt: skip
         raise ValueError("--rpc-out must not overwrite the input image or RPC")
+    if args.rpc_out:
+        # Whatever happens next, no earlier run's correction stays there looking current.
+        args.rpc_out.unlink(missing_ok=True)
     model = read_rpc_text(args.rpc) if args.rpc else read_rpc(args.image)
     with open_image(args.image) as src:
         bounds = footprint_bounds(src, model)
@@ -97,13 +100,9 @@ def cmd_register(args: argparse.Namespace) -> int:
     passed = result.grade.grade < Grade.D
     status = 0 if passed else 2
     if args.rpc_out:
-        if passed:
-            out["rpc_out"] = entry = _write_rpc(args.rpc_out, model, result)
-            if entry["path"] is None:
-                status = 1  # asked for a corrected RPC and did not get one
-        else:
-            args.rpc_out.unlink(missing_ok=True)
-            out["rpc_out"] = None
+        out["rpc_out"] = _write_rpc(args.rpc_out, model, result) if passed else None
+        if passed and out["rpc_out"]["path"] is None:
+            status = 1  # asked for a corrected RPC and did not get one
     text = json.dumps(out, indent=2)
     if args.out:
         args.out.write_text(text + "\n")
@@ -113,18 +112,13 @@ def cmd_register(args: argparse.Namespace) -> int:
 
 
 def _write_rpc(path: Path, model: RpcModel, result: RegisterResult) -> dict[str, Any]:
-    """Write the corrected RPC atomically; the report's ``rpc_out`` entry.
-
-    A file left at ``path`` by an earlier run is removed whenever this run writes none,
-    so a stale correction never sits next to the image looking current.
-    """
+    """Write the corrected RPC atomically; the report's ``rpc_out`` entry."""
     entry: dict[str, Any] = {
         "path": None,
         "fold_error_px": None,
         "review": result.grade.review,
         "shift_only": result.shift_only,
     }
-    path.unlink(missing_ok=True)
     if result.bias is None:
         entry["error"] = "no bias was fitted"
         return entry

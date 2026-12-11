@@ -66,6 +66,16 @@ def _poly4(u: float, v: float, w: float, c: F64) -> tuple[float, float, float, f
     return a, b, s, d
 
 
+def rpc_terms(u: F64, v: F64, w: F64) -> F64:
+    """(n, 20) RPC00B terms at normalised (lon, lat, height), in :func:`_poly4`'s order."""
+    uv, uw, vw, uu, vv, ww = u * v, u * w, v * w, u * u, v * v, w * w
+    return np.stack(
+        [np.ones_like(u), u, v, w, uv, uw, vw, uu, vv, ww, uv * w, uu * u, u * vv, u * ww,
+         uu * v, vv * v, v * ww, uu * w, vv * w, ww * w],
+        axis=1,
+    )  # fmt: skip
+
+
 # The derivatives write out only the 10 non-zero terms per direction: half the arithmetic
 # of a full 20-term loop, which matters because the Newton loop cannot be vectorised.
 @JIT_INLINE
@@ -266,6 +276,14 @@ class RpcModel:
         matrix = np.ascontiguousarray(np.stack(cols, axis=1))
         matrix.flags.writeable = False
         return cls(coeffs=matrix, err_bias=float(err_bias), err_rand=float(err_rand), **values)
+
+    def with_coeffs(self, coeffs: F64) -> RpcModel:
+        """The same offsets and scales with new (20, 4) coefficients, validated, and no
+        vendor error estimates (they describe this model, not the new one)."""
+        return RpcModel.from_coefficients(
+            dict(zip(COEFFS, np.asarray(coeffs).T, strict=True)),
+            **{k: getattr(self, k) for k in SCALARS},
+        )
 
     def ground_to_image(self, lon: ArrayLike, lat: ArrayLike, height: ArrayLike) -> tuple[F64, F64]:
         """Project ground points (degrees, degrees, metres above WGS 84) to (line, sample).

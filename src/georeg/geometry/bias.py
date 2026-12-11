@@ -28,7 +28,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from georeg.geometry._kernels import F64, flatten_broadcast
-from georeg.geometry.rpc import COEFFS, SCALARS, InverseResult, RpcModel
+from georeg.geometry.rpc import InverseResult, RpcModel, rpc_terms
 
 
 class BiasOrder(StrEnum):
@@ -203,23 +203,19 @@ def fit_bias(  # noqa: PLR0917 (a tie point is five coordinates)
 _FOLD_GRID: Final = 11
 
 
-def _monomials(u: F64, v: F64, w: F64) -> F64:
-    """(n, 20) RPC00B terms in NITF order (as :func:`georeg.geometry.rpc._poly4`)."""
-    uv, uw, vw, uu, vv, ww = u * v, u * w, v * w, u * u, v * v, w * w
-    return np.stack(
-        [np.ones_like(u), u, v, w, uv, uw, vw, uu, vv, ww, uv * w, uu * u, u * vv, u * ww,
-         uu * v, vv * v, v * ww, uu * w, vv * w, ww * w],
-        axis=1,
-    )  # fmt: skip
-
-
-def _cube(n: int, *, mid: bool) -> tuple[F64, F64, F64]:
-    """An n^3 grid on [-1, 1]^3, or the (n - 1)^3 midpoints between its nodes."""
+def _cube(model: RpcModel, n: int, *, mid: bool) -> tuple[F64, F64, F64, F64]:
+    """Ground points on an n^3 grid over the model's normalised cube [-1, 1]^3 (or the
+    (n - 1)^3 midpoints between its nodes): (lon, lat, height, (m, 20) RPC terms)."""
     t = np.linspace(-1.0, 1.0, n)
     if mid:
         t = (t[:-1] + t[1:]) / 2
-    u, v, w = np.meshgrid(t, t, t, indexing="ij")
-    return u.ravel(), v.ravel(), w.ravel()
+    u, v, w = (g.ravel() for g in np.meshgrid(t, t, t, indexing="ij"))
+    return (
+        u * model.lon_scale + model.lon_off,
+        v * model.lat_scale + model.lat_off,
+        w * model.height_scale + model.height_off,
+        rpc_terms(u, v, w),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,7 +234,7 @@ def fold_bias(adjusted: AdjustedRpc) -> FoldedRpc:
 
     The corrected normalised line is ``L + (a0 + a1 L + a2 S) / line_scale``. When the
     line and sample denominators are equal this is exactly an RPC with the same
-    denominator; otherwise the ``S`` term is not, and each numerator is refitted (linear
+    denominator; otherwise the ``S`` term is not. Each numerator is refitted (linear
     least squares, denominator kept, rows weighted by ``1 / den`` so that the fit
     minimises the image error) on a grid over the model's normalised ground cube. The
     bias is metres over a scene, so the refit stays far below a pixel; ``max_error_px``
@@ -248,26 +244,18 @@ def fold_bias(adjusted: AdjustedRpc) -> FoldedRpc:
     carries none (``ERR_BIAS`` and ``ERR_RAND`` are written as unknown); the run's own
     CE90 is the accuracy of the corrected one.
     """
-    m, (a, b) = adjusted.model, (adjusted.bias.line, adjusted.bias.samp)
-    c = m.coeffs
-    u, v, w = _cube(_FOLD_GRID, mid=False)
-    t = _monomials(u, v, w)
-    num = t @ c  # (n, 4): line num, line den, samp num, samp den
-    big_l, big_s = num[:, 0] / num[:, 1], num[:, 2] / num[:, 3]
-    new_l = big_l + (a[0] + a[1] * big_l + a[2] * big_s) / m.line_scale
-    new_s = big_s + (b[0] + b[1] * big_l + b[2] * big_s) / m.samp_scale
-    coeffs = c.copy()
-    for col, target in ((0, new_l), (2, new_s)):
-        den = num[:, col + 1, None]
-        coeffs[:, col] = np.linalg.lstsq(t / den, target, rcond=None)[0]
-    folded = RpcModel.from_coefficients(
-        dict(zip(COEFFS, coeffs.T, strict=True)), **{k: getattr(m, k) for k in SCALARS}
-    )
-    # Check between the fit points, in pixels, against the corrected model itself.
-    cu, cv, cw = _cube(_FOLD_GRID, mid=True)
-    lon = cu * m.lon_scale + m.lon_off
-    lat = cv * m.lat_scale + m.lat_off
-    h = cw * m.height_scale + m.height_off
+    m = adjusted.model
+    lon, lat, h, t = _cube(m, _FOLD_GRID, mid=False)
+    # Fit targets from the corrected model itself, in the RPC's normalised image space.
+    line, samp = adjusted.ground_to_image(lon, lat, h)
+    targets = ((line - m.line_off) / m.line_scale, (samp - m.samp_off) / m.samp_scale)
+    den = t @ m.coeffs[:, [1, 3]]
+    coeffs = m.coeffs.copy()
+    for k, target in enumerate(targets):
+        coeffs[:, 2 * k] = np.linalg.lstsq(t / den[:, k, None], target, rcond=None)[0]
+    folded = m.with_coeffs(coeffs)
+    # Check between the fit points, in pixels, against the corrected model.
+    lon, lat, h, _ = _cube(m, _FOLD_GRID, mid=True)
     l0, s0 = adjusted.ground_to_image(lon, lat, h)
     l1, s1 = folded.ground_to_image(lon, lat, h)
     err = np.hypot(l1 - l0, s1 - s0)

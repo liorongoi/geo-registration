@@ -6,7 +6,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from georeg.geometry.bias import AdjustedRpc, BiasOrder, RpcBias, fit_bias, fold_bias
-from georeg.geometry.rpc import COEFFS, SCALARS, RpcModel
+from georeg.geometry.rpc import RpcModel
 from georeg.geometry.synthetic import ground_points, scene_model
 
 MODEL = scene_model()
@@ -116,9 +116,7 @@ def _with_denominators(line_den: list[float], samp_den: list[float]) -> RpcModel
     c[:, [1, 3]] = 0.0
     c[0, [1, 3]] = 1.0
     c[1:4, 1], c[1:4, 3] = line_den, samp_den
-    return RpcModel.from_coefficients(
-        dict(zip(COEFFS, c.T, strict=True)), **{k: getattr(MODEL, k) for k in SCALARS}
-    )
+    return MODEL.with_coeffs(c)
 
 
 @pytest.mark.parametrize(

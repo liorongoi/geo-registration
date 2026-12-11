@@ -11,7 +11,7 @@ from rasterio.errors import NotGeoreferencedWarning
 from rasterio.rpc import RPC
 
 from georeg.geometry import RpcModel
-from georeg.geometry.rpc import COEFFS, SCALARS
+from georeg.geometry.rpc import COEFFS
 from georeg.geometry.synthetic import SCENE, ground_points, scene_model
 from georeg.parsers.rpc import (
     MAX_TEXT_BYTES,
@@ -222,16 +222,13 @@ def test_read_invalid_embedded(tmp_path: Path) -> None:
 
 def test_written_text_reads_back_exactly(tmp_path: Path) -> None:
     """:func:`rpc_to_text` round-trips through our parser and through GDAL's sidecar reader."""
-    assert_same(parse_rpc_text(rpc_to_text(MODEL)), MODEL)
+    rt = parse_rpc_text(rpc_to_text(MODEL))  # MODEL has no vendor error estimates
+    assert_same(rt, MODEL)
+    assert math.isnan(rt.err_bias)
+    assert math.isnan(rt.err_rand)
     img = tmp_path / "scene.tif"
     _write_image(img)
     (tmp_path / "scene_RPC.TXT").write_text(rpc_to_text(MODEL))
     m = read_rpc(img)
     assert_same(m, MODEL)
     np.testing.assert_array_equal(m.coeffs, MODEL.coeffs)
-    unknown = parse_rpc_text(rpc_to_text(RpcModel.from_coefficients(
-        dict(zip(COEFFS, MODEL.coeffs.T, strict=True)),
-        **{k: getattr(MODEL, k) for k in SCALARS},
-    )))  # fmt: skip
-    assert math.isnan(unknown.err_bias)
-    assert math.isnan(unknown.err_rand)
