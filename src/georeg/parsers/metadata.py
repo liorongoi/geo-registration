@@ -139,7 +139,8 @@ def _nrsc(path: Path) -> SensorMetadata:
     except OSError:
         return SensorMetadata()
     # Whole keys only: SatelliteHeading sits next to SunElevation.
-    met = dict(line.strip().partition("=")[::2] for line in text.splitlines() if "=" in line)
+    pairs = (line.partition("=") for line in text.splitlines() if "=" in line)
+    met = {k.strip(): v.strip() for k, _, v in pairs}
     try:
         acquired = datetime.strptime(met.get("DateOfPass", ""), "%d%b%y").replace(tzinfo=UTC)
     except ValueError:
