@@ -64,6 +64,9 @@ class Aoi:
 
     geometries: tuple[dict[str, Any], ...]
 
+    def __post_init__(self) -> None:
+        self.bounds()  # coordinates must be finite (lon, lat) pairs
+
     @classmethod
     def parse(cls, text: str) -> Aoi:
         """From a ``lon0,lat0,lon1,lat1`` box or the path of a GeoJSON file."""
@@ -105,9 +108,12 @@ class Aoi:
 
     def bounds(self) -> tuple[float, float, float, float]:
         """(lon0, lat0, lon1, lat1)."""
-        xy = np.array(
-            [p for g in self.geometries for p in _points(g["coordinates"])], dtype=np.float64
-        )
+        try:
+            xy = np.array(
+                [p for g in self.geometries for p in _points(g["coordinates"])], np.float64
+            )
+        except (TypeError, ValueError):
+            xy = np.zeros(0)
         if xy.ndim != 2 or xy.shape[1] < 2 or not np.isfinite(xy[:, :2]).all():
             raise ValueError("AOI: coordinates must be finite (lon, lat) pairs")
         return (
@@ -156,7 +162,8 @@ class AoiRaster:
 
     def _index(self, x: ArrayLike, y: ArrayLike) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         t = ~self.grid.transform
-        col, row = t * (np.asarray(x, np.float64), np.asarray(y, np.float64))
+        x, y = np.asarray(x, np.float64), np.asarray(y, np.float64)
+        col, row = t.a * x + t.b * y + t.c, t.d * x + t.e * y + t.f
         c, r = np.floor(col).astype(np.intp), np.floor(row).astype(np.intp)
         ok = (c >= 0) & (c < self.grid.width) & (r >= 0) & (r < self.grid.height)
         return ok, r.clip(0, self.grid.height - 1), c.clip(0, self.grid.width - 1)
