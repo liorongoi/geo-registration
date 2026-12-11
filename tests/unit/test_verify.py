@@ -280,7 +280,7 @@ def test_verify_counts_only_usable_blocks(scene: tuple[Path, Path, TargetGrid]) 
         # A similarity cut no block meets: usable blocks go unmeasured, so not possible.
         strict = verify(
             src, MODEL, HEIGHTS, r2, blocks, correction=None, family=Family.AREA,
-            params=dataclasses.replace(few, min_ncc=1.01),
+            params=dataclasses.replace(few, min_ncc=1.01, min_ncc_edges=1.01),
         )  # fmt: skip
     mem.close()
     assert 0 < res.usable < 0.5 * len(blocks.windows)
@@ -385,3 +385,39 @@ def test_verify_needs_enough_blocks_and_few_rejections(
     assert not few.possible  # fewer kept blocks than min_blocks
     # The off half is not thrown away as false matches: the check sees the miss.
     assert miss.ce90_m is None or miss.ce90_m > 3.0
+
+
+def _cross_sensor(seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """A block pair as from two sensors years apart: tone curve, contrast reversed over
+    part of the block, blur and noise; the EO block is shifted by a known (dx, dy)."""
+    rng = np.random.default_rng(seed)
+    ref = texture((128, 128), seed=seed)
+    dx, dy = rng.uniform(-2, 2, 2)
+    eo = cv2.warpAffine(ref, np.float32([[1, 0, dx], [0, 1, dy]]), (128, 128),
+                        flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT)  # fmt: skip
+    eo = np.clip(eo, 0, None) ** 0.6
+    half = cv2.GaussianBlur((np.arange(128) < 64).astype(np.float32)[None, :].repeat(128, 0),
+                            (0, 0), 3)  # fmt: skip
+    eo = eo * half + (eo.max() + eo.min() - eo) * (1 - half)
+    eo = cv2.GaussianBlur(eo, (0, 0), 1.2) + rng.normal(0, 0.02, eo.shape)
+    return eo.astype(np.float32), ref, np.array([dx, dy])
+
+
+def test_edges_measure_across_sensors_where_intensity_fails() -> None:
+    pairs = [_cross_sensor(200 + i) for i in range(12)]
+    eo, ref = [p[0] for p in pairs], [p[1] for p in pairs]
+    truth = np.array([p[2] for p in pairs])
+
+    def good(similarity: str) -> int:
+        got = block_shifts(eo, ref, Family.AREA, VerifyParams(similarity=similarity))
+        err = np.hypot(*(got - truth).T)
+        assert not (err[np.isfinite(err)] > 1.0).any() or similarity == "intensity"
+        return int((err <= 1.0).sum())
+
+    assert good("edges") >= 9
+    assert good("edges") > 2 * good("intensity")
+
+
+def test_similarity_is_checked() -> None:
+    with pytest.raises(ValueError, match="similarity"):
+        VerifyParams(similarity="phase")

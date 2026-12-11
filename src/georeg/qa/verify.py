@@ -85,6 +85,8 @@ class ImageCorrection(Protocol):
 MIN_BLOCK = 16
 #: Median absolute deviation to standard deviation, for normal errors.
 MAD_TO_SIGMA = 1.4826
+#: Area-family similarity measures (``VerifyParams.similarity``).
+SIMILARITIES = ("intensity", "edges")
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,8 +229,16 @@ class VerifyParams:
 
     #: A block needs at least this share of valid pixels in both rasters.
     min_valid: float = 0.9
-    #: Area family: least normalised cross-correlation at the refined peak.
+    #: Area family: what is correlated. "edges" compares gradient magnitude, which
+    #: ignores brightness, contrast and contrast reversal between sensors and years;
+    #: "intensity" compares grey values. On synthetic cross-sensor pairs (tone curve,
+    #: partly reversed contrast, changed fields, blur) intensity accepted wrong peaks on
+    #: most blocks it measured, edges on almost none, and measured 2-3 times more blocks.
+    similarity: str = "edges"
+    #: Area family: least normalised cross-correlation at the refined peak, for
+    #: intensity and for edges (gradient magnitudes correlate lower on the same ground).
     min_ncc: float = 0.7
+    min_ncc_edges: float = 0.4
     #: Area family: the NCC search reaches this far, in pixels, around the phase
     #: correlation's estimate.
     refine_px: int = 3
@@ -255,12 +265,22 @@ class VerifyParams:
     def __post_init__(self) -> None:
         if self.refine_px < 1:
             raise ValueError("refine_px must be at least 1")
+        if self.similarity not in SIMILARITIES:
+            raise ValueError(f"similarity must be one of {', '.join(SIMILARITIES)}")
         if not 0.0 < self.min_measured <= 1.0:
             raise ValueError("min_measured must be in (0, 1]")
         if self.min_blocks < 1 or self.outlier_mad <= 0.0 or self.outlier_floor_m < 0.0:
             raise ValueError("min_blocks, outlier_mad and outlier_floor_m must be positive")
         if not 0.0 <= self.max_rejected <= 1.0:
             raise ValueError("max_rejected must be in [0, 1]")
+
+
+def _edges(a: F32) -> F32:
+    """Gradient magnitude after a light blur: the structure of a block, not its tones."""
+    b = cv2.GaussianBlur(a, (0, 0), 1.0)
+    gx = cv2.Sobel(b, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(b, cv2.CV_32F, 0, 1, ksize=3)
+    return cast(F32, cv2.magnitude(gx, gy))
 
 
 def _filled(a: F32) -> F32:
@@ -299,7 +319,8 @@ def _ncc_refine(eo: F32, ref: F32, coarse: F64, params: VerifyParams) -> F64 | N
         cv2.TM_CCOEFF_NORMED,
     )
     _, best, _, (ix, iy) = cv2.minMaxLoc(score)
-    if best < params.min_ncc or not (0 < ix < 2 * r and 0 < iy < 2 * r):
+    least = params.min_ncc_edges if params.similarity == "edges" else params.min_ncc
+    if best < least or not (0 < ix < 2 * r and 0 < iy < 2 * r):
         return None  # weak, or the peak sits on the search edge
     fx = _parabola(score[iy, ix - 1], score[iy, ix], score[iy, ix + 1])
     fy = _parabola(score[iy - 1, ix], score[iy, ix], score[iy + 1, ix])
@@ -357,6 +378,9 @@ def block_shifts(
     if family == Family.AREA:
         filled_eo = [_filled(eo[k]) for k in usable]
         filled_ref = [_filled(ref[k]) for k in usable]
+        if params.similarity == "edges":
+            filled_eo = [_edges(a) for a in filled_eo]
+            filled_ref = [_edges(a) for a in filled_ref]
         # Coarse: phase correlation, all blocks in one batched FFT. A light blur keeps
         # the whitening from weighting resampling noise at the highest frequencies.
         blur = [cv2.GaussianBlur(a, (0, 0), 1.0) for a in filled_ref + filled_eo]
