@@ -251,9 +251,13 @@ class VerifyParams:
     #: SIFT: least inliers to accept a block.
     min_matches: int = 8
     #: Verification counts as possible only when at least this share of the usable check
-    #: blocks (with data in both rasters) was measured and kept; otherwise a few easy
-    #: blocks could stand for the scene.
+    #: blocks (with data in both rasters) was measured and kept, or at least
+    #: ``enough_kept`` blocks were; otherwise a few easy blocks could stand for the scene.
     min_measured: float = 0.5
+    #: Kept blocks that are enough whatever their share: the CE90 estimate's confidence
+    #: rests on how many blocks it has, so 50 pin it well even under half of a large
+    #: cross-sensor scene (Lior's choice, Phase 1).
+    enough_kept: int = 50
     #: And at least this many blocks must be kept, so a few blocks cannot stand for a
     #: mostly masked scene.
     min_blocks: int = 5
@@ -278,6 +282,8 @@ class VerifyParams:
             raise ValueError("min_measured must be in (0, 1]")
         if self.min_blocks < 1 or self.outlier_mad <= 0.0 or self.outlier_floor_m < 0.0:
             raise ValueError("min_blocks, outlier_mad and outlier_floor_m must be positive")
+        if self.enough_kept < 1:
+            raise ValueError("enough_kept must be at least 1 (min_blocks still applies)")
         if not 0.0 <= self.max_rejected <= 1.0:
             raise ValueError("max_rejected must be in [0, 1]")
 
@@ -446,8 +452,9 @@ class VerifyResult:
     residuals_m: F64
     #: Check error in metres over the measured blocks that are not outliers.
     error: CheckError
-    #: Enough usable blocks were measured and kept (``min_measured``, ``min_blocks``) and
-    #: few were rejected (``max_rejected``) for the check error to stand for the scene.
+    #: Enough usable blocks were measured and kept (``min_blocks``, and ``min_measured``
+    #: or ``enough_kept``) and few were rejected (``max_rejected``) for the check error
+    #: to stand for the scene.
     #: When False, verification is not possible.
     possible: bool
     #: (n_blocks,) measured blocks rejected as false matches (``outliers``).
@@ -502,7 +509,14 @@ def verify(
     err = check_error(kept[:, 0], kept[:, 1])
     usable = sum(_usable(a, b, params) for a, b in zip(eo, rf, strict=True))
     n_rejected = int(rejected.sum())
-    possible = err.n >= max(
-        params.min_blocks, params.min_measured * usable
-    ) and n_rejected <= params.max_rejected * (err.n + n_rejected)
+    possible = check_possible(err.n, n_rejected, usable, params)
     return VerifyResult(family, res_m, err, possible, rejected, usable)
+
+
+def check_possible(kept: int, rejected: int, usable: int, params: VerifyParams) -> bool:
+    """Whether ``kept`` check blocks (of ``usable``, after ``rejected`` false matches) are
+    enough for their CE90 to stand for the scene."""
+    share = kept >= params.min_measured * usable or kept >= params.enough_kept
+    return (
+        kept >= params.min_blocks and share and rejected <= params.max_rejected * (kept + rejected)
+    )
