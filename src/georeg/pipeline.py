@@ -118,7 +118,7 @@ class RegisterResult:
     gsd_m: float
     route: str
     #: The route's matcher for this job ("sift", "cfog").
-    matcher: str = "sift"
+    matcher: str
 
 
 def open_image(path: str | Path) -> DatasetReader:

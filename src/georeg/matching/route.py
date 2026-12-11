@@ -11,9 +11,10 @@ when the job does not say). ``auto`` takes the GPU route when the job has a GPU 
 matcher is available, otherwise the CPU route. Asking for a route that cannot run is an
 error, not a silent fallback.
 
-A route can offer several matchers, each of one family; the job's request names one
-(``$GEOREG_MATCHER`` when it does not), else the route's first is used. The verifier then
-measures with a family the matcher is not.
+A route can offer several matchers, each of one family; the job's request names one,
+else ``$GEOREG_MATCHER`` if the chosen route offers it, else the route's first. (The
+variable is a preference, so that setting it for CPU jobs does not break GPU ones.) The
+verifier then measures with a family the matcher is not.
 """
 
 from __future__ import annotations
@@ -115,7 +116,8 @@ def choose_route(
         if route not in MATCHERS:
             raise ValueError(f"the {route.value} route has no matcher yet")
     offered = MATCHERS[route]
-    name = (matcher or os.environ.get(MATCHER_ENV_VAR) or next(iter(offered))).strip().lower()
+    env = os.environ.get(MATCHER_ENV_VAR, "").strip().lower()
+    name = (matcher or (env if env in offered else "") or next(iter(offered))).strip().lower()
     if name not in offered:
         raise ValueError(f"the {route.value} route has no matcher {name!r}; "
                          f"expected {', '.join(offered)}")  # fmt: skip

@@ -33,7 +33,13 @@ def test_descriptor_has_no_edge_at_no_data() -> None:
     img[:, 32:] = 50.0  # a no-data fill far from the data must not make a gradient
     d = descriptor(img, valid, CfogParams())
     assert float(d[:, :, 32:].abs().max()) == 0.0
-    assert float(d[:, :, 28:31].abs().max()) < 1.5  # normalised, not blown up by the fill
+    # Next to the edge the channels are those of the data alone: the same as a tile
+    # whose right half is a mirror of the left (no step at the edge either way).
+    mirror = img.clone()
+    mirror[:, 32:] = img[:, :32].flip(1)
+    ref = descriptor(mirror, torch.ones_like(valid), CfogParams())
+    gap = (d[:, 4:-4, 26:30] - ref[:, 4:-4, 26:30]).abs().max()
+    assert float(gap) < 0.25
 
 
 @pytest.mark.parametrize(("dx", "dy"), [(3.0, -3.0), (3.3, -2.7), (-5.5, 1.25)])
@@ -95,6 +101,8 @@ def test_cpu_route_searches_around_the_prealignment() -> None:
         {"spacing_px": 0},
         {"search_px": 40},
         {"min_score": 2.0},
+        {"min_score": 0.0},
+        {"min_weight": 2.0},
         {"ratio": 0.0},
         {"unique_px": 0},
         {"min_valid": 1.5},
@@ -105,3 +113,21 @@ def test_cpu_route_searches_around_the_prealignment() -> None:
 def test_params_are_checked(bad: dict[str, float]) -> None:
     with pytest.raises(ValueError, match="must"):
         CfogParams(**bad)  # type: ignore[arg-type]
+
+
+def test_blurred_imagery_with_broad_peaks_still_matches() -> None:
+    """A soft EO tile (as a 2010 panchromatic scene against a sharp orthophoto) gives broad
+    correlation peaks; their shoulders are not rivals in the uniqueness test."""
+    import cv2  # noqa: PLC0415
+
+    ref = texture((512, 512), seed=11)
+    eo = cv2.GaussianBlur(_fourier_shift(ref, 2.4, -1.6), (0, 0), 2.5)
+    m = cfog_match(eo, ref)
+    assert m.count > 40
+    assert np.abs(np.median((m.ref_xy - m.eo_xy) - [2.4, -1.6], axis=0)).max() < 0.1
+
+
+def test_without_smoothing() -> None:
+    eo, ref = shifted_pair(256, 3, -2, seed=12)
+    m = cfog_match(eo, ref, params=CfogParams(sigma=0.0))
+    assert np.median(m.ref_xy - m.eo_xy, axis=0) == pytest.approx([3, -2], abs=0.05)

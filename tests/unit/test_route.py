@@ -78,6 +78,8 @@ def test_matcher_choice(monkeypatch: pytest.MonkeyPatch) -> None:
     assert choose_route(CPU, matcher="sift").matcher == "sift"  # the argument wins
     with pytest.raises(ValueError, match="no matcher 'orb'"):
         choose_route(CPU, matcher="orb")
+    monkeypatch.setenv(route_mod.MATCHER_ENV_VAR, "lightglue")  # another route's matcher
+    assert choose_route(CPU).matcher == "sift"
     eo, ref = shifted_pair(256, 7, -5, seed=4)
     m = job.match_tile(eo, ref)
     assert m.count >= 8

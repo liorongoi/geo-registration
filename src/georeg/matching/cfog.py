@@ -13,7 +13,7 @@ Matching is dense template matching: templates of ``template_px`` on a grid ever
 in the orthophoto tile. The score is the zero-normalised cross-correlation over the whole
 template, all channels together, so a flat template (no edges) scores nothing. A match
 needs a clear peak (``min_score``), away from the search border, and unique: no other
-peak more than ``unique_px`` away may reach ``ratio`` of it. Sub-pixel positions come
+local maximum more than ``unique_px`` away may reach ``ratio`` of it. Sub-pixel positions come
 from a parabola through the peak. MAGSAC++ then fits a local affine per tile and keeps
 its inliers, as for SIFT.
 
@@ -56,12 +56,15 @@ class CfogParams:
     #: Search radius without one: the RPC's own error plus margin, as SIFT's
     #: ``max_shift_px``.
     blind_search_px: int = 32
-    #: Lowest ZNCC accepted at the peak.
+    #: Lowest ZNCC accepted at the peak; it is also the tie point's weight, so it must be
+    #: positive.
     min_score: float = 0.5
-    #: A second peak further than ``unique_px`` from the best must stay below
+    #: Any other local maximum further than ``unique_px`` from the best must stay below
     #: ``ratio`` times the best score.
     ratio: float = 0.9
     unique_px: int = 3
+    #: Pixels whose validity weight is below this are no-data.
+    min_weight: float = 0.5
     #: Templates whose EO or orthophoto window has less valid area than this are skipped.
     min_valid: float = 0.9
     #: MAGSAC++ residual threshold for a local affine, in pixels.
@@ -78,10 +81,13 @@ class CfogParams:
             raise ValueError("template_px must be >= 8 and spacing_px >= 1")
         if not 1 <= self.search_px <= self.blind_search_px:
             raise ValueError("search radii must satisfy 1 <= search_px <= blind_search_px")
-        if not -1.0 <= self.min_score <= 1.0 or not 0.0 < self.ratio <= 1.0:
-            raise ValueError("min_score must be in [-1, 1] and ratio in (0, 1]")
+        # The score is the tie point's weight in the bias fit, so it must stay positive.
+        if not 0.0 < self.min_score <= 1.0 or not 0.0 < self.ratio <= 1.0:
+            raise ValueError("min_score must be in (0, 1] and ratio in (0, 1]")
         if self.unique_px < 1 or not 0.0 <= self.min_valid <= 1.0:
             raise ValueError("unique_px must be >= 1 and min_valid in [0, 1]")
+        if not 0.0 <= self.min_weight <= 1.0:
+            raise ValueError("min_weight must be in [0, 1]")
         if self.ransac_px <= 0 or self.min_inliers < _MIN_FIT:
             raise ValueError(f"ransac_px must be > 0 and min_inliers >= {_MIN_FIT}")
 
@@ -101,12 +107,17 @@ def _gauss(sigma: float, device: torch.device) -> Tensor:
 def descriptor(tile: Tensor, valid: Tensor, params: CfogParams) -> Tensor:
     """(n_orient, H, W) CFOG channels of a (H, W) tile; invalid pixels are zero.
 
-    ``valid`` is a boolean (H, W) mask. Invalid pixels are filled with the valid mean
-    first, so the no-data edge itself makes no gradient.
+    ``valid`` is a boolean (H, W) mask. The no-data edge makes no gradient: a gradient
+    whose 3 x 3 support reaches an invalid pixel is zero, and the blur is normalised by
+    the valid weight it covers, so the zeros beyond the edge do not fade the channels.
     """
     dev = tile.device
-    fill = tile[valid].mean() if bool(valid.any()) else tile.new_zeros(())
-    img = torch.where(valid, tile, fill)[None, None]
+    img = torch.where(valid, tile, 0.0)[None, None]
+    vf = valid.to(tile.dtype)[None, None]
+    # Valid where the whole Sobel support is valid (a 3 x 3 erosion; the tile's own border
+    # is not no-data, so it is padded as valid).
+    gvalid = -F.max_pool2d(-F.pad(vf, (1, 1, 1, 1), value=1.0), 3, stride=1)[0, 0]
+    whole = bool(valid.all())
     sob = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], device=dev) / 8
     k = torch.stack([sob, sob.T])[:, None]  # (2, 1, 3, 3): d/dx, d/dy
     g = F.conv2d(F.pad(img, (1, 1, 1, 1), mode="replicate"), k)[0]  # (2, H, W)
@@ -114,13 +125,19 @@ def descriptor(tile: Tensor, valid: Tensor, params: CfogParams) -> Tensor:
         math.pi / params.n_orient
     )
     ch = (torch.cos(theta)[:, None, None] * g[0] + torch.sin(theta)[:, None, None] * g[1]).abs()
+    if not whole:
+        ch = torch.cat([ch * gvalid, gvalid[None]])
     if params.sigma > 0:
-        # Separable blur as grouped convolutions: 4x faster than a batch of 9 images.
+        # Separable blur as grouped convolutions (4x faster than a batch of 9 images).
+        # With no-data, the valid weight is blurred alongside as one more channel and
+        # divides the rest (a normalised convolution).
         gk = _gauss(params.sigma, dev)
-        r, n = gk.numel() // 2, params.n_orient
+        r, n = gk.numel() // 2, ch.shape[0]
         c = F.pad(ch[None], (r, r, r, r), mode="replicate")
         c = F.conv2d(c, gk.view(1, 1, 1, -1).expand(n, 1, 1, -1), groups=n)
         ch = F.conv2d(c, gk.view(1, 1, -1, 1).expand(n, 1, -1, 1), groups=n)[0]
+    if not whole:
+        ch = ch[:-1] / ch[-1:].clamp(min=1e-6)
     # Neighbouring orientations: [1, 2, 1] / 4, wrapping round the half turn.
     ch = (torch.roll(ch, 1, 0) + 2 * ch + torch.roll(ch, -1, 0)) / 4
     # sqrt of a sum, not linalg.vector_norm: that reduction is 10x slower over dim 0.
@@ -170,7 +187,11 @@ def _peaks(score: Tensor, params: CfogParams) -> tuple[Tensor, Tensor, Tensor, T
     near = ((yy[None, :, None] - py[:, None, None]).abs() <= params.unique_px) & (
         (yy[None, None, :] - px[:, None, None]).abs() <= params.unique_px
     )
-    second = torch.where(near, torch.full_like(score, -2.0), score).reshape(b, -1).max(1).values
+    # The runner-up is the best other local maximum: the shoulder of a broad true peak
+    # (blurred imagery) is not a rival.
+    local = score >= F.max_pool2d(score[:, None], 3, stride=1, padding=1)[:, 0]
+    rival = local & ~near
+    second = torch.where(rival, score, torch.full_like(score, -2.0)).reshape(b, -1).max(1).values
     ok = inside & (best >= params.min_score) & (second < params.ratio * best)
     ar = torch.arange(b, device=score.device)
     cy, cx = py.clamp(1, s - 2), px.clamp(1, s - 2)
@@ -196,7 +217,7 @@ def cfog_match(
     """Match an EO tile to its orthophoto tile with CFOG templates; keep MAGSAC++ inliers.
 
     ``eo`` and ``ref`` are 2-D tiles of the same shape (NaN for no-data); the weights, if
-    given, are their validity rasters in [0, 1] (valid at 0.5 and above). ``prior`` is
+    given, are their validity rasters in [0, 1] (valid at ``min_weight`` and above). ``prior`` is
     a trusted (dx, dy) offset from EO to orthophoto: the search spans ``search_px``
     around it. Without one, it spans ``blind_search_px`` around zero.
     """
@@ -214,7 +235,7 @@ def cfog_match(
     dev = torch.device(device)
     tiles, masks = [], []
     for img, wt in ((eo, eo_weight), (ref, ref_weight)):
-        v = np.isfinite(img) if wt is None else np.isfinite(img) & (wt >= 0.5)
+        v = np.isfinite(img) if wt is None else np.isfinite(img) & (wt >= params.min_weight)
         m = _as_tensor(v.astype(np.float32), dev) > 0
         tiles.append(descriptor(_as_tensor(np.nan_to_num(img), dev), m, params))
         masks.append(m.to(torch.float32))

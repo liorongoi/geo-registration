@@ -184,7 +184,9 @@ def test_cli_errors(
 
 
 def test_report_without_a_fit() -> None:
-    r = RegisterResult(grade(GradeInputs.unsolved(5.0)), None, False, 0, 0, None, 1.0, "cpu")
+    r = RegisterResult(
+        grade(GradeInputs.unsolved(5.0)), None, False, 0, 0, None, 1.0, "cpu", "sift"
+    )
     rep = cli.report(Path("x.tif"), r)
     assert (rep["grade"], rep["bias"], rep["verifier"], rep["ce90_m"]) == ("F", None, None, None)
     json.dumps(rep, allow_nan=False)

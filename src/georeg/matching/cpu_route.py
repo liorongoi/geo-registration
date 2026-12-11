@@ -98,9 +98,8 @@ def match_tile_cfog(
     if np.shape(eo) != np.shape(ref):
         raise ValueError("eo and ref tiles must have the same shape")
     pre = prealign(
-        eo, ref, eo_weight, ref_weight, downsample=params.downsample,
-        min_weight=params.sift.min_weight,
-    )  # fmt: skip
+        eo, ref, eo_weight, ref_weight, downsample=params.downsample, min_weight=cp.min_weight
+    )
 
     def run(prior: tuple[float, float] | None) -> TileMatches:
         return cfog_match(eo, ref, eo_weight, ref_weight, params=cp, prior=prior, device=device)
