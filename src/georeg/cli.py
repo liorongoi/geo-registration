@@ -24,6 +24,7 @@ from georeg.aoi import Aoi, RpcScope
 from georeg.geometry.height import HeightService
 from georeg.geometry.ortho import Band
 from georeg.geometry.rpc import RpcModel
+from georeg.parsers.metadata import image_band, read_metadata
 from georeg.parsers.rpc import RpcFormatError, read_rpc, read_rpc_text, rpc_to_text
 from georeg.pipeline import (
     AoiResult,
@@ -153,6 +154,7 @@ def cmd_register(args: argparse.Namespace) -> int:
         o.unlink(missing_ok=True)
     model = read_rpc_text(args.rpc) if args.rpc else read_rpc(args.image)
     with open_image(args.image) as src:
+        image_band(src.count, read_metadata(src), args.bands)  # refuse a bad --bands early
         bounds = footprint_bounds(src, model)
     heights = HeightService.from_files(args.dem, args.geoid, bounds)
     params = RegisterParams(tile_px=args.tile_px, nodata=args.nodata, scope=args.rpc_scope,

@@ -245,9 +245,9 @@ def read_band(
     if img.ndim == 3:
         from georeg.preprocess.radiometry import luminance  # noqa: PLC0415 (layering)
 
-        bad = ~np.isfinite(img).all(axis=0)
-        img = luminance(np.where(np.isfinite(img), img, 0.0).astype(np.float32))
-        img[bad] = np.nan
+        ok = np.isfinite(img)
+        img = luminance(np.where(ok, img, np.float32(0.0)))
+        img[~ok.all(axis=0)] = np.nan
     return img
 
 

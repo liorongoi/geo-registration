@@ -101,6 +101,36 @@ def ortho_tile(ctx: BenchContext) -> Workload:
                     params={"tile": size, "res": res})  # fmt: skip
 
 
+@register(
+    "geometry.ortho_tile_rgb",
+    "Orthorectify a 1 m pan-sharpened (BGRN) image onto a UTM grid, on the luminance of R, G, B.",
+)
+def ortho_tile_rgb(ctx: BenchContext) -> Workload:
+    size = 256 if ctx.quick else 1024  # output tile side, pixels
+    model = scene_model(scene=SMALL_SCENE)
+    rng = np.random.default_rng(6)
+    image = rng.integers(0, 4096, (4, 1100, 1100), dtype=np.uint16)
+    path = "/vsimem/georeg-bench/ortho_tile_rgb.tif"
+    src = open_rpc_image(path, model, image)
+    dem_t = from_origin(35.20, 31.78, 0.0005, 0.0005)
+    dem = rng.normal(400.0, 20.0, (40, 40)).astype(np.float32)
+    heights = HeightService.from_dem(Grid(dem, dem_t), None)
+    utm = CRS.from_epsg(32636)
+    res = 1.0 if ctx.quick else 900.0 / size  # as geometry.ortho_tile
+    x, y = rasterio.warp.transform(CRS.from_epsg(4326), utm, [35.2055], [31.7745])
+    grid = TargetGrid(utm, from_origin(x[0], y[0], res, res), size, size)
+
+    def run() -> object:
+        return orthorectify(src, model, heights, grid, band=(3, 2, 1))
+
+    def close() -> None:
+        src.close()
+        rasterio.shutil.delete(path)
+
+    return Workload(run, items=size * size / 1e6, unit="Mpx", close=close,
+                    params={"tile": size, "res": res})  # fmt: skip
+
+
 @register("geometry.bias_fit", "Affine RPC bias fit with Huber reweighting, 20 000 tie points.")
 def bias_fit(ctx: BenchContext) -> Workload:
     n = 2_000 if ctx.quick else 20_000

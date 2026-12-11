@@ -32,7 +32,7 @@ _DG_BANDS: Final[dict[tuple[str, int | None], tuple[str, ...]]] = {
     ("Multi", 8): ("C", "B", "G", "Y", "R", "RE", "N", "N2"),
 }
 _COLOURS: Final = {ColorInterp.red: "R", ColorInterp.green: "G", ColorInterp.blue: "B",
-                   ColorInterp.gray: "P"}  # fmt: skip
+                   ColorInterp.gray: "P", ColorInterp.alpha: "A"}  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,7 +49,8 @@ class SensorMetadata:
     sun_elevation_deg: float | None = None
     #: Ground sample distance at the scene centre, metres.
     gsd_m: float | None = None
-    #: The colour of each band in file order ("P", "R", "G", "B", "N", ...), if known.
+    #: The colour of each band in file order ("P", "R", "G", "B", "N", ...; "A" alpha),
+    #: if known.
     bands: tuple[str, ...] | None = None
 
 
@@ -122,8 +123,13 @@ def read_metadata(src: DatasetReader) -> SensorMetadata:
     else:
         found = {}
     colours = tuple(_COLOURS.get(c, "?") for c in src.colorinterp)
-    if "bands" not in found and len(set(colours) & {"R", "G", "B"}) == 3:
-        found["bands"] = colours  # the file's own colour interpretation
+    # The file's own colour interpretation, when the vendor's files gave no band order:
+    # red, green and blue, or one grey band beside alpha bands. (A lone grey first band
+    # is GDAL's default for any multi-band file, so it says nothing on its own.)
+    rgb = len(set(colours) & {"R", "G", "B"}) == 3
+    grey = "A" in colours and [c for c in colours if c != "A"] == ["P"]
+    if found.get("bands") is None and (rgb or grey):
+        found["bands"] = colours
     return SensorMetadata(imagery.get("SATELLITEID"), acquired, **found)  # type: ignore[arg-type]
 
 

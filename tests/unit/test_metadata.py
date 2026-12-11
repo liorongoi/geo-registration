@@ -182,3 +182,27 @@ def test_image_band_override_and_errors() -> None:
         image_band(4, m)
     with pytest.raises(ValueError, match="not in an image of 4 bands"):
         image_band(4, m, (5, 2, 1))
+
+
+def test_worldview_band_mismatch_falls_back_to_the_files_colours(tmp_path: Path) -> None:
+    """An IMD band order that does not fit the file leaves the file's own colours."""
+    img = tmp_path / "x.tif"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(img, "w", driver="GTiff", width=8, height=8, count=3,
+                           dtype="uint8", photometric="RGB") as dst:  # fmt: skip
+            dst.write(np.zeros((3, 8, 8), np.uint8))
+    (tmp_path / "x.IMD").write_text(IMD)  # BGRN: four bands
+    m = _read(img)
+    assert m.satellite == "WV03"
+    assert m.bands == ("R", "G", "B")
+    assert image_band(3, m) == (1, 2, 3)
+
+
+def test_grey_band_with_alpha(tmp_path: Path) -> None:
+    m = _read(_image(tmp_path / "ga.tif", 2, (ColorInterp.gray, ColorInterp.alpha)))
+    assert m.bands == ("P", "A")
+    assert image_band(2, m) == 1
+    # A lone grey first band is GDAL's default for any multi-band file: not trusted.
+    m = _read(_image(tmp_path / "gu.tif", 2, (ColorInterp.gray, ColorInterp.undefined)))
+    assert m.bands is None
