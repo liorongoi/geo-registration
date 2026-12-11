@@ -78,9 +78,13 @@ def test_gsd_and_footprint(scene: tuple[Path, Path]) -> None:
     assert 900 <= g.height <= 1200
 
 
-def test_register_recovers_the_bias(scene: tuple[Path, Path]) -> None:
+@pytest.mark.parametrize(("matcher", "verifier"), [("sift", "area"), ("cfog", "classical")])
+def test_register_recovers_the_bias(scene: tuple[Path, Path], matcher: str, verifier: str) -> None:
     img, ref = scene
-    r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS)
+    r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS, matcher=matcher)
+    assert r.matcher == matcher
+    assert r.verify is not None
+    assert r.verify.family == verifier  # always a family the matcher is not
     assert r.bias is not None
     assert not r.shift_only
     assert r.bias.line[0] == pytest.approx(-3.0, abs=0.05)

@@ -10,6 +10,10 @@ The route comes from the job's request (``auto``, ``cpu`` or ``gpu``; ``$GEOREG_
 when the job does not say). ``auto`` takes the GPU route when the job has a GPU and a GPU
 matcher is available, otherwise the CPU route. Asking for a route that cannot run is an
 error, not a silent fallback.
+
+A route can offer several matchers, each of one family; the job's request names one
+(``$GEOREG_MATCHER`` when it does not), else the route's first is used. The verifier then
+measures with a family the matcher is not.
 """
 
 from __future__ import annotations
@@ -23,9 +27,10 @@ from typing import Final
 from georeg.compute import ComputeDevice
 from georeg.geometry._kernels import F32
 from georeg.matching.classical import TileMatches
-from georeg.matching.cpu_route import match_tile_cpu
+from georeg.matching.cpu_route import match_tile_cfog, match_tile_cpu
 
 ENV_VAR: Final = "GEOREG_ROUTE"
+MATCHER_ENV_VAR: Final = "GEOREG_MATCHER"
 
 
 class Route(StrEnum):
@@ -48,15 +53,30 @@ class RouteMatcher:
     build: Callable[[ComputeDevice], TileMatcher]
 
 
-def _cpu_matcher(_: ComputeDevice) -> TileMatcher:
+def _sift_matcher(_: ComputeDevice) -> TileMatcher:
     def match(eo: F32, ref: F32, eo_weight: F32 | None, ref_weight: F32 | None) -> TileMatches:
         return match_tile_cpu(eo, ref, eo_weight, ref_weight).matches
 
     return match
 
 
-#: Matchers by route. The GPU route registers itself when the learned matchers land.
-MATCHERS: dict[Route, RouteMatcher] = {Route.CPU: RouteMatcher("classical", _cpu_matcher)}
+def _cfog_matcher(device: ComputeDevice) -> TileMatcher:
+    dev = device.torch_device
+
+    def match(eo: F32, ref: F32, eo_weight: F32 | None, ref_weight: F32 | None) -> TileMatches:
+        return match_tile_cfog(eo, ref, eo_weight, ref_weight, device=dev).matches
+
+    return match
+
+
+#: Matchers by route and name; a route's first is its default. The GPU route registers
+#: itself when the learned matchers land.
+MATCHERS: dict[Route, dict[str, RouteMatcher]] = {
+    Route.CPU: {
+        "sift": RouteMatcher("classical", _sift_matcher),
+        "cfog": RouteMatcher("area", _cfog_matcher),
+    }
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +85,8 @@ class JobRoute:
 
     route: Route
     device: ComputeDevice
+    #: Name of the matcher, as ``MATCHERS`` lists it.
+    matcher: str
     #: Matcher family of this job's tie points.
     family: str
     match: TileMatcher
@@ -75,7 +97,9 @@ class JobRoute:
         return self.match(eo, ref, eo_weight, ref_weight)
 
 
-def choose_route(device: ComputeDevice, requested: str | None = None) -> JobRoute:
+def choose_route(
+    device: ComputeDevice, requested: str | None = None, matcher: str | None = None
+) -> JobRoute:
     """The route for a job on ``device``. Call once per job and use it for every tile."""
     request = (requested or os.environ.get(ENV_VAR) or "auto").strip().lower()
     if request == "auto":
@@ -90,5 +114,10 @@ def choose_route(device: ComputeDevice, requested: str | None = None) -> JobRout
             raise ValueError(f"the GPU route needs a GPU, but the job runs on {device}")
         if route not in MATCHERS:
             raise ValueError(f"the {route.value} route has no matcher yet")
-    m = MATCHERS[route]
-    return JobRoute(route, device, m.family, m.build(device))
+    offered = MATCHERS[route]
+    name = (matcher or os.environ.get(MATCHER_ENV_VAR) or next(iter(offered))).strip().lower()
+    if name not in offered:
+        raise ValueError(f"the {route.value} route has no matcher {name!r}; "
+                         f"expected {', '.join(offered)}")  # fmt: skip
+    m = offered[name]
+    return JobRoute(route, device, name, m.family, m.build(device))

@@ -64,6 +64,7 @@ def report(image: Path, result: RegisterResult) -> dict[str, Any]:
         "held_out": result.held_out,
         "gsd_m": _finite(result.gsd_m),
         "route": result.route,
+        "matcher": result.matcher,
     }
 
 
@@ -81,7 +82,8 @@ def cmd_register(args: argparse.Namespace) -> int:
     heights = HeightService.from_files(args.dem, args.geoid, bounds)
     params = RegisterParams(tile_px=args.tile_px, nodata=args.nodata)
     result = register(args.image, args.ortho, heights, model, vendor_ce90_m=args.vendor_ce90,
-                      eros_c=args.eros_c, params=params, route=args.route)  # fmt: skip
+                      eros_c=args.eros_c, params=params, route=args.route,
+                      matcher=args.matcher)  # fmt: skip
     text = json.dumps(report(args.image, result), indent=2)
     if args.out:
         args.out.write_text(text + "\n")
@@ -103,6 +105,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--rpc", type=Path, help="RPC text file, if not found with the image")
     sp.add_argument("--eros-c", action="store_true", help="EROS C image (F: not registered)")
     sp.add_argument("--route", choices=("auto", "cpu", "gpu"), help="default: GEOREG_ROUTE or auto")
+    sp.add_argument("--matcher", help="the route's matcher (CPU: sift, cfog); "
+                    "default: GEOREG_MATCHER or the route's first")  # fmt: skip
     sp.add_argument("--tile-px", type=int, default=RegisterParams().tile_px)
     sp.add_argument("--nodata", type=float, help="image no-data value")
     sp.add_argument("--out", type=Path, help="write the report here instead of stdout")
