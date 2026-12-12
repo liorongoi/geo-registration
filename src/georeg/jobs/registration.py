@@ -24,6 +24,7 @@ for good; anything else is tried again.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import json
 import shutil
@@ -35,23 +36,36 @@ from typing import Any, Final
 
 import georeg
 from georeg.compute import ComputeDevice, select_device
+from georeg.geometry.height import HeightService
 from georeg.geometry.ortho_export import OrthoOutput, target_crs, write_ortho
 from georeg.geometry.rpc import RpcModel
-from georeg.jobs.mission import EXPORT, REGISTER, Mission, MissionImage, OrthoExport
+from georeg.jobs.joint import keep_member, keep_pair, members, solve
+from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission, MissionImage, OrthoExport
 from georeg.jobs.model import Resource
 from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
 from georeg.jobs.worker import Handler, PermanentTaskError, TaskContext
+from georeg.matching.route import choose_route
+from georeg.pairs import PairImage, match_pair, pair_grid
+from georeg.parsers.metadata import image_band, read_metadata
 from georeg.parsers.rpc import (
     RpcFormatError,
     find_sidecar,
     open_image,
+    read_rpc,
     read_rpc_text,
     rpc_to_text,
 )
 from georeg.parsers.rpc_dimap import RPC_XML_NAME
 from georeg.parsers.rpc_write import IMAGE_COPY, RpcFormat, check_image_copy, format_for, write_rpc
-from georeg.pipeline import RegisterParams, footprint_heights, prepare, register
+from georeg.pipeline import (
+    RegisterParams,
+    RegisterResult,
+    footprint_heights,
+    prepare,
+    register,
+    regrade,
+)
 from georeg.qa.grade import GradeParams
 from georeg.qa.report import atomic_write, report, writable_rpc
 from georeg.qa.verify import VerifyParams
@@ -113,6 +127,7 @@ class MissionTasks:
 
     def handlers(self) -> dict[str, Handler]:
         return {REGISTER: _input_errors_final(self.register),
+                ADJUST: _input_errors_final(self.adjust),
                 EXPORT: _input_errors_final(self.export)}  # fmt: skip
 
     # ----------------------------------------------------------------------- the mission
@@ -162,10 +177,27 @@ class MissionTasks:
                           eros_c=img.eros_c, params=params, route=m.route,
                           matcher=m.matcher, device=_device(ctx.resource))  # fmt: skip
         ctx.check()
+        self._keep(lease.job_id, lease.image, work, image, model, result, target)
+        if m.joint:
+            self._keep_for_block(ctx, m, img, work, model, heights, result)
+
+    def _keep(  # noqa: PLR0917 (the run and where it goes)
+        self,
+        job_id: str,
+        name: str,
+        work: Path,
+        image: Path,
+        model: RpcModel,
+        result: RegisterResult,
+        target: float,
+        adjustment: dict[str, Any] | None = None,
+    ) -> None:
+        """Keep the image's report and, graded A to C, its corrected RPC for ``export``."""
         out = report(image, result, target)
+        out["adjustment"] = adjustment or {"mode": "image"}
         work.mkdir(parents=True, exist_ok=True)
         corrected = work / "corrected_rpc.txt"
-        corrected.unlink(missing_ok=True)  # an earlier try's
+        corrected.unlink(missing_ok=True)  # an earlier try's, or the image's own fit's
         # rpc_error: why a grade A to C gets no corrected RPC (D and F never get one).
         folded, out["rpc_error"], out["rpc_fold_error_px"] = writable_rpc(model, result)
         if folded is not None:
@@ -173,7 +205,99 @@ class MissionTasks:
         atomic_write(work / "report.json", lambda p: p.write_text(json.dumps(out)))
         ce90 = "no CE90" if out["ce90_m"] is None else f"CE90 {out['ce90_m']:.2f} m"
         how = f"{result.route} route, {result.matcher}"
-        self.orchestrator.log(lease.job_id, f"{lease.image}: graded {out['grade']}, {ce90} ({how})")
+        joint = " (joint)" if adjustment else ""
+        self.orchestrator.log(job_id, f"{name}: graded {out['grade']}{joint}, {ce90} ({how})")
+
+    def _keep_for_block(  # noqa: PLR0917 (the image's run)
+        self,
+        ctx: TaskContext,
+        m: Mission,
+        img: MissionImage,
+        work: Path,
+        model: RpcModel,
+        heights: HeightService,
+        result: RegisterResult,
+    ) -> None:
+        """Keep the image's part of the joint adjustment: its control, and its tie points
+        with each later image of the mission that overlaps it."""
+        for old in work.glob("pair_*.npz"):  # an earlier try's
+            old.unlink()
+        if result.bias is None or result.train is None or not result.train.count:
+            return  # nothing to anchor it: it stays out of the block
+        keep_member(work, model, result.train, held=result.held_out,
+                    shift_only=result.shift_only, vendor_ce90_m=m.vendor_ce90(img),
+                    gsd_m=result.gsd_m, dem_le90_m=result.dem_le90_m or 1.0)  # fmt: skip
+        resolve = self.roots.resolve
+        later = m.images[m.images.index(img) + 1 :]
+        route = choose_route(_device(ctx.resource) or select_device(), result.route,
+                             result.matcher)  # fmt: skip
+        with open_image(resolve(img.path)) as src:
+            me = PairImage(src, model, result.band)
+            for n, other in enumerate(later):
+                ctx.check()
+                ctx.report(0.8 + 0.2 * n / len(later), f"matching with {other.name}")
+                path = resolve(other.path)
+                try:
+                    their = read_rpc_text(resolve(other.rpc)) if other.rpc else read_rpc(path)
+                    with open_image(path) as osrc:
+                        band = image_band(osrc.count, read_metadata(osrc), None)
+                        them = PairImage(osrc, their, band)
+                        grid = pair_grid(me, them, heights)
+                        if grid is None:
+                            continue
+                        keep_pair(work, other.name, match_pair(me, them, heights, grid, route))
+                except (OSError, ValueError, RpcFormatError) as exc:  # its own task says why
+                    why = f"{type(exc).__name__}: {exc}"
+                    self.orchestrator.log(ctx.lease.job_id, f"{img.name}: no tie points with "
+                                          f"{other.name} ({why})")  # fmt: skip
+
+    # ---------------------------------------------------------------------------- adjust
+
+    def adjust(self, ctx: TaskContext) -> None:
+        """The joint adjustment, once every image has registered or failed; the image's
+        correction from it, checked and graded as its own fit was."""
+        lease = ctx.lease
+        m = self.mission(lease.job_id)
+        img = m.image(lease.image)
+        _, work = self._folders(m, lease.job_id, lease.image)
+        if not (work / "control.npz").exists():
+            return  # no fit of its own to improve: its report stands
+        ctx.report(0.0, "solving the block")
+        block = members({i.name: self._folders(m, lease.job_id, i.name)[1] for i in m.images})
+        params = RegisterParams(grade=GradeParams(target_m=m.target_ce90_m),
+                                verify=VerifyParams(outlier_floor_m=m.target_ce90_m))  # fmt: skip
+        try:
+            joint = solve(block, huber_px=params.huber_px)
+        except ValueError as exc:  # its own fit stands
+            self.orchestrator.log(lease.job_id, f"{img.name}: the joint adjustment failed "
+                                  f"({exc}); its own fit stands")  # fmt: skip
+            return
+        if joint is None or img.name not in joint.names:
+            return  # tied to no other image: its own fit is the joint one
+        ctx.check()
+        me = next(b for b in block if b.name == img.name)
+        before = json.loads((work / "report.json").read_text())
+        resolve = self.roots.resolve
+        image, rpc = resolve(img.path), resolve(img.rpc) if img.rpc else None
+        ctx.report(0.2, "reading the heights")
+        _, band, heights = prepare(image, [resolve(d) for d in m.dem],
+                                   resolve(m.geoid) if m.geoid else None, rpc)  # fmt: skip
+        ctx.check()
+        ctx.report(0.4, "checking the joint correction on the check blocks")
+        params = dataclasses.replace(params, band=band)
+        result = regrade(image, resolve(m.ortho), heights, me.model, joint.image_fit(img.name),
+                         me.control, vendor_ce90_m=m.vendor_ce90(img), held=me.held,
+                         shift_only=me.shift_only, eros_c=img.eros_c, params=params,
+                         device=_device(ctx.resource), route=before["route"],
+                         matcher=before["matcher"])  # fmt: skip
+        ctx.check()
+        f = joint.fit
+        own = {"grade": before["grade"], "ce90_m": before["ce90_m"]}
+        adjustment = {"mode": "joint", "images": len(joint.names),
+                      "tie_points": joint.tie_points, "converged": f.converged,
+                      "iterations": f.iterations, "own_fit": own}  # fmt: skip
+        self._keep(lease.job_id, img.name, work, image, me.model, result, m.target_ce90_m,
+                   adjustment)  # fmt: skip
 
     # ---------------------------------------------------------------------------- export
 

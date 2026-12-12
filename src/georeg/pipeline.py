@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import itertools
@@ -206,6 +207,9 @@ class RegisterResult:
     #: The DEM LE90 (metres) behind it: ``dem_le90_m`` and ``dem_steep_le90_m`` weighted
     #: by the share of steep DEM posts over the scene. See :func:`scene_dem_le90_m`.
     dem_le90_m: float | None = None
+    #: The tie points to the orthophoto the correction was fitted to (the check blocks'
+    #: held out): the control of a joint adjustment.
+    train: TiePoints | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -651,6 +655,105 @@ def _rank(r: RegisterResult) -> tuple[int, int, float]:
     return (int(r.grade.grade), 0 if r.grade.verified else 1, ce90)
 
 
+@dataclass(frozen=True, slots=True)
+class _Run:
+    """One image's run on one route: what grading a fit needs besides the fit."""
+
+    job: JobRoute
+    src: DatasetReader
+    ref: DatasetReader
+    model: RpcModel
+    heights: HeightService
+    sensor: SensorMetadata
+    params: RegisterParams  # its band chosen
+    dev: ComputeDevice
+    grid: TargetGrid
+    gsd: float
+    vendor_ce90_m: float
+    eros_c: bool
+    le90: float
+
+    @classmethod
+    @contextlib.contextmanager
+    def open(  # noqa: PLR0917 (the run's inputs)
+        cls,
+        job: JobRoute,
+        image: str | Path,
+        ortho: str | Path,
+        heights: HeightService,
+        model: RpcModel,
+        params: RegisterParams,
+        dev: ComputeDevice,
+        vendor_ce90_m: float,
+        eros_c: bool,
+        le90: float,
+    ) -> Iterator[_Run]:
+        with open_image(image) as src, rasterio.open(ortho) as ref:
+            sensor = read_metadata(src)
+            params = dataclasses.replace(params, band=image_band(src.count, sensor, params.band))
+            h0 = model.height_off
+            grid = footprint_grid(src, model, ref, h0)
+            yield cls(job, src, ref, model, heights, sensor, params, dev, grid,
+                      gsd_m(model, h0), vendor_ce90_m, eros_c, le90)  # fmt: skip
+
+    @property
+    def band(self) -> Band:
+        return 1 if self.params.band is None else self.params.band
+
+    def regular_blocks(self) -> CheckBlocks:
+        spacing = block_spacing(abs(self.grid.transform.a), self.params)
+        return CheckBlocks.regular(self.grid, size=self.params.block_px, spacing=spacing)
+
+    def grade(  # noqa: PLR0917 (the fit and its AOI parts)
+        self,
+        fitted: tuple[BiasFit, bool] | None,
+        train: TiePoints,
+        held: int,
+        block_sets: list[CheckBlocks],
+        regular: CheckBlocks,
+        ar: AoiRaster | None = None,
+        dense: CheckBlocks | None = None,
+    ) -> RegisterResult:
+        """Check ``fitted`` (the fit, and whether it is shift-only) on ``block_sets`` and
+        grade it; ``train`` are the tie points it was fitted to, ``held`` the number held
+        out for the check."""
+        params, job, scope = self.params, self.job, self.params.scope
+        fit = ver = None
+        shift_only = False
+        inputs = GradeInputs.unsolved(self.vendor_ce90_m, eros_c=self.eros_c)
+        aoi_result = None
+        if fitted is not None:
+            fit, shift_only = fitted
+            family = verifier_family([Family(job.family)])
+            checks: list[VerifyResult | None] = [None] * len(block_sets)
+            if family is not None:
+                checks = [verify(self.src, self.model, self.heights, self.ref, b,
+                                 correction=fit.bias, family=family, params=params.verify,
+                                 device=self.dev, nodata=params.nodata, band=self.band)
+                          for b in block_sets]  # fmt: skip
+            ver = checks[0]
+            in_aoi = None if ar is None else ar.contains(train.map_x, train.map_y)
+            measured = _measure(fit, train, (self.src.height, self.src.width), self.gsd,
+                                params.huber_px, keep=in_aoi)  # fmt: skip
+            graded = ver
+            if ar is not None and in_aoi is not None and dense is not None:  # an AOI
+                inside, outside = _aoi_checks(ar, regular, dense, checks, params.verify)
+                crop = frame = None
+                if scope is RpcScope.AOI:
+                    crop, frame = _crop(self.src, AdjustedRpc(self.model, fit.bias),
+                                        self.heights, ar)  # fmt: skip
+                aoi_result = AoiResult(scope, inside, outside, int(in_aoi.sum()), crop, frame)
+                graded = inside
+            inputs = dataclasses.replace(
+                measured, shift_only=shift_only, vendor_ce90_m=self.vendor_ce90_m,
+                eros_c=self.eros_c, verifier_ce90_m=graded.ce90_m if graded is not None else None,
+            )  # fmt: skip
+        return RegisterResult(grade(inputs, params.grade), fit.bias if fit else None,
+                              shift_only, train.count, held, ver, self.gsd,
+                              job.route.value, job.matcher, aoi_result, self.sensor, self.band,
+                              *_notes(self.sensor, params, self.le90), train)  # fmt: skip
+
+
 def _register_with(
     job: JobRoute,
     *,
@@ -667,21 +770,16 @@ def _register_with(
 ) -> RegisterResult:
     """:func:`register` with one matcher route."""
     scope = params.scope
-    with open_image(image) as src, rasterio.open(ortho) as ref:
-        sensor = read_metadata(src)
-        band = image_band(src.count, sensor, params.band)
-        params = dataclasses.replace(params, band=band)
-        h0 = model.height_off
-        grid = footprint_grid(src, model, ref, h0)
-        gsd = gsd_m(model, h0)
+    with _Run.open(job, image, ortho, heights, model, params, dev, vendor_ce90_m,
+                   eros_c, le90) as run:  # fmt: skip
+        params, grid = run.params, run.grid
         ar = aoi.raster(grid) if aoi is not None else None
         if ar is not None and scope is RpcScope.AOI:
             grid = ar.sub_grid(margin=params.tile_overlap_px)  # match only around the AOI
-        tp = collect_tie_points(src, model, heights, ref, grid, job, params)
+        tp = collect_tie_points(run.src, model, heights, run.ref, grid, job, params)
         if scope is RpcScope.AOI:
             tp = tp.subset(ar.contains(tp.map_x, tp.map_y))  # type: ignore[union-attr]
-        spacing = block_spacing(abs(grid.transform.a), params)
-        regular = CheckBlocks.regular(grid, size=params.block_px, spacing=spacing)
+        regular = run.regular_blocks()
         # Check blocks: the image's, and for an AOI denser ones over it; scope aoi has
         # only those.
         dense = _aoi_blocks(ar.sub_grid(), params) if ar is not None else None
@@ -695,38 +793,40 @@ def _register_with(
             w = ar.weights(train.map_x, train.map_y, params.aoi_falloff)  # type: ignore[union-attr]
             train = dataclasses.replace(train, score=train.score * w)
         fitted = _fit(model, train, params.huber_px) if train.count else None
-        fit = ver = None
-        shift_only = False
-        inputs = GradeInputs.unsolved(vendor_ce90_m, eros_c=eros_c)
-        aoi_result = None
-        if fitted is not None:
-            fit, shift_only = fitted
-            family = verifier_family([Family(job.family)])
-            checks: list[VerifyResult | None] = [None] * len(block_sets)
-            if family is not None:
-                checks = [verify(src, model, heights, ref, b, correction=fit.bias,
-                                 family=family, params=params.verify, device=dev,
-                                 nodata=params.nodata, band=band) for b in block_sets]  # fmt: skip
-            ver = checks[0]
-            in_aoi = None if ar is None else ar.contains(train.map_x, train.map_y)
-            measured = _measure(fit, train, (src.height, src.width), gsd, params.huber_px,
-                                keep=in_aoi)  # fmt: skip
-            graded = ver
-            if ar is not None and in_aoi is not None and dense is not None:  # an AOI
-                inside, outside = _aoi_checks(ar, regular, dense, checks, params.verify)
-                crop = frame = None
-                if scope is RpcScope.AOI:
-                    crop, frame = _crop(src, AdjustedRpc(model, fit.bias), heights, ar)
-                aoi_result = AoiResult(scope, inside, outside, int(in_aoi.sum()), crop, frame)
-                graded = inside
-            inputs = dataclasses.replace(
-                measured, shift_only=shift_only, vendor_ce90_m=vendor_ce90_m, eros_c=eros_c,
-                verifier_ce90_m=graded.ce90_m if graded is not None else None,
-            )  # fmt: skip
-        return RegisterResult(grade(inputs, params.grade), fit.bias if fit else None,
-                              shift_only, train.count, int(held.sum()), ver, gsd,
-                              job.route.value, job.matcher, aoi_result, sensor, band,
-                              *_notes(sensor, params, le90))  # fmt: skip
+        return run.grade(fitted, train, int(held.sum()), block_sets, regular, ar, dense)
+
+
+def regrade(  # noqa: PLR0917 (the image and its fit)
+    image: str | Path,
+    ortho: str | Path,
+    heights: HeightService,
+    model: RpcModel,
+    fit: BiasFit,
+    train: TiePoints,
+    *,
+    vendor_ce90_m: float,
+    held: int,
+    shift_only: bool = False,
+    eros_c: bool = False,
+    params: RegisterParams = RegisterParams(),
+    device: ComputeDevice | None = None,
+    route: str | None = None,
+    matcher: str | None = None,
+) -> RegisterResult:
+    """Check and grade a correction ``fit`` of ``image`` found elsewhere (the joint
+    adjustment of a block) as :func:`register` grades its own: on the image's check
+    blocks (``held`` tie points were held out for them), with ``train`` the tie points to
+    the orthophoto it was fitted to and ``shift_only`` whether it is a shift alone.
+    Whole-image scope only."""
+    if params.scope is not RpcScope.IMAGE:
+        raise ValueError("a joint correction is graded over the whole image")
+    dev = device or select_device()
+    job = choose_route(dev, route, matcher)
+    le90 = scene_dem_le90_m(heights.grid.steep_share(params.steep_grade), params)
+    with _Run.open(job, image, ortho, heights, model, params, dev, vendor_ce90_m,
+                   eros_c, le90) as run:  # fmt: skip
+        regular = run.regular_blocks()
+        return run.grade((fit, shift_only), train, held, [regular], regular)
 
 
 def terrain_error_m(sensor: SensorMetadata, dem_le90_m: float) -> float | None:

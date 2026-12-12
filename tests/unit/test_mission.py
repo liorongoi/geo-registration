@@ -45,7 +45,7 @@ from georeg.jobs import (
     Worker,
     registration,
 )
-from georeg.jobs.mission import EXPORT, REGISTER, Mission
+from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission
 from georeg.jobs.registration import MissionTasks, _device, native_rpc
 from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
 from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc, rpc_to_text
@@ -159,8 +159,11 @@ def test_a_mission_becomes_a_job() -> None:
     spec = m.job_spec()
     assert spec.owner == "ana"
     assert [i.name for i in spec.images] == ["eo1", "eo1-b", "eo2"]
-    stages = [(s.kind, s.resource) for s in spec.images[0].stages]
-    assert stages == [(REGISTER, Resource.GPU_PREFERRED), (EXPORT, Resource.CPU)]
+    stages = [(s.kind, s.resource, s.whole_job) for s in spec.images[0].stages]
+    # Several images: adjusted together by default (SRS FR-ENG-003).
+    assert stages == [(REGISTER, Resource.GPU_PREFERRED, False), (ADJUST, Resource.CPU, True),
+                      (EXPORT, Resource.CPU, True)]  # fmt: skip
+    assert m.joint
     assert Mission.model_validate_json(spec.payload) == m
     assert m.vendor_ce90(m.image("eo1")) == 10.0
     assert m.vendor_ce90(m.image("eo2")) == 5.0
@@ -171,6 +174,12 @@ def test_a_mission_becomes_a_job() -> None:
                          ("auto", Resource.GPU_PREFERRED)):  # fmt: skip
         spec = Mission.model_validate(_mission(route=route)).job_spec()
         assert spec.images[0].stages[0].resource is where
+    one = Mission.model_validate(_mission())  # one image: nothing to adjust it with
+    assert not one.joint
+    assert [s.kind for s in one.job_spec().images[0].stages] == [REGISTER, EXPORT]
+    alone = m.model_copy(update={"adjustment": "image"})
+    assert not alone.joint
+    assert Mission.model_validate(_mission(adjustment="joint")).joint
 
 
 @pytest.mark.parametrize(
@@ -190,6 +199,7 @@ def test_a_mission_becomes_a_job() -> None:
         ({"ortho": "refs:../x.tif"}, "'..' parts"),
         ({"dem": []}, "at least 1"),
         ({"route": "tpu"}, "route"),
+        ({"adjustment": "bundle"}, "adjustment"),
         ({"matcher": "Robust Matcher"}, "pattern"),
         ({"extra": 1}, "Extra inputs"),
         ({"owner": "a\nb"}, "pattern"),
@@ -278,7 +288,8 @@ EO_ONLY = ({"path": "inputs:eo.tif"},)
 def _submit(q: Orchestrator, roots: StorageRoots, **kw: Any) -> str:
     roots.folder("outputs").mkdir(exist_ok=True)
     images = [{"path": "inputs:eo.tif"}, {"path": "inputs:side.tif", "name": "side"}]
-    m = Mission.model_validate(_mission(images=images, route="cpu", matcher="sift") | kw)
+    m = Mission.model_validate(_mission(images=images, route="cpu", matcher="sift",
+                                        adjustment="image") | kw)  # fmt: skip
     return q.submit(m.job_spec())
 
 
@@ -332,6 +343,28 @@ def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path) -> None:
     assert sorted(p.name for p in (out / "side").iterdir()) == ["side.RPB", "side_qa.json"]
     _assert_corrected(out / "side" / "side.RPB", share)
     assert any("eo: graded A, CE90" in e and "(cpu route, sift)" in e for e in status.events)
+
+
+def test_a_joint_mission(roots: StorageRoots, share: Path) -> None:
+    """Two images of one ground, adjusted together: tie points between them join their
+    control, and each correction is checked and graded as an image's own fit is."""
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, adjustment=None)  # two images: joint by default
+    _run(q, MissionTasks(q, roots))
+    status = q.status(job_id)
+    assert [i.state for i in status.images] == [ImageState.SUCCEEDED] * 2
+    out = roots.resolve("outputs:runs") / job_id
+    for name in ("eo", "side"):
+        qa = json.loads((out / name / f"{name}_qa.json").read_text())
+        adj = qa["adjustment"]
+        assert (adj["mode"], adj["images"], adj["converged"]) == ("joint", 2, True)
+        assert adj["tie_points"] > 100
+        assert adj["own_fit"]["grade"] == "A"
+        assert (qa["grade"], qa["verified"]) == ("A", True)
+        assert qa["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
+        assert qa["bias"]["samp"][0] == pytest.approx(2.0, abs=0.05)
+    _assert_corrected(out / "side" / "side.RPB", share)
+    assert any("eo: graded A (joint)" in e for e in status.events)
 
 
 def test_an_orthorectified_copy(roots: StorageRoots, share: Path) -> None:
