@@ -24,10 +24,38 @@ MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
 
 
 class Resource(StrEnum):
-    """What a task runs on. GPU and CPU tasks are scheduled separately (FR-JOB-002)."""
+    """What a task runs on. GPU and CPU tasks are scheduled separately (FR-JOB-002).
+
+    A worker runs ``GPU`` or ``CPU`` tasks. A ``GPU_PREFERRED`` task goes to a GPU worker
+    when any is on line, and to a CPU worker when none is (Lior, 12 Dec: the run adapts to
+    the hardware there is at the time, and to GPU machines that join later)."""
 
     GPU = "gpu"
     CPU = "cpu"
+    GPU_PREFERRED = "gpu-preferred"
+
+
+def check_worker_resource(resource: Resource | str) -> Resource:
+    """``resource`` as a worker's: GPU or CPU."""
+    if resource is Resource.GPU or resource is Resource.CPU:
+        return resource  # the usual case, without a lookup
+    r = Resource(resource)
+    if r is Resource.GPU_PREFERRED:
+        raise ValueError("a worker runs gpu or cpu tasks; gpu-preferred is for tasks")
+    return r
+
+
+_TAKES = {
+    (Resource.GPU, True): frozenset((Resource.GPU, Resource.GPU_PREFERRED)),
+    (Resource.GPU, False): frozenset((Resource.GPU, Resource.GPU_PREFERRED)),
+    (Resource.CPU, True): frozenset((Resource.CPU,)),
+    (Resource.CPU, False): frozenset((Resource.CPU, Resource.GPU_PREFERRED)),
+}
+
+
+def takes(worker: Resource, gpu_on_line: bool) -> frozenset[Resource]:
+    """The task resources a ``worker`` of this resource claims (a set: one lookup per task)."""
+    return _TAKES[worker, gpu_on_line]
 
 
 class JobState(StrEnum):

@@ -41,6 +41,7 @@ from georeg.jobs.model import (
     Lease,
     Resource,
     TaskState,
+    check_worker_resource,
 )
 from georeg.jobs.orchestrator import JobStateError, LeaseLostError, UnknownJobError
 
@@ -108,6 +109,11 @@ CREATE INDEX IF NOT EXISTS tasks_by_image ON {s}.tasks (job_id, image_idx, stage
 CREATE INDEX IF NOT EXISTS tasks_ready ON {s}.tasks (job_id, image_idx, ready_seq)
     WHERE state = 'ready';
 CREATE INDEX IF NOT EXISTS tasks_leased ON {s}.tasks (expires_at) WHERE state = 'leased';
+CREATE TABLE IF NOT EXISTS {s}.workers (
+    name text PRIMARY KEY,
+    resource text NOT NULL,
+    last_seen double precision NOT NULL
+);
 """
 
 
@@ -301,16 +307,24 @@ class PostgresOrchestrator:
     # ------------------------------------------------------------------------- workers
 
     def claim(self, worker: str, resource: Resource) -> Lease | None:
+        resource = check_worker_resource(resource)
         with self._txn() as t:
             self._expire(t)
             # The admitted jobs are the first max_admitted active ones, so a running job
             # is always among them.
-            # Pick, lease and mark the image running in one round trip.
+            # Note the worker on line, pick, lease and mark the image running in one round
+            # trip. A CPU worker takes GPU-preferred tasks while no GPU worker is on line.
             rows = t.run(
-                "WITH picked AS (SELECT tk.id FROM {s}.tasks tk "
+                "WITH seen AS (INSERT INTO {s}.workers (name, resource, last_seen) "
+                "VALUES (:w, :r, :now) ON CONFLICT (name) DO UPDATE "
+                "SET resource = EXCLUDED.resource, last_seen = EXCLUDED.last_seen), "
+                "picked AS (SELECT tk.id FROM {s}.tasks tk "
                 "JOIN {s}.jobs j ON j.id = tk.job_id "
                 "JOIN {s}.images i ON i.job_id = tk.job_id AND i.idx = tk.image_idx "
-                "WHERE tk.state = 'ready' AND tk.resource = :r AND tk.stage = i.stage "
+                "WHERE tk.state = 'ready' AND tk.stage = i.stage "
+                "AND (tk.resource = :r OR (tk.resource = 'gpu-preferred' AND (:r = 'gpu' "
+                "OR NOT EXISTS (SELECT 1 FROM {s}.workers "
+                "WHERE resource = 'gpu' AND last_seen >= :since)))) "
                 "AND j.state = 'running' AND i.state IN ('waiting', 'running') "
                 "ORDER BY j.seq, i.idx, tk.ready_seq LIMIT 1), "
                 "leased AS (UPDATE {s}.tasks tk SET state = 'leased', worker = :w, "
@@ -321,8 +335,10 @@ class PostgresOrchestrator:
                 "SELECT leased.id, leased.job_id, image.name, leased.stage, leased.kind, "
                 "leased.idx, leased.resource, leased.worker, leased.expires_at, "
                 "leased.attempts FROM leased, image",
-                r=Resource(resource).value,
+                r=resource.value,
                 w=worker,
+                now=t.now,
+                since=t.now - self.lease_s,
                 until=t.now + self.lease_s,
             )
             return self._to_lease(rows[0]) if rows else None
@@ -382,8 +398,11 @@ class PostgresOrchestrator:
         with self._holding(lease) as (t, job_id, image, _):
             until = t.now + self.lease_s
             t.run(
+                "WITH seen AS (UPDATE {s}.workers SET last_seen = :now WHERE name = :w) "
                 "UPDATE {s}.tasks SET expires_at = :until, "
                 "progress = COALESCE(CAST(:p AS double precision), progress) WHERE id = :id",
+                now=t.now,
+                w=lease.worker,
                 until=until,
                 p=progress,
                 id=lease.task_id,

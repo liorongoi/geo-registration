@@ -28,6 +28,8 @@ from georeg.jobs.model import (
     Lease,
     Resource,
     TaskState,
+    check_worker_resource,
+    takes,
 )
 from georeg.jobs.orchestrator import JobStateError, LeaseLostError, UnknownJobError
 
@@ -107,6 +109,8 @@ class MemoryOrchestrator:
         self._active: list[_Job] = []  # the jobs not done or stopped, in submission order
         self._order = itertools.count()
         self._lock = threading.Lock()
+        #: Each GPU worker: when it last claimed or renewed (CPU workers need no record).
+        self._gpus: dict[str, float] = {}
 
     # ------------------------------------------------------------------ submit and admit
 
@@ -137,16 +141,22 @@ class MemoryOrchestrator:
     # ------------------------------------------------------------------------- workers
 
     def claim(self, worker: str, resource: Resource) -> Lease | None:
+        resource = check_worker_resource(resource)
         with self._lock:
             self._expire()
+            if resource is Resource.GPU:
+                self._gpus[worker] = self._clock()
+                wanted = takes(resource, True)
+            else:
+                since = self._clock() - self.lease_s
+                wanted = takes(resource, any(at >= since for at in self._gpus.values()))
             for job in self._active[: self.max_admitted]:
                 if job.state is not JobState.RUNNING:
                     continue
                 for image in job.images:
                     if image.state is ImageState.PAUSED or image.state in IMAGE_ENDED:
                         continue
-                    # != so that a plain "gpu" string matches too.
-                    if image.ready and image.spec.stages[image.stage].resource == resource:
+                    if image.ready and image.spec.stages[image.stage].resource in wanted:
                         task = image.ready.popleft()
                         task.state, task.worker = TaskState.LEASED, worker
                         task.attempts += 1
@@ -185,6 +195,8 @@ class MemoryOrchestrator:
                 task.progress = progress
             if message:
                 image.message = message
+            if lease.worker in self._gpus:
+                self._gpus[lease.worker] = self._clock()
             self._lease_until(task, self._clock() + self.lease_s)
             return self._lease(job, image, task)
 

@@ -24,7 +24,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 
-from georeg.jobs.model import Lease, Resource
+from georeg.jobs.model import Lease, Resource, check_worker_resource
 from georeg.jobs.orchestrator import LeaseLostError, Orchestrator
 
 log = logging.getLogger(__name__)
@@ -87,7 +87,7 @@ class Worker:
             raise ValueError(f"poll_s must be positive, got {poll_s}")
         self.orchestrator = orchestrator
         self.name = name
-        self.resource = Resource(resource)
+        self.resource = check_worker_resource(resource)
         self.handlers = dict(handlers)
         self.poll_s = poll_s
         self._cv = threading.Condition()
