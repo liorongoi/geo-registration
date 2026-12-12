@@ -31,7 +31,7 @@ import shutil
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Final
 
@@ -172,34 +172,36 @@ class MissionTasks:
 
     # ----------------------------------------------------------------------- the mission
 
+    def _per_job[T](self, cache: OrderedDict[str, T], job_id: str, load: Callable[[], T]) -> T:
+        """``cache``'s entry for the job, loaded once (the most recent jobs' are kept)."""
+        with self._lock:
+            if (found := cache.get(job_id)) is not None:
+                cache.move_to_end(job_id)
+                return found
+        found = load()
+        with self._lock:
+            cache[job_id] = found
+            while len(cache) > _CACHED_MISSIONS:
+                cache.popitem(last=False)
+        return found
+
     def mission(self, job_id: str) -> Mission:
-        with self._lock:
-            if (m := self._missions.get(job_id)) is not None:
-                self._missions.move_to_end(job_id)
-                return m
-        try:
-            m = Mission.model_validate_json(self.orchestrator.payload(job_id))
-        except ValueError as exc:
-            raise PermanentTaskError(f"the job carries no valid mission: {exc}") from exc
-        with self._lock:
-            self._missions[job_id] = m
-            while len(self._missions) > _CACHED_MISSIONS:
-                self._missions.popitem(last=False)
-        return m
+        def load() -> Mission:
+            try:
+                return Mission.model_validate_json(self.orchestrator.payload(job_id))
+            except ValueError as exc:
+                raise PermanentTaskError(f"the job carries no valid mission: {exc}") from exc
+
+        return self._per_job(self._missions, job_id, load)
 
     def gcps(self, m: Mission, job_id: str) -> dict[str, Gcps]:
         """The mission's GCPs, by image (none when it has no GCP file); read once per job."""
-        if m.gcps is None:
+        spec = m.gcps
+        if spec is None:
             return {}
-        with self._lock:
-            if (found := self._gcps.get(job_id)) is not None:
-                return found
-        found = read_gcps(self.roots.resolve(m.gcps.path), (i.name for i in m.images))
-        with self._lock:
-            self._gcps[job_id] = found
-            while len(self._gcps) > _CACHED_MISSIONS:
-                self._gcps.popitem(last=False)
-        return found
+        names = [i.name for i in m.images]
+        return self._per_job(self._gcps, job_id,
+                             lambda: read_gcps(self.roots.resolve(spec.path), names))  # fmt: skip
 
     def _folders(self, m: Mission, job_id: str, image: str) -> tuple[Path, Path]:
         """The image's output folder and work folder."""
@@ -239,7 +241,7 @@ class MissionTasks:
             gcps = self.gcps(m, lease.job_id).get(img.name)
             # GCPs alone where the image has control points; elsewhere automatic matching.
             only = m.gcps is not None and m.gcps.mode == "only"
-            control = gcps is not None and not gcps.check.all()
+            control = gcps is not None and gcps.has_control
             if only and not control:
                 self.orchestrator.log(lease.job_id, f"{img.name}: no GCP control points; "
                                       "matched automatically")  # fmt: skip

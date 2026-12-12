@@ -89,6 +89,15 @@ class Gcps:
     def count(self) -> int:
         return len(self.ids)
 
+    @property
+    def control(self) -> np.ndarray:
+        """Which points are control points (the rest are check points)."""
+        return ~self.check
+
+    @property
+    def has_control(self) -> bool:
+        return bool(self.control.any())
+
     def heights_from(self, heights: HeightService, size: tuple[int, int]) -> F64:
         """The points' heights, the DEM's where the file gives none; ValueError naming a
         point measured outside the image (``size``: rows, columns) or where the DEM has no
@@ -148,11 +157,13 @@ def _to_wgs84(x: F64, y: F64, epsg: int) -> tuple[F64, F64]:
     import rasterio.warp  # noqa: PLC0415 (PROJ, only when a file gives map coordinates)
     from rasterio.crs import CRS  # noqa: PLC0415
 
+    from georeg.geometry.ortho import WGS84  # noqa: PLC0415
+
     try:
         crs = CRS.from_epsg(epsg)
     except Exception as exc:  # rasterio raises its own CRSError
         raise ValueError(f"unknown CRS EPSG:{epsg}") from exc
-    lon, lat = rasterio.warp.transform(crs, CRS.from_epsg(4326), x, y)
+    lon, lat = rasterio.warp.transform(crs, WGS84, x, y)
     return np.asarray(lon, np.float64), np.asarray(lat, np.float64)
 
 
@@ -268,9 +279,9 @@ def check_gcps(
     project = model if bias is None else AdjustedRpc(model, bias)
     line, samp = project.ground_to_image(gcps.lon, gcps.lat, heights)
     res = np.column_stack([line - gcps.line, samp - gcps.samp]) * gsd_m
-    expected = np.hypot(gcps.sigma_m, CLICK_PX * gsd_m) * math.sqrt(2.0)  # radial, 1 sigma
+    expected = gcps.sigma_px(gsd_m) * gsd_m * math.sqrt(2.0)  # radial, one sigma
     radial = np.hypot(res[:, 0], res[:, 1])
-    outlier = ~(radial <= OUTLIER_SIGMAS * expected)
+    outlier = (radial > OUTLIER_SIGMAS * expected) | ~np.isfinite(radial)
     err = check_error(res[gcps.check, 1], res[gcps.check, 0])
     enough = err.n >= MIN_CHECK_POINTS
     return GcpCheck(res, outlier, err.ce90 if enough else None, err.rmse if enough else None,
@@ -279,15 +290,17 @@ def check_gcps(
 
 def report_gcps(gcps: Gcps, check: GcpCheck) -> dict[str, object]:
     """The QA JSON's ``gcps`` entry."""
+    from georeg.qa.report import finite  # noqa: PLC0415 (no JSON NaN)
+
     points = [
         {"id": gcps.ids[k], "use": "check" if gcps.check[k] else "control",
          "source": gcps.source[k].value, "source_name": gcps.source_name[k] or None,
          "accuracy_m": float(gcps.sigma_m[k]),
-         "residual_m": {"sample": float(check.residuals_m[k, 1]),
-                        "line": float(check.residuals_m[k, 0])},
+         "residual_m": {"sample": finite(float(check.residuals_m[k, 1])),
+                        "line": finite(float(check.residuals_m[k, 0]))},
          "outlier": bool(check.outlier[k])}
         for k in range(gcps.count)
     ]  # fmt: skip
     return {"control": gcps.count - check.checks, "check": check.checks,
-            "check_ce90_m": check.ce90_m, "check_rmse_m": check.rmse_m,
+            "check_ce90_m": finite(check.ce90_m), "check_rmse_m": finite(check.rmse_m),
             "outliers": int(check.outlier.sum()), "points": points}  # fmt: skip

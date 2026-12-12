@@ -185,6 +185,8 @@ class TiePoints:
         return cls(*(np.zeros(0) for _ in fields(cls)))
 
     def plus(self, other: TiePoints) -> TiePoints:
+        if not other.count:  # the usual case, with no GCPs: no copy
+            return self
         return TiePoints(*(np.concatenate([getattr(self, f.name), getattr(other, f.name)])
                            for f in fields(self)))  # fmt: skip
 
@@ -619,7 +621,7 @@ def register(
     """
     if (aoi is None) != (params.scope is RpcScope.IMAGE):
         raise ValueError("an AOI goes with RPC scope 'aoi' or 'aoi-focus', and they need one")
-    if gcp_only and (gcps is None or not (~gcps.check).any()):
+    if gcp_only and (gcps is None or not gcps.has_control):
         raise ValueError("GCPs alone need at least one control point in the image")
     dev = device or select_device()
     steep = heights.grid.steep_share(params.steep_grade)
@@ -698,9 +700,8 @@ class _Run:
     vendor_ce90_m: float
     eros_c: bool
     le90: float
+    #: The operator's GCPs, with every height filled in (the DEM's where they gave none).
     gcps: Gcps | None = None
-    #: The GCPs' heights (theirs, or the DEM's), checked to lie in the image.
-    gcp_heights: F64 | None = None
 
     @classmethod
     @contextlib.contextmanager
@@ -723,9 +724,11 @@ class _Run:
             params = dataclasses.replace(params, band=image_band(src.count, sensor, params.band))
             h0 = model.height_off
             grid = footprint_grid(src, model, ref, h0)
-            gh = gcps.heights_from(heights, (src.height, src.width)) if gcps else None
+            if gcps is not None:  # checked to lie in the image and on the DEM
+                h = gcps.heights_from(heights, (src.height, src.width))
+                gcps = dataclasses.replace(gcps, height=h)
             yield cls(*job, src, ref, model, heights, sensor, params, dev, grid,
-                      gsd_m(model, h0), vendor_ce90_m, eros_c, le90, gcps, gh)  # fmt: skip
+                      gsd_m(model, h0), vendor_ce90_m, eros_c, le90, gcps)  # fmt: skip
 
     @property
     def band(self) -> Band:
@@ -754,9 +757,9 @@ class _Run:
         inputs = GradeInputs.unsolved(self.vendor_ce90_m, eros_c=self.eros_c)
         aoi_result = None
         gcheck = None
-        if self.gcps is not None and self.gcp_heights is not None:
+        if (g := self.gcps) is not None:
             bias = fitted[0].bias if fitted is not None else None
-            gcheck = check_gcps(self.gcps, self.model, bias, self.gcp_heights, self.gsd)
+            gcheck = check_gcps(g, self.model, bias, g.height, self.gsd)
         if fitted is not None:
             fit, shift_only = fitted
             family = verifier_family([Family(self.family)])
@@ -786,7 +789,7 @@ class _Run:
                 measured, shift_only=shift_only, vendor_ce90_m=self.vendor_ce90_m,
                 eros_c=self.eros_c, verifier_ce90_m=checked,
             )  # fmt: skip
-        gcp_entry = None if gcheck is None else report_gcps(self.gcps, gcheck)  # type: ignore[arg-type]
+        gcp_entry = None if g is None or gcheck is None else report_gcps(g, gcheck)
         return RegisterResult(grade(inputs, params.grade), fit.bias if fit else None,
                               shift_only, train.count, held, ver, self.gsd,
                               self.route, self.matcher, aoi_result, self.sensor, self.band,
@@ -795,14 +798,14 @@ class _Run:
 
     def gcp_control(self) -> TiePoints:
         """The GCPs' control points as tie points of the fit (none without GCPs)."""
-        g, h = self.gcps, self.gcp_heights
-        if g is None or h is None or g.check.all():
+        g = self.gcps
+        if g is None or not g.has_control:
             return TiePoints.empty()
-        c = ~g.check
+        c = g.control
         lon, lat = g.lon[c], g.lat[c]
         mx, my = rasterio.warp.transform(WGS84, self.grid.crs, lon, lat)
-        return TiePoints(lon, lat, h[c], g.line[c], g.samp[c], np.asarray(mx), np.asarray(my),
-                         g.weights(self.gsd)[c])  # fmt: skip
+        return TiePoints(lon, lat, g.height[c], g.line[c], g.samp[c], np.asarray(mx),
+                         np.asarray(my), g.weights(self.gsd)[c])  # fmt: skip
 
 
 def _register_with(
