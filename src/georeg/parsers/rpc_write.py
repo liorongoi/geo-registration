@@ -28,11 +28,15 @@ from __future__ import annotations
 
 import math
 import shutil
+import warnings
 from enum import StrEnum
 from pathlib import Path
 from typing import BinaryIO, Final, Literal
 
 import numpy as np
+import rasterio
+import rasterio.shutil
+from rasterio.errors import NotGeoreferencedWarning
 
 from georeg.geometry.rpc import N_TERMS, RpcModel, max_image_difference
 from georeg.parsers.rpc import RpcFormatError, open_image, rpc_to_gdal_metadata, rpc_to_text
@@ -340,11 +344,37 @@ def check_image_copy(fmt: RpcFormat, image: Path) -> None:
                 raise RpcFormatError(f"{image.name}: not a GeoTIFF, so no GeoTIFF RPC tag to write")
 
 
+#: TIFF compressions that GDAL re-encodes without changing a pixel.
+_LOSSLESS: Final = frozenset({"NONE", "LZW", "DEFLATE", "ZSTD", "PACKBITS", "LZMA"})
+
+
 def _write_geotiff(model: RpcModel, image: Path, out: Path) -> None:
+    """A copy of ``image`` with ``model`` in its RPC tag. A Cloud-Optimized GeoTIFF (as
+    Planet delivers) stays one: GDAL refuses to update a COG in place, so the copy with the
+    new tag is written again by the COG driver, with the input's compression, tiles and
+    overviews, which leaves every pixel as it was. A COG with lossy compression (JPEG) is
+    updated in place instead, so no pixel is re-encoded; it is then a plain tiled GeoTIFF."""
     check_image_copy(RpcFormat.GEOTIFF, image)
-    shutil.copyfile(image, out)
-    with open_image(out, "r+") as dst:
-        dst.update_tags(ns="RPC", **rpc_to_gdal_metadata(model))
+    with open_image(image) as src:
+        layout = src.tags(ns="IMAGE_STRUCTURE")
+        compression = layout.get("COMPRESSION", "NONE").upper()
+        block = src.block_shapes[0][1]
+        predictor = layout.get("PREDICTOR", "NO")
+    as_cog = layout.get("LAYOUT") == "COG" and compression in _LOSSLESS
+    tagged = out.with_name(out.name + ".rpc.tif") if as_cog else out
+    try:
+        shutil.copyfile(image, tagged)
+        with open_image(tagged, "r+", IGNORE_COG_LAYOUT_BREAK="YES") as dst:
+            dst.update_tags(ns="RPC", **rpc_to_gdal_metadata(model))
+        if as_cog:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", NotGeoreferencedWarning)
+                rasterio.shutil.copy(tagged, out, driver="COG", COMPRESS=compression,
+                                     BLOCKSIZE=str(block), PREDICTOR=predictor,
+                                     OVERVIEWS="FORCE_USE_EXISTING")  # fmt: skip
+    finally:
+        if as_cog:
+            tagged.unlink(missing_ok=True)
 
 
 def write_rpc(model: RpcModel, out: Path, image: Path, fmt: RpcFormat | None = None) -> float:

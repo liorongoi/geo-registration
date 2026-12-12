@@ -567,3 +567,48 @@ def test_direct_fit_needs_the_ground(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(RpcModel, "image_to_ground", lambda *_, **__: Nowhere())
     with pytest.raises(RpcFormatError, match="does not reach the ground"):
         fit_direct(MODEL)
+
+
+def _cog(folder: Path, compress: str, **options: str) -> Path:
+    """A Cloud-Optimized GeoTIFF with an RPC and overviews, as Planet delivers."""
+    tif = folder / "plain.tif"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(tif, "w", driver="GTiff", width=600, height=500, count=1,
+                           dtype="uint8") as dst:  # fmt: skip
+            rng = np.random.default_rng(1)
+            dst.write(rng.integers(0, 255, (1, 500, 600), dtype=np.uint8))
+            dst.update_tags(ns="RPC", **rpc_to_gdal_metadata(MODEL))
+        out = folder / f"cog_{compress}.tif"
+        rasterio.shutil.copy(tif, out, driver="COG", COMPRESS=compress, BLOCKSIZE="256",
+                             OVERVIEWS="AUTO", **options)  # fmt: skip
+    return out
+
+
+def _pixels_and_layout(path: Path) -> tuple[np.ndarray, str | None, int]:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(path) as src:
+            return src.read(), src.tags(ns="IMAGE_STRUCTURE").get("LAYOUT"), len(src.overviews(1))
+
+
+@pytest.mark.parametrize("compress", ["DEFLATE", "LZW", "NONE"])
+def test_a_cog_copy_stays_a_cog_with_the_same_pixels(tmp_path: Path, compress: str) -> None:
+    src = _cog(tmp_path, compress)
+    out = tmp_path / "out.tif"
+    assert write_rpc(CORRECTED, out, src) == 0.0
+    assert max_error_px(CORRECTED, read_rpc(out)) < 1e-6
+    pixels, layout, overviews = _pixels_and_layout(out)
+    before, _, overviews_before = _pixels_and_layout(src)
+    assert layout == "COG"
+    assert overviews == overviews_before > 0
+    np.testing.assert_array_equal(pixels, before)
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([src.name, "out.tif", "plain.tif"])
+
+
+def test_a_lossy_cog_is_updated_without_re_encoding(tmp_path: Path) -> None:
+    src = _cog(tmp_path, "JPEG", QUALITY="75")
+    out = tmp_path / "out.tif"
+    assert write_rpc(CORRECTED, out, src) == 0.0
+    assert max_error_px(CORRECTED, read_rpc(out)) < 1e-6
+    np.testing.assert_array_equal(_pixels_and_layout(out)[0], _pixels_and_layout(src)[0])

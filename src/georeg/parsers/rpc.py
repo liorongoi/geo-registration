@@ -168,11 +168,12 @@ def _sidecar(image: Path) -> Path | None:
     return next((by_lower[n] for n in names if n in by_lower), None)
 
 
-def open_image(path: str | Path, mode: str = "r") -> DatasetReader:
-    """Open a raw image: it has an RPC, not a geotransform, so GDAL's warning is expected."""
+def open_image(path: str | Path, mode: str = "r", **options: str) -> DatasetReader:
+    """Open a raw image: it has an RPC, not a geotransform, so GDAL's warning is expected.
+    ``options`` are GDAL open options."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        return rasterio.open(path, mode)
+        return rasterio.open(path, mode, **options)
 
 
 def read_rpc(image: Path) -> RpcModel:
