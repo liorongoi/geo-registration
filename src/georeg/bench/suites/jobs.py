@@ -13,16 +13,22 @@ from georeg.bench.registry import BenchContext, Workload, register
 from georeg.jobs import ImageSpec, JobSpec, MemoryOrchestrator, Resource, StageSpec
 
 
+def full_load(jobs: int, images: int, tiles: int) -> list[JobSpec]:
+    """``jobs`` jobs of ``images`` images, each ingested on a CPU, matched in ``tiles``
+    GPU tile batches and adjusted on a CPU: the reference queue the job benchmarks use."""
+    stages = (StageSpec("ingest", Resource.CPU), StageSpec("match", Resource.GPU, tiles),
+              StageSpec("adjust", Resource.CPU))  # fmt: skip
+    return [JobSpec("bench", tuple(ImageSpec(f"i{i}", stages) for i in range(images)))
+            for _ in range(jobs)]  # fmt: skip
+
+
 @register(
     "jobs.claim_complete",
     "Queue a full job load (10 jobs of 50 images), then claim and complete every task.",
 )
 def claim_complete(ctx: BenchContext) -> Workload:
     jobs, images, tiles = (2, 5, 16) if ctx.quick else (10, 50, 160)
-    stages = (StageSpec("ingest", Resource.CPU), StageSpec("match", Resource.GPU, tiles),
-              StageSpec("adjust", Resource.CPU))  # fmt: skip
-    specs = [JobSpec("bench", tuple(ImageSpec(f"i{i}", stages) for i in range(images)))
-             for _ in range(jobs)]  # fmt: skip
+    specs = full_load(jobs, images, tiles)
     tasks = jobs * images * (tiles + 2)
 
     def run() -> object:
@@ -59,9 +65,7 @@ def pg_claim_complete(ctx: BenchContext) -> Workload:
     connect = connect_from_dsn(os.environ["GEOREG_BENCH_PG"])
 
     images, tiles = (2, 8) if ctx.quick else (10, 40)
-    stages = (StageSpec("ingest", Resource.CPU), StageSpec("match", Resource.GPU, tiles),
-              StageSpec("adjust", Resource.CPU))  # fmt: skip
-    spec = JobSpec("bench", tuple(ImageSpec(f"i{i}", stages) for i in range(images)))
+    [spec] = full_load(1, images, tiles)
     tasks = images * (tiles + 2)
     schema = f"georeg_bench_{uuid.uuid4().hex[:12]}"
     q = PostgresOrchestrator(connect, schema=schema)

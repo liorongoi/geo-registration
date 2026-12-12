@@ -278,13 +278,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
     check_local(args.host)  # before connecting to anything
     orchestrator: Orchestrator
     if args.dsn:
+        import pg8000.exceptions  # noqa: PLC0415
+
         from georeg.jobs.postgres import (  # noqa: PLC0415
             PostgresOrchestrator,
             connect_from_dsn,
         )
 
         connect = connect_from_dsn(args.dsn, os.environ.get("PGPASSWORD"))
-        orchestrator = PostgresOrchestrator(connect, schema=args.schema)
+        try:
+            orchestrator = PostgresOrchestrator(connect, schema=args.schema)
+        except pg8000.exceptions.Error as exc:
+            raise ValueError(f"cannot open the queue at {args.dsn}: {exc}") from exc
     else:
         print("warning: no --dsn: the queue is in memory and a restart empties it",
               file=sys.stderr)  # fmt: skip

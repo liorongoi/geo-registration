@@ -15,6 +15,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
+#: Upper bounds on one job, so a single submission cannot flood the queue.
+MAX_IMAGES = 10_000
+MAX_STAGES = 32
+MAX_TASKS = 100_000
+
 
 class Resource(StrEnum):
     """What a task runs on. GPU and CPU tasks are scheduled separately (FR-JOB-002)."""
@@ -90,6 +95,8 @@ class ImageSpec:
             raise ValueError("an image needs a name")
         if not self.stages:
             raise ValueError(f"image {self.name}: no stages")
+        if len(self.stages) > MAX_STAGES:
+            raise ValueError(f"image {self.name}: at most {MAX_STAGES} stages")
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +111,10 @@ class JobSpec:
             raise ValueError("a job needs an owner")
         if not self.images:
             raise ValueError("a job needs at least one image")
+        if len(self.images) > MAX_IMAGES:
+            raise ValueError(f"a job may hold at most {MAX_IMAGES} images")
+        if sum(s.tasks for i in self.images for s in i.stages) > MAX_TASKS:
+            raise ValueError(f"a job may hold at most {MAX_TASKS} tasks")
         names = [i.name for i in self.images]
         if len(set(names)) < len(names):
             raise ValueError("image names must be unique within a job")

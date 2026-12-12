@@ -23,7 +23,7 @@ dependencies = [
     "threadpoolctl>=3.8.0",
     "kornia>=0.9.2",
     "pg8000>=1.31",
-    "fastapi>=0.115",
+    "fastapi>=0.168",
     "uvicorn>=0.32",
 ]
 

@@ -3,6 +3,7 @@ leases alive, and reports the outcome to the queue."""
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 
@@ -13,10 +14,12 @@ from georeg.jobs import (
     ImageState,
     JobSpec,
     JobState,
+    Lease,
     MemoryOrchestrator,
     PermanentTaskError,
     Resource,
     StageSpec,
+    TaskCancelledError,
     TaskContext,
     Worker,
 )
@@ -98,10 +101,19 @@ def test_a_retry_that_succeeds_completes_the_task() -> None:
     assert q.status(jid).images[0].state is ImageState.SUCCEEDED
 
 
-def test_a_task_kind_without_a_handler_fails_without_retries() -> None:
+def test_a_task_kind_without_a_handler_is_left_to_other_workers() -> None:
     q = MemoryOrchestrator(max_attempts=3)
     jid = q.submit(job(StageSpec("export", CPU)))
-    assert drain(Worker(q, "w", CPU, {})) == 1
+    assert Worker(q, "old", CPU, {}).run_once()  # an older worker without the handler
+    assert q.status(jid).images[0].state is ImageState.RUNNING  # tried again, not failed
+    assert drain(Worker(q, "new", CPU, {"export": lambda ctx: None})) == 1
+    assert q.status(jid).images[0].state is ImageState.SUCCEEDED
+
+
+def test_a_task_no_worker_can_run_fails_after_max_attempts() -> None:
+    q = MemoryOrchestrator(max_attempts=3)
+    jid = q.submit(job(StageSpec("export", CPU)))
+    assert drain(Worker(q, "w", CPU, {})) == 3
     image = q.status(jid).images[0]
     assert image.state is ImageState.FAILED
     assert "no handler for task kind 'export'" in image.message
@@ -164,6 +176,104 @@ def test_a_completion_the_queue_refuses_is_ignored() -> None:
     assert q.status(jid).state is JobState.STOPPED
 
 
+def test_a_handler_that_cancels_itself_fails_and_is_retried() -> None:
+    q = MemoryOrchestrator(max_attempts=2)
+    tries: list[int] = []
+
+    def gives_up(ctx: TaskContext) -> None:
+        tries.append(ctx.lease.attempt)
+        raise TaskCancelledError("sub-step cancelled")
+
+    jid = q.submit(job(StageSpec("a", CPU)))
+    drain(Worker(q, "w", CPU, {"a": gives_up}))
+    assert len(tries) == 2
+    image = q.status(jid).images[0]
+    assert image.state is ImageState.FAILED
+    assert "the handler cancelled the task" in image.message
+
+
+def test_progress_must_be_finite() -> None:
+    q = MemoryOrchestrator()
+    q.submit(job(StageSpec("a", CPU)))
+    lease = q.claim("w", CPU)
+    assert lease is not None
+    with pytest.raises(ValueError, match="finite"):
+        TaskContext(lease).report(math.nan)
+
+
+def test_one_heartbeat_thread_serves_every_task() -> None:
+    q = MemoryOrchestrator(lease_s=0.15)
+    q.submit(job(StageSpec("a", CPU, 3)))
+    threads: set[str] = set()
+
+    def slow(ctx: TaskContext) -> None:
+        time.sleep(0.12)  # past a beat
+        threads.update(t.name for t in threading.enumerate() if "heartbeat" in t.name)
+
+    w = Worker(q, "solo", CPU, {"a": slow})
+    assert drain(w) == 3
+    assert threads >= {"solo-heartbeat"}
+    assert sum(t.name == "solo-heartbeat" for t in threading.enumerate()) == 1
+
+
+def test_close_ends_the_heartbeat_thread() -> None:
+    q = MemoryOrchestrator(lease_s=0.15)
+    q.submit(job(StageSpec("a", CPU, 2)))
+    w = Worker(q, "closing", CPU, {"a": lambda ctx: time.sleep(0.06)})
+    assert w.run_once()
+    assert any(t.name == "closing-heartbeat" for t in threading.enumerate())
+    w.close()
+    assert not any(t.name == "closing-heartbeat" for t in threading.enumerate())
+    assert w.run_once()  # a new task starts a new heartbeat
+    w.close()
+    w.close()  # closing twice is harmless
+
+
+def test_a_report_the_queue_cannot_take_is_left_to_the_lease() -> None:
+    q = MemoryOrchestrator(lease_s=0.2)
+    jid = q.submit(job(StageSpec("a", CPU)))
+    real_complete = q.complete
+    calls = iter([ConnectionError("database restarting")])
+
+    def complete(lease: Lease) -> None:
+        err = next(calls, None)
+        if err:
+            raise err
+        real_complete(lease)
+
+    q.complete = complete  # type: ignore[method-assign]
+    w = Worker(q, "w", CPU, {"a": lambda ctx: None})
+    assert w.run_once()  # the report is lost, the worker goes on
+    time.sleep(0.25)
+    assert q.expire()  # the lease ran out: the task is ready again
+    assert drain(w) == 1
+    assert q.status(jid).images[0].state is ImageState.SUCCEEDED
+
+
+def test_run_survives_a_queue_that_cannot_be_reached() -> None:
+    q = MemoryOrchestrator()
+    real_claim = q.claim
+    fails = iter([ConnectionError("down"), ConnectionError("down")])
+
+    def claim(worker: str, resource: Resource) -> Lease | None:
+        err = next(fails, None)
+        if err:
+            raise err
+        return real_claim(worker, resource)
+
+    q.claim = claim  # type: ignore[method-assign]
+    done = threading.Event()
+    stop = threading.Event()
+    q.submit(job(StageSpec("a", CPU)))
+    w = Worker(q, "w", CPU, {"a": lambda ctx: done.set()}, poll_s=0.01)
+    t = threading.Thread(target=w.run, args=(stop,))
+    t.start()
+    assert done.wait(2.0)
+    stop.set()
+    t.join(2.0)
+    assert not t.is_alive()
+
+
 def test_report_clamps_progress() -> None:
     q = MemoryOrchestrator()
     q.submit(job(StageSpec("a", CPU)))
@@ -180,7 +290,7 @@ def test_an_unreachable_queue_does_not_end_the_heartbeat() -> None:
     q = MemoryOrchestrator(lease_s=0.15)
     jid = q.submit(job(StageSpec("a", CPU)))
     real_renew = q.renew
-    fails = iter([True, False, False, False, False, False, False, False])
+    fails = iter([True])
 
     def renew(*args: object, **kw: object):  # type: ignore[no-untyped-def]
         if next(fails, False):

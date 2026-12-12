@@ -7,27 +7,38 @@ serve one PostgreSQL queue.
 
 Protection (decided by Lior, 12 Dec 2026): until AD sign-in arrives in Phase 3 the API has
 no authentication and listens only on the machine itself (:func:`serve` refuses any other
-address). The job's owner is therefore taken from the request as given.
+address). The job's owner is therefore taken from the request as given. So that a web page
+open in a browser on that machine cannot drive it either, a request must name a local host
+(no DNS rebinding) and, if it comes from a page, a local origin (no cross-site requests).
 """
 
 from __future__ import annotations
 
-import dataclasses
 import ipaddress
 import json
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Receive, Scope, Send
 
-from georeg.jobs.model import ImageSpec, JobSpec, JobStatus, Resource, StageSpec
+from georeg.jobs.model import (
+    MAX_IMAGES,
+    MAX_STAGES,
+    ImageSpec,
+    JobSpec,
+    JobStatus,
+    Resource,
+    StageSpec,
+)
 from georeg.jobs.orchestrator import JobStateError, Orchestrator, UnknownJobError
 
-#: Upper bounds on one submission, so a single request cannot flood the queue.
-MAX_IMAGES = 10_000
-MAX_STAGES = 32
-MAX_TASKS = 100_000
+#: Host names a request may carry (TrustedHostMiddleware compares them without the port).
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
 _NAME = r"^[\w][\w .:@+-]{0,199}$"  # a name, shown in logs and screens: no control characters
 
 
@@ -35,20 +46,25 @@ class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+# The request's shape and its names only: the job's rules and limits are the model's
+# (georeg.jobs.model), checked when the spec is built. The list lengths are capped here too,
+# so an oversized request is refused before it is turned into a spec.
+
+
 class StageIn(_Model):
     kind: Annotated[str, Field(pattern=_NAME)]
     resource: Resource
-    tasks: Annotated[int, Field(ge=1, le=MAX_TASKS)] = 1
+    tasks: int = 1
 
 
 class ImageIn(_Model):
     name: Annotated[str, Field(pattern=_NAME)]
-    stages: Annotated[list[StageIn], Field(min_length=1, max_length=MAX_STAGES)]
+    stages: Annotated[list[StageIn], Field(max_length=MAX_STAGES)]
 
 
 class JobIn(_Model):
     owner: Annotated[str, Field(pattern=_NAME)]
-    images: Annotated[list[ImageIn], Field(min_length=1, max_length=MAX_IMAGES)]
+    images: Annotated[list[ImageIn], Field(max_length=MAX_IMAGES)]
 
     def spec(self) -> JobSpec:
         return JobSpec(self.owner, tuple(
@@ -57,7 +73,31 @@ class JobIn(_Model):
 
 
 def _status(s: JobStatus) -> dict[str, Any]:
-    return {**dataclasses.asdict(s), "progress": s.progress}
+    # By hand: dataclasses.asdict deep-copies every value (1.5 ms against 0.4 ms on a full
+    # queue's list, the most polled request).
+    return {"job_id": s.job_id, "owner": s.owner, "state": s.state,
+            "submitted_at": s.submitted_at, "position": s.position, "progress": s.progress,
+            "images": [{"name": i.name, "state": i.state, "stage": i.stage,
+                        "tasks_done": i.tasks_done, "tasks_total": i.tasks_total,
+                        "progress": i.progress, "message": i.message} for i in s.images],
+            "events": list(s.events)}  # fmt: skip
+
+
+class _LocalOrigin:
+    """Refuses a request sent by a page from another site (its Origin header). A plain
+    ASGI layer: Starlette's decorator middleware costs about 1 ms on every request."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            origin = Headers(scope=scope).get("origin")
+            if origin is not None and urlsplit(origin).hostname not in LOCAL_HOSTS:
+                response = JSONResponse({"detail": "cross-site requests are refused"}, 403)
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
 
 
 def _json(value: object) -> Response:
@@ -69,6 +109,8 @@ def _json(value: object) -> Response:
 def create_app(orchestrator: Orchestrator) -> FastAPI:
     """The API over ``orchestrator``."""
     app = FastAPI(title="georeg coordinator", version="1", docs_url=None, redoc_url=None)
+    app.add_middleware(_LocalOrigin)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(LOCAL_HOSTS))
 
     @app.exception_handler(UnknownJobError)
     def _unknown(_: Request, exc: UnknownJobError) -> JSONResponse:
@@ -89,11 +131,8 @@ def create_app(orchestrator: Orchestrator) -> FastAPI:
     def submit(job: JobIn) -> dict[str, str]:
         try:
             spec = job.spec()
-        except ValueError as exc:  # rules the model checks itself (unique image names)
+        except ValueError as exc:  # the model's rules (limits, unique image names)
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
-        if sum(s.tasks for i in spec.images for s in i.stages) > MAX_TASKS:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
-                                f"a job may hold at most {MAX_TASKS} tasks")  # fmt: skip
         return {"job_id": orchestrator.submit(spec)}
 
     @app.get("/jobs")
@@ -109,7 +148,7 @@ def create_app(orchestrator: Orchestrator) -> FastAPI:
         job_id: str,
         action: Literal["pause", "resume", "stop", "rerun"],
         image: Annotated[str | None, Query()] = None,
-    ) -> Response:
+    ) -> None:
         if action == "rerun":
             if image is not None:
                 raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -117,12 +156,10 @@ def create_app(orchestrator: Orchestrator) -> FastAPI:
             orchestrator.rerun(job_id)
         else:
             getattr(orchestrator, action)(job_id, image)
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     @app.delete("/jobs/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
-    def delete(job_id: str) -> Response:
+    def delete(job_id: str) -> None:
         orchestrator.delete(job_id)
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     return app
 

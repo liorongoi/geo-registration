@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
+import pg8000.exceptions
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
 
 from georeg.cli import main
 from georeg.coordinator import api
-from georeg.jobs import MemoryOrchestrator, Resource, TaskContext, Worker, postgres
+from georeg.jobs import MemoryOrchestrator, Resource, TaskContext, Worker, model, postgres
 
 
 def stages(*kinds: str, resource: str = "cpu", tasks: int = 1) -> list[dict[str, Any]]:
@@ -30,7 +31,7 @@ def queue() -> MemoryOrchestrator:
 
 @pytest.fixture
 def client(queue: MemoryOrchestrator) -> TestClient:
-    return TestClient(api.create_app(queue))
+    return TestClient(api.create_app(queue), base_url="http://127.0.0.1:8000")
 
 
 def submit(client: TestClient, **kw: Any) -> str:
@@ -144,7 +145,7 @@ def test_bad_submissions_are_refused(client: TestClient, bad: dict[str, Any]) ->
 def test_a_job_may_not_exceed_the_task_limit(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(api, "MAX_TASKS", 5)
+    monkeypatch.setattr(model, "MAX_TASKS", 5)
     r = client.post("/jobs", json=body(images=2, tasks=2))  # 8 tasks
     assert r.status_code == 422
     assert "at most 5 tasks" in r.json()["detail"]
@@ -190,14 +191,48 @@ def test_the_cli_refuses_a_network_address(capsys: pytest.CaptureFixture[str]) -
 
 
 def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> None:
-    made: list[tuple[str, str]] = []
+    made: list[str] = []
 
     class Fake:
         def __init__(self, connect: object, *, schema: str) -> None:
-            made.append((schema, "connect"))
+            made.append(schema)
 
     monkeypatch.setattr(postgres, "PostgresOrchestrator", Fake)
     monkeypatch.setattr(api, "serve", lambda q, host, port: None)
     monkeypatch.setenv("PGPASSWORD", "x")
     assert main(["serve", "--dsn", "u@h:1/d", "--schema", "s1"]) == 0
-    assert made == [("s1", "connect")]
+    assert made == ["s1"]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{"host": "attacker.example"}, {"host": "192.168.1.10:8000"}],
+)
+def test_requests_for_another_host_are_refused(client: TestClient, headers: dict[str, str]) -> None:
+    """DNS rebinding: a page whose name now points at 127.0.0.1 still sends its own name."""
+    assert client.get("/jobs", headers=headers).status_code == 400
+    assert client.post("/jobs", json=body(), headers=headers).status_code == 400
+
+
+def test_cross_site_requests_are_refused(client: TestClient) -> None:
+    jid = submit(client)
+    r = client.post(f"/jobs/{jid}/stop", headers={"origin": "https://attacker.example"})
+    assert r.status_code == 403
+    assert client.get(f"/jobs/{jid}").json()["state"] == "running"
+
+
+@pytest.mark.parametrize("origin", ["http://localhost:3000", "http://127.0.0.1:8000"])
+def test_local_pages_may_call_the_api(client: TestClient, origin: str) -> None:
+    jid = submit(client)
+    assert client.post(f"/jobs/{jid}/pause", headers={"origin": origin}).status_code == 204
+
+
+def test_the_cli_reports_a_queue_it_cannot_open(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def refuse(*args: object, **kw: object) -> None:
+        raise pg8000.exceptions.InterfaceError("password authentication failed")
+
+    monkeypatch.setattr(postgres, "PostgresOrchestrator", refuse)
+    assert main(["serve", "--dsn", "u@h:1/d"]) == 1
+    assert "cannot open the queue at u@h:1/d" in capsys.readouterr().err

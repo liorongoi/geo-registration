@@ -796,7 +796,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "fastapi", specifier = ">=0.115" },
+    { name = "fastapi", specifier = ">=0.168" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "kornia", specifier = ">=0.9.2" },
     { name = "numba", specifier = ">=0.61" },
