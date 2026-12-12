@@ -32,6 +32,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from georeg.geometry._kernels import F64, JIT, JIT_INLINE, flatten_broadcast
+from georeg.geometry.height import M_PER_DEG
 
 #: Number of terms in each RPC00B cubic polynomial.
 N_TERMS: Final = 20
@@ -386,3 +387,14 @@ class RpcModel:
             (iters > 0).reshape(shape),
             int(iters.max(initial=0)),
         )
+
+
+def gsd_m(model: RpcModel, height: float) -> float:
+    """Mean ground size of one image pixel at the scene centre, in metres."""
+    lc, sc = model.line_off, model.samp_off
+    g = model.image_to_ground([lc, lc + 1.0, lc], [sc, sc, sc + 1.0], [height] * 3)
+    if not g.converged.all():
+        raise ValueError("the scene centre does not project to the ground")
+    k, coslat = M_PER_DEG, math.cos(math.radians(float(g.lat[0])))
+    d = [math.hypot((g.lon[i] - g.lon[0]) * k * coslat, (g.lat[i] - g.lat[0]) * k) for i in (1, 2)]
+    return 0.5 * (d[0] + d[1])

@@ -43,9 +43,9 @@ from georeg.geometry.bias import (
     fit_bias,
     fold_bias,
 )
-from georeg.geometry.height import M_PER_DEG, HeightService
+from georeg.geometry.height import HeightService
 from georeg.geometry.ortho import WGS84, Band, TargetGrid, orthorectify, read_reference
-from georeg.geometry.rpc import RpcModel
+from georeg.geometry.rpc import RpcModel, gsd_m
 from georeg.matching.route import (
     MATCHERS,
     ROMA,
@@ -242,17 +242,6 @@ def write_crop(
         warnings.simplefilter("ignore", NotGeoreferencedWarning)
         with rasterio.open(out, "w", **profile) as dst:
             dst.write(data)
-
-
-def gsd_m(model: RpcModel, height: float) -> float:
-    """Mean ground size of one image pixel at the scene centre, in metres."""
-    lc, sc = model.line_off, model.samp_off
-    g = model.image_to_ground([lc, lc + 1.0, lc], [sc, sc, sc + 1.0], [height] * 3)
-    if not g.converged.all():
-        raise ValueError("the scene centre does not project to the ground")
-    k, coslat = M_PER_DEG, math.cos(math.radians(float(g.lat[0])))
-    d = [math.hypot((g.lon[i] - g.lon[0]) * k * coslat, (g.lat[i] - g.lat[0]) * k) for i in (1, 2)]
-    return 0.5 * (d[0] + d[1])
 
 
 def _corners(src: DatasetReader, model: RpcModel, heights: list[float]) -> tuple[F64, F64]:
@@ -521,10 +510,20 @@ def prepare(
     ``dem`` (with ``geoid``, if the DEM's heights are above it). The band is chosen (or
     refused) before the DEM is read."""
     model = read_rpc_text(rpc) if rpc else read_rpc(image)
-    with open_image(image) as src:
+    with open_image(image) as src:  # opened once: it may be on a network share
         band = image_band(src.count, read_metadata(src), bands)
         bounds = footprint_bounds(src, model)
     return model, band, HeightService.from_files(dem, geoid, bounds)
+
+
+def footprint_heights(
+    image: Path, model: RpcModel, dem: Sequence[Path], geoid: Path | None = None
+) -> HeightService:
+    """The heights over ``image``'s footprint (seen through ``model``) from the DEM tiles
+    ``dem``, with ``geoid`` if the DEM's heights are above it."""
+    with open_image(image) as src:
+        bounds = footprint_bounds(src, model)
+    return HeightService.from_files(dem, geoid, bounds)
 
 
 def register(

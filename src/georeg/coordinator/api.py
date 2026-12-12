@@ -42,6 +42,7 @@ from georeg.jobs.model import (
 )
 from georeg.jobs.orchestrator import JobStateError, Orchestrator, UnknownJobError
 from georeg.jobs.storage import StorageRoots, split
+from georeg.settings import ChangedBy, MemorySettings, Settings, SettingsStore
 
 #: Host names a request may carry (TrustedHostMiddleware compares them without the port).
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
@@ -65,6 +66,11 @@ class StageIn(_Model):
 class ImageIn(_Model):
     name: Annotated[str, Field(pattern=_NAME)]
     stages: Annotated[list[StageIn], Field(max_length=MAX_STAGES)]
+
+
+class SettingsIn(_Model):
+    settings: Settings
+    by: ChangedBy = "local"
 
 
 class JobIn(_Model):
@@ -144,10 +150,15 @@ def missing_files(mission: Mission, roots: StorageRoots) -> list[str]:
     return problems
 
 
-def create_app(orchestrator: Orchestrator, roots: StorageRoots | None = None) -> FastAPI:
+def create_app(
+    orchestrator: Orchestrator,
+    roots: StorageRoots | None = None,
+    settings: SettingsStore | None = None,
+) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
-    machine's storage roots."""
+    machine's storage roots, and take the system's ``settings`` where they set nothing."""
     roots = roots or StorageRoots()
+    store: SettingsStore = settings or MemorySettings()
     app = FastAPI(title="georeg coordinator", version="1", docs_url=None, redoc_url=None)
     app.add_middleware(_LocalOrigin)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(LOCAL_HOSTS))
@@ -180,7 +191,7 @@ def create_app(orchestrator: Orchestrator, roots: StorageRoots | None = None) ->
         if problems := missing_files(mission, roots):
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, problems[:50])
         try:
-            spec = mission.job_spec()
+            spec = mission.with_settings(store.get()).job_spec()
         except ValueError as exc:  # the model's rules (limits)
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
         return {"job_id": orchestrator.submit(spec)}
@@ -211,6 +222,23 @@ def create_app(orchestrator: Orchestrator, roots: StorageRoots | None = None) ->
     def delete(job_id: str) -> None:
         orchestrator.delete(job_id)
 
+    # The settings screen (Phase 3): the values now and their defaults; a change, noted
+    # with who made it (anyone on this machine until sign-in, then administrators only).
+
+    @app.get("/settings")
+    def settings_now() -> dict[str, Settings]:
+        return {"settings": store.get(), "defaults": Settings()}
+
+    @app.put("/settings")
+    def change_settings(change: SettingsIn) -> dict[str, Settings]:
+        store.put(change.settings, change.by)
+        return {"settings": change.settings, "defaults": Settings()}
+
+    @app.get("/settings/history")
+    def settings_history(limit: Annotated[int, Query(ge=1, le=1000)] = 100) -> Response:
+        return _json([{"at": c.at, "by": c.by, "settings": c.settings.model_dump()}
+                      for c in store.history(limit)])  # fmt: skip
+
     return app
 
 
@@ -230,9 +258,11 @@ def serve(
     host: str = "127.0.0.1",
     port: int = 8000,
     roots: StorageRoots | None = None,
+    settings: SettingsStore | None = None,
 ) -> None:
     """Run the API until interrupted."""
     check_local(host)
     import uvicorn  # noqa: PLC0415 (only the server needs it)
 
-    uvicorn.run(create_app(orchestrator, roots), host=host, port=port, log_level="info")
+    app = create_app(orchestrator, roots, settings)
+    uvicorn.run(app, host=host, port=port, log_level="info")

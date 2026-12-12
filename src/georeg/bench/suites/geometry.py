@@ -6,6 +6,8 @@ these kernels sit on the hot path of every job. They run on the CPU in float64.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 import rasterio.shutil
 import rasterio.warp
@@ -17,6 +19,9 @@ from georeg.geometry.bias import AdjustedRpc, RpcBias, fit_bias
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import Band, Resampling, TargetGrid, orthorectify
 from georeg.geometry.synthetic import SMALL_SCENE, ground_points, open_rpc_image, scene_model
+
+if TYPE_CHECKING:
+    from georeg.settings import OrthoFormat
 
 
 def _size(ctx: BenchContext) -> int:
@@ -182,3 +187,47 @@ def ortho_coarse(ctx: BenchContext) -> Workload:
 
     return Workload(run, items=grid.width * grid.height / 1e6, unit="Mpx", close=close,
                     params={"image": side, "grid": 450})  # fmt: skip
+
+
+@register(
+    "geometry.ortho_export",
+    "Orthorectified copy of a 4-band uint16 image, every band at full resolution, as a COG.",
+)
+def ortho_export(ctx: BenchContext) -> Workload:
+    return _ortho_export(ctx, "COG")
+
+
+@register(
+    "geometry.ortho_export_striped",
+    "The same orthorectified copy as a striped GeoTIFF with no overviews, for older tools.",
+)
+def ortho_export_striped(ctx: BenchContext) -> Workload:
+    return _ortho_export(ctx, "GeoTIFF-striped")
+
+
+def _ortho_export(ctx: BenchContext, layout: OrthoFormat) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    from georeg.geometry.ortho_export import write_ortho  # noqa: PLC0415
+
+    side = 1024 if ctx.quick else 4096  # image side, pixels
+    scene = SMALL_SCENE | {
+        "line_off": side / 2, "samp_off": side / 2, "line_scale": side / 2, "samp_scale": side / 2,
+    }  # fmt: skip
+    model = scene_model(scene=scene)
+    rng = np.random.default_rng(9)
+    tmp = tempfile.TemporaryDirectory(prefix="georeg-bench-")
+    folder = Path(tmp.name)
+    image = folder / "image.tif"
+    open_rpc_image(image, model, rng.integers(0, 4096, (4, side, side), dtype=np.uint16)).close()
+    dem_t = from_origin(35.20, 31.78, 0.0005, 0.0005)
+    heights = HeightService.from_dem(Grid(np.full((40, 40), 400.0, np.float32), dem_t), None)
+    out = folder / "ortho.tif"
+
+    def run() -> object:
+        return write_ortho(image, model, heights, out, crs="EPSG:32636", work=folder,
+                           layout=layout)  # fmt: skip
+
+    return Workload(run, items=side * side * 4 / 1e6, unit="Mpx", close=tmp.cleanup,
+                    params={"image": side, "bands": 4, "layout": layout})  # fmt: skip
