@@ -35,6 +35,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final
 
+import numpy as np
+
 import georeg
 from georeg.compute import ComputeDevice, select_device
 from georeg.geometry.height import HeightService
@@ -340,8 +342,12 @@ class MissionTasks:
                                         resolve(m.geoid) if m.geoid else None)  # fmt: skip
             ctx.check()
             if m.ortho is None:
+                fit, line, samp = joint.tie_fit(img.name)
+                if not np.any(fit.weights > 0):  # in the block, but its ties all fell away
+                    log(f"{img.name}: tied to no other image of the block; {stands}")
+                    return
                 ctx.report(0.4, "grading the joint correction by the tie points")
-                result = relative(image, heights, me.model, *joint.tie_fit(img.name),
+                result = relative(image, heights, me.model, fit, line, samp,
                                   vendor_ce90_m=m.vendor_ce90(img), eros_c=img.eros_c,
                                   params=params, route=own["route"],
                                   matcher=own["matcher"])  # fmt: skip
@@ -365,7 +371,9 @@ class MissionTasks:
         notes = tuple(w for w in own["warnings"] if w not in result.warnings)
         result = dataclasses.replace(result, warnings=(*result.warnings, *notes))
         f = joint.fit
+        # With no orthophoto the CE90 is the images' agreement; the vendor's is their accuracy.
         adjustment = {"mode": "joint", "relative": m.ortho is None, "images": len(joint.names),
+                      "vendor_ce90_m": m.vendor_ce90(img),
                       "tie_points": joint.tie_points, "converged": f.converged,
                       "iterations": f.iterations,
                       "own_fit": {"grade": own["grade"], "ce90_m": own["ce90_m"]}}  # fmt: skip

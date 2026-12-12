@@ -382,6 +382,7 @@ def test_a_mission_with_no_orthophoto(roots: StorageRoots) -> None:
         adj = qa["adjustment"]
         assert (adj["mode"], adj["relative"], adj["images"]) == ("joint", True, 2)
         assert adj["own_fit"]["grade"] == "F"
+        assert adj["vendor_ce90_m"] == 10
         assert (qa["grade"], qa["verified"], qa["verifier"]) == ("C", False, None)
         assert NOT_CHECKED in qa["reasons"]
         assert qa["bias"]["shift_only"]
@@ -407,6 +408,30 @@ def test_an_image_tied_to_nothing_stays_unregistered(
                for e in q.status(job_id).events)  # fmt: skip
 
 
+def test_an_image_whose_ties_fell_away_stays_unregistered(
+    roots: StorageRoots, share: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no orthophoto, a third image tied to neither of two tied images is in the solve
+    (on its vendor prior alone) but is not graded from it: it stays F."""
+    shutil.copyfile(share / "inputs" / "eo.tif", share / "inputs" / "far.tif")
+    real = registration.pair_grid
+
+    def grid(a: Any, b: Any, h: Any) -> Any:
+        names = {Path(a.src.name).name, Path(b.src.name).name}
+        return None if "far.tif" in names else real(a, b, h)
+
+    monkeypatch.setattr(registration, "pair_grid", grid)
+    q = MemoryOrchestrator()
+    images = [{"path": "inputs:eo.tif"}, {"path": "inputs:side.tif"}, {"path": "inputs:far.tif"}]
+    job_id = _submit(q, roots, adjustment=None, ortho=None, images=images)
+    _run(q, MissionTasks(q, roots))
+    out = roots.resolve("outputs:runs") / job_id
+    grades = {n: json.loads((out / n / f"{n}_qa.json").read_text())["grade"]
+              for n in ("eo", "side", "far")}  # fmt: skip
+    assert grades == {"eo": "C", "side": "C", "far": "F"}
+    assert any("far: tied to no other image" in e for e in q.status(job_id).events)
+
+
 @pytest.mark.parametrize("kw", [{"images": [{"path": "inputs:eo.tif"}]},
                                 {"adjustment": "image"}])  # fmt: skip
 def test_a_mission_with_no_orthophoto_is_a_joint_one(kw: dict[str, Any]) -> None:
@@ -415,6 +440,8 @@ def test_a_mission_with_no_orthophoto_is_a_joint_one(kw: dict[str, Any]) -> None
         Mission.model_validate(_mission(ortho=None, images=two) | kw)
     m = Mission.model_validate(_mission(ortho=None, images=two))
     assert m.joint
+    with pytest.raises(ValidationError, match="ortho"):  # left out: never by accident
+        Mission.model_validate({k: v for k, v in _mission(images=two).items() if k != "ortho"})
     assert m.inputs() == ["inputs:eo.tif", "inputs:side.tif", "height:dem.tif"]
 
 

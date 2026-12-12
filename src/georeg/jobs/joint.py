@@ -40,6 +40,8 @@ _CONTROL: Final = "control.npz"
 _META: Final = "joint.json"
 _PAIR: Final = "pair_{}.npz"
 _GOOD: Final = frozenset("ABC")
+#: Changed whenever what the block cache holds changes.
+_CACHE_FORMAT: Final = b"block cache 2\0"
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,8 +227,9 @@ def solve_once(work_of: dict[str, Path], cache: Path, *, huber_px: float) -> Joi
 
 
 def _key(work_of: dict[str, Path]) -> str:
-    """Which images can join the block, and when each kept its part."""
-    h = hashlib.sha256()
+    """Which images can join the block, and when each kept its part; and the cache's
+    format, so a cache an earlier version wrote is solved again."""
+    h = hashlib.sha256(_CACHE_FORMAT)
     for name, work in work_of.items():
         with contextlib.suppress(FileNotFoundError):
             st = (work / OWN_REPORT).stat()

@@ -124,10 +124,11 @@ class OrthoExport(MissionModel):
 class Mission(MissionModel):
     owner: Name
     images: Annotated[tuple[MissionImage, ...], Field(min_length=1, max_length=MAX_IMAGES)]
-    #: The orthophoto the images are registered to. None: the images are adjusted to each
+    #: The orthophoto the images are registered to; required, so that leaving it out is
+    #: never an accident. None (given as null): the images are adjusted to each
     #: other alone, with the vendor's accuracy as the block's anchor; each is graded C at
     #: best and marked as not checked against an orthophoto (Lior, 12 Dec).
-    ortho: StoredPath | None = None
+    ortho: StoredPath | None
     dem: Annotated[tuple[StoredPath, ...], Field(min_length=1, max_length=MAX_DEM_TILES)]
     #: The geoid grid, when the DEM's heights are above the geoid.
     geoid: StoredPath | None = None
