@@ -219,6 +219,7 @@ def test_cli_register(cli_args: list[str], tmp_path: Path) -> None:
     assert rep["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
     assert rep["verifier"]["family"] == "area"
     assert rep["ce90_m"] < 1.0
+    assert rep["target_ce90_m"] == 3.0  # the default gate
     assert "rpc_out" not in rep
 
 
@@ -250,13 +251,32 @@ def test_cli_errors(
     assert "not a regular file" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args([*base[:-1], "-1"])
+    for target in ("2.9", "10.5", "nan"):
+        with pytest.raises(SystemExit):
+            cli.build_parser().parse_args([*base, "--target-ce90", target])
+    assert "3 to 10 m" in capsys.readouterr().err
+    assert cli.build_parser().parse_args([*base, "--target-ce90", "5"]).target_ce90 == 5.0
+
+
+def test_cli_sets_the_mission_target(cli_args: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[RegisterParams] = []
+
+    def stop(*_: object, params: RegisterParams, **__: object) -> None:
+        seen.append(params)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(cli, "register", stop)
+    with pytest.raises(RuntimeError, match="stop"):
+        cli.main([*cli_args, "--vendor-ce90", "10", "--target-ce90", "10"])
+    assert (seen[0].grade.target_m, seen[0].verify.outlier_floor_m) == (10.0, 10.0)
 
 
 def test_report_without_a_fit() -> None:
     r = RegisterResult(
         grade(GradeInputs.unsolved(5.0)), None, False, 0, 0, None, 1.0, "cpu", "sift"
     )
-    rep = cli.report(Path("x.tif"), r)
+    rep = cli.report(Path("x.tif"), r, 5.0)
+    assert rep["target_ce90_m"] == 5.0
     assert (rep["grade"], rep["bias"], rep["verifier"], rep["ce90_m"]) == ("F", None, None, None)
     json.dumps(rep, allow_nan=False)
 

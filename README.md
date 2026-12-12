@@ -1,7 +1,8 @@
 # georeg
 
 Geo-registration of Level-1 satellite images (WorldView, Pléiades Neo, EROS C) against a
-trusted orthophoto: the app refines each image's RPC model until it meets 3 m CE90.
+trusted orthophoto: the app refines each image's RPC model until it meets the
+mission's CE90 target (`--target-ce90`: 3, 5 or 10 m; 3 m by default).
 
 This repository is in **Phase 0 (foundations)** of the implementation plan: tooling, quality
 gates, the performance benchmark and the development benchmark data. The engine starts in

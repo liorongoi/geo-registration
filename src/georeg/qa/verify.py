@@ -278,7 +278,8 @@ class VerifyParams:
     #: A block whose residual is further from the median residual than ``outlier_mad``
     #: robust standard deviations (1.4826 MAD), and more than ``outlier_floor_m``, is a
     #: false match (repetitive texture: orchards, field grids) and is not counted. The
-    #: floor is the accuracy target, so a residual within it is never called false.
+    #: floor is the accuracy target (the CLI sets it to the mission's), so a residual
+    #: within it is never called false.
     outlier_mad: float = 5.0
     outlier_floor_m: float = 3.0
     #: More rejected than this share of the measured blocks is not a few false matches

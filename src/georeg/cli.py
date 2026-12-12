@@ -38,8 +38,8 @@ from georeg.pipeline import (
     register,
     write_crop,
 )
-from georeg.qa.grade import Grade
-from georeg.qa.verify import VerifyResult
+from georeg.qa.grade import TARGET_RANGE_M, Grade, GradeParams
+from georeg.qa.verify import VerifyParams, VerifyResult
 
 #: A folded RPC must project within this of the corrected model (pixels) to be written.
 MAX_FOLD_ERROR_PX = 0.01
@@ -80,8 +80,8 @@ def _aoi(a: AoiResult | None) -> dict[str, Any] | None:
     }
 
 
-def report(image: Path, result: RegisterResult) -> dict[str, Any]:
-    """The JSON report of one run."""
+def report(image: Path, result: RegisterResult, target_m: float) -> dict[str, Any]:
+    """The JSON report of one run against the mission's CE90 target ``target_m``."""
     g, b = result.grade, result.bias
     return {
         "image": image.name,
@@ -90,6 +90,7 @@ def report(image: Path, result: RegisterResult) -> dict[str, Any]:
         "reasons": list(g.reasons),
         "review": g.review,
         "ce90_m": _finite(g.ce90_m),
+        "target_ce90_m": target_m,
         "verified": g.verified,
         "verifier": _check(result.verify),
         "bias": None
@@ -120,6 +121,16 @@ def _sensor(result: RegisterResult) -> dict[str, Any]:
         "gsd_m": _finite(m.gsd_m),
         "bands": None if m.bands is None else list(m.bands),
     }
+
+
+def _target(text: str) -> float:
+    value = _positive(text)
+    low, high = TARGET_RANGE_M
+    if not low <= value <= high:
+        raise argparse.ArgumentTypeError(
+            f"the mission's CE90 target is {low:g} to {high:g} m, got {text}"
+        )
+    return value
 
 
 def _positive(text: str) -> float:
@@ -180,11 +191,14 @@ def cmd_register(args: argparse.Namespace) -> int:
     heights = HeightService.from_files(args.dem, args.geoid, bounds)
     params = RegisterParams(tile_px=args.tile_px, nodata=args.nodata, scope=args.rpc_scope,
                             aoi_falloff=args.aoi_falloff, band=band,
-                            dem_le90_m=args.dem_le90)  # fmt: skip
+                            dem_le90_m=args.dem_le90,
+                            grade=GradeParams(target_m=args.target_ce90),
+                            # The verifier never calls a residual within the target false.
+                            verify=VerifyParams(outlier_floor_m=args.target_ce90))  # fmt: skip
     result = register(args.image, args.ortho, heights, model, vendor_ce90_m=args.vendor_ce90,
                       eros_c=args.eros_c, params=params, route=args.route,
                       matcher=args.matcher, aoi=aoi)  # fmt: skip
-    out = report(args.image, result)
+    out = report(args.image, result, args.target_ce90)
     passed = result.grade.grade < Grade.D
     status = 0 if passed else 2
     if outputs:
@@ -262,6 +276,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--geoid", type=Path, help="geoid grid; omit only for ellipsoidal DEMs")
     sp.add_argument("--dem-le90", type=_positive, default=RegisterParams().dem_le90_m,
                     metavar="M", help="DEM height error, LE90 (m); default: GLO-30's")  # fmt: skip
+    sp.add_argument("--target-ce90", type=_target, default=GradeParams().target_m,
+                    metavar="M", help="the mission's accuracy gate: CE90 against the "
+                    "orthophoto, in metres, from 3 to 10 (as 3, 5 or 10); default: 3")  # fmt: skip
     sp.add_argument("--vendor-ce90", type=_positive, required=True, metavar="M",
                     help="the vendor's stated CE90 for the image, in metres")  # fmt: skip
     sp.add_argument("--rpc", type=Path, help="RPC text file, if not found with the image")
