@@ -114,8 +114,13 @@ CREATE TABLE IF NOT EXISTS {s}.workers (
     resource text NOT NULL,
     last_seen double precision NOT NULL
 );
+CREATE INDEX IF NOT EXISTS workers_on_line ON {s}.workers (resource, last_seen);
 """
 
+
+#: A worker's row is rewritten at most this many times per lease, so idle polls are mostly
+#: reads; a GPU worker then counts as on line for 3/4 to 1 lease after its last call.
+_SEEN_EVERY = 4
 
 _POSITION = (
     "SELECT count(*) FROM {s}.jobs WHERE state IN ('queued', 'running', 'paused') AND seq < :seq"
@@ -317,7 +322,9 @@ class PostgresOrchestrator:
             rows = t.run(
                 "WITH seen AS (INSERT INTO {s}.workers (name, resource, last_seen) "
                 "VALUES (:w, :r, :now) ON CONFLICT (name) DO UPDATE "
-                "SET resource = EXCLUDED.resource, last_seen = EXCLUDED.last_seen), "
+                "SET resource = EXCLUDED.resource, last_seen = EXCLUDED.last_seen "
+                "WHERE {s}.workers.last_seen < :fresh "
+                "OR {s}.workers.resource <> EXCLUDED.resource), "
                 "picked AS (SELECT tk.id FROM {s}.tasks tk "
                 "JOIN {s}.jobs j ON j.id = tk.job_id "
                 "JOIN {s}.images i ON i.job_id = tk.job_id AND i.idx = tk.image_idx "
@@ -339,6 +346,7 @@ class PostgresOrchestrator:
                 w=worker,
                 now=t.now,
                 since=t.now - self.lease_s,
+                fresh=t.now - self.lease_s / _SEEN_EVERY,
                 until=t.now + self.lease_s,
             )
             return self._to_lease(rows[0]) if rows else None
@@ -398,10 +406,12 @@ class PostgresOrchestrator:
         with self._holding(lease) as (t, job_id, image, _):
             until = t.now + self.lease_s
             t.run(
-                "WITH seen AS (UPDATE {s}.workers SET last_seen = :now WHERE name = :w) "
+                "WITH seen AS (UPDATE {s}.workers SET last_seen = :now "
+                "WHERE name = :w AND last_seen < :fresh) "
                 "UPDATE {s}.tasks SET expires_at = :until, "
                 "progress = COALESCE(CAST(:p AS double precision), progress) WHERE id = :id",
                 now=t.now,
+                fresh=t.now - self.lease_s / _SEEN_EVERY,
                 w=lease.worker,
                 until=until,
                 p=progress,

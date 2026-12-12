@@ -498,13 +498,11 @@ def test_cpu_workers_run_gpu_preferred_tasks_while_no_gpu_is_on_line(
     clock.now += LEASE_S / 2 + 0.5
     assert q.claim("cpu1", CPU) is None
     q.complete(q.renew(gpu))
-    lease = take(q, "gpu1", GPU)
-    assert lease.image in {"c", "d"}
-    q.complete(lease)
-    clock.now += LEASE_S + 1  # the GPU machine has gone quiet
-    left = q.claim("cpu1", CPU)
-    assert left is None or left.resource is PREFER  # d (GPU only) never goes to a CPU
-    assert q.claim("cpu1", CPU) is None
+    clock.now += LEASE_S + 1  # the GPU machine has gone quiet: c falls back to the CPU
+    left = take(q, "cpu1", CPU)
+    assert (left.image, left.resource) == ("c", PREFER)
+    assert q.claim("cpu1", CPU) is None  # d (GPU only) never goes to a CPU
+    assert take(q, "gpu1", GPU).image == "d"  # it waits for a GPU to come back
 
 
 def test_workers_run_gpu_or_cpu_tasks(q: Orchestrator) -> None:

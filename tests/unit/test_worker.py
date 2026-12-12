@@ -38,6 +38,14 @@ def drain(worker: Worker) -> int:
     return n
 
 
+def test_handlers_know_what_their_worker_runs_on() -> None:
+    q = MemoryOrchestrator()
+    q.submit(job(StageSpec("k", CPU)))
+    seen: list[Resource] = []
+    Worker(q, "w", CPU, {"k": lambda ctx: seen.append(ctx.resource)}).run_once()
+    assert seen == [CPU]
+
+
 def test_tasks_run_in_stage_order_and_the_job_ends_done() -> None:
     q = MemoryOrchestrator()
     seen: list[tuple[str, int]] = []

@@ -42,7 +42,7 @@ from georeg.jobs import (
     Worker,
 )
 from georeg.jobs.mission import EXPORT, REGISTER, Mission
-from georeg.jobs.registration import MissionTasks, native_rpc
+from georeg.jobs.registration import MissionTasks, _device, native_rpc
 from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
 from georeg.parsers.rpc import open_image, read_rpc, rpc_to_text
 from georeg.parsers.rpc_write import RpcFormat, rpc_to_rpb
@@ -526,6 +526,22 @@ def test_serve_finds_the_machines_workers(
                         type("D", (), {"is_gpu": gpu}))  # fmt: skip
     assert cli.main(["serve", "--root", f"inputs={tmp_path}", "--workers", "auto"]) == 0
     assert sorted(seen) == expected
+
+
+def test_a_cpu_worker_registers_on_the_cpu() -> None:
+    """A CPU worker may take a GPU-preferred task while no GPU is on line: it must not then
+    run it on the machine's GPU, which a GPU worker may be using."""
+    assert _device(Resource.CPU).kind == "cpu"
+    assert _device(Resource.GPU) is None  # the machine's best
+
+
+def test_detection_fails_cleanly_on_a_missing_device(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("GEOREG_DEVICE", "cuda:7")
+    monkeypatch.setattr("georeg.coordinator.api.serve", lambda *a: None)
+    assert cli.main(["serve", "--root", f"inputs={tmp_path}", "--workers", "auto"]) == 1
+    assert "or pass --resource" in capsys.readouterr().err
 
 
 def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

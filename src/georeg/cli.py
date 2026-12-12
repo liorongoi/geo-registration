@@ -257,7 +257,11 @@ def _local_resources() -> list[Resource]:
     """GPU and CPU workers on a machine with a CUDA or Apple GPU; a CPU worker otherwise."""
     from georeg.compute import select_device  # noqa: PLC0415 (loads torch)
 
-    return [Resource.GPU, Resource.CPU] if select_device().is_gpu else [Resource.CPU]
+    try:
+        gpu = select_device().is_gpu
+    except RuntimeError as e:  # GEOREG_DEVICE names a device this machine lacks
+        raise ValueError(f"{e}; or pass --resource") from e
+    return [Resource.GPU, Resource.CPU] if gpu else [Resource.CPU]
 
 
 def cmd_worker(args: argparse.Namespace) -> int:

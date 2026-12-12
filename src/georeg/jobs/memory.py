@@ -41,6 +41,8 @@ LEASE_S = 60.0
 MAX_ATTEMPTS = 3
 
 _ACTIVE = JOB_ACTIVE
+#: GPU workers remembered before the ones gone quiet are dropped.
+_MAX_GPUS = 64
 
 
 @dataclass(slots=True)
@@ -149,6 +151,8 @@ class MemoryOrchestrator:
                 wanted = takes(resource, True)
             else:
                 since = self._clock() - self.lease_s
+                if len(self._gpus) > _MAX_GPUS:  # forget the machines long gone
+                    self._gpus = {w: at for w, at in self._gpus.items() if at >= since}
                 wanted = takes(resource, any(at >= since for at in self._gpus.values()))
             for job in self._active[: self.max_admitted]:
                 if job.state is not JobState.RUNNING:

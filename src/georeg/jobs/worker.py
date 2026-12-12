@@ -45,6 +45,8 @@ class TaskContext:
     """What a handler sees: its lease, a way to report progress, and the cancel flag."""
 
     lease: Lease
+    #: What the worker runs on: a CPU worker runs a GPU-preferred task on the CPU.
+    resource: Resource = Resource.GPU
     cancelled: threading.Event = field(default_factory=threading.Event)
     _progress: float | None = None
     _message: str = ""
@@ -126,7 +128,7 @@ class Worker:
         lease = self.orchestrator.claim(self.name, self.resource)
         if lease is None:
             return False
-        ctx = TaskContext(lease)
+        ctx = TaskContext(lease, self.resource)
         handler = self.handlers.get(lease.kind)
         if handler is None:
             # Retried, not failed for good: another worker of this resource (a newer
