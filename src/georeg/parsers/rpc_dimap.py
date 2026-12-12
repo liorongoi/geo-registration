@@ -135,14 +135,11 @@ def fit_direct(model: RpcModel, n: int = 15) -> tuple[np.ndarray, float]:
     height), fitted on an n^3 grid over the validity box; and its largest round-trip
     error in pixels, checked on the grid's midpoints."""
 
-    def ground(u: np.ndarray, v: np.ndarray, w: np.ndarray) -> tuple[np.ndarray, ...]:
-        line, samp = v * model.line_scale + model.line_off, u * model.samp_scale + model.samp_off
-        h = w * model.height_scale + model.height_off
-        g = model.image_to_ground(line, samp, h)
-        return line, samp, h, g.lon, g.lat
-
     u, v, w = unit_cube(n)  # column, row, height
-    _, _, _, lon, lat = ground(u, v, w)
+    g = model.image_to_ground(v * model.line_scale + model.line_off,
+                              u * model.samp_scale + model.samp_off,
+                              w * model.height_scale + model.height_off)  # fmt: skip
+    lon, lat = g.lon, g.lat
     ok = np.isfinite(lon) & np.isfinite(lat)
     if ok.sum() < 4 * N_TERMS:
         raise RpcFormatError("the model does not reach the ground over its validity box")
@@ -159,7 +156,8 @@ def fit_direct(model: RpcModel, n: int = 15) -> tuple[np.ndarray, float]:
         coeffs[:, 2 * k + 1] = np.concatenate([[1.0], sol[N_TERMS:]])
     # Round trip on points between the fitted ones: image -> ground (fit) -> image.
     u, v, w = unit_cube(n, mid=True)
-    line, samp, h, _, _ = ground(u, v, w)
+    line, samp = v * model.line_scale + model.line_off, u * model.samp_scale + model.samp_off
+    h = w * model.height_scale + model.height_off
     t = rpc_terms(u, v, w)
     lon = (t @ coeffs[:, 0]) / (t @ coeffs[:, 1]) * model.lon_scale + model.lon_off
     lat = (t @ coeffs[:, 2]) / (t @ coeffs[:, 3]) * model.lat_scale + model.lat_off
@@ -168,18 +166,35 @@ def fit_direct(model: RpcModel, n: int = 15) -> tuple[np.ndarray, float]:
     return coeffs, error
 
 
-def write_dimap(model: RpcModel, image: Path, out: Path) -> float:
-    """Copy the DIMAP ``RPC_*.XML`` found with ``image`` to ``out`` with ``model`` in it;
-    returns the refitted image-to-ground model's error in pixels (0 if the file has
-    none)."""
+def _read_dimap(
+    image: Path,
+) -> tuple[Path, bytes, dict[str, list[tuple[int, int]]], tuple[str, str, str, str]]:
+    """The DIMAP ``RPC_*.XML`` found with ``image``: its path, bytes, leaf spans (see
+    :func:`_leaf_spans`) and layout (an entry of :data:`_LAYOUTS`)."""
     source = dimap_rpc_file(image)
-    if source.stat().st_size > MAX_XML_BYTES:
+    with source.open("rb") as f:
+        data = f.read(MAX_XML_BYTES + 1)
+    if len(data) > MAX_XML_BYTES:
         raise RpcFormatError(f"{source.name}: over {MAX_XML_BYTES} bytes")
-    data = source.read_bytes()
     spans = _leaf_spans(data)
     layout = next((lay for lay in _LAYOUTS if _one(spans, f"{lay[0]}/LINE_NUM_COEFF_1")), None)
     if layout is None:
         raise RpcFormatError(f"{source.name}: no ground-to-image RPC model")
+    return source, data, spans, layout
+
+
+def check_dimap(image: Path) -> None:
+    """Raise unless the DIMAP ``RPC_*.XML`` found with ``image`` can be written: one such
+    file, at most :data:`MAX_XML_BYTES`, XML without a DOCTYPE, with a ground-to-image
+    model."""
+    _read_dimap(image)
+
+
+def write_dimap(model: RpcModel, image: Path, out: Path) -> float:
+    """Copy the DIMAP ``RPC_*.XML`` found with ``image`` to ``out`` with ``model`` in it;
+    returns the refitted image-to-ground model's error in pixels (0 if the file has
+    none)."""
+    source, data, spans, layout = _read_dimap(image)
     inverse, direct, lon_name, lat_name = layout
     values: dict[tuple[int, int], float] = {}
 
@@ -199,7 +214,10 @@ def write_dimap(model: RpcModel, image: Path, out: Path) -> float:
         span = need(f"RFM_Validity/{key}")
         value = float(getattr(model, field))
         if key in ("LINE_OFF", "SAMP_OFF"):
-            value += float(data[span[0] : span[1]]) - getattr(read, field)
+            own = _number(data[span[0] : span[1]])
+            if own is None:
+                raise RpcFormatError(f"{source.name}: {key} is not a number")
+            value += own - getattr(read, field)
         values[span] = value
     for col, name in enumerate(("LINE_NUM", "LINE_DEN", "SAMP_NUM", "SAMP_DEN")):
         for i in range(N_TERMS):

@@ -509,10 +509,14 @@ def test_dimap_errors(tmp_path: Path) -> None:
         (good.replace("<SAMP_NUM_COEFF_3>", "<SAMP_NUM_X>", 1).replace(
             "</SAMP_NUM_COEFF_3>", "</SAMP_NUM_X>", 1), "no Direct_Model/SAMP_NUM_COEFF_3"),
         (good[:-30], "not XML"),
+        (good.replace("<LINE_OFF>", "<LINE_OFF>x", 1), "LINE_OFF is not a number"),
     ):  # fmt: skip
         rpc.write_text(broken)
         with pytest.raises(RpcFormatError, match=message):
             write_rpc(CORRECTED, out, src)
+    rpc.write_text(good.replace("Inverse_Model", "Other_Model"))
+    with pytest.raises(RpcFormatError, match="no ground-to-image"):  # before the run
+        check_image_copy(RpcFormat.DIMAP, src)
     rpc.unlink()
     with pytest.raises(RpcFormatError, match="0 DIMAP"):
         check_image_copy(RpcFormat.DIMAP, _image(tmp_path / "plain.tif"))

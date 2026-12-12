@@ -338,6 +338,21 @@ def test_cli_refuses_to_overwrite_the_input_rpc(
     assert rpc_in.read_text().startswith("LINE_OFF")
 
 
+def test_cli_refuses_to_overwrite_the_dimap_rpc(
+    cli_args: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    supplier = tmp_path / "RPC_X.XML"
+    supplier.write_text("<supplier/>")
+    monkeypatch.setattr(cli, "check_image_copy", lambda *_: None)
+    monkeypatch.setattr(cli, "dimap_rpc_file", lambda _: supplier)
+    assert cli.main([*cli_args, "--vendor-ce90", "10", "--rpc-out", str(supplier)]) == 1
+    assert "must not overwrite" in capsys.readouterr().err
+    assert supplier.read_text() == "<supplier/>"
+
+
 def test_cli_refuses_to_overwrite_the_orthophoto(
     cli_args: list[str], scene: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
 ) -> None:

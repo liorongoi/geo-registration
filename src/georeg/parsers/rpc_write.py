@@ -39,7 +39,7 @@ from rasterio.errors import NotGeoreferencedWarning
 
 from georeg.geometry.rpc import N_TERMS, RpcModel, max_image_difference
 from georeg.parsers.rpc import RpcFormatError, rpc_to_gdal_metadata, rpc_to_text
-from georeg.parsers.rpc_dimap import dimap_rpc_file, write_dimap
+from georeg.parsers.rpc_dimap import check_dimap, write_dimap
 
 #: Largest error, in pixels, that rounding a model into a NITF RPC00B TRE may add. Seven
 #: significant digits leave about 1e-2 px on a 20,000-line image (a supplier's own TRE
@@ -327,11 +327,12 @@ def _write_nitf(model: RpcModel, image: Path, out: Path) -> float:
 
 def check_image_copy(fmt: RpcFormat, image: Path) -> None:
     """Raise unless ``image`` can carry an RPC written as ``fmt``: a GeoTIFF for a
-    GeoTIFF copy, a NITF with one RPC TRE for a NITF copy. Checks the headers only."""
+    GeoTIFF copy, a NITF with one RPC TRE for a NITF copy, one readable DIMAP ``RPC_*.XML``
+    with a ground-to-image model for a DIMAP copy. Checks the headers (or the XML) only."""
     if fmt is RpcFormat.NITF:
         _nitf_tre(image)
     elif fmt is RpcFormat.DIMAP:
-        dimap_rpc_file(image)
+        check_dimap(image)
     elif fmt is RpcFormat.GEOTIFF:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", NotGeoreferencedWarning)  # raw imagery
@@ -353,8 +354,10 @@ def _write_geotiff(model: RpcModel, image: Path, out: Path) -> None:
 def write_rpc(model: RpcModel, out: Path, image: Path, fmt: RpcFormat | None = None) -> float:
     """Write ``model`` to ``out`` in ``fmt`` (default: the format its name says; see the
     module notes); GeoTIFF and NITF outputs are copies of ``image``, the image whose
-    pixels the model describes, with the RPC replaced. Returns the largest change the
-    format's precision made to the model, in pixels (0 when it holds it exactly)."""
+    pixels the model describes, with the RPC replaced, and a DIMAP output a copy of its
+    ``RPC_*.XML``. Returns the largest change the format made to the model, in pixels (0
+    when it holds it exactly): for NITF the rounding of the TRE, for DIMAP the round-trip
+    error of the refitted image-to-ground model (the ground-to-image model is exact)."""
     fmt = format_for(out) if fmt is None else fmt
     if fmt is RpcFormat.NITF:
         return _write_nitf(model, image, out)
