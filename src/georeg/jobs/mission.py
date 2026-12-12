@@ -183,8 +183,8 @@ class Mission(MissionModel):
     def inputs(self) -> list[str]:
         """Every file the mission reads, as stored paths."""
         files = [p for i in self.images for p in (i.path, i.rpc) if p]
-        ortho, geoid = ([p] if p else [] for p in (self.ortho, self.geoid))
-        return [*files, *ortho, *self.dem, *geoid]
+        ortho = [self.ortho] if self.ortho else []
+        return [*files, *ortho, *self.dem, *([self.geoid] if self.geoid else [])]
 
     def image(self, name: str) -> MissionImage:
         found = self._by_name.get(name)

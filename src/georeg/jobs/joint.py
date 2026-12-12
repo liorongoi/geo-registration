@@ -60,8 +60,6 @@ class Member:
     height_sigma_m: float
     #: Tie points with the images it matched with, by image name.
     pairs: dict[str, PairTies]
-    #: A block with no orthophoto: no control, graded by its agreement with the others.
-    relative: bool = False
 
 
 def keep_member(
@@ -123,8 +121,7 @@ def member(name: str, work: Path) -> Member | None:
     if not (work / _META).exists() or not (work / OWN_REPORT).exists():
         return None  # no fit, or the register task did not finish
     meta = json.loads((work / _META).read_text())
-    relative = bool(meta.get("relative", False))
-    if not relative and json.loads((work / OWN_REPORT).read_text())["grade"] not in _GOOD:
+    if not meta["relative"] and json.loads((work / OWN_REPORT).read_text())["grade"] not in _GOOD:
         return None
     control = TiePoints(**_load(work / _CONTROL))
     prefix, suffix = _PAIR.split("{}")
@@ -132,7 +129,7 @@ def member(name: str, work: Path) -> Member | None:
              for p in work.glob(_PAIR.format("*"))}  # fmt: skip
     return Member(name, read_rpc_text(work / _VENDOR), control, int(meta["held"]),
                   bool(meta["shift_only"]), float(meta["prior_px"]),
-                  float(meta["height_sigma_m"]), pairs, relative)  # fmt: skip
+                  float(meta["height_sigma_m"]), pairs)  # fmt: skip
 
 
 def members(work_of: dict[str, Path]) -> list[Member]:

@@ -50,8 +50,8 @@ from georeg.jobs.registration import MissionTasks, _device, native_rpc
 from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
 from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc, rpc_to_text
 from georeg.parsers.rpc_write import RpcFormat, rpc_to_rpb
-from georeg.pipeline import NOT_CHECKED, RegisterParams
-from georeg.qa.grade import Grade
+from georeg.pipeline import RegisterParams
+from georeg.qa.grade import NOT_CHECKED, Grade
 from georeg.qa.metrics import CE90_PER_SIGMA, LE90_PER_SIGMA
 from georeg.settings import MemorySettings, Settings, SettingsStore
 

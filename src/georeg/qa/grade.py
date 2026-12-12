@@ -26,6 +26,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
+from typing import Final
 
 from georeg.qa.metrics import Coverage
 
@@ -104,6 +105,9 @@ class GradeInputs:
     pattern_m: float
     #: EROS C images are never published with their raw RPC (architecture).
     eros_c: bool = False
+    #: Graded by agreement with other images alone, with no orthophoto (Lior, 12 Dec):
+    #: C at best, and marked as not checked against one.
+    relative: bool = False
 
     @classmethod
     def unsolved(cls, vendor_ce90_m: float, *, eros_c: bool = False) -> GradeInputs:
@@ -134,6 +138,11 @@ class GradeResult:
     #: Send to the review queue (D and F, or verifier and estimate disagree).
     review: bool
 
+
+#: Why a relative result is graded C at best.
+NOT_CHECKED: Final = (
+    "not checked against an orthophoto: graded by its agreement with the other images"
+)
 
 _ACTIONS = {
     Grade.A: Action.PUBLISH,
@@ -185,6 +194,8 @@ def grade(m: GradeInputs, p: GradeParams = GradeParams()) -> GradeResult:
         found.append((Grade.B, f"residual pattern ({m.pattern_m:.2f} m)"))
     if not verified:
         found.append((Grade.B, "verification not possible"))
+    if m.relative:
+        found.append((Grade.C, NOT_CHECKED))
 
     g = max((f[0] for f in found), default=Grade.A)
     gap = verified and abs(ce90 - m.estimated_ce90_m) > p.review_gap_m

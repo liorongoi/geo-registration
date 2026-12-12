@@ -9,7 +9,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from georeg.qa.grade import Action, Grade, GradeInputs, GradeParams, GradeResult, grade
+from georeg.qa.grade import NOT_CHECKED, Action, Grade, GradeInputs, GradeParams, GradeResult, grade
 from georeg.qa.metrics import Coverage, _hull_area, check_error, coverage, residual_pattern
 
 # ---------------------------------------------------------------- metrics
@@ -182,6 +182,7 @@ def test_grade_a() -> None:
         ({"correction_m": 15.0}, Grade.A, None),
         ({"correction_m": 15.1}, Grade.D, "correction implausible"),
         ({"verifier_ce90_m": None}, Grade.B, "verification not possible"),
+        ({"relative": True}, Grade.C, NOT_CHECKED),
     ],
 )
 def test_grade_criteria(changes: dict[str, object], expected: Grade, reason: str | None) -> None:
@@ -194,6 +195,13 @@ def test_grade_takes_the_worst_and_lists_every_reason() -> None:
     r = _r(coverage=_cov(9), shift_only=True, pattern_z=9.0, pattern_m=2.0)
     assert r.grade == Grade.C
     assert r.reasons == ("coverage below grade A", "shift-only model", "residual pattern (2.00 m)")
+
+
+def test_a_relative_result_is_c_at_best_and_can_be_worse() -> None:
+    """A block with no orthophoto: never above C, and a poor agreement still fails."""
+    r = _r(relative=True, verifier_ce90_m=None, estimated_ce90_m=7.0)
+    assert r.grade == Grade.D
+    assert NOT_CHECKED in r.reasons
 
 
 def test_a_pattern_under_the_minimum_size_does_not_count() -> None:
