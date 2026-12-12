@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import warnings
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +14,7 @@ from rasterio.errors import NotGeoreferencedWarning
 from rasterio.rpc import RPC
 
 from georeg.geometry._kernels import F32, F64
+from georeg.geometry.block import Control, Ties
 from georeg.geometry.rpc import N_TERMS, RpcModel
 from georeg.parsers.rpc import rpc_to_gdal_metadata
 
@@ -110,3 +113,95 @@ def shifted_pair(size: int, dx: int, dy: int, seed: int = 0) -> tuple[F32, F32]:
     eo = big[m : m + size, m : m + size]
     ref = big[m - dy : m - dy + size, m - dx : m - dx + size]
     return eo, ref
+
+
+@dataclass(frozen=True, slots=True)
+class SyntheticBlock:
+    """A row of overlapping images with known errors, for the joint adjustment.
+
+    ``true`` are the exact models; ``vendor`` the same with a bias of a few pixels (shift
+    and drift), as delivered. Image ``i`` covers half of image ``i + 1``'s ground."""
+
+    true: list[RpcModel]
+    vendor: list[RpcModel]
+
+
+def synthetic_block(images: int, *, bias_px: float = 4.0, seed: int = 0) -> SyntheticBlock:
+    """``images`` small scenes (1000 x 1000 px, about 1 m) in a row, each overlapping the
+    next by half; each views the ground from its own angle (its own height parallax), so
+    tie points between them fix their ground heights only weakly, as in real blocks."""
+    rng = np.random.default_rng(seed)
+    true: list[RpcModel] = []
+    vendor: list[RpcModel] = []
+    for i in range(images):
+        scene = SMALL_SCENE | {"lon_off": SMALL_SCENE["lon_off"] + i * SMALL_SCENE["lon_scale"]}
+        model = scene_model(seed=100 + i, scene=scene)
+        c = model.coeffs.copy()
+        c[3, 0] += rng.uniform(-0.05, 0.05)  # line parallax: an along-track view angle
+        model = model.with_coeffs(c)
+        true.append(model)
+        shift = rng.normal(0.0, bias_px, 2)
+        drift = rng.normal(0.0, bias_px / 4, 2)
+        vendor.append(dataclasses.replace(
+            model,
+            line_off=model.line_off + shift[0],
+            samp_off=model.samp_off + shift[1],
+            line_scale=model.line_scale + drift[0],
+            samp_scale=model.samp_scale + drift[1],
+        ))  # fmt: skip
+    return SyntheticBlock(true, vendor)
+
+
+def block_observations(
+    block: SyntheticBlock,
+    control_images: list[int],
+    *,
+    per_image: int = 60,
+    per_pair: int = 40,
+    noise_px: float = 0.1,
+    height_error_m: float = 3.0,
+    seed: int = 0,
+) -> tuple[Control, Ties, F64]:
+    """Control points on ``control_images`` and tie points in each overlap of neighbours,
+    seen by the true models with ``noise_px`` of noise; and the ties' true ground positions
+    (points, 3). The ties start 5 m off across and up to ``height_error_m`` in height."""
+    rng = np.random.default_rng(seed)
+    true = block.true
+    c_cols: list[list[F64]] = [[] for _ in range(6)]
+    for i in control_images:
+        lon, lat, h = ground_points(true[i], per_image, seed=seed + 1 + i)
+        line, samp = true[i].ground_to_image(lon, lat, h)
+        for col, v in zip(c_cols, (np.full(per_image, float(i)), lon, lat, h, line, samp),
+                          strict=True):  # fmt: skip
+            col.append(v)
+    ci, clon, clat, ch, cl, cs = (np.concatenate(c) if c else np.zeros(0) for c in c_cols)
+    control = Control(ci.astype(np.int64), clon, clat, ch,
+                      cl + rng.normal(0, noise_px, cl.size),
+                      cs + rng.normal(0, noise_px, cs.size), np.ones(ci.size))  # fmt: skip
+    t_cols: list[list[F64]] = [[] for _ in range(4)]
+    starts: list[F64] = []
+    truth: list[F64] = []
+    first = 0
+    for i in range(len(true) - 1):
+        a, b = true[i], true[i + 1]
+        lon, lat, h = ground_points(a, per_pair * 4, seed=seed + 1000 + i)
+        keep = np.flatnonzero(np.abs(lon - b.lon_off) < 0.9 * b.lon_scale)[:per_pair]
+        lon, lat, h = lon[keep], lat[keep], h[keep]
+        for k in (i, i + 1):
+            line, samp = true[k].ground_to_image(lon, lat, h)
+            for col, v in zip(t_cols, (first + np.arange(lon.size), np.full(lon.size, k),
+                                       line, samp), strict=True):  # fmt: skip
+                col.append(np.asarray(v, dtype=np.float64))
+        truth.append(np.stack([lon, lat, h], axis=1))
+        off = rng.normal(0, 5.0 / 111_320, (2, lon.size))
+        starts.append(np.stack([lon + off[0], lat + off[1],
+                                h + rng.uniform(-height_error_m, height_error_m, lon.size)],
+                               axis=1))  # fmt: skip
+        first += lon.size
+    tp, ti, tl, ts = (np.concatenate(c) for c in t_cols)
+    st = np.concatenate(starts)
+    ties = Ties(tp.astype(np.int64), ti.astype(np.int64),
+                tl + rng.normal(0, noise_px, tl.size), ts + rng.normal(0, noise_px, ts.size),
+                np.ones(tp.size), st[:, 0], st[:, 1], st[:, 2],
+                np.full(first, max(height_error_m, 1.0)))  # fmt: skip
+    return control, ties, np.concatenate(truth)

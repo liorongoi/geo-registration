@@ -190,6 +190,28 @@ def ortho_coarse(ctx: BenchContext) -> Workload:
 
 
 @register(
+    "geometry.block_adjust",
+    "Joint bias adjustment of a 50-image strip: 300 control points per image, 200 tie "
+    "points per overlap (SRS NFR-PER-002: 50 images in one solve).",
+)
+def block_adjust(ctx: BenchContext) -> Workload:
+    from georeg.geometry.block import BlockImage, adjust_block  # noqa: PLC0415
+    from georeg.geometry.synthetic import block_observations, synthetic_block  # noqa: PLC0415
+
+    n = 6 if ctx.quick else 50
+    block = synthetic_block(n, seed=5)
+    control, ties, _ = block_observations(block, list(range(n)), per_image=300, per_pair=200,
+                                          seed=6)  # fmt: skip
+    images = [BlockImage(m, prior_px=10.0) for m in block.vendor]
+
+    def run() -> object:
+        return adjust_block(images, control, ties)
+
+    params: dict[str, object] = {"images": n, "control_per_image": 300, "ties_per_pair": 200}
+    return Workload(run, items=n, unit="images", params=params)
+
+
+@register(
     "geometry.ortho_export",
     "Orthorectified copy of a 4-band uint16 image, every band at full resolution, as a COG.",
 )
