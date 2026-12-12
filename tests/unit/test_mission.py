@@ -357,13 +357,13 @@ def test_a_repeated_export_is_done(roots: StorageRoots) -> None:
     job_id = _submit(q, roots)
     tasks = MissionTasks(q, roots)
     while (lease := q.claim("w", Resource.CPU)) is not None and lease.kind == REGISTER:
-        tasks.register(TaskContext(lease))
+        tasks.register(TaskContext(lease, Resource.CPU))
         q.complete(lease)
     assert lease is not None
-    tasks.export(TaskContext(lease))
+    tasks.export(TaskContext(lease, Resource.CPU))
     qa = roots.resolve("outputs:runs") / job_id / lease.image / f"{lease.image}_qa.json"
     before = qa.read_text()
-    tasks.export(TaskContext(lease))  # the same task again
+    tasks.export(TaskContext(lease, Resource.CPU))  # the same task again
     assert qa.read_text() == before
 
 
@@ -375,7 +375,7 @@ def test_export_needs_the_register_report(roots: StorageRoots) -> None:
     assert lease.kind == REGISTER
     export = dataclasses.replace(lease, kind=EXPORT, stage=1)
     with pytest.raises(PermanentTaskError, match="left no report"):
-        MissionTasks(q, roots).export(TaskContext(export))
+        MissionTasks(q, roots).export(TaskContext(export, Resource.CPU))
 
 
 def test_missions_are_cached_per_worker(roots: StorageRoots) -> None:

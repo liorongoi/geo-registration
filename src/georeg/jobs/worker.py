@@ -46,7 +46,7 @@ class TaskContext:
 
     lease: Lease
     #: What the worker runs on: a CPU worker runs a GPU-preferred task on the CPU.
-    resource: Resource = Resource.GPU
+    resource: Resource
     cancelled: threading.Event = field(default_factory=threading.Event)
     _progress: float | None = None
     _message: str = ""

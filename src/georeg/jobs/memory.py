@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import heapq
 import itertools
+import math
 import threading
 import time
 import uuid
@@ -41,8 +42,6 @@ LEASE_S = 60.0
 MAX_ATTEMPTS = 3
 
 _ACTIVE = JOB_ACTIVE
-#: GPU workers remembered before the ones gone quiet are dropped.
-_MAX_GPUS = 64
 
 
 @dataclass(slots=True)
@@ -111,8 +110,10 @@ class MemoryOrchestrator:
         self._active: list[_Job] = []  # the jobs not done or stopped, in submission order
         self._order = itertools.count()
         self._lock = threading.Lock()
-        #: Each GPU worker: when it last claimed or renewed (CPU workers need no record).
-        self._gpus: dict[str, float] = {}
+        #: The GPU workers, and when any of them last claimed or renewed (CPU workers need
+        #: no record: only "is a GPU on line?" is asked).
+        self._gpus: set[str] = set()
+        self._gpu_seen = -math.inf
 
     # ------------------------------------------------------------------ submit and admit
 
@@ -146,14 +147,11 @@ class MemoryOrchestrator:
         resource = check_worker_resource(resource)
         with self._lock:
             self._expire()
+            now = self._clock()
             if resource is Resource.GPU:
-                self._gpus[worker] = self._clock()
-                wanted = takes(resource, True)
-            else:
-                since = self._clock() - self.lease_s
-                if len(self._gpus) > _MAX_GPUS:  # forget the machines long gone
-                    self._gpus = {w: at for w, at in self._gpus.items() if at >= since}
-                wanted = takes(resource, any(at >= since for at in self._gpus.values()))
+                self._gpus.add(worker)
+                self._gpu_seen = now
+            wanted = takes(resource, self._gpu_seen >= now - self.lease_s)
             for job in self._active[: self.max_admitted]:
                 if job.state is not JobState.RUNNING:
                     continue
@@ -165,7 +163,7 @@ class MemoryOrchestrator:
                         task.state, task.worker = TaskState.LEASED, worker
                         task.attempts += 1
                         task.progress = 0.0
-                        self._lease_until(task, self._clock() + self.lease_s)
+                        self._lease_until(task, now + self.lease_s)
                         image.state = ImageState.RUNNING
                         return self._lease(job, image, task)
             return None
@@ -200,7 +198,7 @@ class MemoryOrchestrator:
             if message:
                 image.message = message
             if lease.worker in self._gpus:
-                self._gpus[lease.worker] = self._clock()
+                self._gpu_seen = self._clock()
             self._lease_until(task, self._clock() + self.lease_s)
             return self._lease(job, image, task)
 

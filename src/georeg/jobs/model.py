@@ -45,17 +45,16 @@ def check_worker_resource(resource: Resource | str) -> Resource:
     return r
 
 
-_TAKES = {
-    (Resource.GPU, True): frozenset((Resource.GPU, Resource.GPU_PREFERRED)),
-    (Resource.GPU, False): frozenset((Resource.GPU, Resource.GPU_PREFERRED)),
-    (Resource.CPU, True): frozenset((Resource.CPU,)),
-    (Resource.CPU, False): frozenset((Resource.CPU, Resource.GPU_PREFERRED)),
-}
+_GPU_TAKES = frozenset((Resource.GPU, Resource.GPU_PREFERRED))
+_CPU_TAKES = frozenset((Resource.CPU,))
+_CPU_TAKES_ALONE = frozenset((Resource.CPU, Resource.GPU_PREFERRED))
 
 
 def takes(worker: Resource, gpu_on_line: bool) -> frozenset[Resource]:
     """The task resources a ``worker`` of this resource claims (a set: one lookup per task)."""
-    return _TAKES[worker, gpu_on_line]
+    if worker is Resource.GPU:
+        return _GPU_TAKES
+    return _CPU_TAKES if gpu_on_line else _CPU_TAKES_ALONE
 
 
 class JobState(StrEnum):

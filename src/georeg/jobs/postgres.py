@@ -114,13 +114,46 @@ CREATE TABLE IF NOT EXISTS {s}.workers (
     resource text NOT NULL,
     last_seen double precision NOT NULL
 );
-CREATE INDEX IF NOT EXISTS workers_on_line ON {s}.workers (resource, last_seen);
 """
 
 
 #: A worker's row is rewritten at most this many times per lease, so idle polls are mostly
 #: reads; a GPU worker then counts as on line for 3/4 to 1 lease after its last call.
 _SEEN_EVERY = 4
+
+#: A claim: pick the first ready task this worker takes, lease it and mark its image
+#: running. ``{seen}`` and ``{takes}`` are filled per worker resource below.
+_CLAIM = (
+    "WITH {seen}picked AS (SELECT tk.id FROM {{s}}.tasks tk "
+    "JOIN {{s}}.jobs j ON j.id = tk.job_id "
+    "JOIN {{s}}.images i ON i.job_id = tk.job_id AND i.idx = tk.image_idx "
+    "WHERE tk.state = 'ready' AND tk.stage = i.stage AND {takes} "
+    "AND j.state = 'running' AND i.state IN ('waiting', 'running') "
+    "ORDER BY j.seq, i.idx, tk.ready_seq LIMIT 1), "
+    "leased AS (UPDATE {{s}}.tasks tk SET state = 'leased', worker = :w, "
+    "attempts = attempts + 1, progress = 0, expires_at = :until FROM picked "
+    "WHERE tk.id = picked.id RETURNING tk.*), "
+    "image AS (UPDATE {{s}}.images i SET state = 'running' FROM leased "
+    "WHERE i.job_id = leased.job_id AND i.idx = leased.image_idx RETURNING i.name) "
+    "SELECT leased.id, leased.job_id, image.name, leased.stage, leased.kind, "
+    "leased.idx, leased.resource, leased.worker, leased.expires_at, "
+    "leased.attempts FROM leased, image"
+)
+#: A GPU worker notes itself on line (its row rewritten at most _SEEN_EVERY times a lease)
+#: and takes GPU and GPU-preferred tasks.
+_CLAIM_GPU = _CLAIM.format(
+    seen="seen AS (INSERT INTO {s}.workers (name, resource, last_seen) "
+    "VALUES (:w, 'gpu', :now) ON CONFLICT (name) DO UPDATE "
+    "SET resource = 'gpu', last_seen = EXCLUDED.last_seen "
+    "WHERE {s}.workers.last_seen < :fresh OR {s}.workers.resource <> 'gpu'), ",
+    takes="tk.resource IN ('gpu', 'gpu-preferred')",
+)
+#: A CPU worker takes CPU tasks, and GPU-preferred ones while no GPU worker is on line.
+_CLAIM_CPU = _CLAIM.format(
+    seen="",
+    takes="(tk.resource = 'cpu' OR (tk.resource = 'gpu-preferred' AND NOT EXISTS "
+    "(SELECT 1 FROM {s}.workers WHERE resource = 'gpu' AND last_seen >= :since)))",
+)
 
 _POSITION = (
     "SELECT count(*) FROM {s}.jobs WHERE state IN ('queued', 'running', 'paused') AND seq < :seq"
@@ -316,38 +349,18 @@ class PostgresOrchestrator:
         with self._txn() as t:
             self._expire(t)
             # The admitted jobs are the first max_admitted active ones, so a running job
-            # is always among them.
-            # Note the worker on line, pick, lease and mark the image running in one round
-            # trip. A CPU worker takes GPU-preferred tasks while no GPU worker is on line.
+            # is always among them. Pick, lease and mark the image running in one round
+            # trip; a GPU worker also notes itself on line (see model.takes for the rule).
+            gpu = resource is Resource.GPU
             rows = t.run(
-                "WITH seen AS (INSERT INTO {s}.workers (name, resource, last_seen) "
-                "VALUES (:w, :r, :now) ON CONFLICT (name) DO UPDATE "
-                "SET resource = EXCLUDED.resource, last_seen = EXCLUDED.last_seen "
-                "WHERE {s}.workers.last_seen < :fresh "
-                "OR {s}.workers.resource <> EXCLUDED.resource), "
-                "picked AS (SELECT tk.id FROM {s}.tasks tk "
-                "JOIN {s}.jobs j ON j.id = tk.job_id "
-                "JOIN {s}.images i ON i.job_id = tk.job_id AND i.idx = tk.image_idx "
-                "WHERE tk.state = 'ready' AND tk.stage = i.stage "
-                "AND (tk.resource = :r OR (tk.resource = 'gpu-preferred' AND (:r = 'gpu' "
-                "OR NOT EXISTS (SELECT 1 FROM {s}.workers "
-                "WHERE resource = 'gpu' AND last_seen >= :since)))) "
-                "AND j.state = 'running' AND i.state IN ('waiting', 'running') "
-                "ORDER BY j.seq, i.idx, tk.ready_seq LIMIT 1), "
-                "leased AS (UPDATE {s}.tasks tk SET state = 'leased', worker = :w, "
-                "attempts = attempts + 1, progress = 0, expires_at = :until FROM picked "
-                "WHERE tk.id = picked.id RETURNING tk.*), "
-                "image AS (UPDATE {s}.images i SET state = 'running' FROM leased "
-                "WHERE i.job_id = leased.job_id AND i.idx = leased.image_idx RETURNING i.name) "
-                "SELECT leased.id, leased.job_id, image.name, leased.stage, leased.kind, "
-                "leased.idx, leased.resource, leased.worker, leased.expires_at, "
-                "leased.attempts FROM leased, image",
-                r=resource.value,
+                _CLAIM_GPU if gpu else _CLAIM_CPU,
                 w=worker,
-                now=t.now,
-                since=t.now - self.lease_s,
-                fresh=t.now - self.lease_s / _SEEN_EVERY,
                 until=t.now + self.lease_s,
+                **(
+                    {"now": t.now, "fresh": t.now - self.lease_s / _SEEN_EVERY}
+                    if gpu
+                    else {"since": t.now - self.lease_s}
+                ),
             )
             return self._to_lease(rows[0]) if rows else None
 

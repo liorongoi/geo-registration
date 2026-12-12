@@ -206,7 +206,7 @@ def test_progress_must_be_finite() -> None:
     lease = q.claim("w", CPU)
     assert lease is not None
     with pytest.raises(ValueError, match="finite"):
-        TaskContext(lease).report(math.nan)
+        TaskContext(lease, lease.resource).report(math.nan)
 
 
 def test_one_heartbeat_thread_serves_every_task() -> None:
@@ -289,7 +289,7 @@ def test_report_clamps_progress() -> None:
     q.submit(job(StageSpec("a", CPU)))
     lease = q.claim("w", CPU)
     assert lease is not None
-    ctx = TaskContext(lease)
+    ctx = TaskContext(lease, lease.resource)
     ctx.report(1.7, "x")
     assert ctx._latest() == (1.0, "x")
     ctx.report(-1)
