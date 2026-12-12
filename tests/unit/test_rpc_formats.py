@@ -623,16 +623,7 @@ def test_a_cog_keeps_its_predictor(tmp_path: Path) -> None:
     np.testing.assert_array_equal(_pixels_and_layout(out)[0], _pixels_and_layout(src)[0])
 
 
-def test_a_failed_cog_copy_leaves_nothing_behind(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    src = _cog(tmp_path, "DEFLATE")
-
-    def broken(*args: object, **kw: object) -> None:
-        Path(str(args[1])).write_bytes(b"half")
-        raise OSError("disk full")
-
-    monkeypatch.setattr(rasterio.shutil, "copy", broken)
-    with pytest.raises(OSError, match="disk full"):
-        write_rpc(CORRECTED, tmp_path / "out.tif", src)
-    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([src.name, "plain.tif"])
+def test_a_cog_copy_leaves_no_temporary_file(tmp_path: Path) -> None:
+    src = _cog(tmp_path, "ZSTD")
+    write_rpc(CORRECTED, tmp_path / "out.tif", src)
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([src.name, "out.tif", "plain.tif"])

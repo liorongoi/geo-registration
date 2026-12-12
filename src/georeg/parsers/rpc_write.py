@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import math
 import shutil
-import warnings
+import uuid
 from enum import StrEnum
 from pathlib import Path
 from typing import BinaryIO, Final, Literal
@@ -36,10 +36,15 @@ from typing import BinaryIO, Final, Literal
 import numpy as np
 import rasterio
 import rasterio.shutil
-from rasterio.errors import NotGeoreferencedWarning
 
 from georeg.geometry.rpc import N_TERMS, RpcModel, max_image_difference
-from georeg.parsers.rpc import RpcFormatError, open_image, rpc_to_gdal_metadata, rpc_to_text
+from georeg.parsers.rpc import (
+    RpcFormatError,
+    open_image,
+    quiet_georef,
+    rpc_to_gdal_metadata,
+    rpc_to_text,
+)
 from georeg.parsers.rpc_dimap import check_dimap, write_dimap
 
 #: Largest error, in pixels, that rounding a model into a NITF RPC00B TRE may add. Seven
@@ -351,35 +356,36 @@ _LOSSLESS: Final = frozenset({"NONE", "LZW", "DEFLATE", "ZSTD", "PACKBITS", "LZM
 
 def _write_geotiff(model: RpcModel, image: Path, out: Path) -> None:
     """A copy of ``image`` with ``model`` in its RPC tag. A Cloud-Optimized GeoTIFF (as
-    Planet delivers) stays one: GDAL refuses to update a COG in place, so the copy with the
-    new tag is written again by the COG driver, with the input's compression, tiles and
-    overviews, which leaves every pixel as it was. A COG with lossy compression (JPEG) is
-    updated in place instead, so no pixel is re-encoded; it is then a plain tiled GeoTIFF."""
-    check_image_copy(RpcFormat.GEOTIFF, image)
+    Planet delivers) stays one: GDAL refuses to update a COG in place, so the COG driver
+    writes the copy from an in-memory VRT of the input that carries the new tag, with the
+    input's compression, predictor, tiles and overviews: one read, one write, every pixel
+    as it was. A COG with lossy compression (JPEG) is updated in place instead, so no pixel
+    is re-encoded; it is then a plain tiled GeoTIFF."""
     with open_image(image) as src:
+        if src.driver != "GTiff":
+            raise RpcFormatError(f"{image.name}: not a GeoTIFF, so no GeoTIFF RPC tag to write")
         layout = src.tags(ns="IMAGE_STRUCTURE")
         compression = layout.get("COMPRESSION", "NONE").upper()
-        block = src.block_shapes[0][1]
+        tile = src.block_shapes[0][1]  # COG tiles are square
         # GDAL reports the TIFF predictor as its number; the COG driver takes a name.
         predictor = _PREDICTORS.get(layout.get("PREDICTOR", "1"), "NO")
-    as_cog = layout.get("LAYOUT") == "COG" and compression in _LOSSLESS
-    tagged = out.with_name(out.name + ".rpc.tif") if as_cog else out
-    try:
-        shutil.copyfile(image, tagged)
-        with open_image(tagged, "r+", IGNORE_COG_LAYOUT_BREAK="YES") as dst:
+    if layout.get("LAYOUT") != "COG" or compression not in _LOSSLESS:
+        shutil.copyfile(image, out)
+        with open_image(out, "r+", IGNORE_COG_LAYOUT_BREAK="YES") as dst:
             dst.update_tags(ns="RPC", **rpc_to_gdal_metadata(model))
-        if as_cog:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", NotGeoreferencedWarning)
-                rasterio.shutil.copy(tagged, out, driver="COG", COMPRESS=compression,
-                                     BLOCKSIZE=str(block), PREDICTOR=predictor,
-                                     OVERVIEWS="FORCE_USE_EXISTING")  # fmt: skip
-    except BaseException:
-        out.unlink(missing_ok=True)  # no half-written copy is left behind
-        raise
+        return
+    vrt = f"/vsimem/georeg_rpc_{uuid.uuid4().hex}.vrt"
+    try:
+        with quiet_georef():
+            rasterio.shutil.copy(image, vrt, driver="VRT")
+            with rasterio.open(vrt, "r+") as dst:
+                dst.update_tags(ns="RPC", **rpc_to_gdal_metadata(model))
+            rasterio.shutil.copy(vrt, out, driver="COG", COMPRESS=compression,
+                                 BLOCKSIZE=str(tile), PREDICTOR=predictor,
+                                 OVERVIEWS="FORCE_USE_EXISTING")  # fmt: skip
     finally:
-        if as_cog:
-            tagged.unlink(missing_ok=True)
+        if rasterio.shutil.exists(vrt):
+            rasterio.shutil.delete(vrt)
 
 
 def write_rpc(model: RpcModel, out: Path, image: Path, fmt: RpcFormat | None = None) -> float:
