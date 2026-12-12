@@ -85,6 +85,8 @@ class _Job:
     state: JobState = JobState.QUEUED
     paused: bool = False
     events: list[str] = field(default_factory=list)
+    #: Whether any image has a whole-job stage.
+    whole_job: bool = False
 
 
 class MemoryOrchestrator:
@@ -122,7 +124,14 @@ class MemoryOrchestrator:
 
     def submit(self, spec: JobSpec) -> str:
         with self._lock:
-            job = _Job(uuid.uuid4().hex, spec, next(self._order), self._wall(), [])
+            job = _Job(
+                uuid.uuid4().hex,
+                spec,
+                next(self._order),
+                self._wall(),
+                [],
+                whole_job=any(s.whole_job for i in spec.images for s in i.stages),
+            )
             ids = itertools.count()
             for ispec in spec.images:
                 image = _Image(ispec, [[_Task(f"{job.id}.{next(ids)}", s, i)
@@ -273,6 +282,8 @@ class MemoryOrchestrator:
 
     def _release(self, job: _Job) -> None:
         """Open the whole-job stages that every image of ``job`` has reached or ended."""
+        if not job.whole_job:
+            return  # most jobs: nothing to look at
         held = [i for i in job.images if i.held and i.state not in IMAGE_ENDED]
         if not held:
             return

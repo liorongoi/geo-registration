@@ -52,6 +52,7 @@ from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc, rpc_to_text
 from georeg.parsers.rpc_write import RpcFormat, rpc_to_rpb
 from georeg.pipeline import RegisterParams
 from georeg.qa.grade import Grade
+from georeg.qa.metrics import CE90_PER_SIGMA, LE90_PER_SIGMA
 from georeg.settings import MemorySettings, Settings, SettingsStore
 
 # ------------------------------------------------------------------------ storage roots
@@ -407,10 +408,44 @@ def test_the_block_takes_finished_images_graded_a_to_c(tmp_path: Path) -> None:
             (tmp_path / name / OWN_REPORT).write_text(json.dumps({"grade": grade}))
     block = members({n: tmp_path / n for n in "abcde"})
     assert [b.name for b in block] == ["a", "d"]
-    assert block[0].prior_px == pytest.approx(10.0 / 2.146)
-    assert block[0].height_sigma_m == pytest.approx(4.0 / 1.645)
+    assert block[0].prior_px == pytest.approx(10.0 / CE90_PER_SIGMA)
+    assert block[0].height_sigma_m == pytest.approx(4.0 / LE90_PER_SIGMA)
     clear_member(tmp_path / "a")
     assert [b.name for b in members({n: tmp_path / n for n in "ad"})] == ["d"]
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 7, 50])
+def test_each_pair_is_matched_once_and_the_work_is_shared(n: int) -> None:
+    m = Mission.model_validate(_mission(images=[{"path": f"inputs:i{k}.tif"}
+                                                for k in range(n)]))  # fmt: skip
+    pairs = [frozenset((a.name, b.name)) for a in m.images
+             for b in registration._pairs_of(m.images, a)]  # fmt: skip
+    assert len(pairs) == len(set(pairs)) == n * (n - 1) // 2
+    loads = [len(registration._pairs_of(m.images, a)) for a in m.images]
+    assert max(loads, default=0) <= n // 2
+
+
+def test_the_block_is_solved_once_per_job(
+    roots: StorageRoots, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from georeg.jobs import joint  # noqa: PLC0415
+
+    calls: list[int] = []
+    real = joint.solve
+
+    def counted(*a: Any, **kw: Any) -> Any:
+        calls.append(1)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(joint, "solve", counted)
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, adjustment="joint")
+    _run(q, MissionTasks(q, roots))
+    assert calls == [1]  # the second image's adjust task read the first one's
+    out = roots.resolve("outputs:runs") / job_id
+    for name in ("eo", "side"):
+        qa = json.loads((out / name / f"{name}_qa.json").read_text())
+        assert qa["adjustment"]["mode"] == "joint"
 
 
 def test_an_orthorectified_copy(roots: StorageRoots, share: Path) -> None:

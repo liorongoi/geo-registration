@@ -31,7 +31,7 @@ from georeg.jobs import (
     UnknownJobError,
     Worker,
 )
-from georeg.jobs.model import MAX_PAYLOAD_BYTES
+from georeg.jobs.model import IMAGE_ENDED, MAX_PAYLOAD_BYTES
 from georeg.jobs.postgres import PostgresOrchestrator
 
 GPU, CPU = Resource.GPU, Resource.CPU
@@ -623,9 +623,6 @@ OPS = st.lists(
 )
 
 
-_ENDED = frozenset({ImageState.SUCCEEDED, ImageState.FAILED, ImageState.STOPPED})
-
-
 def _step(
     q: Orchestrator, clock: Clock, held: dict[str, Lease], *, op: str, n: int, jid: str
 ) -> None:
@@ -638,7 +635,7 @@ def _step(
             held[lease.task_id] = lease
             if lease.kind == "solve":  # a whole-job stage: no open image is behind it
                 images = q.status(lease.job_id).images
-                assert all(i.stage >= lease.stage for i in images if i.state not in _ENDED)
+                assert all(i.stage >= lease.stage for i in images if i.state not in IMAGE_ENDED)
     elif op in ("complete", "fail") and held:
         lease = held.pop(sorted(held)[n % len(held)])
         if op == "complete":
@@ -658,7 +655,7 @@ def _step(
           suppress_health_check=[HealthCheck.function_scoped_fixture])  # fmt: skip
 @given(ops=OPS)
 def test_invariants_under_any_sequence(make: Factory, ops: list[tuple[str, int]]) -> None:
-    ended = {ImageState.SUCCEEDED, ImageState.FAILED, ImageState.STOPPED}
+    ended = IMAGE_ENDED
     clock = Clock()
     q = make(max_admitted=2, lease_s=LEASE_S, max_attempts=2, clock=clock)
     ids = [q.submit(job(scene("a"), scene("b"))) for _ in range(2)]

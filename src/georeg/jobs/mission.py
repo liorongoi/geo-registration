@@ -8,7 +8,8 @@ image runs two or three stages,
 1. ``register`` (one task): orthorectify, match, fit the RPC bias, verify and grade
    (:func:`georeg.pipeline.register`): on a GPU worker when one is on line and on a CPU
    worker otherwise; only on a GPU or only on a CPU when the mission names that route;
-   in a joint mission, also match the image with each later image that overlaps it;
+   in a joint mission, also match the image with about half the others that overlap it
+   (each pair once);
 2. ``adjust``, joint missions only (one task, CPU), once every image has registered or
    failed: the joint adjustment of the images (:mod:`georeg.jobs.joint`), whose
    correction of the image is then checked and graded as its own fit was;

@@ -785,14 +785,15 @@ def _next_stage(t: _Txn, job_id: str, image: int, stage: int) -> None:
 def _release(t: _Txn, job_id: str) -> None:
     """Open the whole-job stages that every image of the job has reached or ended."""
     rows = t.run(
-        "SELECT i.idx, i.stage FROM {s}.images i WHERE i.job_id = :j "
-        "AND i.state NOT IN ('stopped', 'succeeded', 'failed') "
+        "WITH behind AS (SELECT min(stage) AS st FROM {s}.images WHERE job_id = :j "
+        "AND state <> ALL(CAST(:ended AS text[]))) "
+        "SELECT i.idx, i.stage FROM {s}.images i, behind WHERE i.job_id = :j "
+        "AND i.state <> ALL(CAST(:ended AS text[])) AND i.stage <= behind.st "
         "AND EXISTS (SELECT 1 FROM {s}.tasks tk WHERE tk.job_id = i.job_id "
         "AND tk.image_idx = i.idx AND tk.stage = i.stage AND tk.whole_job "
-        "AND tk.state = 'blocked') "
-        "AND i.stage <= (SELECT min(o.stage) FROM {s}.images o WHERE o.job_id = i.job_id "
-        "AND o.state NOT IN ('stopped', 'succeeded', 'failed')) ORDER BY i.idx",
+        "AND tk.state = 'blocked') ORDER BY i.idx",
         j=job_id,
+        ended=list(_ENDED),
     )
     for idx, stage in rows:
         _open_stage(t, job_id, idx, stage)

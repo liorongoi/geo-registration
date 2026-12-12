@@ -47,6 +47,35 @@ def claim_complete(ctx: BenchContext) -> Workload:
                     params={"jobs": jobs, "images": images, "tiles": tiles})  # fmt: skip
 
 
+@register(
+    "jobs.claim_complete_joint",
+    "As jobs.claim_complete, with a whole-job stage after matching (a joint mission's "
+    "adjust): the queue holds each image there until every image of its job arrives.",
+)
+def claim_complete_joint(ctx: BenchContext) -> Workload:
+    jobs, images, tiles = (2, 5, 16) if ctx.quick else (10, 50, 160)
+    stages = (StageSpec("ingest", Resource.CPU), StageSpec("match", Resource.GPU, tiles),
+              StageSpec("adjust", Resource.CPU, whole_job=True))  # fmt: skip
+    specs = [JobSpec("bench", tuple(ImageSpec(f"i{i}", stages) for i in range(images)))
+             for _ in range(jobs)]  # fmt: skip
+    tasks = jobs * images * (tiles + 2)
+
+    def run() -> object:
+        q = MemoryOrchestrator(max_admitted=jobs)
+        for spec in specs:
+            q.submit(spec)
+        done = 0
+        while done < tasks:
+            for resource in (Resource.CPU, Resource.GPU):
+                while (lease := q.claim("w", resource)) is not None:
+                    q.complete(lease)
+                    done += 1
+        return done
+
+    return Workload(run, items=tasks / 1e3, unit="ktasks",
+                    params={"jobs": jobs, "images": images, "tiles": tiles})  # fmt: skip
+
+
 def _pg_missing() -> str | None:
     return None if os.environ.get("GEOREG_BENCH_PG") else "set GEOREG_BENCH_PG (user@host:port/db)"
 
