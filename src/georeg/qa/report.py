@@ -7,13 +7,37 @@ import math
 import uuid
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from georeg.pipeline import AoiResult, RegisterResult
-from georeg.qa.verify import VerifyResult
+if TYPE_CHECKING:  # the report needs no engine at run time
+    from georeg.geometry.bias import FoldedRpc
+    from georeg.geometry.rpc import RpcModel
+    from georeg.pipeline import AoiResult, RegisterResult
+    from georeg.qa.verify import VerifyResult
 
 #: A folded RPC must project within this of the corrected model (pixels) to be written.
 MAX_FOLD_ERROR_PX = 0.01
+
+
+def writable_rpc(
+    model: RpcModel, result: RegisterResult
+) -> tuple[FoldedRpc | None, str | None, float | None]:
+    """The corrected RPC to write for ``result`` (the vendor's ``model`` with the fitted
+    bias folded in), or None with the reason when there is none to write: grades D and F
+    get none (FR-OUT-010, reason None), nor does a fit that failed or folds badly. Also
+    the fold's error in pixels (None without a fold, or when it is not finite)."""
+    from georeg.pipeline import corrected_rpc  # noqa: PLC0415 (the engine, when used)
+    from georeg.qa.grade import Grade  # noqa: PLC0415
+
+    if result.grade.grade >= Grade.D:
+        return None, None, None
+    folded = corrected_rpc(model, result)
+    if folded is None:
+        return None, "no bias was fitted", None
+    fold_px = finite(folded.max_error_px)
+    if not folded.max_error_px <= MAX_FOLD_ERROR_PX:
+        return None, f"fold is off by {folded.max_error_px:.3g} px", fold_px
+    return folded, None, fold_px
 
 
 def finite(x: float | None) -> float | None:

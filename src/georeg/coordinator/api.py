@@ -15,18 +15,22 @@ open in a browser on that machine cannot drive it either, a request must name a 
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+from collections import defaultdict
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from georeg.jobs.mission import Mission
+from georeg.jobs.mission import NAME_PATTERN, Mission, MissionModel
 from georeg.jobs.model import (
     MAX_IMAGES,
     MAX_STAGES,
@@ -37,15 +41,14 @@ from georeg.jobs.model import (
     StageSpec,
 )
 from georeg.jobs.orchestrator import JobStateError, Orchestrator, UnknownJobError
-from georeg.jobs.storage import StorageRoots
+from georeg.jobs.storage import StorageRoots, split
 
 #: Host names a request may carry (TrustedHostMiddleware compares them without the port).
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
-_NAME = r"^[\w][\w .:@+-]{0,199}$"  # a name, shown in logs and screens: no control characters
-
-
-class _Model(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+_NAME = NAME_PATTERN
+_Model = MissionModel
+#: A folder holding this many of a mission's files is listed instead of looked up file by file.
+_LIST_FROM = 8
 
 
 # The request's shape and its names only: the job's rules and limits are the model's
@@ -111,17 +114,28 @@ def _json(value: object) -> Response:
 def missing_files(mission: Mission, roots: StorageRoots) -> list[str]:
     """What the mission names that this machine cannot find: unknown roots, missing input
     files, a missing output root. The coordinator sees the same shared storage as the
-    workers, so a mistyped path is refused at submission, not found by a worker later."""
+    workers, so a mistyped path is refused at submission, not found by a worker later.
+
+    A folder holding many of the files is listed once rather than each file looked up: on
+    a network share every look-up is a round trip."""
     problems: list[str] = []
-    inputs = [m for i in mission.images for m in (i.path, i.rpc) if m]
-    inputs += [mission.ortho, *mission.dem, *([mission.geoid] if mission.geoid else [])]
-    for stored in inputs:
+    by_folder: dict[Path, list[tuple[str, Path]]] = defaultdict(list)
+    for stored in mission.inputs():
         try:
-            if not roots.resolve(stored).is_file():
-                problems.append(f"{stored}: no such file")
+            path = roots.resolve(stored)
         except ValueError as exc:
             problems.append(str(exc))
-    root = mission.output.partition(":")[0]
+            continue
+        by_folder[path.parent].append((stored, path))
+    for folder, files in by_folder.items():
+        listed: set[str] = set()
+        if len(files) >= _LIST_FROM:
+            with contextlib.suppress(OSError), os.scandir(folder) as entries:
+                listed = {e.name for e in entries if e.is_file()}
+        # Not listed (a few files, or another case on a case-blind share): look it up.
+        problems += [f"{stored}: no such file" for stored, path in files
+                     if path.name not in listed and not path.is_file()]  # fmt: skip
+    root = split(mission.output)[0]
     try:
         if not roots.folder(root).is_dir():
             problems.append(f"output root {root}: no such folder")

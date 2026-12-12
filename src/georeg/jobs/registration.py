@@ -21,7 +21,6 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
-import re
 import shutil
 import threading
 import time
@@ -35,36 +34,39 @@ from georeg.jobs.mission import EXPORT, REGISTER, Mission, MissionImage
 from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
 from georeg.jobs.worker import Handler, PermanentTaskError, TaskContext
-from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc_text, rpc_to_text
+from georeg.parsers.rpc import (
+    RpcFormatError,
+    find_sidecar,
+    open_image,
+    read_rpc_text,
+    rpc_to_text,
+)
+from georeg.parsers.rpc_dimap import RPC_XML_NAME
 from georeg.parsers.rpc_write import RpcFormat, format_for, write_rpc
-from georeg.pipeline import RegisterParams, corrected_rpc, prepare, register
-from georeg.qa.grade import Grade, GradeParams
-from georeg.qa.report import MAX_FOLD_ERROR_PX, atomic_write, finite, report
+from georeg.pipeline import RegisterParams, prepare, register
+from georeg.qa.grade import GradeParams
+from georeg.qa.report import atomic_write, report, writable_rpc
 from georeg.qa.verify import VerifyParams
 
 #: Missions kept parsed per worker (a worker runs one or two jobs at a time).
 _CACHED_MISSIONS: Final = 16
-_RPC_XML: Final = re.compile(r"^RPC_.*\.XML$", re.IGNORECASE)
+#: The ends of sidecar names GDAL reads an RPC from: .RPB, _RPC.TXT, KOMPSAT and EROS .RPC
+#: (other .txt files, such as Maxar's README, are not RPCs).
+_SIDECAR_ENDS: Final = (".rpb", "_rpc.txt", ".rpc")
 _WORK: Final = ".work"
 
 
 def native_rpc(image: Path, sidecar: Path | None) -> tuple[str, RpcFormat] | None:
     """The file name and format the supplier delivered ``image``'s RPC in, when it is a
-    file of its own (``sidecar`` if given, else one GDAL read with the image); None when
-    the RPC is embedded in the image."""
-    if sidecar is not None:
-        return sidecar.name, format_for(sidecar)
-    with open_image(image) as src:
-        files = [Path(f) for f in src.files[1:]]
-    for f in files:
-        name = f.name.lower()
-        if name.endswith(".rpb"):
-            return f.name, RpcFormat.RPB
-        if name.endswith(("_rpc.txt", ".rpc")):
-            return f.name, RpcFormat.TEXT
-        if _RPC_XML.match(f.name):
-            return f.name, RpcFormat.DIMAP
-    return None
+    file of its own (``sidecar`` if given, else one found with the image, as
+    :func:`~georeg.parsers.rpc.read_rpc` finds it); None when the RPC is embedded in the
+    image."""
+    if sidecar is None:
+        with open_image(image) as src:
+            found = [Path(f) for f in src.files[1:]]
+        sidecar = next((f for f in found if f.name.lower().endswith(_SIDECAR_ENDS)
+                        or RPC_XML_NAME.match(f.name)), None) or find_sidecar(image)  # fmt: skip
+    return None if sidecar is None else (sidecar.name, format_for(sidecar))
 
 
 def _input_errors_final(handler: Handler) -> Handler:
@@ -106,7 +108,7 @@ class MissionTasks:
                 self._missions.move_to_end(job_id)
                 return m
         try:
-            m = Mission.from_payload(self.orchestrator.payload(job_id))
+            m = Mission.model_validate_json(self.orchestrator.payload(job_id))
         except ValueError as exc:
             raise PermanentTaskError(f"the job carries no valid mission: {exc}") from exc
         with self._lock:
@@ -120,9 +122,6 @@ class MissionTasks:
         job = self.roots.resolve(m.output) / job_id
         return job / image, job / _WORK / image
 
-    def _path(self, stored: str) -> Path:
-        return self.roots.resolve(stored)
-
     # -------------------------------------------------------------------------- register
 
     def register(self, ctx: TaskContext) -> None:
@@ -130,11 +129,11 @@ class MissionTasks:
         m = self.mission(lease.job_id)
         img = m.image(lease.image)
         _, work = self._folders(m, lease.job_id, lease.image)
-        image = self._path(img.path)
-        rpc = self._path(img.rpc) if img.rpc else None
-        dem = [self._path(d) for d in m.dem]
-        geoid = self._path(m.geoid) if m.geoid else None
-        ortho = self._path(m.ortho)
+        resolve = self.roots.resolve
+        image, ortho = resolve(img.path), resolve(m.ortho)
+        rpc = resolve(img.rpc) if img.rpc else None
+        geoid = resolve(m.geoid) if m.geoid else None
+        dem = [resolve(d) for d in m.dem]
         ctx.report(0.0, "reading the image, its RPC and the heights")
         model, band, heights = prepare(image, dem, geoid, rpc)
         ctx.check()
@@ -150,16 +149,10 @@ class MissionTasks:
         work.mkdir(parents=True, exist_ok=True)
         corrected = work / "corrected_rpc.txt"
         corrected.unlink(missing_ok=True)  # an earlier try's
-        # Why a grade A to C gets no corrected RPC, if it does not (FR-OUT-010: D and F never).
-        out["rpc_error"] = None
-        folded = corrected_rpc(model, result) if result.grade.grade < Grade.D else None
-        if result.grade.grade < Grade.D and folded is None:
-            out["rpc_error"] = "no bias was fitted"
-        elif folded is not None and not folded.max_error_px <= MAX_FOLD_ERROR_PX:
-            out["rpc_error"] = f"fold is off by {folded.max_error_px:.3g} px"
-        elif folded is not None:
+        # rpc_error: why a grade A to C gets no corrected RPC (D and F never get one).
+        folded, out["rpc_error"], out["rpc_fold_error_px"] = writable_rpc(model, result)
+        if folded is not None:
             atomic_write(corrected, lambda p: p.write_text(rpc_to_text(folded.model)))
-        out["rpc_fold_error_px"] = None if folded is None else finite(folded.max_error_px)
         atomic_write(work / "report.json", lambda p: p.write_text(json.dumps(out)))
         ce90 = "no CE90" if out["ce90_m"] is None else f"CE90 {out['ce90_m']:.2f} m"
         how = f"{result.route} route, {result.matcher}"
@@ -203,10 +196,10 @@ class MissionTasks:
         """Write the corrected RPC in the supplier's format and as ``<image>.RPB``; the
         QA JSON's ``rpc_out`` entry, with each file's stored path."""
         model = read_rpc_text(corrected)
-        image = self._path(img.path)
-        sidecar = self._path(img.rpc) if img.rpc else None
+        image = self.roots.resolve(img.path)
+        sidecar = self.roots.resolve(img.rpc) if img.rpc else None
         native = native_rpc(image, sidecar)
-        rpb = f"{img.label}.RPB"
+        rpb = f"{img.name}.RPB"
         targets = [] if native is None else [("native", *native)]
         if native is None or native[0].casefold() != rpb.casefold():
             targets.append(("rpb", rpb, RpcFormat.RPB))

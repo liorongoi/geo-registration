@@ -20,13 +20,13 @@ from __future__ import annotations
 import re
 from collections import Counter
 from pathlib import PurePosixPath
-from typing import Annotated, Final, Literal, Self
+from typing import Annotated, Any, Final, Literal, Self
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from georeg.jobs.model import MAX_IMAGES, ImageSpec, JobSpec, Resource, StageSpec
 from georeg.jobs.storage import normalize
-from georeg.qa.grade import TARGET_RANGE_M
+from georeg.qa.targets import TARGET_RANGE_M
 
 #: An owner's name, shown in logs and screens: no control characters.
 NAME_PATTERN: Final = r"^[\w][\w .:@+-]{0,199}$"
@@ -41,28 +41,34 @@ REGISTER: Final = "register"
 EXPORT: Final = "export"
 
 
-def _stored(value: str) -> str:
-    return normalize(value)
-
-
 #: A file as ``root:relative/path`` (see :mod:`georeg.jobs.storage`), kept in its one
 #: stored form.
-StoredPath = Annotated[str, AfterValidator(_stored)]
+StoredPath = Annotated[str, AfterValidator(normalize)]
 Name = Annotated[str, Field(pattern=NAME_PATTERN)]
+
+
+def _not_reserved(name: str) -> str:
+    if _WINDOWS_RESERVED.fullmatch(name.split(".", maxsplit=1)[0].rstrip()):
+        raise ValueError(f"{name}: a name Windows reserves for a device; give another name")
+    return name
+
+
 PositiveM = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
-class _Model(BaseModel):
+class MissionModel(BaseModel):
+    """A request's shape: no unknown fields, and values that do not change."""
+
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-class MissionImage(_Model):
+class MissionImage(MissionModel):
     """One image of the mission."""
 
     path: StoredPath
     #: Unique within the mission, ignoring case; the image's file name without its suffix
-    #: by default. Its outputs go in a folder of this name.
-    name: Annotated[str, Field(pattern=IMAGE_NAME_PATTERN)] | None = None
+    #: if not given. Its outputs go in a folder of this name.
+    name: Annotated[str, Field(pattern=IMAGE_NAME_PATTERN), AfterValidator(_not_reserved)]
     #: An ``_RPC.TXT``-style sidecar to read the RPC from, if not the image's own.
     rpc: StoredPath | None = None
     #: The supplier's stated CE90 for this image, if not the mission's.
@@ -70,12 +76,20 @@ class MissionImage(_Model):
     #: An EROS C image (graded F: not registered).
     eros_c: bool = False
 
-    @property
-    def label(self) -> str:
-        return self.name or PurePosixPath(self.path.partition(":")[2]).stem
+    @model_validator(mode="before")
+    @classmethod
+    def _default_name(cls, data: Any) -> Any:
+        if (
+            isinstance(data, dict)
+            and data.get("name") is None
+            and isinstance(data.get("path"), str)
+        ):
+            stem = PurePosixPath(data["path"].partition(":")[2].replace("\\", "/")).stem
+            data = {**data, "name": stem}
+        return data
 
 
-class Mission(_Model):
+class Mission(MissionModel):
     owner: Name
     images: Annotated[tuple[MissionImage, ...], Field(min_length=1, max_length=MAX_IMAGES)]
     ortho: StoredPath
@@ -93,26 +107,27 @@ class Mission(_Model):
     route: Literal["auto", "cpu", "gpu"] | None = None
     matcher: Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{0,39}$")] | None = None
 
+    _by_name: dict[str, MissionImage] = PrivateAttr(default_factory=dict)
+
     @model_validator(mode="after")
     def _check(self) -> Self:
-        for i in self.images:
-            if _WINDOWS_RESERVED.fullmatch(i.label.split(".")[0].rstrip()):
-                raise ValueError(f"{i.label}: a name Windows reserves for a device; give the "
-                                 "image another name")  # fmt: skip
-            if not re.fullmatch(IMAGE_NAME_PATTERN, i.label):
-                raise ValueError(f"{i.path}: give the image a name (letters, digits, spaces "
-                                 "and . @ + -, ending in a letter or digit)")  # fmt: skip
         # Output folders are named after the images, and Windows and macOS ignore case.
-        counts = Counter(i.label.casefold() for i in self.images)
-        if repeated := [i.label for i in self.images if counts[i.label.casefold()] > 1]:
+        counts = Counter(i.name.casefold() for i in self.images)
+        if repeated := [i.name for i in self.images if counts[i.name.casefold()] > 1]:
             raise ValueError("image names must be unique, ignoring case; repeated: "
                              + ", ".join(repeated[:5]))  # fmt: skip
         if self.vendor_ce90_m is None and any(i.vendor_ce90_m is None for i in self.images):
             raise ValueError("give vendor_ce90_m for the mission or for every image")
+        self._by_name = {i.name: i for i in self.images}
         return self
 
+    def inputs(self) -> list[str]:
+        """Every file the mission reads, as stored paths."""
+        files = [p for i in self.images for p in (i.path, i.rpc) if p]
+        return [*files, self.ortho, *self.dem, *([self.geoid] if self.geoid else [])]
+
     def image(self, name: str) -> MissionImage:
-        found = next((i for i in self.images if i.label == name), None)
+        found = self._by_name.get(name)
         if found is None:
             raise KeyError(f"no image {name} in the mission")
         return found
@@ -126,10 +141,6 @@ class Mission(_Model):
         """The queue's job for this mission, carrying the mission as its payload."""
         where = Resource.CPU if self.route == "cpu" else Resource.GPU
         stages = (StageSpec(REGISTER, where), StageSpec(EXPORT, Resource.CPU))
-        images = tuple(ImageSpec(i.label, stages) for i in self.images)
+        images = tuple(ImageSpec(i.name, stages) for i in self.images)
         # Every field, defaults included: a worker of a later version reads the same mission.
         return JobSpec(self.owner, images, self.model_dump_json())
-
-    @classmethod
-    def from_payload(cls, payload: str) -> Mission:
-        return cls.model_validate_json(payload)

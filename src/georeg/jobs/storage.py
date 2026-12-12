@@ -15,10 +15,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 from typing import Final
 
 _ROOT_NAME: Final = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+_CONTROL: Final = re.compile(r"[\x00-\x1f]")
 #: Longest stored path, in characters (Windows long paths reach 32,767).
 MAX_STORED: Final = 4096
 
@@ -32,13 +33,18 @@ def _parts(rel: str) -> tuple[str, ...]:
     drive or absolute path, no control characters."""
     if not rel:
         raise StorageError("a stored path needs a path after its root")
-    if any(ord(c) < 32 for c in rel):
+    if _CONTROL.search(rel):
         raise StorageError("a stored path may not hold control characters")
-    if rel.startswith("/") or PureWindowsPath(rel).drive or PureWindowsPath(rel).root:
+    posix = rel.replace("\\", "/")
+    if posix.startswith("/") or ":" in posix[:3]:  # /a, \\server\share, \a, C:\a, C:a
         raise StorageError(f"{rel!r} is absolute; give it relative to its root")
-    parts = tuple(rel.replace("\\", "/").split("/"))
+    parts = tuple(posix.split("/"))
     if any(p in {"", ".", ".."} for p in parts):
         raise StorageError(f"{rel!r}: empty, '.' and '..' parts are not allowed")
+    # On Windows a part such as "D:" or "C:x" starts a path on another drive, "f:s" names
+    # an NTFS stream, and a trailing space or dot is dropped: none may appear anywhere.
+    if ":" in posix or any(p[-1] in " ." for p in parts):
+        raise StorageError(f"{rel!r}: ':' and parts ending in a space or '.' are not allowed")
     return parts
 
 
@@ -101,7 +107,8 @@ class StorageRoots:
     def resolve(self, stored: str) -> Path:
         """The file ``stored`` (``root:a/b``) names on this machine."""
         root, rel = split(stored)
-        return self.folder(root).joinpath(*PurePosixPath(rel).parts)
+        # split refused every part that could leave the root ("..", a drive, a root).
+        return self.folder(root).joinpath(*rel.split("/"))
 
     def store(self, path: str | Path) -> str:
         """The stored form of ``path``, under the root that holds it most closely."""

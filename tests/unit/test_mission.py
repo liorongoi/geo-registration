@@ -21,7 +21,7 @@ from rasterio.errors import NotGeoreferencedWarning
 from rasterio.transform import from_origin
 
 from georeg import cli
-from georeg.coordinator.api import create_app
+from georeg.coordinator.api import create_app, missing_files
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
 from georeg.geometry.synthetic import (
@@ -72,6 +72,11 @@ def test_stored_paths_have_one_form() -> None:
         "inputs:C:\\a.tif",
         "inputs:c:a.tif",
         "inputs:a\nb",
+        "inputs:x/D:/secret/f.tif",  # another drive, on Windows
+        "inputs:a/C:Windows/win.ini",
+        "inputs:a.tif:stream",  # an NTFS stream
+        "inputs:a /b.tif",  # Windows drops the space
+        "inputs:a./b.tif",
         "inputs:" + "a" * 5000,
     ],
 )
@@ -151,7 +156,7 @@ def test_a_mission_becomes_a_job() -> None:
     assert [i.name for i in spec.images] == ["eo1", "eo1-b", "eo2"]
     stages = [(s.kind, s.resource) for s in spec.images[0].stages]
     assert stages == [(REGISTER, Resource.GPU), (EXPORT, Resource.CPU)]
-    assert Mission.from_payload(spec.payload) == m
+    assert Mission.model_validate_json(spec.payload) == m
     assert m.vendor_ce90(m.image("eo1")) == 10.0
     assert m.vendor_ce90(m.image("eo2")) == 5.0
     assert m.target_ce90_m == 3.0
@@ -167,7 +172,7 @@ def test_a_mission_becomes_a_job() -> None:
         ({"images": []}, "at least 1"),
         ({"images": [{"path": "inputs:a/x.tif"}, {"path": "inputs:b/X.tif"}]}, "unique"),
         ({"images": [{"path": "inputs:a.tif", "name": "a:b"}]}, "pattern"),
-        ({"images": [{"path": "inputs:a#1.tif"}]}, "give the image a name"),
+        ({"images": [{"path": "inputs:a#1.tif"}]}, "pattern"),
         ({"images": [{"path": "inputs:a.tif", "name": "a."}]}, "pattern"),
         ({"images": [{"path": "inputs:scenes/CON.tif"}]}, "Windows reserves"),
         ({"images": [{"path": "inputs:a.tif", "name": "lpt1.x"}]}, "Windows reserves"),
@@ -258,11 +263,11 @@ def _run(q: Orchestrator, tasks: MissionTasks) -> None:
         w.close()
 
 
-def _submit(q: Orchestrator, roots: StorageRoots, **kw: Any) -> tuple[str, Mission]:
-    (roots.folder("outputs")).mkdir(exist_ok=True)
+def _submit(q: Orchestrator, roots: StorageRoots, **kw: Any) -> str:
+    roots.folder("outputs").mkdir(exist_ok=True)
     images = [{"path": "inputs:eo.tif"}, {"path": "inputs:side.tif", "name": "side"}]
     m = Mission.model_validate(_mission(images=images, route="cpu", matcher="sift") | kw)
-    return q.submit(m.job_spec()), m
+    return q.submit(m.job_spec())
 
 
 def _assert_corrected(path: Path, share: Path) -> None:
@@ -279,7 +284,7 @@ def _assert_corrected(path: Path, share: Path) -> None:
 
 def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path) -> None:
     q = MemoryOrchestrator()
-    job_id, _ = _submit(q, roots)
+    job_id = _submit(q, roots)
     _run(q, MissionTasks(q, roots))
     status = q.status(job_id)
     assert status.state is JobState.DONE
@@ -308,7 +313,7 @@ def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path) -> None:
 def test_a_failed_grade_exports_no_rpc(roots: StorageRoots) -> None:
     """FR-OUT-010: an image graded D or F gets its QA JSON and no corrected RPC."""
     q = MemoryOrchestrator()
-    job_id, _ = _submit(q, roots, vendor_ce90_m=0.001)  # every correction is "too large"
+    job_id = _submit(q, roots, vendor_ce90_m=0.001)  # every correction is "too large"
     _run(q, MissionTasks(q, roots))
     folder = roots.resolve("outputs:runs") / job_id / "eo"
     qa = json.loads((folder / "eo_qa.json").read_text())
@@ -346,8 +351,8 @@ def test_a_job_without_a_mission_fails_for_good(roots: StorageRoots) -> None:
 def test_a_repeated_export_is_done(roots: StorageRoots) -> None:
     """An export that wrote its outputs and cleaned up, then lost its lease before the queue
     heard of it, is tried again: the second try finds the QA JSON and is done."""
-    q = MemoryOrchestrator()
-    job_id, _ = _submit(q, roots)
+    q = MemoryOrchestrator(lease_s=3600.0)  # runs without compiled kernels in the coverage job
+    job_id = _submit(q, roots)
     tasks = MissionTasks(q, roots)
     while (lease := q.claim("w", Resource.CPU)) is not None and lease.kind == REGISTER:
         tasks.register(TaskContext(lease))
@@ -383,7 +388,7 @@ def test_missions_are_cached_per_worker(roots: StorageRoots) -> None:
 
     q.payload = counted  # type: ignore[method-assign]
     tasks = MissionTasks(q, roots)
-    ids = [_submit(q, roots)[0] for _ in range(20)]
+    ids = [_submit(q, roots) for _ in range(20)]
     for job_id in ids:
         tasks.mission(job_id)
     tasks.mission(ids[-1])
@@ -459,6 +464,22 @@ def test_the_api_refuses_a_mission_with_missing_files(roots: StorageRoots) -> No
     assert any("roots: none" in d for d in r.json()["detail"])
 
 
+def test_a_folder_of_many_images_is_listed_once(tmp_path: Path) -> None:
+    for i in range(12):
+        (tmp_path / f"eo{i}.tif").touch()
+    (tmp_path / "eo3.tif").unlink()
+    (tmp_path / "eo5.tif").unlink()
+    (tmp_path / "eo5.tif").mkdir()  # a folder is no image
+    roots = StorageRoots({"inputs": tmp_path, "refs": tmp_path, "height": tmp_path,
+                          "outputs": tmp_path})  # fmt: skip
+    m = Mission.model_validate(_mission(images=[{"path": f"inputs:eo{i}.tif"} for i in range(12)],
+                                        ortho="refs:eo0.tif", dem=["height:eo1.tif"]))  # fmt: skip
+    assert missing_files(m, roots) == [
+        "inputs:eo3.tif: no such file",
+        "inputs:eo5.tif: no such file",
+    ]
+
+
 def test_the_api_refuses_a_mission_over_the_job_limits(
     roots: StorageRoots, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -477,9 +498,9 @@ def test_the_api_refuses_a_mission_over_the_job_limits(
 def test_worker_and_serve_options(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     parser = cli.build_parser()
     args = parser.parse_args(["worker", "--dsn", "u@h:1/d", "--root", f"inputs={tmp_path}"])
-    assert (args.resource, args.root) == (["gpu", "cpu"], [f"inputs={tmp_path}"])
-    args = parser.parse_args(["serve", "--workers", "cpu,cpu"])
-    assert args.workers == ["cpu", "cpu"]
+    assert (args.resource, args.root) == ([Resource.GPU, Resource.CPU], [f"inputs={tmp_path}"])
+    args = parser.parse_args(["serve", "--workers", "cpu, cpu"])
+    assert args.workers == [Resource.CPU]
     with pytest.raises(SystemExit):
         parser.parse_args(["serve", "--workers", "tpu"])
     with pytest.raises(SystemExit):

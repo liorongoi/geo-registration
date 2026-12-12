@@ -44,13 +44,13 @@ from georeg.parsers.rpc_write import IMAGE_COPY, check_image_copy, format_for, w
 from georeg.pipeline import (
     RegisterParams,
     RegisterResult,
-    corrected_rpc,
     prepare,
     register,
     write_crop,
 )
-from georeg.qa.grade import TARGET_RANGE_M, Grade, GradeParams
-from georeg.qa.report import MAX_FOLD_ERROR_PX, atomic_write, finite, report
+from georeg.qa.grade import Grade, GradeParams
+from georeg.qa.report import atomic_write, report, writable_rpc
+from georeg.qa.targets import TARGET_RANGE_M
 from georeg.qa.verify import VerifyParams
 
 
@@ -154,15 +154,10 @@ def _write_outputs(
         "shift_only": result.shift_only,
         "error": None,
     }
-    folded = corrected_rpc(model, result)
+    folded, entry["error"], entry["fold_error_px"] = writable_rpc(model, result)
     if folded is None:
-        entry["error"] = "no bias was fitted"
         return entry
     crop = result.aoi.crop if result.aoi is not None else None
-    entry["fold_error_px"] = finite(folded.max_error_px)
-    if not folded.max_error_px <= MAX_FOLD_ERROR_PX:
-        entry["error"] = f"fold is off by {folded.max_error_px:.3g} px"
-        return entry
     if args.rpc_out:
         fmt = format_for(args.rpc_out)
         try:
@@ -195,7 +190,7 @@ def _queue(args: argparse.Namespace) -> Orchestrator:
 
 
 def _start_workers(
-    orchestrator: Orchestrator, roots: StorageRoots, resources: Sequence[str], name: str
+    orchestrator: Orchestrator, roots: StorageRoots, resources: Sequence[Resource], name: str
 ) -> tuple[threading.Event, list[threading.Thread]]:
     """One worker thread per resource, running missions' tasks; set the event to stop."""
     from georeg.jobs import Worker  # noqa: PLC0415
@@ -204,18 +199,29 @@ def _start_workers(
     handlers = MissionTasks(orchestrator, roots).handlers()
     stop = threading.Event()
     threads = []
-    for r in dict.fromkeys(resources):
-        w = Worker(orchestrator, f"{name}/{r}", Resource(r), handlers)
+    for r in resources:
+        w = Worker(orchestrator, f"{name}/{r}", r, handlers)
         threads.append(threading.Thread(target=w.run, args=(stop,), name=w.name, daemon=True))
         threads[-1].start()
     return stop, threads
 
 
-def _resources(text: str) -> list[str]:
-    values = [v.strip() for v in text.split(",") if v.strip()]
-    if not values or any(v not in {r.value for r in Resource} for v in values):
+def _resources(text: str) -> list[Resource]:
+    try:
+        values = [Resource(v.strip()) for v in text.split(",") if v.strip()]
+    except ValueError:
+        values = []
+    if not values:
         raise argparse.ArgumentTypeError(f"give gpu, cpu or gpu,cpu, got {text!r}")
-    return values
+    return list(dict.fromkeys(values))
+
+
+def _queue_args(sp: argparse.ArgumentParser, *, dsn_help: str, dsn_required: bool) -> None:
+    """The options naming the queue and this machine's storage roots."""
+    sp.add_argument("--dsn", required=dsn_required, metavar="USER@HOST:PORT/DB", help=dsn_help)
+    sp.add_argument("--schema", default="georeg_jobs", help="the queue's schema")
+    sp.add_argument("--root", action="append", default=[], metavar="NAME=FOLDER",
+                    help="a storage root missions name files under (repeat for each)")  # fmt: skip
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -232,7 +238,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
               file=sys.stderr)  # fmt: skip
         orchestrator = MemoryOrchestrator()
     stop = None
-    if args.workers:
+    if args.workers:  # the engine loads into this process
         stop, _ = _start_workers(orchestrator, roots, args.workers, socket.gethostname())
     try:
         serve(orchestrator, args.host, args.port, roots)
@@ -324,22 +330,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(fn=cmd_register)
 
     sp = sub.add_parser("serve", help="run the job API on this machine")
-    sp.add_argument(
-        "--dsn",
-        metavar="USER@HOST:PORT/DB",
-        help="the PostgreSQL queue (password from PGPASSWORD); default: in memory",
+    _queue_args(
+        sp,
+        dsn_required=False,
+        dsn_help="the PostgreSQL queue (password from PGPASSWORD); default: in memory",
     )
-    sp.add_argument("--schema", default="georeg_jobs", help="the queue's schema")
     sp.add_argument("--host", default="127.0.0.1",
                     help="this machine's own address only, until sign-in (Phase 3)")  # fmt: skip
     sp.add_argument("--port", type=int, default=8000)
-    sp.add_argument(
-        "--root",
-        action="append",
-        default=[],
-        metavar="NAME=FOLDER",
-        help="a storage root missions name files under (repeat for each)",
-    )
     sp.add_argument(
         "--workers",
         type=_resources,
@@ -349,24 +347,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(fn=cmd_serve)
 
     sp = sub.add_parser("worker", help="run missions' tasks from the PostgreSQL queue")
-    sp.add_argument(
-        "--dsn",
-        required=True,
-        metavar="USER@HOST:PORT/DB",
-        help="the PostgreSQL queue (password from PGPASSWORD)",
-    )
-    sp.add_argument("--schema", default="georeg_jobs", help="the queue's schema")
-    sp.add_argument(
-        "--root",
-        action="append",
-        default=[],
-        metavar="NAME=FOLDER",
-        help="a storage root missions name files under (repeat for each)",
-    )
+    _queue_args(sp, dsn_required=True, dsn_help="the PostgreSQL queue (password from PGPASSWORD)")
     sp.add_argument(
         "--resource",
         type=_resources,
-        default=["gpu", "cpu"],
+        default=[Resource.GPU, Resource.CPU],
         metavar="gpu,cpu",
         help="the tasks to run (default both: a CPU-only node runs the "
         "registration tasks on its CPU)",
