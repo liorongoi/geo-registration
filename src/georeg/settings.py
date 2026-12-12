@@ -9,6 +9,7 @@ ones; a mission's own value wins. A change applies to the next mission, with no 
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from collections.abc import Callable
@@ -101,29 +102,43 @@ class PostgresSettings:
         self._run(f"CREATE SCHEMA IF NOT EXISTS {quoted}")
         self._run(_TABLE)
 
-    def _run(self, sql: str, **params: object) -> list[list[Any]]:
-        conn: pg8000.native.Connection | None = getattr(self._local, "conn", None)
-        if conn is None:
-            conn = self._local.conn = self._connect()
-        rows: list[list[Any]] | None = conn.run(sql.replace("{t}", self._table), **params)
-        return rows or []
+    def _run(self, sql: str, *, read: bool = False, **params: object) -> list[list[Any]]:
+        """Run ``sql`` on this thread's connection. A broken one (the database restarted,
+        say) is dropped, so the next call opens a new one; a read is tried once more."""
+        from pg8000.exceptions import InterfaceError  # noqa: PLC0415 (server side only)
+
+        for attempt in (1, 2):
+            conn: pg8000.native.Connection | None = getattr(self._local, "conn", None)
+            if conn is None:
+                conn = self._local.conn = self._connect()
+            try:
+                rows: list[list[Any]] | None = conn.run(sql.replace("{t}", self._table),
+                                                        **params)  # fmt: skip
+            except InterfaceError:
+                self.close()
+                if not read or attempt == 2:
+                    raise
+                continue
+            return rows or []
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def get(self) -> Settings:
-        rows = self._run(_LATEST)
+        rows = self._run(_LATEST, read=True)
         return Settings.model_validate_json(rows[0][0]) if rows else Settings()
 
     def put(self, settings: Settings, by: str) -> None:
         self._run(_INSERT, t=self._wall(), b=by, j=settings.model_dump_json())
 
     def history(self, limit: int = 100) -> list[Change]:
-        rows = self._run(_HISTORY, n=limit)
+        rows = self._run(_HISTORY, read=True, n=limit)
         return [Change(t, b, Settings.model_validate_json(j)) for t, b, j in rows]
 
     def close(self) -> None:
         conn = getattr(self._local, "conn", None)
+        self._local.conn = None
         if conn is not None:
-            conn.close()
-            self._local.conn = None
+            with contextlib.suppress(Exception):  # already broken, perhaps
+                conn.close()
 
 
 _TABLE = (

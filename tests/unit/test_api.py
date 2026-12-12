@@ -214,6 +214,12 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> N
     assert main(["serve", "--dsn", "u@h:1/d", "--schema", "s1"]) == 0
     assert made == ["s1", "settings in s1"]  # kept with the queue
 
+    def unreachable(connect: object, schema: str) -> None:
+        raise pg8000.exceptions.InterfaceError("communication error")
+
+    monkeypatch.setattr(settings, "PostgresSettings", unreachable)
+    assert main(["serve", "--dsn", "u@h:1/d"]) == 1  # a clean error, not a traceback
+
 
 @pytest.mark.parametrize(
     "headers",

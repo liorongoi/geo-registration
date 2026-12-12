@@ -183,6 +183,16 @@ def _connect(args: argparse.Namespace) -> Callable[[], Any]:
     return connect_from_dsn(args.dsn, os.environ.get("PGPASSWORD"))
 
 
+def _settings[T](args: argparse.Namespace, store: Callable[..., T]) -> T:
+    """The settings ``store`` kept in the database ``--dsn`` names."""
+    import pg8000.exceptions  # noqa: PLC0415 (the queue's commands only)
+
+    try:
+        return store(_connect(args), args.schema)
+    except pg8000.exceptions.Error as exc:
+        raise ValueError(f"cannot open the settings at {args.dsn}: {exc}") from exc
+
+
 def _queue(args: argparse.Namespace) -> Orchestrator:
     """The PostgreSQL queue ``--dsn`` names (password from ``PGPASSWORD``), or none."""
     import pg8000.exceptions  # noqa: PLC0415 (the queue's commands only)
@@ -245,7 +255,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     settings: SettingsStore
     if args.dsn:
         orchestrator = _queue(args)
-        settings = PostgresSettings(_connect(args), args.schema)  # kept with the queue
+        settings = _settings(args, PostgresSettings)  # kept with the queue
     else:
         print("warning: no --dsn: the queue and the settings are in memory and a restart "
               "empties them", file=sys.stderr)  # fmt: skip
