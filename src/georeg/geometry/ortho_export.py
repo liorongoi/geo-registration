@@ -155,7 +155,8 @@ def write_ortho(
                        "count": src.count, "dtype": dtype, "crs": grid.crs,
                        "transform": grid.transform, "tiled": True, "blockxsize": TILE,
                        "blockysize": TILE, "compress": "ZSTD", "zstd_level": 1,
-                       "bigtiff": "IF_SAFER", "num_threads": "ALL_CPUS"}  # fmt: skip
+                       "bigtiff": "IF_SAFER", "num_threads": "ALL_CPUS",
+                       "photometric": "MINISBLACK"}  # fmt: skip
             blocks = [Window(c, r, min(BLOCK, grid.width - c), min(BLOCK, grid.height - r))
                       for r in range(0, grid.height, BLOCK)
                       for c in range(0, grid.width, BLOCK)]  # fmt: skip
