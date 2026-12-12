@@ -1,0 +1,375 @@
+"""The orchestrator in one process's memory: the reference implementation of
+:class:`georeg.jobs.orchestrator.Orchestrator`, for tests and single-run tools.
+
+It does not survive a restart; the persistent queue (FR-JOB-007) is a second
+implementation held to the same contract tests.
+"""
+
+from __future__ import annotations
+
+import itertools
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from georeg.jobs.model import (
+    IMAGE_ENDED,
+    ImageSpec,
+    ImageState,
+    ImageStatus,
+    JobSpec,
+    JobState,
+    JobStatus,
+    Lease,
+    Resource,
+    TaskState,
+)
+from georeg.jobs.orchestrator import JobStateError, LeaseLostError, UnknownJobError
+
+#: Defaults: jobs admitted at once (FR-JOB-005), lease length, tries per task.
+MAX_ADMITTED = 10
+LEASE_S = 60.0
+MAX_ATTEMPTS = 3
+
+_ACTIVE = frozenset({JobState.QUEUED, JobState.RUNNING, JobState.PAUSED})
+
+
+@dataclass(slots=True)
+class _Task:
+    id: str
+    stage: int
+    index: int
+    state: TaskState = TaskState.BLOCKED
+    attempts: int = 0
+    worker: str = ""
+    expires_at: float = 0.0
+    progress: float = 0.0
+
+
+@dataclass(slots=True)
+class _Image:
+    spec: ImageSpec
+    stages: list[list[_Task]]  # the tasks of each stage
+    stage: int = 0  # the stage running or next to run
+    state: ImageState = ImageState.WAITING
+    paused: bool = False
+    message: str = ""
+
+    @property
+    def tasks(self) -> list[_Task]:
+        return [t for stage in self.stages for t in stage]
+
+
+@dataclass(slots=True)
+class _Job:
+    id: str
+    spec: JobSpec
+    order: int
+    submitted_at: float
+    images: list[_Image]
+    state: JobState = JobState.QUEUED
+    paused: bool = False
+    events: list[str] = field(default_factory=list)
+
+
+class MemoryOrchestrator:
+    """See :class:`georeg.jobs.orchestrator.Orchestrator`. Thread-safe."""
+
+    def __init__(
+        self,
+        *,
+        max_admitted: int = MAX_ADMITTED,
+        lease_s: float = LEASE_S,
+        max_attempts: int = MAX_ATTEMPTS,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        if max_admitted < 1 or lease_s <= 0 or max_attempts < 1:
+            raise ValueError("max_admitted, lease_s and max_attempts must be positive")
+        self.max_admitted, self.lease_s, self.max_attempts = max_admitted, lease_s, max_attempts
+        self._clock = clock
+        self._jobs: dict[str, _Job] = {}
+        self._tasks: dict[str, tuple[_Job, _Image, _Task]] = {}
+        self._leased: set[str] = set()  # the ids of the leased tasks
+        self._order = itertools.count()
+        self._lock = threading.Lock()
+
+    # ------------------------------------------------------------------ submit and admit
+
+    def submit(self, spec: JobSpec) -> str:
+        with self._lock:
+            job = _Job(uuid.uuid4().hex, spec, next(self._order), self._clock(), [])
+            for ispec in spec.images:
+                image = _Image(ispec, [[_Task(uuid.uuid4().hex, s, i) for i in range(st.tasks)]
+                                       for s, st in enumerate(ispec.stages)])  # fmt: skip
+                for task in image.tasks:
+                    self._tasks[task.id] = (job, image, task)
+                self._open_stage(image, 0)
+                job.images.append(image)
+            self._jobs[job.id] = job
+            job.events.append(f"submitted by {spec.owner} with {len(spec.images)} images")
+            self._admit()
+            return job.id
+
+    def _queue(self) -> list[_Job]:
+        """The jobs not done or stopped, in submission order."""
+        return sorted((j for j in self._jobs.values() if j.state in _ACTIVE),
+                      key=lambda j: j.order)  # fmt: skip
+
+    def _admit(self) -> None:
+        for job in self._queue()[: self.max_admitted]:
+            if job.state is JobState.QUEUED:
+                job.state = JobState.PAUSED if job.paused else JobState.RUNNING
+                job.events.append("admitted")
+
+    # ------------------------------------------------------------------------- workers
+
+    def claim(self, worker: str, resource: Resource) -> Lease | None:
+        with self._lock:
+            self._expire()
+            for job in self._queue()[: self.max_admitted]:
+                if job.state is not JobState.RUNNING:
+                    continue
+                for image in job.images:
+                    if image.paused or image.state in IMAGE_ENDED:
+                        continue
+                    stage = image.spec.stages[image.stage]
+                    if stage.resource is not resource:
+                        continue
+                    task = next((t for t in image.stages[image.stage]
+                                 if t.state is TaskState.READY), None)  # fmt: skip
+                    if task is not None:
+                        task.state, task.worker = TaskState.LEASED, worker
+                        task.attempts += 1
+                        task.progress = 0.0
+                        task.expires_at = self._clock() + self.lease_s
+                        self._leased.add(task.id)
+                        image.state = ImageState.RUNNING
+                        return self._lease(job, image, task)
+            return None
+
+    def _lease(self, job: _Job, image: _Image, task: _Task) -> Lease:
+        stage = image.spec.stages[task.stage]
+        return Lease(task.id, job.id, image.spec.name, task.stage, stage.kind, task.index,
+                     stage.resource, task.worker, task.expires_at, task.attempts)  # fmt: skip
+
+    def _held(self, task_id: str, worker: str) -> tuple[_Job, _Image, _Task]:
+        found = self._tasks.get(task_id)
+        if found is None:
+            raise LeaseLostError(f"task {task_id} no longer exists (its job was deleted)")
+        job, image, task = found
+        if task.state is not TaskState.LEASED or task.worker != worker:
+            raise LeaseLostError(f"task {task_id} is no longer leased to {worker} "
+                                 f"(it is {task.state.value})")  # fmt: skip
+        if task.expires_at < self._clock():
+            self._requeue(job, image, task, "its lease ran out")
+            raise LeaseLostError(f"task {task_id}: the lease of {worker} ran out")
+        return job, image, task
+
+    def renew(
+        self, task_id: str, worker: str, progress: float | None = None, message: str = ""
+    ) -> Lease:
+        with self._lock:
+            job, image, task = self._held(task_id, worker)
+            if progress is not None:
+                if not 0.0 <= progress <= 1.0:
+                    raise ValueError(f"progress is 0 to 1, got {progress}")
+                task.progress = progress
+            if message:
+                image.message = message
+            task.expires_at = self._clock() + self.lease_s
+            return self._lease(job, image, task)
+
+    def complete(self, task_id: str, worker: str) -> None:
+        with self._lock:
+            job, image, task = self._held(task_id, worker)
+            task.state, task.progress = TaskState.DONE, 1.0
+            self._leased.discard(task.id)
+            if all(t.state is TaskState.DONE for t in image.stages[task.stage]):
+                if task.stage + 1 < len(image.spec.stages):
+                    self._open_stage(image, task.stage + 1)
+                else:
+                    self._end_image(job, image, ImageState.SUCCEEDED, "succeeded")
+
+    def fail(self, task_id: str, worker: str, error: str, *, retry: bool = True) -> None:
+        with self._lock:
+            job, image, task = self._held(task_id, worker)
+            if retry and task.attempts < self.max_attempts:
+                self._requeue(job, image, task, error)
+            else:
+                task.state = TaskState.FAILED
+                self._leased.discard(task.id)
+                kind = image.spec.stages[task.stage].kind
+                self._end_image(job, image, ImageState.FAILED, f"{kind} failed: {error}")
+
+    def expire(self) -> list[str]:
+        with self._lock:
+            return self._expire()
+
+    def _expire(self) -> list[str]:
+        now, out = self._clock(), []
+        for task_id in sorted(self._leased):
+            job, image, task = self._tasks[task_id]
+            if task.expires_at < now:
+                self._requeue(job, image, task, f"the lease of {task.worker} ran out")
+                out.append(task.id)
+        return out
+
+    def _requeue(self, job: _Job, image: _Image, task: _Task, why: str) -> None:
+        kind = image.spec.stages[task.stage].kind
+        name = f"{image.spec.name}: {kind} task {task.index + 1}"
+        self._leased.discard(task.id)
+        if task.attempts >= self.max_attempts:
+            task.state = TaskState.FAILED
+            self._end_image(job, image, ImageState.FAILED,
+                            f"{kind} failed after {task.attempts} tries: {why}")  # fmt: skip
+            return
+        task.state, task.worker, task.progress = TaskState.READY, "", 0.0
+        job.events.append(f"{name} queued again ({why})")
+
+    def _open_stage(self, image: _Image, stage: int) -> None:
+        image.stage, image.message = stage, ""  # the last stage's step no longer applies
+        for t in image.stages[stage]:
+            t.state = TaskState.READY
+
+    def _end_image(self, job: _Job, image: _Image, state: ImageState, why: str) -> None:
+        image.state, image.message = state, why
+        for t in image.tasks:
+            if t.state in (TaskState.BLOCKED, TaskState.READY, TaskState.LEASED):
+                t.state = TaskState.CANCELLED
+                self._leased.discard(t.id)
+        if state is not ImageState.SUCCEEDED:
+            job.events.append(f"{image.spec.name}: {why}")
+        if job.state in _ACTIVE and all(i.state in IMAGE_ENDED for i in job.images):
+            job.state = JobState.DONE
+            job.events.append("done")
+            self._admit()
+
+    # ------------------------------------------------------------------------- control
+
+    def _job(self, job_id: str) -> _Job:
+        job = self._jobs.get(job_id)
+        if job is None:
+            raise UnknownJobError(f"no job {job_id}")
+        return job
+
+    @staticmethod
+    def _image(job: _Job, name: str) -> _Image:
+        found = next((i for i in job.images if i.spec.name == name), None)
+        if found is None:
+            raise UnknownJobError(f"job {job.id} has no image {name}")
+        return found
+
+    def pause(self, job_id: str, image: str | None = None) -> None:
+        self._set_paused(job_id, image, paused=True)
+
+    def resume(self, job_id: str, image: str | None = None) -> None:
+        self._set_paused(job_id, image, paused=False)
+
+    def _set_paused(self, job_id: str, name: str | None, *, paused: bool) -> None:
+        verb = "paused" if paused else "resumed"
+        with self._lock:
+            job = self._job(job_id)
+            if job.state not in _ACTIVE:
+                raise JobStateError(f"job {job_id} is {job.state.value}: it cannot be {verb}")
+            if name is not None:
+                image = self._image(job, name)
+                if image.state in IMAGE_ENDED:
+                    raise JobStateError(f"image {name} is {image.state.value}: it cannot be "
+                                        f"{verb}")  # fmt: skip
+                image.paused = paused
+                running = any(t.state in (TaskState.LEASED, TaskState.DONE) for t in image.tasks)
+                image.state = ImageState.PAUSED if paused else (
+                    ImageState.RUNNING if running else ImageState.WAITING)  # fmt: skip
+                job.events.append(f"{name}: {verb}")
+                return
+            job.paused = paused
+            if job.state is not JobState.QUEUED:
+                job.state = JobState.PAUSED if paused else JobState.RUNNING
+            job.events.append(verb)
+
+    def stop(self, job_id: str, image: str | None = None) -> None:
+        with self._lock:
+            job = self._job(job_id)
+            if job.state not in _ACTIVE:
+                raise JobStateError(f"job {job_id} is {job.state.value}: it cannot be stopped")
+            if image is not None:
+                found = self._image(job, image)
+                if found.state in IMAGE_ENDED:
+                    raise JobStateError(f"image {image} is {found.state.value}: it cannot be "
+                                        "stopped")  # fmt: skip
+                self._end_image(job, found, ImageState.STOPPED, "stopped")
+                return
+            job.state = JobState.STOPPED
+            for i in job.images:
+                if i.state not in IMAGE_ENDED:
+                    self._end_image(job, i, ImageState.STOPPED, "stopped")
+            job.events.append("stopped")
+            self._admit()
+
+    def rerun(self, job_id: str) -> None:
+        with self._lock:
+            job = self._job(job_id)
+            if job.state in _ACTIVE:
+                raise JobStateError(f"job {job_id} is {job.state.value}: stop it first")
+            for image in job.images:
+                if image.state is ImageState.SUCCEEDED:
+                    continue
+                image.state, image.paused, image.message = ImageState.WAITING, False, ""
+                for t in image.tasks:
+                    t.state, t.attempts, t.worker, t.progress = TaskState.BLOCKED, 0, "", 0.0
+                self._open_stage(image, 0)
+            job.state, job.paused, job.order = JobState.QUEUED, False, next(self._order)
+            job.events.append("queued again (re-run)")
+            if all(i.state in IMAGE_ENDED for i in job.images):  # every image had succeeded
+                job.state = JobState.DONE
+                job.events.append("done")
+            self._admit()
+
+    def delete(self, job_id: str) -> None:
+        with self._lock:
+            job = self._jobs.pop(job_id, None)
+            if job is None:
+                raise UnknownJobError(f"no job {job_id}")
+            for image in job.images:
+                for t in image.tasks:
+                    del self._tasks[t.id]
+                    self._leased.discard(t.id)
+            self._admit()
+
+    def log(self, job_id: str, event: str) -> None:
+        with self._lock:
+            self._job(job_id).events.append(event)
+
+    # -------------------------------------------------------------------------- status
+
+    def status(self, job_id: str) -> JobStatus:
+        with self._lock:
+            return self._status(self._job(job_id))
+
+    def jobs(self) -> list[JobStatus]:
+        with self._lock:
+            return [self._status(j) for j in sorted(self._jobs.values(), key=lambda j: j.order)]
+
+    def _status(self, job: _Job) -> JobStatus:
+        queue = self._queue()
+        position = queue.index(job) if job in queue else None
+        return JobStatus(job.id, job.spec.owner, job.state, job.submitted_at, position,
+                         tuple(_image_status(i) for i in job.images),
+                         tuple(job.events))  # fmt: skip
+
+
+def _image_status(image: _Image) -> ImageStatus:
+    done = sum(t.state is TaskState.DONE for t in image.tasks)
+    running = sum(t.progress for t in image.tasks if t.state is TaskState.LEASED)
+    total = len(image.tasks)
+    stage, message = image.stage, image.message
+    if image.state in IMAGE_ENDED:
+        stage = len(image.spec.stages)
+    elif not message:
+        spec = image.spec.stages[stage]
+        left = sum(t.state is not TaskState.DONE for t in image.stages[stage])
+        message = f"{spec.kind}: {spec.tasks - left} of {spec.tasks} done"
+    progress = 1.0 if image.state is ImageState.SUCCEEDED else (done + running) / total
+    return ImageStatus(image.spec.name, image.state, stage, done, total, progress, message)
