@@ -35,6 +35,7 @@ from georeg.aoi import Aoi, AoiRaster, RpcScope
 from georeg.compute.device import ComputeDevice, select_device
 from georeg.geometry._kernels import F64
 from georeg.geometry.bias import (
+    OUTLIER_THRESHOLDS,
     AdjustedRpc,
     BiasFit,
     BiasOrder,
@@ -743,7 +744,7 @@ def _measure(
     area those points span.
     """
     res = fit.residuals
-    inlier = np.isfinite(res).all(axis=1) & (np.hypot(*res.T) <= 3.0 * huber_px)
+    inlier = np.isfinite(res).all(axis=1) & (np.hypot(*res.T) <= OUTLIER_THRESHOLDS * huber_px)
     if keep is not None:
         inlier &= keep
     line, samp, dl, ds = tp.line[inlier], tp.samp[inlier], res[inlier, 0], res[inlier, 1]
