@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import math
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -338,16 +340,18 @@ def test_cli_refuses_to_overwrite_the_input_rpc(
     assert rpc_in.read_text().startswith("LINE_OFF")
 
 
-def test_cli_refuses_to_overwrite_the_dimap_rpc(
+def test_cli_refuses_to_overwrite_a_file_read_with_the_image(
     cli_args: list[str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Any file GDAL reads with the image (here its DIMAP RPC_*.XML) is an input.
     supplier = tmp_path / "RPC_X.XML"
     supplier.write_text("<supplier/>")
     monkeypatch.setattr(cli, "check_image_copy", lambda *_: None)
-    monkeypatch.setattr(cli, "dimap_rpc_file", lambda _: supplier)
+    image = SimpleNamespace(files=[str(supplier)])
+    monkeypatch.setattr(cli, "open_image", lambda _: contextlib.nullcontext(image))
     assert cli.main([*cli_args, "--vendor-ce90", "10", "--rpc-out", str(supplier)]) == 1
     assert "must not overwrite" in capsys.readouterr().err
     assert supplier.read_text() == "<supplier/>"

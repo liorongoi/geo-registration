@@ -27,16 +27,14 @@ from georeg.geometry.height import HeightService
 from georeg.geometry.ortho import Band
 from georeg.geometry.rpc import RpcModel
 from georeg.parsers.metadata import image_band, read_metadata
-from georeg.parsers.rpc import RpcFormatError, read_rpc, read_rpc_text
-from georeg.parsers.rpc_dimap import dimap_rpc_file
-from georeg.parsers.rpc_write import RpcFormat, check_image_copy, format_for, write_rpc
+from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc, read_rpc_text
+from georeg.parsers.rpc_write import IMAGE_COPY, check_image_copy, format_for, write_rpc
 from georeg.pipeline import (
     AoiResult,
     RegisterParams,
     RegisterResult,
     corrected_rpc,
     footprint_bounds,
-    open_image,
     register,
     write_crop,
 )
@@ -142,12 +140,13 @@ def _bands(text: str) -> Band:
 
 
 def _input_files(args: argparse.Namespace) -> list[Path]:
-    """The input files that exist, with the image's own DIMAP ``RPC_*.XML`` when the
-    corrected RPC is written as a copy of it."""
+    """The input files that exist, with every file GDAL reads with the image (its RPC
+    sidecar, DIMAP ``RPC_*.XML``, vendor metadata)."""
     given = (args.image, args.rpc, args.ortho, *args.dem, args.geoid)
     inputs = [p for p in given if p is not None and p.exists()]
-    if args.rpc_out and format_for(args.rpc_out) is RpcFormat.DIMAP:
-        inputs.append(dimap_rpc_file(args.image))
+    if args.image.exists():
+        with open_image(args.image) as src:
+            inputs += [Path(f) for f in src.files]
     return inputs
 
 
@@ -164,7 +163,7 @@ def cmd_register(args: argparse.Namespace) -> int:
     if args.crop_out and args.rpc_scope != RpcScope.AOI:
         raise ValueError("--crop-out goes with --rpc-scope aoi")
     fmt = format_for(args.rpc_out) if args.rpc_out else None
-    if fmt in (RpcFormat.GEOTIFF, RpcFormat.NITF, RpcFormat.DIMAP):
+    if fmt in IMAGE_COPY:
         if args.rpc_scope == RpcScope.AOI:
             raise ValueError("scope aoi: the image carrying the RPC is the crop (--crop-out); "
                              "give --rpc-out a .txt, .rpc or .rpb name")  # fmt: skip

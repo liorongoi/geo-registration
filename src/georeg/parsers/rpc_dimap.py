@@ -20,7 +20,6 @@ reads both models:
 from __future__ import annotations
 
 import re
-import warnings
 
 # Expat with DOCTYPEs refused by a handler (as defusedxml does), whatever the encoding:
 # no entity can be declared, so none is expanded or fetched.
@@ -29,11 +28,9 @@ from pathlib import Path
 from typing import Final
 
 import numpy as np
-import rasterio
-from rasterio.errors import NotGeoreferencedWarning
 
 from georeg.geometry.rpc import N_TERMS, RpcModel, rpc_terms, unit_cube
-from georeg.parsers.rpc import RpcFormatError, read_rpc
+from georeg.parsers.rpc import GDAL_KEYS, RpcFormatError, open_image, read_rpc
 
 #: Larger files are not RPC files (a real one is about 20 KiB).
 MAX_XML_BYTES: Final = 1024 * 1024
@@ -42,12 +39,6 @@ MAX_XML_BYTES: Final = 1024 * 1024
 MAX_DIRECT_ERROR_PX: Final = 0.05
 
 _RPC_NAME: Final = re.compile(r"^RPC_.*\.XML$", re.IGNORECASE)
-_SCALARS: Final = {
-    "LINE_OFF": "line_off", "SAMP_OFF": "samp_off", "LAT_OFF": "lat_off",
-    "LONG_OFF": "lon_off", "HEIGHT_OFF": "height_off", "LINE_SCALE": "line_scale",
-    "SAMP_SCALE": "samp_scale", "LAT_SCALE": "lat_scale", "LONG_SCALE": "lon_scale",
-    "HEIGHT_SCALE": "height_scale",
-}  # fmt: skip
 #: (ground-to-image block, image-to-ground block, its longitude and latitude names), by
 #: product family.
 _LAYOUTS: Final = (
@@ -58,10 +49,8 @@ _LAYOUTS: Final = (
 
 def dimap_rpc_file(image: Path) -> Path:
     """The DIMAP ``RPC_*.XML`` GDAL found with ``image``."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", NotGeoreferencedWarning)  # raw imagery
-        with rasterio.open(image) as src:
-            found = [Path(f) for f in src.files if _RPC_NAME.match(Path(f).name)]
+    with open_image(image) as src:
+        found = [Path(f) for f in src.files if _RPC_NAME.match(Path(f).name)]
     if len(found) != 1:
         raise RpcFormatError(f"{image.name}: {len(found)} DIMAP RPC_*.XML files found with it")
     return found[0]
@@ -204,13 +193,10 @@ def write_dimap(model: RpcModel, image: Path, out: Path) -> float:
             raise RpcFormatError(f"{source.name}: no {suffix}")
         return span
 
-    def put(suffix: str, value: float) -> None:
-        values[need(suffix)] = value
-
     # The file's image offsets differ from the model GDAL reads from it by its pixel
     # convention and the image's tile: keep that difference.
     read = read_rpc(image)
-    for key, field in _SCALARS.items():
+    for field, key in GDAL_KEYS.items():
         span = need(f"RFM_Validity/{key}")
         value = float(getattr(model, field))
         if key in ("LINE_OFF", "SAMP_OFF"):
@@ -219,18 +205,20 @@ def write_dimap(model: RpcModel, image: Path, out: Path) -> float:
                 raise RpcFormatError(f"{source.name}: {key} is not a number")
             value += own - getattr(read, field)
         values[span] = value
-    for col, name in enumerate(("LINE_NUM", "LINE_DEN", "SAMP_NUM", "SAMP_DEN")):
-        for i in range(N_TERMS):
-            put(f"{inverse}/{name}_COEFF_{i + 1}", float(model.coeffs[i, col]))
+
+    def put_model(block: str, names: tuple[str, ...], coeffs: np.ndarray) -> None:
+        for col, name in enumerate(names):
+            for i in range(N_TERMS):
+                values[need(f"{block}/{name}_COEFF_{i + 1}")] = float(coeffs[i, col])
+
+    put_model(inverse, ("LINE_NUM", "LINE_DEN", "SAMP_NUM", "SAMP_DEN"), model.coeffs)
     error = 0.0
     if _one(spans, f"{direct}/{lon_name}_NUM_COEFF_1") is not None:
         coeffs, error = fit_direct(model)
         if not error <= MAX_DIRECT_ERROR_PX:
             raise RpcFormatError(f"the refitted image-to-ground model is off by {error:.3g} px")
         names = (f"{lon_name}_NUM", f"{lon_name}_DEN", f"{lat_name}_NUM", f"{lat_name}_DEN")
-        for col, name in enumerate(names):
-            for i in range(N_TERMS):
-                put(f"{direct}/{name}_COEFF_{i + 1}", float(coeffs[i, col]))
+        put_model(direct, names, coeffs)
     parts, pos = [], 0
     for (a, b), value in sorted(values.items()):
         old = data[a:b]

@@ -28,17 +28,14 @@ from __future__ import annotations
 
 import math
 import shutil
-import warnings
 from enum import StrEnum
 from pathlib import Path
 from typing import BinaryIO, Final, Literal
 
 import numpy as np
-import rasterio
-from rasterio.errors import NotGeoreferencedWarning
 
 from georeg.geometry.rpc import N_TERMS, RpcModel, max_image_difference
-from georeg.parsers.rpc import RpcFormatError, rpc_to_gdal_metadata, rpc_to_text
+from georeg.parsers.rpc import RpcFormatError, open_image, rpc_to_gdal_metadata, rpc_to_text
 from georeg.parsers.rpc_dimap import check_dimap, write_dimap
 
 #: Largest error, in pixels, that rounding a model into a NITF RPC00B TRE may add. Seven
@@ -65,6 +62,10 @@ _BY_SUFFIX: Final = {
     ".nitf": RpcFormat.NITF,
     ".xml": RpcFormat.DIMAP,
 }
+
+
+#: The formats written as a copy of the image (or of its DIMAP), not as a sidecar.
+IMAGE_COPY: Final = frozenset({RpcFormat.GEOTIFF, RpcFormat.NITF, RpcFormat.DIMAP})
 
 
 def format_for(path: Path) -> RpcFormat:
@@ -334,10 +335,7 @@ def check_image_copy(fmt: RpcFormat, image: Path) -> None:
     elif fmt is RpcFormat.DIMAP:
         check_dimap(image)
     elif fmt is RpcFormat.GEOTIFF:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", NotGeoreferencedWarning)  # raw imagery
-            src = rasterio.open(image)
-        with src:
+        with open_image(image) as src:
             if src.driver != "GTiff":
                 raise RpcFormatError(f"{image.name}: not a GeoTIFF, so no GeoTIFF RPC tag to write")
 
@@ -345,10 +343,8 @@ def check_image_copy(fmt: RpcFormat, image: Path) -> None:
 def _write_geotiff(model: RpcModel, image: Path, out: Path) -> None:
     check_image_copy(RpcFormat.GEOTIFF, image)
     shutil.copyfile(image, out)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        with rasterio.open(out, "r+") as dst:
-            dst.update_tags(ns="RPC", **rpc_to_gdal_metadata(model))
+    with open_image(out, "r+") as dst:
+        dst.update_tags(ns="RPC", **rpc_to_gdal_metadata(model))
 
 
 def write_rpc(model: RpcModel, out: Path, image: Path, fmt: RpcFormat | None = None) -> float:
