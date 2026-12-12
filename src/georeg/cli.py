@@ -184,7 +184,7 @@ def _connect(args: argparse.Namespace) -> Callable[[], Any]:
 
 
 def _settings[T](args: argparse.Namespace, store: Callable[..., T]) -> T:
-    """The settings ``store`` kept in the database ``--dsn`` names."""
+    """The settings (or GCP library) ``store`` kept in the database ``--dsn`` names."""
     import pg8000.exceptions  # noqa: PLC0415 (the queue's commands only)
 
     try:
@@ -246,6 +246,11 @@ def _queue_args(sp: argparse.ArgumentParser, *, dsn_help: str, dsn_required: boo
 
 def cmd_serve(args: argparse.Namespace) -> int:
     from georeg.coordinator.api import check_local, serve  # noqa: PLC0415 (server only)
+    from georeg.gcp_library import (  # noqa: PLC0415
+        GcpLibrary,
+        MemoryGcpLibrary,
+        PostgresGcpLibrary,
+    )
     from georeg.jobs import MemoryOrchestrator  # noqa: PLC0415
     from georeg.settings import MemorySettings, PostgresSettings, SettingsStore  # noqa: PLC0415
 
@@ -253,19 +258,22 @@ def cmd_serve(args: argparse.Namespace) -> int:
     roots = StorageRoots.parse(args.root)
     orchestrator: Orchestrator
     settings: SettingsStore
+    library: GcpLibrary
     if args.dsn:
         orchestrator = _queue(args)
         settings = _settings(args, PostgresSettings)  # kept with the queue
+        library = _settings(args, PostgresGcpLibrary)
     else:
-        print("warning: no --dsn: the queue and the settings are in memory and a restart "
-              "empties them", file=sys.stderr)  # fmt: skip
+        print("warning: no --dsn: the queue, the settings and the GCP library are in memory "
+              "and a restart empties them", file=sys.stderr)  # fmt: skip
         orchestrator, settings = MemoryOrchestrator(), MemorySettings()
+        library = MemoryGcpLibrary()
     stop = None
     if args.workers is not None:  # the engine loads into this process
         resources = args.workers or _local_resources()
         stop, _ = _start_workers(orchestrator, roots, resources, socket.gethostname())
     try:
-        serve(orchestrator, args.host, args.port, roots, settings)
+        serve(orchestrator, args.host, args.port, roots, settings, library)
     finally:
         if stop is not None:
             stop.set()  # the threads are daemons: a running task ends with the process
