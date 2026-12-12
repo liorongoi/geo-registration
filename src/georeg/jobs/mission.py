@@ -26,10 +26,10 @@ from typing import Annotated, Any, Final, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
-from georeg.config import NoData, Outside, SiteConfig
 from georeg.jobs.model import MAX_IMAGES, ImageSpec, JobSpec, Resource, StageSpec
 from georeg.jobs.storage import normalize
 from georeg.qa.targets import TARGET_RANGE_M
+from georeg.settings import NoData, Outside, Settings
 
 #: An owner's name, shown in logs and screens: no control characters.
 NAME_PATTERN: Final = r"^[\w][\w .:@+-]{0,199}$"
@@ -107,7 +107,7 @@ class OrthoExport(MissionModel):
     #: The pixel size on the ground, in metres; None keeps the image's own (Lior, 12 Dec).
     pixel_m: Annotated[float, Field(gt=0, le=1000, allow_inf_nan=False)] | None = None
     #: Pixels the image does not cover: masked, or given the no-data value ``nodata``.
-    #: None takes the site's setting (:mod:`georeg.config`) when the mission is submitted.
+    #: None takes the system's setting (:mod:`georeg.settings`) when the mission is submitted.
     outside: Outside | None = None
     nodata: NoData | None = None
 
@@ -146,12 +146,12 @@ class Mission(MissionModel):
         self._by_name = {i.name: i for i in self.images}
         return self
 
-    def with_site(self, site: SiteConfig) -> Mission:
-        """This mission with the site's defaults where it sets none of its own."""
+    def with_settings(self, settings: Settings) -> Mission:
+        """This mission with the system's defaults where it sets none of its own."""
         spec = self.ortho_export
         if spec is None:
             return self
-        d = site.ortho_export
+        d = settings.ortho_export
         filled = spec.model_copy(update={
             # A mission that gives a no-data value means it: it is not masked then.
             "outside": spec.outside or ("nodata" if spec.nodata is not None else d.outside),

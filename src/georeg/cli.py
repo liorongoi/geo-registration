@@ -27,7 +27,7 @@ import os
 import socket
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -176,15 +176,21 @@ def _write_outputs(
     return entry
 
 
+def _connect(args: argparse.Namespace) -> Callable[[], Any]:
+    """Connections to the database ``--dsn`` names (password from ``PGPASSWORD``)."""
+    from georeg.jobs.postgres import connect_from_dsn  # noqa: PLC0415 (the queue's commands)
+
+    return connect_from_dsn(args.dsn, os.environ.get("PGPASSWORD"))
+
+
 def _queue(args: argparse.Namespace) -> Orchestrator:
     """The PostgreSQL queue ``--dsn`` names (password from ``PGPASSWORD``), or none."""
     import pg8000.exceptions  # noqa: PLC0415 (the queue's commands only)
 
-    from georeg.jobs.postgres import PostgresOrchestrator, connect_from_dsn  # noqa: PLC0415
+    from georeg.jobs.postgres import PostgresOrchestrator  # noqa: PLC0415
 
-    connect = connect_from_dsn(args.dsn, os.environ.get("PGPASSWORD"))
     try:
-        return PostgresOrchestrator(connect, schema=args.schema)
+        return PostgresOrchestrator(_connect(args), schema=args.schema)
     except pg8000.exceptions.Error as exc:
         raise ValueError(f"cannot open the queue at {args.dsn}: {exc}") from exc
 
@@ -229,26 +235,27 @@ def _queue_args(sp: argparse.ArgumentParser, *, dsn_help: str, dsn_required: boo
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    from georeg.config import SiteConfig  # noqa: PLC0415
     from georeg.coordinator.api import check_local, serve  # noqa: PLC0415 (server only)
     from georeg.jobs import MemoryOrchestrator  # noqa: PLC0415
+    from georeg.settings import MemorySettings, PostgresSettings, SettingsStore  # noqa: PLC0415
 
     check_local(args.host)  # before connecting to anything
     roots = StorageRoots.parse(args.root)
-    site = SiteConfig.load(args.config) if args.config else SiteConfig()
     orchestrator: Orchestrator
+    settings: SettingsStore
     if args.dsn:
         orchestrator = _queue(args)
+        settings = PostgresSettings(_connect(args), args.schema)  # kept with the queue
     else:
-        print("warning: no --dsn: the queue is in memory and a restart empties it",
-              file=sys.stderr)  # fmt: skip
-        orchestrator = MemoryOrchestrator()
+        print("warning: no --dsn: the queue and the settings are in memory and a restart "
+              "empties them", file=sys.stderr)  # fmt: skip
+        orchestrator, settings = MemoryOrchestrator(), MemorySettings()
     stop = None
     if args.workers is not None:  # the engine loads into this process
         resources = args.workers or _local_resources()
         stop, _ = _start_workers(orchestrator, roots, resources, socket.gethostname())
     try:
-        serve(orchestrator, args.host, args.port, roots, site)
+        serve(orchestrator, args.host, args.port, roots, settings)
     finally:
         if stop is not None:
             stop.set()  # the threads are daemons: a running task ends with the process
@@ -357,8 +364,6 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--host", default="127.0.0.1",
                     help="this machine's own address only, until sign-in (Phase 3)")  # fmt: skip
     sp.add_argument("--port", type=int, default=8000)
-    sp.add_argument("--config", type=Path, metavar="SITE.toml",
-                    help="the site's defaults for missions (see georeg.config)")  # fmt: skip
     sp.add_argument(
         "--workers",
         type=_resources,

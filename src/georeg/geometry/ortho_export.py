@@ -12,7 +12,7 @@ positions are computed once and every band is resampled at them (Keys cubic, as 
 "cubic"). Blocks the image does not reach are skipped. Pixels outside the image or over
 its no-data are left out through the file's mask, so no valid pixel value is given up as a
 no-data marker (Lior, 12 Dec: masked by default; a no-data value can be chosen per mission
-or for the site, :mod:`georeg.config`).
+or in the system's settings, :mod:`georeg.settings`).
 """
 
 from __future__ import annotations

@@ -188,11 +188,9 @@ class PostgresOrchestrator:
     ) -> None:
         if max_admitted < 1 or lease_s <= 0 or max_attempts < 1:
             raise ValueError("max_admitted, lease_s and max_attempts must be positive")
-        if not _SCHEMA_NAME.fullmatch(schema):
-            raise ValueError(f"schema must be a lower-case SQL name, got {schema!r}")
+        self._quoted = quoted_schema(schema)
         self.max_admitted, self.lease_s, self.max_attempts = max_admitted, lease_s, max_attempts
         self._connect, self._s, self._clock, self._wall = connect, schema, clock, wall
-        self._quoted = f'"{schema}"'  # quoted, so that names such as "user" work too
         self._local = threading.local()
         #: Each connection with the thread it belongs to.
         self._opened: list[tuple[threading.Thread, pg8000.native.Connection]] = []
@@ -708,6 +706,13 @@ class PostgresOrchestrator:
 def _close_quietly(conn: pg8000.native.Connection) -> None:
     with suppress(Exception):  # a broken connection is closed as far as it goes
         conn.close()
+
+
+def quoted_schema(schema: str) -> str:
+    """``schema`` checked and quoted for SQL, so that names such as "user" work too."""
+    if not _SCHEMA_NAME.fullmatch(schema):
+        raise ValueError(f"schema must be a lower-case SQL name, got {schema!r}")
+    return f'"{schema}"'
 
 
 def connect_from_dsn(

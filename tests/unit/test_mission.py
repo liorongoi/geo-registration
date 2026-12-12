@@ -21,7 +21,6 @@ from rasterio.errors import NotGeoreferencedWarning
 from rasterio.transform import from_origin
 
 from georeg import cli
-from georeg.config import SiteConfig
 from georeg.coordinator.api import create_app, missing_files
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
@@ -52,6 +51,7 @@ from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
 from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc, rpc_to_text
 from georeg.parsers.rpc_write import RpcFormat, rpc_to_rpb
 from georeg.pipeline import RegisterParams
+from georeg.settings import MemorySettings, Settings, SettingsStore
 
 # ------------------------------------------------------------------------ storage roots
 
@@ -431,43 +431,47 @@ def test_a_stopped_orthophoto_leaves_no_temporary_file(tmp_path: Path, share: Pa
     assert list(tmp_path.iterdir()) == []
 
 
-def test_the_site_sets_what_a_mission_leaves_open(tmp_path: Path) -> None:
-    """Lior, 12 Dec: masked or a no-data value, also chosen in the system's configuration;
-    a mission's own choice wins."""
-    conf = tmp_path / "site.toml"
-    conf.write_text('[ortho_export]\noutside = "nodata"\nnodata = 0\n')
-    site = SiteConfig.load(conf)
-    m = Mission.model_validate(_mission(ortho_export={"crs": "EPSG:4326"})).with_site(site)
-    assert m.ortho_export is not None
-    assert (m.ortho_export.outside, m.ortho_export.nodata) == ("nodata", 0.0)
-    own = {"crs": "EPSG:4326", "outside": "mask"}
-    m = Mission.model_validate(_mission(ortho_export=own)).with_site(site)
-    assert m.ortho_export is not None
-    assert m.ortho_export.outside == "mask"
-    assert Mission.model_validate(_mission()).with_site(site).ortho_export is None
+def test_the_settings_fill_what_a_mission_leaves_open() -> None:
+    """Lior, 12 Dec: masked or a no-data value, also chosen in the app's settings; a
+    mission's own choice wins."""
+    settings = Settings.model_validate({"ortho_export": {"outside": "nodata", "nodata": 0}})
+    m = Mission.model_validate(_mission(ortho_export={"crs": "EPSG:4326"}))
+    spec = m.with_settings(settings).ortho_export
+    assert spec is not None
+    assert (spec.outside, spec.nodata) == ("nodata", 0.0)
+    own = Mission.model_validate(_mission(ortho_export={"crs": "EPSG:4326", "outside": "mask"}))
+    spec = own.with_settings(settings).ortho_export
+    assert spec is not None
+    assert spec.outside == "mask"
+    assert Mission.model_validate(_mission()).with_settings(settings).ortho_export is None
     value_only = {"crs": "EPSG:4326", "nodata": -9999}
-    m = Mission.model_validate(_mission(ortho_export=value_only)).with_site(SiteConfig())
-    assert m.ortho_export is not None
-    assert (m.ortho_export.outside, m.ortho_export.nodata) == ("nodata", -9999)
-    assert SiteConfig().ortho_export.outside == "mask"  # no file: masked
-    conf.write_text('[ortho_export]\noutside = "transparent"\n')
-    with pytest.raises(ValueError, match="outside"):
-        SiteConfig.load(conf)
-    conf.write_text("[ortho_export\n")
-    with pytest.raises(ValueError, match=r"site\.toml"):
-        SiteConfig.load(conf)
+    spec = Mission.model_validate(_mission(ortho_export=value_only)).with_settings(Settings())
+    assert spec.ortho_export is not None
+    assert (spec.ortho_export.outside, spec.ortho_export.nodata) == ("nodata", -9999)
+    assert Settings().ortho_export.outside == "mask"  # until someone changes it
 
 
-def test_the_api_applies_the_site_configuration(roots: StorageRoots) -> None:
+def test_settings_are_changed_in_the_app(roots: StorageRoots) -> None:
+    """GET and PUT /settings, with every change's author and time; the next mission takes
+    the new values, and carries them so every worker sees the same."""
     q = MemoryOrchestrator()
-    site = SiteConfig.model_validate({"ortho_export": {"outside": "nodata", "nodata": 7}})
-    client = TestClient(create_app(q, roots, site), base_url="http://127.0.0.1:8000")
+    client = TestClient(create_app(q, roots, MemorySettings()), base_url="http://127.0.0.1:8000")
+    now = client.get("/settings").json()
+    assert now["settings"] == now["defaults"]
+    assert now["settings"]["ortho_export"] == {"outside": "mask", "nodata": 0.0}
+    change = {"settings": {"ortho_export": {"outside": "nodata", "nodata": 7}}, "by": "lior"}
+    assert client.put("/settings", json=change).status_code == 200
+    assert client.get("/settings").json()["settings"]["ortho_export"]["outside"] == "nodata"
+    [last] = client.get("/settings/history").json()
+    assert (last["by"], last["settings"]["ortho_export"]["nodata"]) == ("lior", 7)
+    bad = {"settings": {"ortho_export": {"outside": "transparent"}}}
+    assert client.put("/settings", json=bad).status_code == 422
     roots.folder("outputs").mkdir(exist_ok=True)
     body = _mission(images=[{"path": "inputs:eo.tif"}], ortho_export={"crs": "EPSG:4326"})
     job_id = client.post("/missions", json=body).json()["job_id"]
     stored = Mission.model_validate_json(q.payload(job_id)).ortho_export
     assert stored is not None
-    assert (stored.outside, stored.nodata) == ("nodata", 7.0)  # every worker sees it
+    assert (stored.outside, stored.nodata) == ("nodata", 7.0)
 
 
 def test_an_orthophoto_with_a_nodata_value(roots: StorageRoots) -> None:
@@ -734,18 +738,15 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
     seen: dict[str, Any] = {}
 
     def fake_serve(
-        q: Orchestrator, host: str, port: int, roots: StorageRoots, site: SiteConfig
+        q: Orchestrator, host: str, port: int, roots: StorageRoots, settings: SettingsStore
     ) -> None:
-        seen["site"] = site
+        seen["settings"] = settings
         seen["roots"] = roots
         seen["threads"] = [t.name for t in threading.enumerate() if "/" in t.name]
 
     monkeypatch.setattr("georeg.coordinator.api.serve", fake_serve)
     monkeypatch.setattr("socket.gethostname", lambda: "node1")
-    conf = tmp_path / "site.toml"
-    conf.write_text('[ortho_export]\noutside = "nodata"\n')
-    assert cli.main(["serve", "--root", f"inputs={tmp_path}", "--workers", "gpu,cpu",
-                     "--config", str(conf)]) == 0  # fmt: skip
+    assert cli.main(["serve", "--root", f"inputs={tmp_path}", "--workers", "gpu,cpu"]) == 0
     assert seen["roots"].names == ("inputs",)
-    assert seen["site"].ortho_export.outside == "nodata"
+    assert isinstance(seen["settings"], MemorySettings)  # no database: in memory
     assert sorted(seen["threads"]) == ["node1/cpu", "node1/gpu"]

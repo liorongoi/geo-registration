@@ -9,6 +9,7 @@ import pytest
 import uvicorn
 from fastapi.testclient import TestClient
 
+from georeg import settings
 from georeg.cli import main
 from georeg.coordinator import api
 from georeg.jobs import MemoryOrchestrator, Resource, TaskContext, Worker, model, postgres
@@ -182,7 +183,7 @@ def test_the_cli_serves_an_in_memory_queue_on_this_machine(
 ) -> None:
     served: list[tuple[object, str, int]] = []
     monkeypatch.setattr(
-        api, "serve", lambda q, host, port, roots, site: served.append((q, host, port))
+        api, "serve", lambda q, host, port, roots, settings: served.append((q, host, port))
     )
     assert main(["serve", "--port", "8124"]) == 0
     assert isinstance(served[0][0], MemoryOrchestrator)
@@ -202,11 +203,16 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> N
         def __init__(self, connect: object, *, schema: str) -> None:
             made.append(schema)
 
+    class FakeSettings:
+        def __init__(self, connect: object, schema: str) -> None:
+            made.append(f"settings in {schema}")
+
     monkeypatch.setattr(postgres, "PostgresOrchestrator", Fake)
-    monkeypatch.setattr(api, "serve", lambda q, host, port, roots, site: None)
+    monkeypatch.setattr(settings, "PostgresSettings", FakeSettings)
+    monkeypatch.setattr(api, "serve", lambda q, host, port, roots, settings: None)
     monkeypatch.setenv("PGPASSWORD", "x")
     assert main(["serve", "--dsn", "u@h:1/d", "--schema", "s1"]) == 0
-    assert made == ["s1"]
+    assert made == ["s1", "settings in s1"]  # kept with the queue
 
 
 @pytest.mark.parametrize(
