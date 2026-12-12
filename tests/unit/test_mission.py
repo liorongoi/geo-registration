@@ -108,11 +108,11 @@ def test_stored_paths_resolve_after_the_roots_are_remapped(tmp_path: Path) -> No
     for rel in files:
         path = old.resolve(f"inputs:{rel}")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(rel)
+        path.write_text(rel, encoding="utf-8")
         stored.append(old.store(path))
     shutil.move(tmp_path / "old" / "share", tmp_path / "moved")
     new = StorageRoots({"inputs": tmp_path / "moved", "outputs": tmp_path / "out"})
-    assert [new.resolve(s).read_text() for s in stored] == files
+    assert [new.resolve(s).read_text(encoding="utf-8") for s in stored] == files
     # A Windows node maps the same names to its own folders.
     win = PureWindowsPath("\\\\server\\share")
     assert win.joinpath(*Path(split(stored[1])[1]).parts) == PureWindowsPath(
