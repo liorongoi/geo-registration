@@ -8,6 +8,10 @@ a copy of its DIMAP ``RPC_*.XML``;
 see :mod:`georeg.parsers.rpc_write`), for grades A to C only (removing any older file
 there otherwise). The exit status is 0 for grades A to C, 2 for D and F, and 1 on errors,
 including a corrected RPC that was asked for but could not be written.
+
+``georeg serve [--dsn USER@HOST:PORT/DB]`` runs the coordinator's job API on this machine,
+over the PostgreSQL queue (password from ``PGPASSWORD``) or, without ``--dsn``, an
+in-memory queue that a restart empties.
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -266,6 +271,28 @@ def _write_outputs(
     return entry
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    from georeg.coordinator.api import check_local, serve  # noqa: PLC0415 (server only)
+    from georeg.jobs import MemoryOrchestrator, Orchestrator  # noqa: PLC0415
+
+    check_local(args.host)  # before connecting to anything
+    orchestrator: Orchestrator
+    if args.dsn:
+        from georeg.jobs.postgres import (  # noqa: PLC0415
+            PostgresOrchestrator,
+            connect_from_dsn,
+        )
+
+        connect = connect_from_dsn(args.dsn, os.environ.get("PGPASSWORD"))
+        orchestrator = PostgresOrchestrator(connect, schema=args.schema)
+    else:
+        print("warning: no --dsn: the queue is in memory and a restart empties it",
+              file=sys.stderr)  # fmt: skip
+        orchestrator = MemoryOrchestrator()
+    serve(orchestrator, args.host, args.port)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="georeg", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -329,6 +356,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--crop-out", type=Path, metavar="PATH",
                     help="scope aoi: write the cropped AOI image (GeoTIFF with RPC)")  # fmt: skip
     sp.set_defaults(fn=cmd_register)
+
+    sp = sub.add_parser("serve", help="run the job API on this machine")
+    sp.add_argument(
+        "--dsn",
+        metavar="USER@HOST:PORT/DB",
+        help="the PostgreSQL queue (password from PGPASSWORD); default: in memory",
+    )
+    sp.add_argument("--schema", default="georeg_jobs", help="the queue's schema")
+    sp.add_argument("--host", default="127.0.0.1",
+                    help="this machine's own address only, until sign-in (Phase 3)")  # fmt: skip
+    sp.add_argument("--port", type=int, default=8000)
+    sp.set_defaults(fn=cmd_serve)
     return p
 
 
