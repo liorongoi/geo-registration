@@ -344,6 +344,7 @@ def check_image_copy(fmt: RpcFormat, image: Path) -> None:
                 raise RpcFormatError(f"{image.name}: not a GeoTIFF, so no GeoTIFF RPC tag to write")
 
 
+_PREDICTORS: Final = {"1": "NO", "2": "STANDARD", "3": "FLOATING_POINT"}
 #: TIFF compressions that GDAL re-encodes without changing a pixel.
 _LOSSLESS: Final = frozenset({"NONE", "LZW", "DEFLATE", "ZSTD", "PACKBITS", "LZMA"})
 
@@ -359,7 +360,8 @@ def _write_geotiff(model: RpcModel, image: Path, out: Path) -> None:
         layout = src.tags(ns="IMAGE_STRUCTURE")
         compression = layout.get("COMPRESSION", "NONE").upper()
         block = src.block_shapes[0][1]
-        predictor = layout.get("PREDICTOR", "NO")
+        # GDAL reports the TIFF predictor as its number; the COG driver takes a name.
+        predictor = _PREDICTORS.get(layout.get("PREDICTOR", "1"), "NO")
     as_cog = layout.get("LAYOUT") == "COG" and compression in _LOSSLESS
     tagged = out.with_name(out.name + ".rpc.tif") if as_cog else out
     try:
@@ -372,6 +374,9 @@ def _write_geotiff(model: RpcModel, image: Path, out: Path) -> None:
                 rasterio.shutil.copy(tagged, out, driver="COG", COMPRESS=compression,
                                      BLOCKSIZE=str(block), PREDICTOR=predictor,
                                      OVERVIEWS="FORCE_USE_EXISTING")  # fmt: skip
+    except BaseException:
+        out.unlink(missing_ok=True)  # no half-written copy is left behind
+        raise
     finally:
         if as_cog:
             tagged.unlink(missing_ok=True)

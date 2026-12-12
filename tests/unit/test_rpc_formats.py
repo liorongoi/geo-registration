@@ -612,3 +612,27 @@ def test_a_lossy_cog_is_updated_without_re_encoding(tmp_path: Path) -> None:
     assert write_rpc(CORRECTED, out, src) == 0.0
     assert max_error_px(CORRECTED, read_rpc(out)) < 1e-6
     np.testing.assert_array_equal(_pixels_and_layout(out)[0], _pixels_and_layout(src)[0])
+
+
+def test_a_cog_keeps_its_predictor(tmp_path: Path) -> None:
+    src = _cog(tmp_path, "DEFLATE", PREDICTOR="2")
+    out = tmp_path / "out.tif"
+    write_rpc(CORRECTED, out, src)
+    with rasterio.open(out) as dst:
+        assert dst.tags(ns="IMAGE_STRUCTURE").get("PREDICTOR") == "2"
+    np.testing.assert_array_equal(_pixels_and_layout(out)[0], _pixels_and_layout(src)[0])
+
+
+def test_a_failed_cog_copy_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = _cog(tmp_path, "DEFLATE")
+
+    def broken(*args: object, **kw: object) -> None:
+        Path(str(args[1])).write_bytes(b"half")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rasterio.shutil, "copy", broken)
+    with pytest.raises(OSError, match="disk full"):
+        write_rpc(CORRECTED, tmp_path / "out.tif", src)
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([src.name, "plain.tif"])
