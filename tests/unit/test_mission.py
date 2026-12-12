@@ -992,8 +992,13 @@ def test_detection_fails_cleanly_on_a_missing_device(
 def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     seen: dict[str, Any] = {}
 
-    def fake_serve(
-        q: Orchestrator, host: str, port: int, roots: StorageRoots, settings: SettingsStore
+    def fake_serve(  # noqa: PLR0917 (serve's arguments)
+        q: Orchestrator,
+        host: str,
+        port: int,
+        roots: StorageRoots,
+        settings: SettingsStore,
+        library: object,
     ) -> None:
         seen["settings"] = settings
         seen["roots"] = roots
