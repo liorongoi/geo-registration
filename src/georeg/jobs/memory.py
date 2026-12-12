@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 
 from georeg.jobs.model import (
     IMAGE_ENDED,
+    JOB_ACTIVE,
     ImageSpec,
     ImageState,
     ImageStatus,
@@ -37,7 +38,7 @@ MAX_ADMITTED = 10
 LEASE_S = 60.0
 MAX_ATTEMPTS = 3
 
-_ACTIVE = frozenset({JobState.QUEUED, JobState.RUNNING, JobState.PAUSED})
+_ACTIVE = JOB_ACTIVE
 
 
 @dataclass(slots=True)

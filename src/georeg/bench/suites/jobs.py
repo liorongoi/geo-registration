@@ -51,16 +51,12 @@ def _pg_missing() -> str | None:
     missing=_pg_missing,
 )
 def pg_claim_complete(ctx: BenchContext) -> Workload:
-    import pg8000.native  # noqa: PLC0415 (only this benchmark needs it)
+    from georeg.jobs.postgres import (  # noqa: PLC0415 (only this benchmark needs pg8000)
+        PostgresOrchestrator,
+        connect_from_dsn,
+    )
 
-    from georeg.jobs.postgres import PostgresOrchestrator  # noqa: PLC0415
-
-    user, rest = os.environ["GEOREG_BENCH_PG"].split("@", 1)
-    hostport, database = rest.split("/", 1)
-    host, port = hostport.rsplit(":", 1)
-
-    def connect() -> pg8000.native.Connection:
-        return pg8000.native.Connection(user, host=host, port=int(port), database=database)
+    connect = connect_from_dsn(os.environ["GEOREG_BENCH_PG"])
 
     images, tiles = (2, 8) if ctx.quick else (10, 40)
     stages = (StageSpec("ingest", Resource.CPU), StageSpec("match", Resource.GPU, tiles),

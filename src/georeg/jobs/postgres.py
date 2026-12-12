@@ -32,6 +32,7 @@ import pg8000.native
 from georeg.jobs.memory import LEASE_S, MAX_ADMITTED, MAX_ATTEMPTS
 from georeg.jobs.model import (
     IMAGE_ENDED,
+    JOB_ACTIVE,
     ImageState,
     ImageStatus,
     JobSpec,
@@ -45,7 +46,7 @@ from georeg.jobs.orchestrator import JobStateError, LeaseLostError, UnknownJobEr
 
 #: Lower-case SQL names; PostgreSQL keeps names starting pg_ for itself.
 _SCHEMA_NAME: Final = re.compile(r"(?!pg_)[a-z_][a-z0-9_]{0,62}")
-_ACTIVE: Final = (JobState.QUEUED.value, JobState.RUNNING.value, JobState.PAUSED.value)
+_ACTIVE: Final = tuple(s.value for s in JOB_ACTIVE)
 _LOCK_AND_NOW: Final = (
     "SELECT pg_advisory_xact_lock(hashtext(:k)), extract(epoch FROM clock_timestamp())"
 )
@@ -106,6 +107,11 @@ CREATE INDEX IF NOT EXISTS tasks_ready ON {s}.tasks (job_id, image_idx, ready_se
     WHERE state = 'ready';
 CREATE INDEX IF NOT EXISTS tasks_leased ON {s}.tasks (expires_at) WHERE state = 'leased';
 """
+
+
+_POSITION = (
+    "SELECT count(*) FROM {s}.jobs WHERE state IN ('queued', 'running', 'paused') AND seq < :seq"
+)
 
 
 class PostgresOrchestrator:
@@ -419,31 +425,34 @@ class PostgresOrchestrator:
             now=t.now,
         )
         for task_id, worker in rows:
-            # A sibling's failure earlier in this sweep may have cancelled it.
-            if t.one("SELECT state FROM {s}.tasks WHERE id = :id", id=task_id) == "leased":
-                self._requeue(t, task_id, f"the lease of {worker} ran out")
+            if self._requeue(t, task_id, f"the lease of {worker} ran out"):
                 out.append(task_id)
         return out
 
-    def _requeue(self, t: _Txn, task_id: str, why: str) -> None:
-        ((job_id, image, name, kind, idx, attempts),) = t.run(
-            "SELECT tk.job_id, tk.image_idx, i.name, tk.kind, tk.idx, tk.attempts "
+    def _requeue(self, t: _Txn, task_id: str, why: str) -> bool:
+        """Queue a leased task again, or fail its image on its last try; False if it is no
+        longer leased (a sibling's failure earlier in the same sweep cancelled it)."""
+        ((job_id, image, name, kind, idx, attempts, state),) = t.run(
+            "SELECT tk.job_id, tk.image_idx, i.name, tk.kind, tk.idx, tk.attempts, tk.state "
             "FROM {s}.tasks tk JOIN {s}.images i ON i.job_id = tk.job_id "
             "AND i.idx = tk.image_idx WHERE tk.id = :id",
             id=task_id,
         )
+        if state != TaskState.LEASED.value:
+            return False
         if attempts >= self.max_attempts:
             t.run("UPDATE {s}.tasks SET state = 'failed' WHERE id = :id", id=task_id)
             self._end_image(
                 t, job_id, image, ImageState.FAILED, f"{kind} failed after {attempts} tries: {why}"
             )
-            return
+            return True
         t.run(
             "UPDATE {s}.tasks SET state = 'ready', worker = '', progress = 0, "
             "ready_seq = nextval('{s}.ready_seq') * 1000000 WHERE id = :id",
             id=task_id,
         )
         t.event(job_id, f"{name}: {kind} task {idx + 1} queued again ({why})")
+        return True
 
     def _end_image(self, t: _Txn, job_id: str, image: int, state: ImageState, why: str) -> None:
         name = t.one(
@@ -616,17 +625,34 @@ class PostgresOrchestrator:
             )
             if not rows:
                 raise UnknownJobError(f"no job {job_id}")
-            return _status(t, rows[0])
+            position = None
+            if rows[0][2] in _ACTIVE:
+                position = int(t.one(_POSITION, seq=rows[0][4]))
+            return _status(t, rows[0], position)
 
     def jobs(self) -> list[JobStatus]:
         with self._txn(write=False) as t:
             rows = t.run("SELECT id, owner, state, submitted_at, seq FROM {s}.jobs ORDER BY seq")
-            return [_status(t, row) for row in rows]
+            active = [row[0] for row in rows if row[2] in _ACTIVE]  # in order: their places
+            places = {job_id: n for n, job_id in enumerate(active)}
+            return [_status(t, row, places.get(row[0])) for row in rows]
 
 
 def _close_quietly(conn: pg8000.native.Connection) -> None:
     with suppress(Exception):  # a broken connection is closed as far as it goes
         conn.close()
+
+
+def connect_from_dsn(dsn: str) -> Callable[[], pg8000.native.Connection]:
+    """A ``connect`` for :class:`PostgresOrchestrator` from ``user@host:port/database``, for
+    tests and benchmarks: it carries no password, so the server must accept the user without
+    one (as a throwaway test cluster with trust authentication does)."""
+    user, sep, rest = dsn.partition("@")
+    hostport, sep2, database = rest.partition("/")
+    host, sep3, port = hostport.rpartition(":")
+    if not (sep and sep2 and sep3 and user and host and database and port.isdigit()):
+        raise ValueError(f"expected user@host:port/database, got {dsn!r}")
+    return lambda: pg8000.native.Connection(user, host=host, port=int(port), database=database)
 
 
 class _ExpiredError(Exception):
@@ -670,17 +696,8 @@ def _open_stage(t: _Txn, job_id: str, image: int, stage: int) -> None:
     )
 
 
-def _status(t: _Txn, row: list[Any]) -> JobStatus:
-    job_id, owner, state, submitted_at, seq = row
-    position = None
-    if state in _ACTIVE:
-        position = int(
-            t.one(
-                "SELECT count(*) FROM {s}.jobs WHERE state IN ('queued', "
-                "'running', 'paused') AND seq < :seq",
-                seq=seq,
-            )
-        )
+def _status(t: _Txn, row: list[Any], position: int | None) -> JobStatus:
+    job_id, owner, state, submitted_at, _ = row
     images = []
     # Every image's task counts in one statement: a job has thousands of tasks.
     for image_row in t.run(

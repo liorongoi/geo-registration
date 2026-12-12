@@ -22,6 +22,8 @@ from pathlib import Path
 import pg8000.native
 import pytest
 
+from georeg.jobs.postgres import connect_from_dsn
+
 Connect = Callable[[], pg8000.native.Connection]
 
 
@@ -47,10 +49,7 @@ def _free_port() -> int:
 def pg_connect() -> Iterator[Connect | None]:
     """Opens a connection to the test database; None when there is none."""
     if dsn := os.environ.get("GEOREG_TEST_PG"):
-        user, rest = dsn.split("@", 1)
-        hostport, database = rest.split("/", 1)
-        host, port = hostport.rsplit(":", 1)
-        yield lambda: pg8000.native.Connection(user, host=host, port=int(port), database=database)
+        yield connect_from_dsn(dsn)
         return
     bin_dir = _binaries()
     if bin_dir is None or (hasattr(os, "geteuid") and os.geteuid() == 0):  # initdb refuses root

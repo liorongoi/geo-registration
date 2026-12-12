@@ -10,7 +10,7 @@ import pg8000.native
 import pytest
 
 from georeg.jobs import ImageSpec, JobSpec, JobState, Resource, StageSpec
-from georeg.jobs.postgres import PostgresOrchestrator
+from georeg.jobs.postgres import PostgresOrchestrator, connect_from_dsn
 
 Connect = Callable[[], pg8000.native.Connection]
 GPU = Resource.GPU
@@ -144,3 +144,11 @@ def test_connections_of_ended_threads_are_closed(pg_schema: tuple[Connect, str])
     open_now = q._opened  # what the test is about
     assert len(open_now) <= 2  # this thread's and the last thread's
     q.close()
+
+
+@pytest.mark.parametrize(
+    "dsn", ["", "user@host/db", "user@host:x/db", "@host:1/db", "user@:1/db", "user@host:1/"]
+)
+def test_connect_from_dsn_refuses_a_malformed_dsn(dsn: str) -> None:
+    with pytest.raises(ValueError, match="expected user@host:port/database"):
+        connect_from_dsn(dsn)
