@@ -30,7 +30,7 @@ def claim_complete(ctx: BenchContext) -> Workload:
         while done < tasks:
             for resource in (Resource.CPU, Resource.GPU):
                 while (lease := q.claim("w", resource)) is not None:
-                    q.complete(lease.task_id, "w")
+                    q.complete(lease)
                     done += 1
         return done
 

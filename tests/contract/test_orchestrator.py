@@ -5,6 +5,7 @@ added to ``IMPLEMENTATIONS``."""
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import threading
 from collections.abc import Callable
 
@@ -82,7 +83,7 @@ def run(q: Orchestrator, worker: str, resource: Resource) -> str:
     """Claim and complete one task; its kind."""
     lease = q.claim(worker, resource)
     assert lease is not None
-    q.complete(lease.task_id, worker)
+    q.complete(lease)
     return lease.kind
 
 
@@ -94,6 +95,11 @@ def test_specs_are_checked() -> None:
         StageSpec("", CPU)
     with pytest.raises(ValueError, match="at least one task"):
         StageSpec("match", GPU, 0)
+    with pytest.raises(ValueError, match="whole number"):
+        StageSpec("match", GPU, 2.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="not a valid Resource"):
+        StageSpec("match", "tpu")  # type: ignore[arg-type]
+    assert StageSpec("match", "gpu").resource is GPU  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="name"):
         ImageSpec("", (StageSpec("a", CPU),))
     with pytest.raises(ValueError, match="no stages"):
@@ -129,7 +135,7 @@ def test_a_job_runs_its_stages_in_order(q: Orchestrator) -> None:
     assert q.status(jid).images[0].state is ImageState.RUNNING
     for ls in leases[:3]:
         assert ls is not None
-        q.complete(ls.task_id, ls.worker)
+        q.complete(ls)
     assert run(q, "c1", CPU) == "adjust"
     s = q.status(jid)
     assert (s.state, s.position, s.progress) == (JobState.DONE, None, 1.0)
@@ -145,15 +151,15 @@ def test_progress_and_the_current_step(q: Orchestrator, clock: Clock) -> None:
     lease = q.claim("g1", GPU)
     assert lease is not None
     clock.now += LEASE_S - 1
-    renewed = q.renew(lease.task_id, "g1", 0.5, "Matching tile 2 of 4 with SuperPoint")
+    renewed = q.renew(lease, 0.5, "Matching tile 2 of 4 with SuperPoint")
     assert renewed.expires_at == clock.now + LEASE_S
     img = q.status(jid).images[0]
     assert img.progress == pytest.approx(0.5 / 4)
     assert img.message == "Matching tile 2 of 4 with SuperPoint"
     with pytest.raises(ValueError, match="0 to 1"):
-        q.renew(lease.task_id, "g1", 1.5)
+        q.renew(lease, 1.5)
     clock.now += LEASE_S - 1  # within the renewed lease
-    q.complete(lease.task_id, "g1")
+    q.complete(lease)
     assert q.status(jid).images[0].progress == pytest.approx(1 / 4)
 
 
@@ -171,7 +177,7 @@ def test_jobs_run_in_submission_order(q: Orchestrator) -> None:
     second = take(q, "c2", CPU)
     assert second.job_id == b
     assert q.claim("g1", GPU) is None
-    q.complete(first.task_id, "c1")
+    q.complete(first)
     gpu = take(q, "g1", GPU)
     assert gpu.job_id == a
 
@@ -197,16 +203,16 @@ def test_a_lost_worker_costs_only_its_task(q: Orchestrator, clock: Clock) -> Non
     jid = q.submit(job(image("a", ("match", GPU, 2))))
     lost, other = take(q, "g1", GPU), take(q, "g2", GPU)
     clock.now += LEASE_S / 2
-    q.renew(other.task_id, "g2")
+    q.renew(other)
     clock.now += LEASE_S / 2 + 1  # g1's lease has run out, g2's has not
     assert q.expire() == [lost.task_id]
     again = q.claim("g3", GPU)
     assert again is not None
     assert (again.task_id, again.attempt) == (lost.task_id, 2)
     with pytest.raises(LeaseLostError):
-        q.complete(lost.task_id, "g1")  # the lost worker comes back too late
-    q.complete(other.task_id, "g2")
-    q.complete(again.task_id, "g3")
+        q.complete(lost)  # the lost worker comes back too late
+    q.complete(other)
+    q.complete(again)
     s = q.status(jid)
     assert s.state is JobState.DONE
     assert "a: match task 1 queued again (the lease of g1 ran out)" in s.events
@@ -218,7 +224,7 @@ def test_a_late_report_finds_its_lease_gone(q: Orchestrator, clock: Clock) -> No
     assert lease is not None
     clock.now += LEASE_S + 1
     with pytest.raises(LeaseLostError, match="ran out"):
-        q.renew(lease.task_id, "g1")  # noticed on report, before any sweep
+        q.renew(lease)  # noticed on report, before any sweep
     again = take(q, "g2", GPU)
     assert again.task_id == lease.task_id
 
@@ -227,18 +233,34 @@ def test_only_the_holder_reports(q: Orchestrator) -> None:
     q.submit(job(image("a", ("match", GPU, 1))))
     lease = q.claim("g1", GPU)
     assert lease is not None
+    other = dataclasses.replace(lease, worker="g2")
     calls = (
-        lambda: q.renew(lease.task_id, "g2"),
-        lambda: q.complete(lease.task_id, "g2"),
-        lambda: q.fail(lease.task_id, "g2", "x"),
-        lambda: q.complete("nope", "g1"),
+        lambda: q.renew(other),
+        lambda: q.complete(other),
+        lambda: q.fail(other, "x"),
+        lambda: q.complete(dataclasses.replace(lease, task_id="nope")),
     )
     for call in calls:
         with pytest.raises(LeaseLostError):
             call()
-    q.complete(lease.task_id, "g1")
+    q.complete(lease)
     with pytest.raises(LeaseLostError, match="done"):
-        q.complete(lease.task_id, "g1")
+        q.complete(lease)
+
+
+def test_a_report_from_an_earlier_try_is_refused(q: Orchestrator, clock: Clock) -> None:
+    # One node runs two slots under one name; the first slot's lease ran out and the
+    # second took the task again.
+    q.submit(job(image("a", ("match", GPU, 1), ("adjust", CPU, 1))))
+    first = take(q, "n1", GPU)
+    clock.now += LEASE_S + 1
+    second = take(q, "n1", GPU)
+    assert (second.task_id, second.attempt) == (first.task_id, 2)
+    with pytest.raises(LeaseLostError, match="try 1"):
+        q.complete(first)
+    assert q.claim("c1", CPU) is None  # the next stage waits for the running try
+    q.complete(second)
+    assert take(q, "c1", CPU).kind == "adjust"
 
 
 def test_retries_then_the_image_fails_alone(make: Factory, clock: Clock) -> None:
@@ -246,13 +268,13 @@ def test_retries_then_the_image_fails_alone(make: Factory, clock: Clock) -> None
     jid = q.submit(job(image("bad", ("match", GPU, 1)), image("good", ("match", GPU, 1))))
     first = take(q, "g1", GPU)
     assert first.image == "bad"
-    q.fail(first.task_id, "g1", "CUDA out of memory")
+    q.fail(first, "CUDA out of memory")
     retry = take(q, "g1", GPU)
     assert (retry.task_id, retry.attempt) == (first.task_id, 2)
     good = take(q, "g2", GPU)
     assert good.image == "good"
-    q.fail(retry.task_id, "g1", "CUDA out of memory")  # its last try
-    q.complete(good.task_id, "g2")  # FR-JOB-008: the other image goes on
+    q.fail(retry, "CUDA out of memory")  # its last try
+    q.complete(good)  # FR-JOB-008: the other image goes on
     s = q.status(jid)
     assert s.state is JobState.DONE
     assert [i.state for i in s.images] == [ImageState.FAILED, ImageState.SUCCEEDED]
@@ -264,7 +286,7 @@ def test_a_task_failed_without_retry(q: Orchestrator) -> None:
     jid = q.submit(job(scene("a"), scene("b")))
     lease = q.claim("c1", CPU)
     assert lease is not None
-    q.fail(lease.task_id, "c1", "not an image", retry=False)
+    q.fail(lease, "not an image", retry=False)
     s = q.status(jid)
     assert s.images[0].state is ImageState.FAILED
     assert s.images[1].state is ImageState.WAITING
@@ -281,6 +303,26 @@ def test_expiry_counts_as_a_try(make: Factory, clock: Clock) -> None:
     assert img.message == "match failed after 1 tries: the lease of g1 ran out"
 
 
+def test_a_failed_image_is_not_brought_back_by_the_same_sweep(make: Factory, clock: Clock) -> None:
+    q = make(max_attempts=2, lease_s=LEASE_S, clock=clock)
+    jid = q.submit(job(image("a", ("match", GPU, 2))))
+    first = take(q, "g1", GPU)
+    q.fail(first, "boom")  # its first try
+    take(q, "g1", GPU), take(q, "g2", GPU)  # the first task is on its last try
+    clock.now += LEASE_S + 1
+    q.expire()  # both leases ran out in one sweep, whichever is looked at first
+    s = q.status(jid)
+    assert s.images[0].state is ImageState.FAILED
+    assert s.events[-1] == "done"  # nothing is queued again after the image failed
+    assert q.claim("g3", GPU) is None
+
+
+def test_a_resource_given_as_a_string(q: Orchestrator) -> None:
+    q.submit(job(image("a", ("match", GPU, 1))))
+    lease = q.claim("g1", "gpu")  # type: ignore[arg-type]
+    assert lease is not None
+
+
 # ------------------------------------------------------------------ control (FR-JOB-006)
 
 
@@ -291,7 +333,7 @@ def test_pause_and_resume_a_job(q: Orchestrator) -> None:
     q.pause(jid)
     assert q.status(jid).state is JobState.PAUSED
     assert q.claim("g2", GPU) is None
-    q.complete(running.task_id, "g1")  # a running task still finishes
+    q.complete(running)  # a running task still finishes
     q.resume(jid)
     assert q.status(jid).state is JobState.RUNNING
     assert q.claim("g2", GPU) is not None
@@ -333,7 +375,7 @@ def test_pause_resume_and_stop_one_image(q: Orchestrator) -> None:
     assert q.status(jid).images[1].state is ImageState.RUNNING  # a task of it runs
     q.stop(jid, "b")
     with pytest.raises(LeaseLostError):
-        q.complete(lease.task_id, "g1")  # the stopped image's worker drops its work
+        q.complete(lease)  # the stopped image's worker drops its work
     assert run(q, "g2", GPU) == "match"
     s = q.status(jid)
     assert s.state is JobState.DONE
@@ -367,7 +409,7 @@ def test_stop_and_rerun(q: Orchestrator) -> None:
     assert (s.state, s.position) == (JobState.STOPPED, None)
     assert [i.state for i in s.images] == [ImageState.SUCCEEDED, ImageState.STOPPED]
     with pytest.raises(LeaseLostError):
-        q.renew(lease.task_id, "c2")
+        q.renew(lease)
     with pytest.raises(JobStateError, match="stopped"):
         q.stop(jid)
     q.rerun(jid)
@@ -379,7 +421,7 @@ def test_stop_and_rerun(q: Orchestrator) -> None:
     assert q.status(other).images[0].state is ImageState.RUNNING
     again = take(q, "c4", CPU)
     assert (again.image, again.attempt) == ("b", 1)
-    q.complete(again.task_id, "c4")
+    q.complete(again)
     assert q.status(jid).state is JobState.DONE
 
 
@@ -388,6 +430,8 @@ def test_rerun_of_a_job_that_succeeded(q: Orchestrator) -> None:
     run(q, "c1", CPU)
     q.rerun(jid)
     assert q.status(jid).state is JobState.DONE  # nothing left to do
+    q.delete(jid)  # a finished job can be deleted too
+    assert q.jobs() == []
 
 
 def test_delete(q: Orchestrator) -> None:
@@ -398,7 +442,7 @@ def test_delete(q: Orchestrator) -> None:
     with pytest.raises(UnknownJobError, match=f"no job {jid}"):
         q.status(jid)
     with pytest.raises(LeaseLostError, match="deleted"):
-        q.complete(lease.task_id, "g1")
+        q.complete(lease)
     assert q.jobs() == []
     for call in (q.delete, q.pause, q.resume, q.stop, q.rerun):
         with pytest.raises(UnknownJobError):
@@ -457,9 +501,9 @@ def _step(
     elif op in ("complete", "fail") and held:
         lease = held.pop(sorted(held)[n % len(held)])
         if op == "complete":
-            q.complete(lease.task_id, lease.worker)
+            q.complete(lease)
         else:
-            q.fail(lease.task_id, lease.worker, "boom")
+            q.fail(lease, "boom")
     elif op == "tick":
         clock.now += LEASE_S * n / 2
         q.expire()

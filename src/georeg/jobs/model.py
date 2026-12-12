@@ -66,8 +66,12 @@ class StageSpec:
     def __post_init__(self) -> None:
         if not self.kind:
             raise ValueError("a stage needs a kind (for example 'match')")
+        if not isinstance(self.tasks, int) or isinstance(self.tasks, bool):
+            raise ValueError(f"stage {self.kind}: a whole number of tasks, got {self.tasks!r}")
         if self.tasks < 1:
             raise ValueError(f"stage {self.kind}: at least one task, got {self.tasks}")
+        # A spec read from JSON carries "gpu", not Resource.GPU: check and convert it.
+        object.__setattr__(self, "resource", Resource(self.resource))
 
 
 @dataclass(frozen=True, slots=True)

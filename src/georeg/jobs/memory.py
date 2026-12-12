@@ -83,15 +83,19 @@ class MemoryOrchestrator:
         max_admitted: int = MAX_ADMITTED,
         lease_s: float = LEASE_S,
         max_attempts: int = MAX_ATTEMPTS,
-        clock: Callable[[], float] = time.time,
+        clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         if max_admitted < 1 or lease_s <= 0 or max_attempts < 1:
             raise ValueError("max_admitted, lease_s and max_attempts must be positive")
         self.max_admitted, self.lease_s, self.max_attempts = max_admitted, lease_s, max_attempts
-        self._clock = clock
+        # Leases are timed on a monotonic clock, so a step of the wall clock (NTP) does not
+        # expire them all at once; submission times are wall times, for users.
+        self._clock, self._wall = clock, wall
         self._jobs: dict[str, _Job] = {}
         self._tasks: dict[str, tuple[_Job, _Image, _Task]] = {}
         self._leased: set[str] = set()  # the ids of the leased tasks
+        self._active: list[_Job] = []  # the jobs not done or stopped, in submission order
         self._order = itertools.count()
         self._lock = threading.Lock()
 
@@ -99,7 +103,7 @@ class MemoryOrchestrator:
 
     def submit(self, spec: JobSpec) -> str:
         with self._lock:
-            job = _Job(uuid.uuid4().hex, spec, next(self._order), self._clock(), [])
+            job = _Job(uuid.uuid4().hex, spec, next(self._order), self._wall(), [])
             for ispec in spec.images:
                 image = _Image(ispec, [[_Task(uuid.uuid4().hex, s, i) for i in range(st.tasks)]
                                        for s, st in enumerate(ispec.stages)])  # fmt: skip
@@ -108,14 +112,14 @@ class MemoryOrchestrator:
                 self._open_stage(image, 0)
                 job.images.append(image)
             self._jobs[job.id] = job
+            self._active.append(job)
             job.events.append(f"submitted by {spec.owner} with {len(spec.images)} images")
             self._admit()
             return job.id
 
     def _queue(self) -> list[_Job]:
         """The jobs not done or stopped, in submission order."""
-        return sorted((j for j in self._jobs.values() if j.state in _ACTIVE),
-                      key=lambda j: j.order)  # fmt: skip
+        return self._active
 
     def _admit(self) -> None:
         for job in self._queue()[: self.max_admitted]:
@@ -135,7 +139,7 @@ class MemoryOrchestrator:
                     if image.paused or image.state in IMAGE_ENDED:
                         continue
                     stage = image.spec.stages[image.stage]
-                    if stage.resource is not resource:
+                    if stage.resource != resource:  # a plain "gpu" string matches too
                         continue
                     task = next((t for t in image.stages[image.stage]
                                  if t.state is TaskState.READY), None)  # fmt: skip
@@ -154,24 +158,23 @@ class MemoryOrchestrator:
         return Lease(task.id, job.id, image.spec.name, task.stage, stage.kind, task.index,
                      stage.resource, task.worker, task.expires_at, task.attempts)  # fmt: skip
 
-    def _held(self, task_id: str, worker: str) -> tuple[_Job, _Image, _Task]:
-        found = self._tasks.get(task_id)
+    def _held(self, lease: Lease) -> tuple[_Job, _Image, _Task]:
+        found = self._tasks.get(lease.task_id)
         if found is None:
-            raise LeaseLostError(f"task {task_id} no longer exists (its job was deleted)")
+            raise LeaseLostError(f"task {lease.task_id} no longer exists (its job was deleted)")
         job, image, task = found
-        if task.state is not TaskState.LEASED or task.worker != worker:
-            raise LeaseLostError(f"task {task_id} is no longer leased to {worker} "
-                                 f"(it is {task.state.value})")  # fmt: skip
+        if (task.state is not TaskState.LEASED or task.worker != lease.worker
+                or task.attempts != lease.attempt):  # fmt: skip
+            raise LeaseLostError(f"task {lease.task_id} is no longer leased to {lease.worker} "
+                                 f"for try {lease.attempt} (it is {task.state.value})")  # fmt: skip
         if task.expires_at < self._clock():
-            self._requeue(job, image, task, "its lease ran out")
-            raise LeaseLostError(f"task {task_id}: the lease of {worker} ran out")
+            self._requeue(job, image, task, f"the lease of {lease.worker} ran out")
+            raise LeaseLostError(f"task {lease.task_id}: the lease of {lease.worker} ran out")
         return job, image, task
 
-    def renew(
-        self, task_id: str, worker: str, progress: float | None = None, message: str = ""
-    ) -> Lease:
+    def renew(self, lease: Lease, progress: float | None = None, message: str = "") -> Lease:
         with self._lock:
-            job, image, task = self._held(task_id, worker)
+            job, image, task = self._held(lease)
             if progress is not None:
                 if not 0.0 <= progress <= 1.0:
                     raise ValueError(f"progress is 0 to 1, got {progress}")
@@ -181,9 +184,9 @@ class MemoryOrchestrator:
             task.expires_at = self._clock() + self.lease_s
             return self._lease(job, image, task)
 
-    def complete(self, task_id: str, worker: str) -> None:
+    def complete(self, lease: Lease) -> None:
         with self._lock:
-            job, image, task = self._held(task_id, worker)
+            job, image, task = self._held(lease)
             task.state, task.progress = TaskState.DONE, 1.0
             self._leased.discard(task.id)
             if all(t.state is TaskState.DONE for t in image.stages[task.stage]):
@@ -192,9 +195,9 @@ class MemoryOrchestrator:
                 else:
                     self._end_image(job, image, ImageState.SUCCEEDED, "succeeded")
 
-    def fail(self, task_id: str, worker: str, error: str, *, retry: bool = True) -> None:
+    def fail(self, lease: Lease, error: str, *, retry: bool = True) -> None:
         with self._lock:
-            job, image, task = self._held(task_id, worker)
+            job, image, task = self._held(lease)
             if retry and task.attempts < self.max_attempts:
                 self._requeue(job, image, task, error)
             else:
@@ -210,6 +213,8 @@ class MemoryOrchestrator:
     def _expire(self) -> list[str]:
         now, out = self._clock(), []
         for task_id in sorted(self._leased):
+            if task_id not in self._leased:  # cancelled by a sibling's failure in this sweep
+                continue
             job, image, task = self._tasks[task_id]
             if task.expires_at < now:
                 self._requeue(job, image, task, f"the lease of {task.worker} ran out")
@@ -244,6 +249,7 @@ class MemoryOrchestrator:
         if job.state in _ACTIVE and all(i.state in IMAGE_ENDED for i in job.images):
             job.state = JobState.DONE
             job.events.append("done")
+            self._active.remove(job)
             self._admit()
 
     # ------------------------------------------------------------------------- control
@@ -302,6 +308,7 @@ class MemoryOrchestrator:
                 self._end_image(job, found, ImageState.STOPPED, "stopped")
                 return
             job.state = JobState.STOPPED
+            self._active.remove(job)
             for i in job.images:
                 if i.state not in IMAGE_ENDED:
                     self._end_image(job, i, ImageState.STOPPED, "stopped")
@@ -325,13 +332,17 @@ class MemoryOrchestrator:
             if all(i.state in IMAGE_ENDED for i in job.images):  # every image had succeeded
                 job.state = JobState.DONE
                 job.events.append("done")
-            self._admit()
+            else:
+                self._active.append(job)
+                self._admit()
 
     def delete(self, job_id: str) -> None:
         with self._lock:
             job = self._jobs.pop(job_id, None)
             if job is None:
                 raise UnknownJobError(f"no job {job_id}")
+            if job in self._active:
+                self._active.remove(job)
             for image in job.images:
                 for t in image.tasks:
                     del self._tasks[t.id]
@@ -350,11 +361,14 @@ class MemoryOrchestrator:
 
     def jobs(self) -> list[JobStatus]:
         with self._lock:
-            return [self._status(j) for j in sorted(self._jobs.values(), key=lambda j: j.order)]
+            positions = {j.id: n for n, j in enumerate(self._queue())}
+            return [self._status(j, positions)
+                    for j in sorted(self._jobs.values(), key=lambda j: j.order)]  # fmt: skip
 
-    def _status(self, job: _Job) -> JobStatus:
-        queue = self._queue()
-        position = queue.index(job) if job in queue else None
+    def _status(self, job: _Job, positions: dict[str, int] | None = None) -> JobStatus:
+        if positions is None:
+            positions = {j.id: n for n, j in enumerate(self._queue())}
+        position = positions.get(job.id)
         return JobStatus(job.id, job.spec.owner, job.state, job.submitted_at, position,
                          tuple(_image_status(i) for i in job.images),
                          tuple(job.events))  # fmt: skip

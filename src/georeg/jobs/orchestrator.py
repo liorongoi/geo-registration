@@ -12,7 +12,8 @@ The rules every implementation keeps:
   admitted job that has one ready for its resource, so later jobs only use what the head
   job cannot.
 * **Leases** (FR-JOB-007, NFR on node failure): a task handed to a worker is leased for
-  ``lease_s`` seconds. The worker renews the lease while it works (reporting its progress)
+  ``lease_s`` seconds, and the worker reports with that lease: a report from an earlier
+  try of the task is refused. The worker renews the lease while it works (reporting its progress)
   and reports the outcome. A lease that runs out puts the task back in the queue, so a lost
   node costs only its running tasks; after ``max_attempts`` the task, and so its image,
   fails.
@@ -65,18 +66,17 @@ class Orchestrator(Protocol):
         when no admitted job has one ready."""
         ...
 
-    def renew(
-        self, task_id: str, worker: str, progress: float | None = None, message: str = ""
-    ) -> Lease:
+    def renew(self, lease: Lease, progress: float | None = None, message: str = "") -> Lease:
         """Extend the lease and record the task's ``progress`` (0 to 1) and current step in
-        plain words. Raises :class:`LeaseLostError` if the worker no longer holds it."""
+        plain words; returns the lease with its new expiry. Raises :class:`LeaseLostError`
+        if this lease (this worker, this try) no longer holds the task."""
         ...
 
-    def complete(self, task_id: str, worker: str) -> None:
+    def complete(self, lease: Lease) -> None:
         """The task is done. Raises :class:`LeaseLostError` as :meth:`renew` does."""
         ...
 
-    def fail(self, task_id: str, worker: str, error: str, *, retry: bool = True) -> None:
+    def fail(self, lease: Lease, error: str, *, retry: bool = True) -> None:
         """The task failed with ``error``: it is tried again (unless ``retry`` is False or
         it has had ``max_attempts``), else its image fails. Raises
         :class:`LeaseLostError` as :meth:`renew` does."""
