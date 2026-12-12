@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import rasterio
 from rasterio.crs import CRS
+from rasterio.enums import MaskFlags
 from rasterio.transform import from_origin
 
 from georeg.geometry.height import Grid, HeightService
@@ -46,6 +47,17 @@ def test_every_band_keeps_its_type_and_range(image: Path, tmp_path: Path) -> Non
     assert sorted(p.name for p in tmp_path.iterdir()) == ["image.tif", "ortho.tif"]
 
 
+def test_a_nodata_value_instead_of_a_mask(image: Path, tmp_path: Path) -> None:
+    out = tmp_path / "ortho.tif"
+    write_ortho(image, MODEL, FLAT, out, crs="EPSG:32636", work=tmp_path, nodata=0)
+    with rasterio.open(out) as dst:
+        assert dst.nodata == 0
+        assert dst.mask_flag_enums[0] == [MaskFlags.nodata]
+        assert (dst.read(1) == 0).any()
+    with pytest.raises(ValueError, match="does not fit uint16"):
+        write_ortho(image, MODEL, FLAT, out, crs="EPSG:32636", work=tmp_path, nodata=-1)
+
+
 def test_values_are_rounded_and_kept_in_range() -> None:
     out = np.empty(4, np.uint16)
     _cast(np.array([-5.4, 70_000.0, np.nan, 2.6], np.float32), np.dtype(np.uint16), out)
@@ -58,7 +70,7 @@ def test_values_are_rounded_and_kept_in_range() -> None:
 def test_a_block_the_image_misses_is_not_written(image: Path, tmp_path: Path) -> None:
     far = TargetGrid(UTM, from_origin(0.0, 1_000_000.0, 1.0, 1.0), 64, 64)
     with open_image(image) as src:
-        assert _block(src, MODEL, FLAT, far, None, None) == 0  # type: ignore[arg-type]
+        assert _block(src, MODEL, FLAT, far, None, None, None) == 0  # type: ignore[arg-type]
 
 
 def test_the_grid_and_its_pixel(image: Path) -> None:

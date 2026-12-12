@@ -229,11 +229,13 @@ def _queue_args(sp: argparse.ArgumentParser, *, dsn_help: str, dsn_required: boo
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    from georeg.config import SiteConfig  # noqa: PLC0415
     from georeg.coordinator.api import check_local, serve  # noqa: PLC0415 (server only)
     from georeg.jobs import MemoryOrchestrator  # noqa: PLC0415
 
     check_local(args.host)  # before connecting to anything
     roots = StorageRoots.parse(args.root)
+    site = SiteConfig.load(args.config) if args.config else SiteConfig()
     orchestrator: Orchestrator
     if args.dsn:
         orchestrator = _queue(args)
@@ -246,7 +248,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         resources = args.workers or _local_resources()
         stop, _ = _start_workers(orchestrator, roots, resources, socket.gethostname())
     try:
-        serve(orchestrator, args.host, args.port, roots)
+        serve(orchestrator, args.host, args.port, roots, site)
     finally:
         if stop is not None:
             stop.set()  # the threads are daemons: a running task ends with the process
@@ -355,6 +357,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--host", default="127.0.0.1",
                     help="this machine's own address only, until sign-in (Phase 3)")  # fmt: skip
     sp.add_argument("--port", type=int, default=8000)
+    sp.add_argument("--config", type=Path, metavar="SITE.toml",
+                    help="the site's defaults for missions (see georeg.config)")  # fmt: skip
     sp.add_argument(
         "--workers",
         type=_resources,

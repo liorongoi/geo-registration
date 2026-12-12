@@ -26,6 +26,7 @@ from typing import Annotated, Any, Final, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
+from georeg.config import NoData, Outside, SiteConfig
 from georeg.jobs.model import MAX_IMAGES, ImageSpec, JobSpec, Resource, StageSpec
 from georeg.jobs.storage import normalize
 from georeg.qa.targets import TARGET_RANGE_M
@@ -105,6 +106,10 @@ class OrthoExport(MissionModel):
     crs: Annotated[str, Field(pattern=r"^EPSG:[0-9]{4,6}$")]
     #: The pixel size on the ground, in metres; None keeps the image's own (Lior, 12 Dec).
     pixel_m: Annotated[float, Field(gt=0, le=1000, allow_inf_nan=False)] | None = None
+    #: Pixels the image does not cover: masked, or given the no-data value ``nodata``.
+    #: None takes the site's setting (:mod:`georeg.config`) when the mission is submitted.
+    outside: Outside | None = None
+    nodata: NoData | None = None
 
 
 class Mission(MissionModel):
@@ -140,6 +145,18 @@ class Mission(MissionModel):
             raise ValueError("give vendor_ce90_m for the mission or for every image")
         self._by_name = {i.name: i for i in self.images}
         return self
+
+    def with_site(self, site: SiteConfig) -> Mission:
+        """This mission with the site's defaults where it sets none of its own."""
+        spec = self.ortho_export
+        if spec is None:
+            return self
+        d = site.ortho_export
+        filled = spec.model_copy(update={
+            "outside": spec.outside or d.outside,
+            "nodata": d.nodata if spec.nodata is None else spec.nodata,
+        })  # fmt: skip
+        return self.model_copy(update={"ortho_export": filled})
 
     def inputs(self) -> list[str]:
         """Every file the mission reads, as stored paths."""

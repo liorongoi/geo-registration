@@ -30,6 +30,7 @@ from pydantic import Field
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from georeg.config import SiteConfig
 from georeg.jobs.mission import NAME_PATTERN, Mission, MissionModel
 from georeg.jobs.model import (
     MAX_IMAGES,
@@ -144,10 +145,13 @@ def missing_files(mission: Mission, roots: StorageRoots) -> list[str]:
     return problems
 
 
-def create_app(orchestrator: Orchestrator, roots: StorageRoots | None = None) -> FastAPI:
+def create_app(
+    orchestrator: Orchestrator, roots: StorageRoots | None = None, site: SiteConfig | None = None
+) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
-    machine's storage roots."""
+    machine's storage roots, and take the ``site`` configuration's defaults."""
     roots = roots or StorageRoots()
+    site = site or SiteConfig()
     app = FastAPI(title="georeg coordinator", version="1", docs_url=None, redoc_url=None)
     app.add_middleware(_LocalOrigin)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(LOCAL_HOSTS))
@@ -180,7 +184,7 @@ def create_app(orchestrator: Orchestrator, roots: StorageRoots | None = None) ->
         if problems := missing_files(mission, roots):
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, problems[:50])
         try:
-            spec = mission.job_spec()
+            spec = mission.with_site(site).job_spec()
         except ValueError as exc:  # the model's rules (limits)
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
         return {"job_id": orchestrator.submit(spec)}
@@ -230,9 +234,11 @@ def serve(
     host: str = "127.0.0.1",
     port: int = 8000,
     roots: StorageRoots | None = None,
+    site: SiteConfig | None = None,
 ) -> None:
     """Run the API until interrupted."""
     check_local(host)
     import uvicorn  # noqa: PLC0415 (only the server needs it)
 
-    uvicorn.run(create_app(orchestrator, roots), host=host, port=port, log_level="info")
+    app = create_app(orchestrator, roots, site)
+    uvicorn.run(app, host=host, port=port, log_level="info")

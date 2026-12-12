@@ -273,6 +273,7 @@ class MissionTasks:
         heights = footprint_heights(image, model, [resolve(d) for d in m.dem],
                                     resolve(m.geoid) if m.geoid else None)  # fmt: skip
         out = folder / f"{img.name}_ortho.tif"
+        nodata = spec.nodata if spec.outside == "nodata" else None  # else masked
 
         def progress(done: float) -> None:
             ctx.check()
@@ -280,7 +281,7 @@ class MissionTasks:
 
         def write(path: Path) -> OrthoOutput:
             return write_ortho(image, model, heights, path, crs=spec.crs, pixel_m=spec.pixel_m,
-                               work=work, progress=progress)  # fmt: skip
+                               work=work, nodata=nodata, progress=progress)  # fmt: skip
 
         try:
             made = atomic_write(out, write)
@@ -290,4 +291,5 @@ class MissionTasks:
         return {"path": self.roots.store(out), "crs": spec.crs, "pixel_m": made.pixel_m,
                 "resolution": [g.transform.a, -g.transform.e], "size": [g.width, g.height],
                 "coverage": made.coverage, "resampling": "cubic",
+                "outside": "mask" if nodata is None else "nodata", "nodata": nodata,
                 "format": "COG"}  # fmt: skip

@@ -11,7 +11,8 @@ The work is done in blocks of the output: each block's ground positions, heights
 positions are computed once and every band is resampled at them (Keys cubic, as GDAL's
 "cubic"). Blocks the image does not reach are skipped. Pixels outside the image or over
 its no-data are left out through the file's mask, so no valid pixel value is given up as a
-no-data marker (Lior, 12 Dec: masked, not a no-data value).
+no-data marker (Lior, 12 Dec: masked by default; a no-data value can be chosen per mission
+or for the site, :mod:`georeg.config`).
 """
 
 from __future__ import annotations
@@ -131,6 +132,14 @@ def _cast(values: np.ndarray, dtype: np.dtype, out: np.ndarray) -> None:
     out[...] = values
 
 
+def _fits(value: float, dtype: np.dtype) -> bool:
+    """Whether pixels of ``dtype`` can hold ``value`` exactly."""
+    if np.issubdtype(dtype, np.integer):
+        info = np.iinfo(dtype)
+        return float(value).is_integer() and info.min <= value <= info.max
+    return bool(np.isfinite(dtype.type(value)))
+
+
 def write_ortho(
     image: Path,
     model: RpcModel,
@@ -140,10 +149,12 @@ def write_ortho(
     crs: str,
     pixel_m: float | None = None,
     work: Path,
+    nodata: float | None = None,
     progress: Callable[[float], None] | None = None,
 ) -> OrthoOutput:
     """Orthorectify every band of ``image`` with ``model`` and ``heights`` into the COG
-    ``out``, in ``crs``; ``work`` holds the intermediate tiled GeoTIFF."""
+    ``out``, in ``crs``; ``work`` holds the intermediate tiled GeoTIFF. Pixels the image
+    does not cover are masked, or given the value ``nodata`` if one is set."""
     target = target_crs(crs)
     tmp = work / f"{out.stem}.ortho.tif"
     try:
@@ -151,6 +162,8 @@ def write_ortho(
             size = (src.height, src.width)
             grid, pixel_m = ortho_grid(model, heights, size, target, pixel_m)
             dtype = np.dtype(src.dtypes[0])
+            if nodata is not None and not _fits(nodata, dtype):
+                raise ValueError(f"no-data value {nodata:g} does not fit {dtype} pixels")
             profile = {"driver": "GTiff", "width": grid.width, "height": grid.height,
                        "count": src.count, "dtype": dtype, "crs": grid.crs,
                        "transform": grid.transform, "tiled": True, "blockxsize": TILE,
@@ -160,13 +173,15 @@ def write_ortho(
             blocks = [Window(c, r, min(BLOCK, grid.width - c), min(BLOCK, grid.height - r))
                       for r in range(0, grid.height, BLOCK)
                       for c in range(0, grid.width, BLOCK)]  # fmt: skip
+            if nodata is not None:
+                profile["nodata"] = nodata
             covered = 0
             with (
                 rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True),
                 rasterio.open(tmp, "w", **profile) as dst,
             ):
                 for i, win in enumerate(blocks):
-                    covered += _block(src, model, heights, grid.window(win), dst, win)
+                    covered += _block(src, model, heights, grid.window(win), dst, win, nodata)
                     if progress is not None:
                         progress((i + 1) / len(blocks))
         # DEFLATE, which every GIS reads, at level 1: much faster to write than the default
@@ -187,9 +202,11 @@ def _block(  # noqa: PLR0917 (a private step of write_ortho)
     part: TargetGrid,
     dst: DatasetWriter,
     win: Window,
+    nodata: float | None,
 ) -> int:
     """Write the block ``part`` (at ``win``) of the orthophoto; the number of its pixels
-    the image covers. A block the image misses is not written: it reads as masked."""
+    the image covers, masked or set to ``nodata`` elsewhere. A block the image misses is
+    not written: it reads as masked, or as the file's no-data value."""
     lon, lat = ground_coordinates(part)
     line, samp = model.ground_to_image(lon, lat, heights.heights(lon, lat))
     inside = (line > -1) & (line < src.height) & (samp > -1) & (samp < src.width)
@@ -203,7 +220,8 @@ def _block(  # noqa: PLR0917 (a private step of write_ortho)
         values, valid = resample(src, line, samp, band=b + 1, method=Resampling.CUBIC)
         mask &= valid
         _cast(values, dtype, data[b])
-    data[:, ~mask] = 0
+    data[:, ~mask] = 0 if nodata is None else nodata
     dst.write(data, window=win)
-    dst.write_mask(mask.view(np.uint8) * np.uint8(255), window=win)
+    if nodata is None:
+        dst.write_mask(mask.view(np.uint8) * np.uint8(255), window=win)
     return int(mask.sum())

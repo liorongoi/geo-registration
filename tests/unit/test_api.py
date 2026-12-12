@@ -181,7 +181,9 @@ def test_the_cli_serves_an_in_memory_queue_on_this_machine(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     served: list[tuple[object, str, int]] = []
-    monkeypatch.setattr(api, "serve", lambda q, host, port, roots: served.append((q, host, port)))
+    monkeypatch.setattr(
+        api, "serve", lambda q, host, port, roots, site: served.append((q, host, port))
+    )
     assert main(["serve", "--port", "8124"]) == 0
     assert isinstance(served[0][0], MemoryOrchestrator)
     assert served[0][1:] == ("127.0.0.1", 8124)
@@ -201,7 +203,7 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> N
             made.append(schema)
 
     monkeypatch.setattr(postgres, "PostgresOrchestrator", Fake)
-    monkeypatch.setattr(api, "serve", lambda q, host, port, roots: None)
+    monkeypatch.setattr(api, "serve", lambda q, host, port, roots, site: None)
     monkeypatch.setenv("PGPASSWORD", "x")
     assert main(["serve", "--dsn", "u@h:1/d", "--schema", "s1"]) == 0
     assert made == ["s1"]
