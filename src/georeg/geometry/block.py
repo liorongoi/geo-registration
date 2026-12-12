@@ -301,7 +301,8 @@ class _Pairs:
 
 
 _NO_CONTROL = Control(np.zeros(0, np.int64), *(np.zeros(0),) * 6)
-_NO_TIES = Ties(np.zeros(0, np.int64), np.zeros(0, np.int64), *(np.zeros(0),) * 7)
+#: A block with no tie points.
+NO_TIES = Ties(np.zeros(0, np.int64), np.zeros(0, np.int64), *(np.zeros(0),) * 7)
 
 
 class _Solver:
@@ -455,7 +456,7 @@ def adjust_block(
     if not huber_px > 0 or iterations < 1:
         raise ValueError("huber_px must be positive and iterations at least 1")
     _check(images, control, ties)
-    s = _Solver(images, control or _NO_CONTROL, ties or _NO_TIES, huber_px)
+    s = _Solver(images, control or _NO_CONTROL, ties or NO_TIES, huber_px)
     it, step, converged = 0, math.inf, False
     while it < iterations and not converged:
         step = s.step()

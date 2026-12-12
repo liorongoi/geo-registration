@@ -14,10 +14,11 @@ import rasterio
 from numpy.typing import NDArray
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.rpc import RPC
+from rasterio.transform import from_origin
 
 from georeg.geometry._kernels import F32, F64
 from georeg.geometry.block import I64, Control, Ties
-from georeg.geometry.height import M_PER_DEG
+from georeg.geometry.height import M_PER_DEG, Grid, HeightService
 from georeg.geometry.rpc import N_TERMS, RpcModel
 from georeg.parsers.rpc import rpc_to_gdal_metadata
 
@@ -214,6 +215,14 @@ def _stack(rows: Sequence[tuple[NDArray[Any], ...]], width: int) -> list[NDArray
     return [np.concatenate(col) for col in zip(*rows, strict=True)]
 
 
+def flat_heights(model: RpcModel, height: float | None = None) -> HeightService:
+    """Flat terrain at ``height`` (default: the model's height offset), from 0.02 degrees
+    west and north of the model's centre to 0.04 east and south: a block in a row."""
+    h = model.height_off if height is None else height
+    t = from_origin(model.lon_off - 0.02, model.lat_off + 0.02, 0.0005, 0.0005)
+    return HeightService.from_dem(Grid(np.full((80, 120), h, np.float32), t), None)
+
+
 def photograph(models: Sequence[RpcModel], height: float, seed: int = 0) -> list[F32]:
     """What each of ``models`` (exact models of 1000 x 1000 px images) sees of one textured
     flat ground at ``height``: images whose overlaps show the same ground, to match.
@@ -222,16 +231,17 @@ def photograph(models: Sequence[RpcModel], height: float, seed: int = 0) -> list
     (the models are smooth: the interpolation is good to a thousandth of a pixel)."""
     import cv2  # noqa: PLC0415 (only tests and benchmarks need it)
 
-    nodes = np.linspace(0.0, 999.0, 112)  # every 9 pixels
+    side, k = 1000, 112  # the image side; nodes per side, every 9 pixels
+    nodes = np.linspace(0.0, side - 1.0, k)
     line, samp = (a.ravel() for a in np.meshgrid(nodes, nodes, indexing="ij"))
     grounds = [m.image_to_ground(line, samp, np.full(line.size, height)) for m in models]
     lon0 = min(float(g.lon.min()) for g in grounds)
     lat0 = max(float(g.lat.max()) for g in grounds)
     east = M_PER_DEG * np.cos(np.radians(lat0))  # metres per degree east; 1 m ground pixels
-    px = np.arange(1000.0)
+    px = np.arange(float(side))
 
     def upsample(v: F64) -> F32:  # bilinear, from the nodes to every pixel, in float64
-        across = np.stack([np.interp(px, nodes, row) for row in v.reshape(112, 112)])
+        across = np.stack([np.interp(px, nodes, row) for row in v.reshape(k, k)])
         return np.stack([np.interp(px, nodes, col) for col in across.T], axis=1).astype(np.float32)
 
     cols = [upsample((g.lon - lon0) * east) for g in grounds]

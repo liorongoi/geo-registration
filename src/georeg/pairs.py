@@ -10,7 +10,6 @@ image, and a starting ground position halfway between where the two vendor RPCs 
 
 from __future__ import annotations
 
-import itertools
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
@@ -21,16 +20,14 @@ from rasterio.crs import CRS
 from rasterio.io import DatasetReader
 from rasterio.windows import Window
 
-from georeg.geometry._kernels import F64
-from georeg.geometry.block import Ties
+from georeg.geometry._kernels import F32, F64
+from georeg.geometry.block import I64, NO_TIES, Ties
 from georeg.geometry.height import HeightService
-from georeg.geometry.ortho import WGS84, Band, TargetGrid, orthorectify
+from georeg.geometry.ortho import WGS84, Band, OrthoResult, TargetGrid, orthorectify
 from georeg.geometry.ortho_export import ortho_grid
 from georeg.geometry.rpc import RpcModel, gsd_m
 from georeg.matching.route import JobRoute
-from georeg.pipeline import RegisterParams, _sample, _tiles
-from georeg.preprocess.masks import nodata_weight
-from georeg.preprocess.radiometry import harmonise
+from georeg.pipeline import MIN_VALID_SHARE, RegisterParams, match_tiles, sample_at
 
 #: A pair is matched only if its overlap is at least this many pixels each way.
 MIN_OVERLAP_PX = 64
@@ -85,13 +82,6 @@ def utm_crs(lon: float, lat: float) -> CRS:
     return CRS.from_epsg((32600 if lat >= 0 else 32700) + zone)
 
 
-def image_grid(image: PairImage, heights: HeightService, crs: CRS, pixel_m: float) -> TargetGrid:
-    """The grid in ``crs`` with pixels of about ``pixel_m`` over ``image``'s footprint (the
-    pixel size in map units follows the map's scale at the image's centre)."""
-    grid, _ = ortho_grid(image.model, heights, image.size, crs, pixel_m)
-    return grid
-
-
 def overlap_grid(a: TargetGrid, b: TargetGrid) -> TargetGrid | None:
     """The part of ``a`` that ``b`` also covers, in ``a``'s pixels (whole pixels of ``a``
     inside ``b``'s bounds), or None when it is under :data:`MIN_OVERLAP_PX` either way. The
@@ -118,7 +108,8 @@ def pair_grid(a: PairImage, b: PairImage, heights: HeightService) -> TargetGrid 
     h = float(heights.heights([lon], [lat])[0])
     h = h if math.isfinite(h) else a.model.height_off
     pixel_m = max(gsd_m(a.model, h), gsd_m(b.model, h))
-    return overlap_grid(image_grid(a, heights, crs, pixel_m), image_grid(b, heights, crs, pixel_m))
+    ga, gb = (ortho_grid(im.model, heights, im.size, crs, pixel_m)[0] for im in (a, b))
+    return overlap_grid(ga, gb)
 
 
 def match_pair(  # noqa: PLR0917 (the pair and what matching it needs)
@@ -131,30 +122,23 @@ def match_pair(  # noqa: PLR0917 (the pair and what matching it needs)
 ) -> PairTies:
     """Tie points between ``a`` and ``b`` over ``grid`` (see :func:`pair_grid`); a match
     where the height model has no height (a void, or off its edge) is left out."""
-    parts: list[tuple[F64, ...]] = []
-    for t in _tiles(grid.width, grid.height, params.tile_px, params.tile_overlap_px):
-        tile = grid.window(t.window)
-        oa = orthorectify(a.src, a.model, heights, tile, nodata=params.nodata, band=a.band)
-        if oa.valid.mean() < 0.1:
-            continue
+
+    def other(tile: TargetGrid) -> tuple[F32, F32, OrthoResult] | None:
         ob = orthorectify(b.src, b.model, heights, tile, nodata=params.nodata, band=b.band)
-        if ob.valid.mean() < 0.1:
-            continue
-        wa, wb = oa.valid.astype(np.float32), nodata_weight(ob.values)
-        ea, eb = harmonise(oa.values, ob.values, wa, wb)
-        m = route.match_tile(ea, eb, wa, wb)
-        own = t.owns(m.ref_xy[:, 0], m.ref_xy[:, 1])
-        if not own.any():
-            continue
-        xa, ya = m.eo_xy[own, 0], m.eo_xy[own, 1]
-        xb, yb = m.ref_xy[own, 0], m.ref_xy[own, 1]
-        tt = tile.transform
+        if ob.valid.mean() < MIN_VALID_SHARE:
+            return None
+        return ob.values, ob.valid.astype(np.float32), ob
+
+    parts: list[tuple[F64, ...]] = []
+    for m in match_tiles(a.src, a.model, heights, grid, route, params, other, a.band):
+        (xa, ya), (xb, yb) = m.eo_xy.T, m.ref_xy.T
+        tt = m.tile.transform
         # Halfway between the two vendor positions: the joint solve moves it from there.
         mx = tt.c + ((xa + xb) / 2 + 0.5) * tt.a
         my = tt.f + ((ya + yb) / 2 + 0.5) * tt.e
-        la, sa = _sample(oa.line, xa, ya), _sample(oa.samp, xa, ya)
-        lb, sb = _sample(ob.line, xb, yb), _sample(ob.samp, xb, yb)
-        parts.append((mx, my, la, sa, lb, sb, m.score[own]))
+        la, sa = sample_at(m.eo.line, xa, ya), sample_at(m.eo.samp, xa, ya)
+        lb, sb = sample_at(m.ref.line, xb, yb), sample_at(m.ref.samp, xb, yb)
+        parts.append((mx, my, la, sa, lb, sb, m.score))
     if not parts:
         return PairTies.empty()
     mx, my, la, sa, lb, sb, score = (np.concatenate(p) for p in zip(*parts, strict=True))
@@ -162,13 +146,6 @@ def match_pair(  # noqa: PLR0917 (the pair and what matching it needs)
     ties = PairTies(lon, lat, heights.heights(lon, lat), la, sa, lb, sb, score)
     keep = np.logical_and.reduce([np.isfinite(getattr(ties, f.name)) for f in fields(ties)])
     return ties if keep.all() else ties.subset(keep)
-
-
-def overlapping_pairs(grids: Sequence[TargetGrid | None]) -> list[tuple[int, int]]:
-    """The pairs (i < j) of images whose grids (one CRS) overlap enough to match; None
-    stands for an image with no grid."""
-    return [(i, j) for (i, a), (j, b) in itertools.combinations(enumerate(grids), 2)
-            if a is not None and b is not None and overlap_grid(a, b) is not None]  # fmt: skip
 
 
 def block_ties(pairs: Sequence[tuple[int, int, PairTies]], height_sigma_m: float) -> Ties:
@@ -180,24 +157,22 @@ def block_ties(pairs: Sequence[tuple[int, int, PairTies]], height_sigma_m: float
         raise ValueError(f"height_sigma_m must be a positive number, got {height_sigma_m}")
     if bad := [(i, j) for i, j, _ in pairs if i == j or min(i, j) < 0]:
         raise ValueError(f"pairs must name two different images (indices from 0), got {bad}")
-    used = [(i, j, p) for i, j, p in pairs if p.count]
-    n = sum(p.count for _, _, p in used)
-    if not used:
-        e, ei = np.zeros(0), np.zeros(0, np.int64)
-        return Ties(ei, ei, e, e, e, e, e, e, e)
+    image: list[I64] = []
+    point: list[I64] = []
+    cols: list[list[F64]] = [[] for _ in range(6)]  # line, samp, weight, lon, lat, height
+    n = 0
+    for i, j, p in pairs:
+        k = p.count
+        image.append(np.repeat(np.array([i, j], np.int64), k))
+        point.append(np.tile(np.arange(n, n + k), 2))
+        for col, v in zip(cols, ((p.line_a, p.line_b), (p.samp_a, p.samp_b),
+                                 (p.score, p.score), (p.lon,), (p.lat,), (p.height,)),
+                          strict=True):  # fmt: skip
+            col.extend(v)
+        n += k
+    if n == 0:
+        return NO_TIES
     cat = np.concatenate
-    image = cat([np.r_[np.full(p.count, i), np.full(p.count, j)] for i, j, p in used])
-    point_of_pair = np.cumsum([0] + [p.count for _, _, p in used])
-    point = cat([np.tile(np.arange(p.count), 2) + k for (_, _, p), k in
-                 zip(used, point_of_pair, strict=False)])  # fmt: skip
-    return Ties(
-        point.astype(np.int64),
-        image.astype(np.int64),
-        cat([np.r_[p.line_a, p.line_b] for _, _, p in used]),
-        cat([np.r_[p.samp_a, p.samp_b] for _, _, p in used]),
-        cat([np.r_[p.score, p.score] for _, _, p in used]),
-        cat([p.lon for _, _, p in used]),
-        cat([p.lat for _, _, p in used]),
-        cat([p.height for _, _, p in used]),
-        np.full(n, height_sigma_m),
-    )
+    line, samp, weight, lon, lat, height = (cat(c) for c in cols)
+    return Ties(cat(point), cat(image), line, samp, weight, lon, lat, height,
+                np.full(n, height_sigma_m))  # fmt: skip

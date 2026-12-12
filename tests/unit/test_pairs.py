@@ -8,14 +8,20 @@ from hypothesis import given
 from hypothesis import strategies as st
 from rasterio.crs import CRS
 from rasterio.io import DatasetReader
-from rasterio.transform import Affine, from_origin
+from rasterio.transform import Affine
 
 from georeg.compute import select_device
 from georeg.geometry.bias import AdjustedRpc
 from georeg.geometry.block import BlockImage, Control, adjust_block
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid
-from georeg.geometry.synthetic import ground_points, open_rpc_image, photograph, synthetic_block
+from georeg.geometry.synthetic import (
+    flat_heights,
+    ground_points,
+    open_rpc_image,
+    photograph,
+    synthetic_block,
+)
 from georeg.matching.route import choose_route
 from georeg.pairs import (
     MIN_OVERLAP_PX,
@@ -24,19 +30,13 @@ from georeg.pairs import (
     block_ties,
     match_pair,
     overlap_grid,
-    overlapping_pairs,
     pair_grid,
     utm_crs,
 )
-from georeg.pipeline import RegisterParams
 
 BLOCK = synthetic_block(3, seed=1)
 H = BLOCK.true[0].height_off
-_T = BLOCK.true[0]
-HEIGHTS = HeightService.from_dem(
-    Grid(np.full((80, 120), H, np.float32), from_origin(_T.lon_off - 0.02, _T.lat_off + 0.02,
-                                                        0.0005, 0.0005)), None
-)  # fmt: skip
+HEIGHTS = flat_heights(BLOCK.true[0])
 UTM = CRS.from_epsg(32636)
 
 
@@ -54,11 +54,15 @@ def images() -> Iterator[list[PairImage]]:
 
 
 @pytest.fixture(scope="module")
-def ties01(images: list[PairImage]) -> PairTies:
+def grid01(images: list[PairImage]) -> TargetGrid:
     grid = pair_grid(images[0], images[1], HEIGHTS)
     assert grid is not None
-    return match_pair(images[0], images[1], HEIGHTS, grid, choose_route(select_device(), "cpu"),
-                      RegisterParams())  # fmt: skip
+    return grid
+
+
+@pytest.fixture(scope="module")
+def ties01(images: list[PairImage], grid01: TargetGrid) -> PairTies:
+    return match_pair(images[0], images[1], HEIGHTS, grid01, choose_route(select_device(), "cpu"))
 
 
 def test_utm_zone() -> None:
@@ -68,9 +72,8 @@ def test_utm_zone() -> None:
     assert utm_crs(180.0, 10.0) == CRS.from_epsg(32601)
 
 
-def test_neighbours_overlap_by_about_half(images: list[PairImage]) -> None:
-    grid = pair_grid(images[0], images[1], HEIGHTS)
-    assert grid is not None
+def test_neighbours_overlap_by_about_half(images: list[PairImage], grid01: TargetGrid) -> None:
+    grid = grid01
     assert grid.crs == UTM
     assert grid.transform.a == pytest.approx(1.0, rel=0.05)  # the images' 1 m pixels
     assert 400 < grid.width < 650
@@ -131,10 +134,11 @@ def test_block_ties_of_nothing_and_bad_inputs(ties01: PairTies) -> None:
             block_ties([(i, j, ties01)], 1.0)
 
 
-def test_matches_without_a_height_are_left_out(images: list[PairImage], ties01: PairTies) -> None:
+def test_matches_without_a_height_are_left_out(
+    images: list[PairImage], grid01: TargetGrid, ties01: PairTies
+) -> None:
     """A height model with a void over half the overlap: no match there, none with NaN."""
-    grid = pair_grid(images[0], images[1], HEIGHTS)
-    assert grid is not None
+    grid = grid01
     dem = HEIGHTS.grid.values.copy()
     dem[:, :45] = np.nan  # west of about the middle of the overlap
     holed = HeightService.from_dem(Grid(dem, HEIGHTS.grid.transform), None)
@@ -169,11 +173,6 @@ def test_overlap_of_grids_with_slightly_different_pixels() -> None:
     assert o.transform.a == 2.0
     assert (o.transform.c, o.transform.f) == (4002.0, -3002.0)  # a's pixel edges, inside b
     assert (o.width, o.height) == (2999, 3499)
-
-
-def test_overlapping_pairs() -> None:
-    grids = [_grid(0, 0, 500, 500), _grid(250, 0, 500, 500), None, _grid(500, 0, 500, 500)]
-    assert overlapping_pairs(grids) == [(0, 1), (1, 3)]
 
 
 _spans = st.tuples(st.integers(-500, 500), st.integers(-500, 500), st.integers(1, 600),
