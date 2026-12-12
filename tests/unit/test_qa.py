@@ -212,6 +212,12 @@ def test_the_mission_target_moves_the_gate(target: float, ce90: float, expected:
     assert r.grade == expected
 
 
+def test_the_target_must_be_positive() -> None:
+    for bad in (0.0, -3.0, math.nan):
+        with pytest.raises(ValueError, match="target_m"):
+            GradeParams(target_m=bad)
+
+
 def test_the_pattern_minimum_follows_the_target() -> None:
     pattern = {"pattern_z": 9.0, "pattern_m": 2.0}
     assert _r(**pattern).grade == Grade.B  # past 1.5 m, half the 3 m target

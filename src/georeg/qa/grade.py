@@ -79,6 +79,10 @@ class GradeParams:
     #: one counts.
     pattern_min_share: float = 0.5
 
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.target_m) and self.target_m > 0.0):
+            raise ValueError("target_m must be a positive number of metres")
+
 
 @dataclass(frozen=True, slots=True)
 class GradeInputs:

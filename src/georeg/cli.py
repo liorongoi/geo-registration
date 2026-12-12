@@ -39,7 +39,7 @@ from georeg.pipeline import (
     write_crop,
 )
 from georeg.qa.grade import TARGET_RANGE_M, Grade, GradeParams
-from georeg.qa.verify import VerifyResult
+from georeg.qa.verify import VerifyParams, VerifyResult
 
 #: A folded RPC must project within this of the corrected model (pixels) to be written.
 MAX_FOLD_ERROR_PX = 0.01
@@ -124,7 +124,7 @@ def _sensor(result: RegisterResult) -> dict[str, Any]:
 
 
 def _target(text: str) -> float:
-    value = float(text)
+    value = _positive(text)
     low, high = TARGET_RANGE_M
     if not low <= value <= high:
         raise argparse.ArgumentTypeError(
@@ -192,7 +192,9 @@ def cmd_register(args: argparse.Namespace) -> int:
     params = RegisterParams(tile_px=args.tile_px, nodata=args.nodata, scope=args.rpc_scope,
                             aoi_falloff=args.aoi_falloff, band=band,
                             dem_le90_m=args.dem_le90,
-                            grade=GradeParams(target_m=args.target_ce90))  # fmt: skip
+                            grade=GradeParams(target_m=args.target_ce90),
+                            # The verifier never calls a residual within the target false.
+                            verify=VerifyParams(outlier_floor_m=args.target_ce90))  # fmt: skip
     result = register(args.image, args.ortho, heights, model, vendor_ce90_m=args.vendor_ce90,
                       eros_c=args.eros_c, params=params, route=args.route,
                       matcher=args.matcher, aoi=aoi)  # fmt: skip

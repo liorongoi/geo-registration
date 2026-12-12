@@ -258,6 +258,19 @@ def test_cli_errors(
     assert cli.build_parser().parse_args([*base, "--target-ce90", "5"]).target_ce90 == 5.0
 
 
+def test_cli_sets_the_mission_target(cli_args: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[RegisterParams] = []
+
+    def stop(*_: object, params: RegisterParams, **__: object) -> None:
+        seen.append(params)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(cli, "register", stop)
+    with pytest.raises(RuntimeError, match="stop"):
+        cli.main([*cli_args, "--vendor-ce90", "10", "--target-ce90", "10"])
+    assert (seen[0].grade.target_m, seen[0].verify.outlier_floor_m) == (10.0, 10.0)
+
+
 def test_report_without_a_fit() -> None:
     r = RegisterResult(
         grade(GradeInputs.unsolved(5.0)), None, False, 0, 0, None, 1.0, "cpu", "sift"
