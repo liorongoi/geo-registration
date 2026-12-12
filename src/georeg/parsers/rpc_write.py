@@ -28,14 +28,23 @@ from __future__ import annotations
 
 import math
 import shutil
+import uuid
 from enum import StrEnum
 from pathlib import Path
 from typing import BinaryIO, Final, Literal
 
 import numpy as np
+import rasterio
+import rasterio.shutil
 
 from georeg.geometry.rpc import N_TERMS, RpcModel, max_image_difference
-from georeg.parsers.rpc import RpcFormatError, open_image, rpc_to_gdal_metadata, rpc_to_text
+from georeg.parsers.rpc import (
+    RpcFormatError,
+    open_image,
+    quiet_georef,
+    rpc_to_gdal_metadata,
+    rpc_to_text,
+)
 from georeg.parsers.rpc_dimap import check_dimap, write_dimap
 
 #: Largest error, in pixels, that rounding a model into a NITF RPC00B TRE may add. Seven
@@ -340,11 +349,43 @@ def check_image_copy(fmt: RpcFormat, image: Path) -> None:
                 raise RpcFormatError(f"{image.name}: not a GeoTIFF, so no GeoTIFF RPC tag to write")
 
 
+_PREDICTORS: Final = {"1": "NO", "2": "STANDARD", "3": "FLOATING_POINT"}
+#: TIFF compressions that GDAL re-encodes without changing a pixel.
+_LOSSLESS: Final = frozenset({"NONE", "LZW", "DEFLATE", "ZSTD", "PACKBITS", "LZMA"})
+
+
 def _write_geotiff(model: RpcModel, image: Path, out: Path) -> None:
-    check_image_copy(RpcFormat.GEOTIFF, image)
-    shutil.copyfile(image, out)
-    with open_image(out, "r+") as dst:
-        dst.update_tags(ns="RPC", **rpc_to_gdal_metadata(model))
+    """A copy of ``image`` with ``model`` in its RPC tag. A Cloud-Optimized GeoTIFF (as
+    Planet delivers) stays one: GDAL refuses to update a COG in place, so the COG driver
+    writes the copy from an in-memory VRT of the input that carries the new tag, with the
+    input's compression, predictor, tiles and overviews: one read, one write, every pixel
+    as it was. A COG with lossy compression (JPEG) is updated in place instead, so no pixel
+    is re-encoded; it is then a plain tiled GeoTIFF."""
+    with open_image(image) as src:
+        if src.driver != "GTiff":
+            raise RpcFormatError(f"{image.name}: not a GeoTIFF, so no GeoTIFF RPC tag to write")
+        layout = src.tags(ns="IMAGE_STRUCTURE")
+        compression = layout.get("COMPRESSION", "NONE").upper()
+        tile = src.block_shapes[0][1]  # COG tiles are square
+        # GDAL reports the TIFF predictor as its number; the COG driver takes a name.
+        predictor = _PREDICTORS.get(layout.get("PREDICTOR", "1"), "NO")
+    if layout.get("LAYOUT") != "COG" or compression not in _LOSSLESS:
+        shutil.copyfile(image, out)
+        with open_image(out, "r+", IGNORE_COG_LAYOUT_BREAK="YES") as dst:
+            dst.update_tags(ns="RPC", **rpc_to_gdal_metadata(model))
+        return
+    vrt = f"/vsimem/georeg_rpc_{uuid.uuid4().hex}.vrt"
+    try:
+        with quiet_georef():
+            rasterio.shutil.copy(image, vrt, driver="VRT")
+            with rasterio.open(vrt, "r+") as dst:
+                dst.update_tags(ns="RPC", **rpc_to_gdal_metadata(model))
+            rasterio.shutil.copy(vrt, out, driver="COG", COMPRESS=compression,
+                                 BLOCKSIZE=str(tile), PREDICTOR=predictor,
+                                 OVERVIEWS="FORCE_USE_EXISTING")  # fmt: skip
+    finally:
+        if rasterio.shutil.exists(vrt):
+            rasterio.shutil.delete(vrt)
 
 
 def write_rpc(model: RpcModel, out: Path, image: Path, fmt: RpcFormat | None = None) -> float:

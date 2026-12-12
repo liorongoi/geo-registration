@@ -17,10 +17,11 @@ and anything missing or repeated is an error rather than a default.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import re
 import warnings
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Final
 
@@ -168,11 +169,19 @@ def _sidecar(image: Path) -> Path | None:
     return next((by_lower[n] for n in names if n in by_lower), None)
 
 
-def open_image(path: str | Path, mode: str = "r") -> DatasetReader:
-    """Open a raw image: it has an RPC, not a geotransform, so GDAL's warning is expected."""
+@contextlib.contextmanager
+def quiet_georef() -> Iterator[None]:
+    """Silence GDAL's warning that a raw image has no geotransform: it has an RPC."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        return rasterio.open(path, mode)
+        yield
+
+
+def open_image(path: str | Path, mode: str = "r", **options: str) -> DatasetReader:
+    """Open a raw image: it has an RPC, not a geotransform, so GDAL's warning is expected.
+    ``options`` are GDAL open options."""
+    with quiet_georef():
+        return rasterio.open(path, mode, **options)
 
 
 def read_rpc(image: Path) -> RpcModel:
