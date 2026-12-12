@@ -13,6 +13,7 @@ import rasterio.shutil
 import rasterio.warp
 from rasterio.crs import CRS
 from rasterio.transform import from_origin
+from rasterio.windows import Window
 
 from georeg.bench.registry import BenchContext, Workload, register
 from georeg.geometry.bias import AdjustedRpc, RpcBias, fit_bias
@@ -219,7 +220,6 @@ def block_adjust(ctx: BenchContext) -> Workload:
     "their overlap, harmonised and matched (the CPU route's matcher).",
 )
 def pair_match(ctx: BenchContext) -> Workload:
-    from georeg.compute import select_device  # noqa: PLC0415
     from georeg.geometry.synthetic import photograph, synthetic_block  # noqa: PLC0415
     from georeg.matching.route import choose_route  # noqa: PLC0415
     from georeg.pairs import PairImage, match_pair, pair_grid  # noqa: PLC0415
@@ -237,7 +237,9 @@ def pair_match(ctx: BenchContext) -> Workload:
     grid = pair_grid(a, b, heights)
     if grid is None:
         raise RuntimeError("the synthetic images do not overlap")
-    route = choose_route(select_device(), "cpu")
+    if ctx.quick:  # a quarter of the overlap
+        grid = grid.window(Window(0, 0, grid.width // 2, grid.height // 2))
+    route = choose_route(ctx.device, "cpu")
     tiles = RegisterParams()  # one tile: the overlap is about 540 x 1000 px
 
     def run() -> object:

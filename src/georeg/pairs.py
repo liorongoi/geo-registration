@@ -19,7 +19,7 @@ import numpy as np
 import rasterio.warp
 from rasterio.crs import CRS
 from rasterio.io import DatasetReader
-from rasterio.transform import Affine
+from rasterio.windows import Window
 
 from georeg.geometry._kernels import F64
 from georeg.geometry.block import Ties
@@ -70,36 +70,43 @@ class PairTies:
     def count(self) -> int:
         return int(self.lon.size)
 
+    def subset(self, keep: np.ndarray) -> PairTies:
+        return PairTies(*(getattr(self, f.name)[keep] for f in fields(self)))
+
     @classmethod
     def empty(cls) -> PairTies:
         return cls(*(np.zeros(0) for _ in fields(cls)))
 
 
 def utm_crs(lon: float, lat: float) -> CRS:
-    """The WGS 84 UTM zone CRS at (``lon``, ``lat``)."""
+    """The WGS 84 UTM zone CRS at (``lon``, ``lat``): the regular 6-degree zones, without
+    the Norway and Svalbard exceptions (the grid is only for matching, never delivered)."""
     zone = int((lon + 180.0) // 6.0) % 60 + 1
     return CRS.from_epsg((32600 if lat >= 0 else 32700) + zone)
 
 
 def image_grid(image: PairImage, heights: HeightService, crs: CRS, pixel_m: float) -> TargetGrid:
-    """The grid in ``crs`` with ``pixel_m`` pixels over ``image``'s footprint; grids of one
-    ``crs`` and ``pixel_m`` share their pixel edges, so they intersect in whole pixels."""
+    """The grid in ``crs`` with pixels of about ``pixel_m`` over ``image``'s footprint (the
+    pixel size in map units follows the map's scale at the image's centre)."""
     grid, _ = ortho_grid(image.model, heights, image.size, crs, pixel_m)
     return grid
 
 
 def overlap_grid(a: TargetGrid, b: TargetGrid) -> TargetGrid | None:
-    """The part of ``a`` that ``b`` also covers, or None when it is under
-    :data:`MIN_OVERLAP_PX` either way. Both grids must share their CRS and pixel edges."""
+    """The part of ``a`` that ``b`` also covers, in ``a``'s pixels (whole pixels of ``a``
+    inside ``b``'s bounds), or None when it is under :data:`MIN_OVERLAP_PX` either way. The
+    grids must be north-up in one CRS; their pixel sizes may differ."""
+    if a.crs != b.crs:
+        raise ValueError("the grids must share their CRS")
     ta, tb = a.transform, b.transform
-    if a.crs != b.crs or not np.allclose([ta.a, ta.e], [tb.a, tb.e]):
-        raise ValueError("the grids must share their CRS and pixel size")
-    x0, x1 = max(ta.c, tb.c), min(ta.c + a.width * ta.a, tb.c + b.width * tb.a)
-    y1, y0 = min(ta.f, tb.f), max(ta.f + a.height * ta.e, tb.f + b.height * tb.e)
-    width, height = round((x1 - x0) / ta.a), round((y0 - y1) / ta.e)
-    if min(width, height) < MIN_OVERLAP_PX:
+    # a's pixel columns and rows that lie inside b (b's edges in a's pixel coordinates).
+    c0 = max(math.ceil((tb.c - ta.c) / ta.a - 1e-9), 0)
+    c1 = min(math.floor((tb.c + b.width * tb.a - ta.c) / ta.a + 1e-9), a.width)
+    r0 = max(math.ceil((tb.f - ta.f) / ta.e - 1e-9), 0)
+    r1 = min(math.floor((tb.f + b.height * tb.e - ta.f) / ta.e + 1e-9), a.height)
+    if min(c1 - c0, r1 - r0) < MIN_OVERLAP_PX:
         return None
-    return TargetGrid(a.crs, Affine(ta.a, 0.0, x0, 0.0, ta.e, y1), width, height)
+    return a.window(Window(c0, r0, c1 - c0, r1 - r0))
 
 
 def pair_grid(a: PairImage, b: PairImage, heights: HeightService) -> TargetGrid | None:
@@ -122,7 +129,8 @@ def match_pair(  # noqa: PLR0917 (the pair and what matching it needs)
     route: JobRoute,
     params: RegisterParams = _DEFAULTS,
 ) -> PairTies:
-    """Tie points between ``a`` and ``b`` over ``grid`` (see :func:`pair_grid`)."""
+    """Tie points between ``a`` and ``b`` over ``grid`` (see :func:`pair_grid`); a match
+    where the height model has no height (a void, or off its edge) is left out."""
     parts: list[tuple[F64, ...]] = []
     for t in _tiles(grid.width, grid.height, params.tile_px, params.tile_overlap_px):
         tile = grid.window(t.window)
@@ -151,12 +159,14 @@ def match_pair(  # noqa: PLR0917 (the pair and what matching it needs)
         return PairTies.empty()
     mx, my, la, sa, lb, sb, score = (np.concatenate(p) for p in zip(*parts, strict=True))
     lon, lat = (np.asarray(v) for v in rasterio.warp.transform(grid.crs, WGS84, mx, my))
-    return PairTies(lon, lat, heights.heights(lon, lat), la, sa, lb, sb, score)
+    ties = PairTies(lon, lat, heights.heights(lon, lat), la, sa, lb, sb, score)
+    keep = np.logical_and.reduce([np.isfinite(getattr(ties, f.name)) for f in fields(ties)])
+    return ties if keep.all() else ties.subset(keep)
 
 
 def overlapping_pairs(grids: Sequence[TargetGrid | None]) -> list[tuple[int, int]]:
-    """The pairs (i < j) of images whose grids (one CRS and pixel size) overlap enough to
-    match; None stands for an image with no grid."""
+    """The pairs (i < j) of images whose grids (one CRS) overlap enough to match; None
+    stands for an image with no grid."""
     return [(i, j) for (i, a), (j, b) in itertools.combinations(enumerate(grids), 2)
             if a is not None and b is not None and overlap_grid(a, b) is not None]  # fmt: skip
 
@@ -164,9 +174,12 @@ def overlapping_pairs(grids: Sequence[TargetGrid | None]) -> list[tuple[int, int
 def block_ties(pairs: Sequence[tuple[int, int, PairTies]], height_sigma_m: float) -> Ties:
     """The joint solve's tie points from each pair (image a, image b, its matches): every
     match is a ground point seen in its two images, its height held to ``height_sigma_m``
-    (the height model's one-sigma error)."""
+    (the height model's one-sigma error). A feature matched in several pairs is a point of
+    each pair, not one point seen in every image."""
     if not (math.isfinite(height_sigma_m) and height_sigma_m > 0):
         raise ValueError(f"height_sigma_m must be a positive number, got {height_sigma_m}")
+    if bad := [(i, j) for i, j, _ in pairs if i == j or min(i, j) < 0]:
+        raise ValueError(f"pairs must name two different images (indices from 0), got {bad}")
     used = [(i, j, p) for i, j, p in pairs if p.count]
     n = sum(p.count for _, _, p in used)
     if not used:

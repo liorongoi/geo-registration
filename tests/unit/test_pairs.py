@@ -121,11 +121,26 @@ def test_block_ties_number_each_match_as_a_point(ties01: PairTies) -> None:
     assert np.all(t.height_sigma_m == 2.0)
 
 
-def test_block_ties_of_nothing_and_bad_sigma() -> None:
+def test_block_ties_of_nothing_and_bad_inputs(ties01: PairTies) -> None:
     assert block_ties([], 1.0).point.size == 0
     for bad in (0.0, -1.0, float("nan")):
         with pytest.raises(ValueError, match="height_sigma_m"):
             block_ties([], bad)
+    for i, j in ((1, 1), (-1, 0)):
+        with pytest.raises(ValueError, match="two different images"):
+            block_ties([(i, j, ties01)], 1.0)
+
+
+def test_matches_without_a_height_are_left_out(images: list[PairImage], ties01: PairTies) -> None:
+    """A height model with a void over half the overlap: no match there, none with NaN."""
+    grid = pair_grid(images[0], images[1], HEIGHTS)
+    assert grid is not None
+    dem = HEIGHTS.grid.values.copy()
+    dem[:, :45] = np.nan  # west of about the middle of the overlap
+    holed = HeightService.from_dem(Grid(dem, HEIGHTS.grid.transform), None)
+    t = match_pair(images[0], images[1], holed, grid, choose_route(select_device(), "cpu"))
+    assert 0 < t.count < ties01.count
+    assert all(np.isfinite(getattr(t, f)).all() for f in ("lon", "height", "line_a", "samp_b"))
 
 
 def _grid(x: int, y: int, w: int, h: int, res: float = 2.0) -> TargetGrid:
@@ -139,8 +154,21 @@ def test_overlap_of_two_grids() -> None:
     assert o.transform == _grid(300, 100, 1, 1).transform
     assert overlap_grid(_grid(0, 0, 500, 400), _grid(500 - MIN_OVERLAP_PX + 1, 0, 500, 400)) is None
     assert overlap_grid(_grid(0, 0, 100, 100), _grid(2000, 0, 100, 100)) is None
-    with pytest.raises(ValueError, match="CRS and pixel size"):
-        overlap_grid(_grid(0, 0, 100, 100), _grid(0, 0, 100, 100, res=1.0))
+    with pytest.raises(ValueError, match="CRS"):
+        overlap_grid(_grid(0, 0, 100, 100), TargetGrid(CRS.from_epsg(32637), Affine.identity(),
+                                                       100, 100))  # fmt: skip
+
+
+def test_overlap_of_grids_with_slightly_different_pixels() -> None:
+    """Images kilometres apart get pixel sizes a little apart (the map's scale): the overlap
+    is in whole pixels of the first grid, inside the second."""
+    a = _grid(0, 0, 5000, 5000)
+    b = TargetGrid(UTM, Affine(2.00004, 0.0, 4000.3, 0.0, -1.99997, -3000.7), 5000, 5000)
+    o = overlap_grid(a, b)
+    assert o is not None
+    assert o.transform.a == 2.0
+    assert (o.transform.c, o.transform.f) == (4002.0, -3002.0)  # a's pixel edges, inside b
+    assert (o.width, o.height) == (2999, 3499)
 
 
 def test_overlapping_pairs() -> None:
