@@ -7,10 +7,11 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from typing import Any
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from georeg.jobs import (
@@ -27,6 +28,7 @@ from georeg.jobs import (
     StageSpec,
     UnknownJobError,
 )
+from georeg.jobs.postgres import PostgresOrchestrator
 
 GPU, CPU = Resource.GPU, Resource.CPU
 LEASE_S = 10.0
@@ -41,12 +43,27 @@ class Clock:
 
 
 Factory = Callable[..., Orchestrator]
-IMPLEMENTATIONS: dict[str, Factory] = {"memory": MemoryOrchestrator}
+IMPLEMENTATIONS = ("memory", "postgres")
 
 
-@pytest.fixture(params=sorted(IMPLEMENTATIONS))
-def make(request: pytest.FixtureRequest) -> Factory:
-    return IMPLEMENTATIONS[request.param]
+@pytest.fixture(params=IMPLEMENTATIONS)
+def make(request: pytest.FixtureRequest) -> Iterator[Factory]:
+    """Makes orchestrators of one implementation, each on fresh state."""
+    if request.param == "memory":
+        yield MemoryOrchestrator
+        return
+    connect, prefix = request.getfixturevalue("pg_schema")
+    made: list[PostgresOrchestrator] = []
+
+    def factory(**kw: Any) -> Orchestrator:
+        for old in made:  # one open at a time (Hypothesis makes many)
+            old.close()
+        made.append(PostgresOrchestrator(connect, schema=f"{prefix}_{len(made)}", **kw))
+        return made[-1]
+
+    yield factory
+    for old in made:
+        old.close()
 
 
 @pytest.fixture
@@ -516,21 +533,21 @@ def _step(
             del held[tid]
 
 
-@settings(max_examples=60, deadline=None)
+@settings(max_examples=60, deadline=None,
+          suppress_health_check=[HealthCheck.function_scoped_fixture])  # fmt: skip
 @given(ops=OPS)
-def test_invariants_under_any_sequence(ops: list[tuple[str, int]]) -> None:
+def test_invariants_under_any_sequence(make: Factory, ops: list[tuple[str, int]]) -> None:
     ended = {ImageState.SUCCEEDED, ImageState.FAILED, ImageState.STOPPED}
-    for make in IMPLEMENTATIONS.values():
-        clock = Clock()
-        q = make(max_admitted=2, lease_s=LEASE_S, max_attempts=2, clock=clock)
-        ids = [q.submit(job(scene("a"), scene("b"))) for _ in range(3)]
-        held: dict[str, Lease] = {}
-        for op, n in ops:
-            with contextlib.suppress(LeaseLostError, JobStateError):
-                _step(q, clock, held, op=op, n=n, jid=ids[n % 3])
-            statuses = q.jobs()
-            assert sum(s.state in (JobState.RUNNING, JobState.PAUSED) for s in statuses) <= 2
-            for s in statuses:
-                if s.state is JobState.DONE:
-                    assert all(i.state in ended for i in s.images)
-                assert 0.0 <= s.progress <= 1.0
+    clock = Clock()
+    q = make(max_admitted=2, lease_s=LEASE_S, max_attempts=2, clock=clock)
+    ids = [q.submit(job(scene("a"), scene("b"))) for _ in range(3)]
+    held: dict[str, Lease] = {}
+    for op, n in ops:
+        with contextlib.suppress(LeaseLostError, JobStateError):
+            _step(q, clock, held, op=op, n=n, jid=ids[n % 3])
+        statuses = q.jobs()
+        assert sum(s.state in (JobState.RUNNING, JobState.PAUSED) for s in statuses) <= 2
+        for s in statuses:
+            if s.state is JobState.DONE:
+                assert all(i.state in ended for i in s.images)
+            assert 0.0 <= s.progress <= 1.0

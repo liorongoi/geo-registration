@@ -31,6 +31,10 @@ class JobState(StrEnum):
     DONE = "done"  # every image succeeded or failed
 
 
+#: Job states that hold a place in the queue (the rest have ended, until a re-run).
+JOB_ACTIVE: frozenset[JobState] = frozenset({JobState.QUEUED, JobState.RUNNING, JobState.PAUSED})
+
+
 class ImageState(StrEnum):
     WAITING = "waiting"
     RUNNING = "running"

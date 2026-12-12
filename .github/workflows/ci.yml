@@ -63,6 +63,10 @@ jobs:
         run: uv run georeg-data fetch src/georeg/matching/weights.toml --root ~/georeg-weights
       - name: Unit tests
         if: ${{ !matrix.coverage }}
+        env:
+          # The persistent queue's tests start the runner's PostgreSQL; on Linux a missing
+          # one fails them rather than skipping them.
+          GEOREG_REQUIRE_PG: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
         run: uv run pytest
       - name: Unit tests with coverage
         if: ${{ matrix.coverage }}
@@ -72,6 +76,7 @@ jobs:
         env:
           NUMBA_DISABLE_JIT: "1"
           GEOREG_WEIGHTS: ~/georeg-weights
+          GEOREG_REQUIRE_PG: "1"
         run: uv run pytest -n auto --cov --cov-report=json --cov-report=term
       - name: Coverage gate (80% overall, 95% core)
         if: ${{ matrix.coverage }}

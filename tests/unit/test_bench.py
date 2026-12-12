@@ -325,7 +325,8 @@ def test_check_fails_a_baseline_benchmark_that_cannot_run(
 
 @pytest.mark.parametrize("bench", [b for b in select() if not b.requires_gpu], ids=lambda b: b.name)
 def test_every_cpu_benchmark_runs_in_quick_mode(bench: Benchmark) -> None:
-
+    if (why := bench.missing()) is not None:
+        pytest.skip(why)  # for example the persistent queue's, without a database
     res = run_one(bench, BenchContext(CPU, quick=True), QUICK_CONFIG)
     assert res.summary.n >= QUICK_CONFIG.min_reps
     assert res.throughput > 0
