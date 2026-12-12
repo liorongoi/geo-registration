@@ -211,7 +211,7 @@ def _ortho_export(ctx: BenchContext, layout: OrthoFormat) -> Workload:
 
     from georeg.geometry.ortho_export import write_ortho  # noqa: PLC0415
 
-    side = 1024 if ctx.quick else 4096  # image side, pixels
+    side = 256 if ctx.quick else 4096  # image side, pixels; quick is small for the coverage run
     scene = SMALL_SCENE | {
         "line_off": side / 2, "samp_off": side / 2, "line_scale": side / 2, "samp_scale": side / 2,
     }  # fmt: skip
