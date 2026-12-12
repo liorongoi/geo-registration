@@ -89,3 +89,50 @@ def pg_claim_complete(ctx: BenchContext) -> Workload:
 
     return Workload(run, items=tasks / 1e3, unit="ktasks", close=close,
                     params={"images": images, "tiles": tiles})  # fmt: skip
+
+
+@register(
+    "jobs.joint_adjust",
+    "A joint mission's adjust task: read the block's parts (50 images, 300 control points "
+    "each, 200 tie points per overlap) from the work folders and solve it.",
+)
+def joint_adjust(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+
+    from georeg.geometry.synthetic import block_observations, synthetic_block  # noqa: PLC0415
+    from georeg.jobs import joint  # noqa: PLC0415
+    from georeg.pairs import PairTies  # noqa: PLC0415
+    from georeg.pipeline import TiePoints  # noqa: PLC0415
+
+    n = 6 if ctx.quick else 50
+    block = synthetic_block(n, seed=5)
+    control, ties, _ = block_observations(block, list(range(n)), per_image=300, per_pair=200,
+                                          seed=6)  # fmt: skip
+    tmp = tempfile.TemporaryDirectory()
+    work = {f"i{k}": Path(tmp.name) / f"i{k}" for k in range(n)}
+    order = np.argsort(ties.point, kind="stable")
+    a, b = order[0::2], order[1::2]  # each point's two sightings, the earlier image first
+    for k, folder in enumerate(work.values()):
+        mine = control.image == k
+        none = np.zeros(int(mine.sum()))  # map positions: not used by the solve
+        tp = TiePoints(control.lon[mine], control.lat[mine], control.height[mine],
+                       control.line[mine], control.samp[mine], none, none,
+                       control.weight[mine])  # fmt: skip
+        joint.keep_member(folder, block.vendor[k], tp, held=0, shift_only=False, vendor_ce90_m=10.0,
+                    gsd_m=1.0, dem_le90_m=4.0)  # fmt: skip
+        (folder / joint.OWN_REPORT).write_text('{"grade": "A"}')
+        p = ties.image[a] == k
+        if p.any():
+            pa, pb, pt = a[p], b[p], ties.point[a[p]]
+            joint.keep_pair(folder, f"i{k + 1}", PairTies(
+                ties.lon[pt], ties.lat[pt], ties.height[pt], ties.line[pa], ties.samp[pa],
+                ties.line[pb], ties.samp[pb], ties.weight[pa]))  # fmt: skip
+
+    def run() -> object:
+        return joint.solve(joint.members(work), huber_px=1.0)
+
+    params: dict[str, object] = {"images": n, "control_per_image": 300, "ties_per_pair": 200}
+    return Workload(run, items=n, unit="images", close=tmp.cleanup, params=params)

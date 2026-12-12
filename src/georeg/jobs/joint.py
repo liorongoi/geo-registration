@@ -31,12 +31,15 @@ from georeg.pipeline import TiePoints
 from georeg.qa.metrics import CE90_PER_SIGMA
 from georeg.qa.report import atomic_write
 
+#: The image's own report, kept by ``register``: the block takes only images graded A to C.
+OWN_REPORT: Final = "own_report.json"
 _VENDOR: Final = "vendor_rpc.txt"
 _CONTROL: Final = "control.npz"
 _META: Final = "joint.json"
 _PAIR: Final = "pair_{}.npz"
 #: The control columns kept (the rest of :class:`TiePoints` is not needed for the solve).
 _COLUMNS: Final = ("lon", "lat", "height", "line", "samp", "map_x", "map_y", "score")
+_GOOD: Final = frozenset("ABC")
 #: LE90 over one sigma of a normal error.
 _LE90_PER_SIGMA: Final = 1.645
 
@@ -84,6 +87,14 @@ def keep_member(
     atomic_write(work / _META, lambda p: p.write_text(json.dumps(meta)))
 
 
+def clear_member(work: Path) -> None:
+    """Remove the image's part of the block (an earlier try's), and its own report."""
+    for name in (OWN_REPORT, _META, _CONTROL, _VENDOR):
+        (work / name).unlink(missing_ok=True)
+    for old in work.glob(_PAIR.format("*")):
+        old.unlink()
+
+
 def keep_pair(work: Path, other: str, ties: PairTies) -> None:
     """Keep the tie points between the image and ``other``, a later image."""
     columns = {f.name: getattr(ties, f.name) for f in fields(PairTies)}
@@ -102,11 +113,14 @@ def _load(path: Path) -> dict[str, np.ndarray]:
 
 def members(work_of: dict[str, Path]) -> list[Member]:
     """The block: every image, in mission order (``work_of``: its work folder), that kept
-    its part, with its tie points to the other members."""
+    its part and registered with a grade of A to C, with its tie points to the other
+    members. (An image that failed, or graded D or F, would pull the others.)"""
     out: list[Member] = []
     for name, work in work_of.items():
-        if not (work / _META).exists():
-            continue  # the image failed before it registered, or found no fit
+        if not (work / _META).exists() or not (work / OWN_REPORT).exists():
+            continue  # no fit, or the register task did not finish
+        if json.loads((work / OWN_REPORT).read_text())["grade"] not in _GOOD:
+            continue
         meta = json.loads((work / _META).read_text())
         cols = _load(work / _CONTROL)
         control = TiePoints(**{c: cols[c] for c in _COLUMNS})

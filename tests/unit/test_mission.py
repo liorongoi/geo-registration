@@ -51,6 +51,7 @@ from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
 from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc, rpc_to_text
 from georeg.parsers.rpc_write import RpcFormat, rpc_to_rpb
 from georeg.pipeline import RegisterParams
+from georeg.qa.grade import Grade
 from georeg.settings import MemorySettings, Settings, SettingsStore
 
 # ------------------------------------------------------------------------ storage roots
@@ -365,6 +366,51 @@ def test_a_joint_mission(roots: StorageRoots, share: Path) -> None:
         assert qa["bias"]["samp"][0] == pytest.approx(2.0, abs=0.05)
     _assert_corrected(out / "side" / "side.RPB", share)
     assert any("eo: graded A (joint)" in e for e in status.events)
+
+
+def test_a_joint_correction_that_grades_worse_leaves_the_own_fit(
+    roots: StorageRoots, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The joint correction is kept only when it ranks at least as well as the image's own
+    fit; a GPU-matched image is checked on a CPU worker by family alone."""
+    real = registration.regrade
+    seen: list[tuple[str, str]] = []
+
+    def worse(*a: Any, **kw: Any) -> Any:
+        seen.append((kw["route"], kw["matcher"]))
+        r = real(*a, **kw)
+        return dataclasses.replace(r, grade=dataclasses.replace(r.grade, grade=Grade.D))
+
+    monkeypatch.setattr(registration, "regrade", worse)
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, adjustment="joint")
+    _run(q, MissionTasks(q, roots))
+    out = roots.resolve("outputs:runs") / job_id
+    qa = json.loads((out / "eo" / "eo_qa.json").read_text())
+    assert (qa["grade"], qa["adjustment"]["mode"]) == ("A", "image")  # its own fit stands
+    assert qa["rpc_out"]["rpb"] is not None
+    assert seen == [("cpu", "sift")] * 2
+    events = q.status(job_id).events
+    assert any("joint correction graded D, its own fit A" in e for e in events)
+
+
+def test_the_block_takes_finished_images_graded_a_to_c(tmp_path: Path) -> None:
+    """An image whose register did not finish, or that graded D or F, stays out."""
+    from georeg.jobs.joint import OWN_REPORT, clear_member, keep_member, members  # noqa: PLC0415
+    from georeg.pipeline import TiePoints  # noqa: PLC0415
+
+    tp = TiePoints(*(np.arange(3.0) for _ in range(8)))
+    for name, grade in (("a", "A"), ("b", "D"), ("c", None), ("d", "C")):
+        keep_member(tmp_path / name, MODEL, tp, held=1, shift_only=False, vendor_ce90_m=10.0,
+                    gsd_m=1.0, dem_le90_m=4.0)  # fmt: skip
+        if grade is not None:
+            (tmp_path / name / OWN_REPORT).write_text(json.dumps({"grade": grade}))
+    block = members({n: tmp_path / n for n in "abcde"})
+    assert [b.name for b in block] == ["a", "d"]
+    assert block[0].prior_px == pytest.approx(10.0 / 2.146)
+    assert block[0].height_sigma_m == pytest.approx(4.0 / 1.645)
+    clear_member(tmp_path / "a")
+    assert [b.name for b in members({n: tmp_path / n for n in "ad"})] == ["d"]
 
 
 def test_an_orthorectified_copy(roots: StorageRoots, share: Path) -> None:

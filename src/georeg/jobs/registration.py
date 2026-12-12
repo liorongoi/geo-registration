@@ -39,7 +39,7 @@ from georeg.compute import ComputeDevice, select_device
 from georeg.geometry.height import HeightService
 from georeg.geometry.ortho_export import OrthoOutput, target_crs, write_ortho
 from georeg.geometry.rpc import RpcModel
-from georeg.jobs.joint import keep_member, keep_pair, members, solve
+from georeg.jobs.joint import OWN_REPORT, clear_member, keep_member, keep_pair, members, solve
 from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission, MissionImage, OrthoExport
 from georeg.jobs.model import Resource
 from georeg.jobs.orchestrator import Orchestrator
@@ -66,7 +66,7 @@ from georeg.pipeline import (
     register,
     regrade,
 )
-from georeg.qa.grade import GradeParams
+from georeg.qa.grade import Grade, GradeParams
 from georeg.qa.report import atomic_write, report, writable_rpc
 from georeg.qa.verify import VerifyParams
 from georeg.settings import OrthoDefaults
@@ -110,6 +110,13 @@ def _input_errors_final(handler: Handler) -> Handler:
             raise PermanentTaskError(f"{type(exc).__name__}: {exc}") from exc
 
     return run
+
+
+def _worse(joint: RegisterResult, own: dict[str, Any]) -> bool:
+    """Whether the joint result grades below the image's own (its report ``own``). Within
+    one grade the joint one is kept: it agrees with the other images, which a slightly
+    smaller CE90 of the image alone does not outweigh."""
+    return joint.grade.grade > Grade[own["grade"]]
 
 
 def _write(model: RpcModel, image: Path, fmt: RpcFormat, out: Path) -> float:
@@ -177,9 +184,11 @@ class MissionTasks:
                           eros_c=img.eros_c, params=params, route=m.route,
                           matcher=m.matcher, device=_device(ctx.resource))  # fmt: skip
         ctx.check()
-        self._keep(lease.job_id, lease.image, work, image, model, result, target)
+        clear_member(work)  # an earlier try's part of the block
         if m.joint:
             self._keep_for_block(ctx, m, img, work, model, heights, result)
+        # Last: an image is in the block only once its own report is kept.
+        self._keep(lease.job_id, lease.image, work, image, model, result, target)
 
     def _keep(  # noqa: PLR0917 (the run and where it goes)
         self,
@@ -202,7 +211,10 @@ class MissionTasks:
         folded, out["rpc_error"], out["rpc_fold_error_px"] = writable_rpc(model, result)
         if folded is not None:
             atomic_write(corrected, lambda p: p.write_text(rpc_to_text(folded.model)))
-        atomic_write(work / "report.json", lambda p: p.write_text(json.dumps(out)))
+        text = json.dumps(out)
+        if adjustment is None:  # the image's own fit, which the joint one is compared with
+            atomic_write(work / OWN_REPORT, lambda p: p.write_text(text))
+        atomic_write(work / "report.json", lambda p: p.write_text(text))
         ce90 = "no CE90" if out["ce90_m"] is None else f"CE90 {out['ce90_m']:.2f} m"
         how = f"{result.route} route, {result.matcher}"
         joint = " (joint)" if adjustment else ""
@@ -220,8 +232,6 @@ class MissionTasks:
     ) -> None:
         """Keep the image's part of the joint adjustment: its control, and its tie points
         with each later image of the mission that overlaps it."""
-        for old in work.glob("pair_*.npz"):  # an earlier try's
-            old.unlink()
         if result.bias is None or result.train is None or not result.train.count:
             return  # nothing to anchor it: it stays out of the block
         keep_member(work, model, result.train, held=result.held_out,
@@ -255,47 +265,62 @@ class MissionTasks:
 
     def adjust(self, ctx: TaskContext) -> None:
         """The joint adjustment, once every image has registered or failed; the image's
-        correction from it, checked and graded as its own fit was."""
+        correction from it, checked and graded as its own fit was. The joint one is kept
+        unless it grades worse."""
         lease = ctx.lease
         m = self.mission(lease.job_id)
         img = m.image(lease.image)
         _, work = self._folders(m, lease.job_id, lease.image)
-        if not (work / "control.npz").exists():
-            return  # no fit of its own to improve: its report stands
-        ctx.report(0.0, "solving the block")
+        log = functools.partial(self.orchestrator.log, lease.job_id)
         block = members({i.name: self._folders(m, lease.job_id, i.name)[1] for i in m.images})
+        me = next((b for b in block if b.name == img.name), None)
+        if me is None:
+            return  # no fit of its own good enough to join the block: its report stands
+        ctx.report(0.0, "solving the block")
         params = RegisterParams(grade=GradeParams(target_m=m.target_ce90_m),
                                 verify=VerifyParams(outlier_floor_m=m.target_ce90_m))  # fmt: skip
         try:
             joint = solve(block, huber_px=params.huber_px)
-        except ValueError as exc:  # its own fit stands
-            self.orchestrator.log(lease.job_id, f"{img.name}: the joint adjustment failed "
-                                  f"({exc}); its own fit stands")  # fmt: skip
+        except ValueError as exc:
+            log(f"{img.name}: the joint adjustment failed ({exc}); its own fit stands")
             return
         if joint is None or img.name not in joint.names:
-            return  # tied to no other image: its own fit is the joint one
+            log(f"{img.name}: tied to no other image of the block; its own fit stands")
+            return
         ctx.check()
-        me = next(b for b in block if b.name == img.name)
-        before = json.loads((work / "report.json").read_text())
+        own = json.loads((work / OWN_REPORT).read_text())
         resolve = self.roots.resolve
         image, rpc = resolve(img.path), resolve(img.rpc) if img.rpc else None
         ctx.report(0.2, "reading the heights")
-        _, band, heights = prepare(image, [resolve(d) for d in m.dem],
-                                   resolve(m.geoid) if m.geoid else None, rpc)  # fmt: skip
+        try:
+            _, band, heights = prepare(image, [resolve(d) for d in m.dem],
+                                       resolve(m.geoid) if m.geoid else None, rpc)  # fmt: skip
+            ctx.check()
+            ctx.report(0.4, "checking the joint correction on the check blocks")
+            result = regrade(image, resolve(m.ortho), heights, me.model,
+                             joint.image_fit(img.name), me.control,
+                             vendor_ce90_m=m.vendor_ce90(img), held=me.held,
+                             shift_only=me.shift_only, eros_c=img.eros_c,
+                             params=dataclasses.replace(params, band=band),
+                             device=_device(ctx.resource), route=own["route"],
+                             matcher=own["matcher"])  # fmt: skip
+        except ValueError as exc:
+            log(f"{img.name}: the joint correction could not be checked ({exc}); its own "
+                "fit stands")  # fmt: skip
+            return
         ctx.check()
-        ctx.report(0.4, "checking the joint correction on the check blocks")
-        params = dataclasses.replace(params, band=band)
-        result = regrade(image, resolve(m.ortho), heights, me.model, joint.image_fit(img.name),
-                         me.control, vendor_ce90_m=m.vendor_ce90(img), held=me.held,
-                         shift_only=me.shift_only, eros_c=img.eros_c, params=params,
-                         device=_device(ctx.resource), route=before["route"],
-                         matcher=before["matcher"])  # fmt: skip
-        ctx.check()
+        if _worse(result, own):
+            log(f"{img.name}: the joint correction graded {result.grade.grade.name}, its own "
+                f"fit {own['grade']}; its own fit stands")  # fmt: skip
+            return
+        # How the image's own result came to be (a fallback matcher, say) still holds.
+        notes = tuple(w for w in own["warnings"] if w not in result.warnings)
+        result = dataclasses.replace(result, warnings=(*result.warnings, *notes))
         f = joint.fit
-        own = {"grade": before["grade"], "ce90_m": before["ce90_m"]}
         adjustment = {"mode": "joint", "images": len(joint.names),
                       "tie_points": joint.tie_points, "converged": f.converged,
-                      "iterations": f.iterations, "own_fit": own}  # fmt: skip
+                      "iterations": f.iterations,
+                      "own_fit": {"grade": own["grade"], "ce90_m": own["ce90_m"]}}  # fmt: skip
         self._keep(lease.job_id, img.name, work, image, me.model, result, m.target_ce90_m,
                    adjustment)  # fmt: skip
 

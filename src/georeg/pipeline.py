@@ -659,7 +659,10 @@ def _rank(r: RegisterResult) -> tuple[int, int, float]:
 class _Run:
     """One image's run on one route: what grading a fit needs besides the fit."""
 
-    job: JobRoute
+    #: The route and matcher the tie points came from, and the matcher's family.
+    route: str
+    matcher: str
+    family: str
     src: DatasetReader
     ref: DatasetReader
     model: RpcModel
@@ -677,7 +680,7 @@ class _Run:
     @contextlib.contextmanager
     def open(  # noqa: PLR0917 (the run's inputs)
         cls,
-        job: JobRoute,
+        job: tuple[str, str, str],
         image: str | Path,
         ortho: str | Path,
         heights: HeightService,
@@ -693,7 +696,7 @@ class _Run:
             params = dataclasses.replace(params, band=image_band(src.count, sensor, params.band))
             h0 = model.height_off
             grid = footprint_grid(src, model, ref, h0)
-            yield cls(job, src, ref, model, heights, sensor, params, dev, grid,
+            yield cls(*job, src, ref, model, heights, sensor, params, dev, grid,
                       gsd_m(model, h0), vendor_ce90_m, eros_c, le90)  # fmt: skip
 
     @property
@@ -717,14 +720,14 @@ class _Run:
         """Check ``fitted`` (the fit, and whether it is shift-only) on ``block_sets`` and
         grade it; ``train`` are the tie points it was fitted to, ``held`` the number held
         out for the check."""
-        params, job, scope = self.params, self.job, self.params.scope
+        params, scope = self.params, self.params.scope
         fit = ver = None
         shift_only = False
         inputs = GradeInputs.unsolved(self.vendor_ce90_m, eros_c=self.eros_c)
         aoi_result = None
         if fitted is not None:
             fit, shift_only = fitted
-            family = verifier_family([Family(job.family)])
+            family = verifier_family([Family(self.family)])
             checks: list[VerifyResult | None] = [None] * len(block_sets)
             if family is not None:
                 checks = [verify(self.src, self.model, self.heights, self.ref, b,
@@ -750,7 +753,7 @@ class _Run:
             )  # fmt: skip
         return RegisterResult(grade(inputs, params.grade), fit.bias if fit else None,
                               shift_only, train.count, held, ver, self.gsd,
-                              job.route.value, job.matcher, aoi_result, self.sensor, self.band,
+                              self.route, self.matcher, aoi_result, self.sensor, self.band,
                               *_notes(self.sensor, params, self.le90), train)  # fmt: skip
 
 
@@ -770,7 +773,8 @@ def _register_with(
 ) -> RegisterResult:
     """:func:`register` with one matcher route."""
     scope = params.scope
-    with _Run.open(job, image, ortho, heights, model, params, dev, vendor_ce90_m,
+    how = (job.route.value, job.matcher, job.family)
+    with _Run.open(how, image, ortho, heights, model, params, dev, vendor_ce90_m,
                    eros_c, le90) as run:  # fmt: skip
         params, grid = run.params, run.grid
         ar = aoi.raster(grid) if aoi is not None else None
@@ -810,20 +814,21 @@ def regrade(  # noqa: PLR0917 (the image and its fit)
     eros_c: bool = False,
     params: RegisterParams = RegisterParams(),
     device: ComputeDevice | None = None,
-    route: str | None = None,
-    matcher: str | None = None,
+    route: str = Route.CPU.value,
+    matcher: str = "cfog",
 ) -> RegisterResult:
     """Check and grade a correction ``fit`` of ``image`` found elsewhere (the joint
     adjustment of a block) as :func:`register` grades its own: on the image's check
     blocks (``held`` tie points were held out for them), with ``train`` the tie points to
-    the orthophoto it was fitted to and ``shift_only`` whether it is a shift alone.
-    Whole-image scope only."""
+    the orthophoto it was fitted to and ``shift_only`` whether it is a shift alone;
+    ``route`` and ``matcher`` those of the tie points (the check uses another matcher
+    family, on ``device``, which need not be the route's). Whole-image scope only."""
     if params.scope is not RpcScope.IMAGE:
         raise ValueError("a joint correction is graded over the whole image")
     dev = device or select_device()
-    job = choose_route(dev, route, matcher)
+    how = (route, matcher, MATCHERS[Route(route)][matcher].family)
     le90 = scene_dem_le90_m(heights.grid.steep_share(params.steep_grade), params)
-    with _Run.open(job, image, ortho, heights, model, params, dev, vendor_ce90_m,
+    with _Run.open(how, image, ortho, heights, model, params, dev, vendor_ce90_m,
                    eros_c, le90) as run:  # fmt: skip
         regular = run.regular_blocks()
         return run.grade((fit, shift_only), train, held, [regular], regular)
