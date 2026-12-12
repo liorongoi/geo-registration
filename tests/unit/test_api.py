@@ -236,3 +236,15 @@ def test_the_cli_reports_a_queue_it_cannot_open(
     monkeypatch.setattr(postgres, "PostgresOrchestrator", refuse)
     assert main(["serve", "--dsn", "u@h:1/d"]) == 1
     assert "cannot open the queue at u@h:1/d" in capsys.readouterr().err
+
+
+def test_the_model_bounds_every_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The limits are the model's, so callers other than the API are bounded too."""
+    monkeypatch.setattr(model, "MAX_STAGES", 1)
+    monkeypatch.setattr(model, "MAX_IMAGES", 1)
+    one = model.StageSpec("a", Resource.CPU)
+    with pytest.raises(ValueError, match="at most 1 stages"):
+        model.ImageSpec("x", (one, one))
+    image = model.ImageSpec("x", (one,))
+    with pytest.raises(ValueError, match="at most 1 images"):
+        model.JobSpec("lior", (image, model.ImageSpec("y", (one,))))
