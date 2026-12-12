@@ -1,0 +1,250 @@
+"""The coordinator's job API (georeg.coordinator.api) over the in-memory queue."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pg8000.exceptions
+import pytest
+import uvicorn
+from fastapi.testclient import TestClient
+
+from georeg.cli import main
+from georeg.coordinator import api
+from georeg.jobs import MemoryOrchestrator, Resource, TaskContext, Worker, model, postgres
+
+
+def stages(*kinds: str, resource: str = "cpu", tasks: int = 1) -> list[dict[str, Any]]:
+    return [{"kind": k, "resource": resource, "tasks": tasks} for k in kinds]
+
+
+def body(images: int = 2, **kw: Any) -> dict[str, Any]:
+    return {"owner": "lior",
+            "images": [{"name": f"img{i}", "stages": stages("a", "b", **kw)}
+                       for i in range(images)]}  # fmt: skip
+
+
+@pytest.fixture
+def queue() -> MemoryOrchestrator:
+    return MemoryOrchestrator(max_admitted=1)
+
+
+@pytest.fixture
+def client(queue: MemoryOrchestrator) -> TestClient:
+    return TestClient(api.create_app(queue), base_url="http://127.0.0.1:8000")
+
+
+def submit(client: TestClient, **kw: Any) -> str:
+    r = client.post("/jobs", json=body(**kw))
+    assert r.status_code == 201, r.text
+    return str(r.json()["job_id"])
+
+
+def test_health(client: TestClient) -> None:
+    assert client.get("/health").json() == {"status": "ok"}
+
+
+def test_submit_then_read_the_job(client: TestClient) -> None:
+    jid = submit(client)
+    s = client.get(f"/jobs/{jid}").json()
+    assert s["job_id"] == jid
+    assert s["owner"] == "lior"
+    assert s["state"] == "running"
+    assert s["position"] == 0
+    assert [i["name"] for i in s["images"]] == ["img0", "img1"]
+    assert s["progress"] == 0
+    assert s["events"][0] == "submitted by lior with 2 images"
+
+
+def test_jobs_are_listed_in_submission_order_with_their_places(client: TestClient) -> None:
+    ids = [submit(client) for _ in range(3)]
+    listed = client.get("/jobs").json()
+    assert [j["job_id"] for j in listed] == ids
+    assert [j["position"] for j in listed] == [0, 1, 2]
+    assert [j["state"] for j in listed] == ["running", "queued", "queued"]
+
+
+def test_a_job_runs_to_the_end_through_the_api_and_a_worker(
+    client: TestClient, queue: MemoryOrchestrator
+) -> None:
+    jid = submit(client, tasks=3)
+    seen: list[str] = []
+
+    def handler(ctx: TaskContext) -> None:
+        seen.append(ctx.lease.task_id)
+
+    worker = Worker(queue, "w", Resource.CPU, {"a": handler, "b": handler})
+    while worker.run_once():
+        pass
+    s = client.get(f"/jobs/{jid}").json()
+    assert len(seen) == 12
+    assert s["state"] == "done"
+    assert s["progress"] == 1
+    assert {i["state"] for i in s["images"]} == {"succeeded"}
+
+
+def test_pause_resume_stop_rerun_and_delete(client: TestClient) -> None:
+    jid = submit(client)
+    assert client.post(f"/jobs/{jid}/pause").status_code == 204
+    assert client.get(f"/jobs/{jid}").json()["state"] == "paused"
+    assert client.post(f"/jobs/{jid}/resume").status_code == 204
+    assert client.post(f"/jobs/{jid}/stop", params={"image": "img1"}).status_code == 204
+    assert client.get(f"/jobs/{jid}").json()["images"][1]["state"] == "stopped"
+    assert client.post(f"/jobs/{jid}/stop").status_code == 204
+    assert client.get(f"/jobs/{jid}").json()["state"] == "stopped"
+    assert client.post(f"/jobs/{jid}/rerun").status_code == 204
+    assert client.get(f"/jobs/{jid}").json()["state"] == "running"
+    assert client.delete(f"/jobs/{jid}").status_code == 204
+    assert client.get(f"/jobs/{jid}").status_code == 404
+
+
+def test_unknown_jobs_and_images_are_404(client: TestClient) -> None:
+    assert client.get("/jobs/nope").status_code == 404
+    assert client.post("/jobs/nope/pause").status_code == 404
+    assert client.delete("/jobs/nope").status_code == 404
+    jid = submit(client)
+    r = client.post(f"/jobs/{jid}/pause", params={"image": "nope"})
+    assert r.status_code == 404
+    assert "nope" in r.json()["detail"]
+
+
+def test_a_request_the_state_does_not_allow_is_409(client: TestClient) -> None:
+    jid = submit(client)
+    r = client.post(f"/jobs/{jid}/rerun")  # a running job cannot be re-run
+    assert r.status_code == 409
+    assert r.json()["detail"]
+
+
+@pytest.mark.parametrize(("action", "params"), [("explode", None), ("rerun", {"image": "img0"})])
+def test_unknown_actions_and_a_rerun_of_one_image_are_refused(
+    client: TestClient, action: str, params: dict[str, str] | None
+) -> None:
+    jid = submit(client)
+    assert client.post(f"/jobs/{jid}/{action}", params=params).status_code == 422
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"owner": "lior", "images": []},
+        {"owner": "", "images": body()["images"]},
+        {"owner": "li\nor", "images": body()["images"]},
+        {"owner": "lior", "images": [{"name": "x", "stages": []}]},
+        {"owner": "lior", "images": [{"name": "x", "stages": stages("a", resource="tpu")}]},
+        {"owner": "lior", "images": [{"name": "x", "stages": stages("a", tasks=0)}]},
+        {"owner": "lior", "images": [{"name": "x", "stages": stages("a")}] * 2},
+        {"owner": "lior", "images": body()["images"], "priority": 1},
+    ],
+)
+def test_bad_submissions_are_refused(client: TestClient, bad: dict[str, Any]) -> None:
+    r = client.post("/jobs", json=bad)
+    assert r.status_code == 422
+    assert client.get("/jobs").json() == []
+
+
+def test_a_job_may_not_exceed_the_task_limit(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(model, "MAX_TASKS", 5)
+    r = client.post("/jobs", json=body(images=2, tasks=2))  # 8 tasks
+    assert r.status_code == 422
+    assert "at most 5 tasks" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost", "127.0.0.2"])
+def test_local_addresses_are_allowed(host: str) -> None:
+    api.check_local(host)
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.10", "::", "example.org", ""])  # noqa: S104
+def test_other_addresses_are_refused(host: str) -> None:
+    with pytest.raises(ValueError, match="only on this machine"):
+        api.check_local(host)
+
+
+def test_serve_refuses_a_network_address_before_starting() -> None:
+    with pytest.raises(ValueError, match="only on this machine"):
+        api.serve(MemoryOrchestrator(), host="0.0.0.0")  # noqa: S104
+
+
+def test_serve_runs_uvicorn_on_the_app(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: calls.append(kw))
+    api.serve(MemoryOrchestrator(), port=8123)
+    assert calls == [{"host": "127.0.0.1", "port": 8123, "log_level": "info"}]
+
+
+def test_the_cli_serves_an_in_memory_queue_on_this_machine(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    served: list[tuple[object, str, int]] = []
+    monkeypatch.setattr(api, "serve", lambda q, host, port: served.append((q, host, port)))
+    assert main(["serve", "--port", "8124"]) == 0
+    assert isinstance(served[0][0], MemoryOrchestrator)
+    assert served[0][1:] == ("127.0.0.1", 8124)
+    assert "in memory" in capsys.readouterr().err
+
+
+def test_the_cli_refuses_a_network_address(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["serve", "--host", "0.0.0.0", "--dsn", "u@h:1/d"]) == 1  # noqa: S104
+    assert "only on this machine" in capsys.readouterr().err
+
+
+def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[str] = []
+
+    class Fake:
+        def __init__(self, connect: object, *, schema: str) -> None:
+            made.append(schema)
+
+    monkeypatch.setattr(postgres, "PostgresOrchestrator", Fake)
+    monkeypatch.setattr(api, "serve", lambda q, host, port: None)
+    monkeypatch.setenv("PGPASSWORD", "x")
+    assert main(["serve", "--dsn", "u@h:1/d", "--schema", "s1"]) == 0
+    assert made == ["s1"]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{"host": "attacker.example"}, {"host": "192.168.1.10:8000"}],
+)
+def test_requests_for_another_host_are_refused(client: TestClient, headers: dict[str, str]) -> None:
+    """DNS rebinding: a page whose name now points at 127.0.0.1 still sends its own name."""
+    assert client.get("/jobs", headers=headers).status_code == 400
+    assert client.post("/jobs", json=body(), headers=headers).status_code == 400
+
+
+def test_cross_site_requests_are_refused(client: TestClient) -> None:
+    jid = submit(client)
+    r = client.post(f"/jobs/{jid}/stop", headers={"origin": "https://attacker.example"})
+    assert r.status_code == 403
+    assert client.get(f"/jobs/{jid}").json()["state"] == "running"
+
+
+@pytest.mark.parametrize("origin", ["http://localhost:3000", "http://127.0.0.1:8000"])
+def test_local_pages_may_call_the_api(client: TestClient, origin: str) -> None:
+    jid = submit(client)
+    assert client.post(f"/jobs/{jid}/pause", headers={"origin": origin}).status_code == 204
+
+
+def test_the_cli_reports_a_queue_it_cannot_open(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def refuse(*args: object, **kw: object) -> None:
+        raise pg8000.exceptions.InterfaceError("password authentication failed")
+
+    monkeypatch.setattr(postgres, "PostgresOrchestrator", refuse)
+    assert main(["serve", "--dsn", "u@h:1/d"]) == 1
+    assert "cannot open the queue at u@h:1/d" in capsys.readouterr().err
+
+
+def test_the_model_bounds_every_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The limits are the model's, so callers other than the API are bounded too."""
+    monkeypatch.setattr(model, "MAX_STAGES", 1)
+    monkeypatch.setattr(model, "MAX_IMAGES", 1)
+    one = model.StageSpec("a", Resource.CPU)
+    with pytest.raises(ValueError, match="at most 1 stages"):
+        model.ImageSpec("x", (one, one))
+    image = model.ImageSpec("x", (one,))
+    with pytest.raises(ValueError, match="at most 1 images"):
+        model.JobSpec("lior", (image, model.ImageSpec("y", (one,))))

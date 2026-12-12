@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import threading
+import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -26,7 +27,9 @@ from georeg.jobs import (
     Orchestrator,
     Resource,
     StageSpec,
+    TaskContext,
     UnknownJobError,
+    Worker,
 )
 from georeg.jobs.postgres import PostgresOrchestrator
 
@@ -551,3 +554,44 @@ def test_invariants_under_any_sequence(make: Factory, ops: list[tuple[str, int]]
             if s.state is JobState.DONE:
                 assert all(i.state in ended for i in s.images)
             assert 0.0 <= s.progress <= 1.0
+
+
+# ------------------------------------------------------------------- the worker loop
+
+
+def test_workers_run_a_job_and_keep_a_long_task_alive(make: Factory) -> None:
+    """The worker on each queue, on real time: heartbeats keep a task past its lease."""
+    q = make(lease_s=0.3)
+    jid = q.submit(job(scene("s1"), scene("s2")))
+    seen: list[str] = []
+
+    def handler(ctx: TaskContext) -> None:
+        if ctx.lease.kind == "match":
+            ctx.report(0.5, "matching")
+            time.sleep(0.4)  # past the first lease
+            assert q.expire() == []
+        seen.append(ctx.lease.kind)
+
+    cpu = Worker(q, "cpu1", CPU, {"ingest": handler, "adjust": handler})
+    gpu = Worker(q, "gpu1", GPU, {"match": handler})
+    while cpu.run_once() | gpu.run_once():
+        pass
+    cpu.close()
+    gpu.close()
+    assert sorted(seen) == ["adjust"] * 2 + ["ingest"] * 2 + ["match"] * 4
+    assert q.status(jid).state is JobState.DONE
+
+
+def test_a_worker_drops_a_stopped_task(make: Factory) -> None:
+    q = make(lease_s=0.15)
+    jid = q.submit(job(image("x", ("match", GPU, 1))))
+
+    def handler(ctx: TaskContext) -> None:
+        q.stop(jid)
+        assert ctx.cancelled.wait(2.0)
+        ctx.check()
+
+    w = Worker(q, "gpu1", GPU, {"match": handler})
+    assert w.run_once()
+    w.close()
+    assert q.status(jid).state is JobState.STOPPED

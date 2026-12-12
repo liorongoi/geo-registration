@@ -643,16 +643,20 @@ def _close_quietly(conn: pg8000.native.Connection) -> None:
         conn.close()
 
 
-def connect_from_dsn(dsn: str) -> Callable[[], pg8000.native.Connection]:
-    """A ``connect`` for :class:`PostgresOrchestrator` from ``user@host:port/database``, for
-    tests and benchmarks: it carries no password, so the server must accept the user without
-    one (as a throwaway test cluster with trust authentication does)."""
+def connect_from_dsn(
+    dsn: str, password: str | None = None
+) -> Callable[[], pg8000.native.Connection]:
+    """A ``connect`` for :class:`PostgresOrchestrator` from ``user@host:port/database``.
+    The password, if the server asks for one, is passed apart (the CLI reads ``PGPASSWORD``)
+    so it never sits in a command line or a log."""
     user, sep, rest = dsn.partition("@")
     hostport, sep2, database = rest.partition("/")
     host, sep3, port = hostport.rpartition(":")
     if not (sep and sep2 and sep3 and user and host and database and port.isdigit()):
         raise ValueError(f"expected user@host:port/database, got {dsn!r}")
-    return lambda: pg8000.native.Connection(user, host=host, port=int(port), database=database)
+    return lambda: pg8000.native.Connection(
+        user, host=host, port=int(port), database=database, password=password
+    )
 
 
 class _ExpiredError(Exception):

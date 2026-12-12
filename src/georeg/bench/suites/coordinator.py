@@ -1,0 +1,76 @@
+"""Coordinator API benchmarks: what a progress screen polling the queue costs.
+
+Every open screen asks for the job list every few seconds, so listing a full queue
+(10 jobs of 50 images) must stay far below that, on either queue.
+"""
+
+from __future__ import annotations
+
+import os
+import uuid
+
+from georeg.bench.registry import BenchContext, Workload, register
+from georeg.bench.suites.jobs import full_load
+from georeg.jobs import MemoryOrchestrator, Orchestrator
+
+
+def _list_jobs(q: Orchestrator, ctx: BenchContext, close: object = None) -> Workload:
+    from fastapi.testclient import TestClient  # noqa: PLC0415 (server-side only)
+
+    from georeg.coordinator.api import create_app  # noqa: PLC0415
+
+    jobs, images = (2, 5) if ctx.quick else (10, 50)
+    calls = 20 if ctx.quick else 200
+    for spec in full_load(jobs, images, 160):
+        q.submit(spec)
+    client = TestClient(create_app(q), base_url="http://127.0.0.1:8000")
+
+    def run() -> object:
+        for _ in range(calls):
+            client.get("/jobs").raise_for_status()
+        return calls
+
+    def done() -> None:
+        client.close()
+        if callable(close):
+            close()
+
+    return Workload(run, items=calls, unit="requests", close=done,
+                    params={"jobs": jobs, "images": images})  # fmt: skip
+
+
+@register(
+    "coordinator.list_jobs",
+    "GET /jobs on a full in-memory queue (10 jobs of 50 images), through the HTTP app.",
+)
+def list_jobs(ctx: BenchContext) -> Workload:
+    jobs = 2 if ctx.quick else 10
+    return _list_jobs(MemoryOrchestrator(max_admitted=jobs), ctx)
+
+
+def _pg_missing() -> str | None:
+    return None if os.environ.get("GEOREG_BENCH_PG") else "set GEOREG_BENCH_PG (user@host:port/db)"
+
+
+@register(
+    "coordinator.pg_list_jobs",
+    "GET /jobs on a full PostgreSQL queue (10 jobs of 50 images), through the HTTP app.",
+    missing=_pg_missing,
+)
+def pg_list_jobs(ctx: BenchContext) -> Workload:
+    from georeg.jobs.postgres import (  # noqa: PLC0415 (only this benchmark needs pg8000)
+        PostgresOrchestrator,
+        connect_from_dsn,
+    )
+
+    connect = connect_from_dsn(os.environ["GEOREG_BENCH_PG"])
+    schema = f"georeg_bench_{uuid.uuid4().hex[:12]}"
+    q = PostgresOrchestrator(connect, schema=schema, max_admitted=2 if ctx.quick else 10)
+
+    def drop() -> None:
+        conn = connect()
+        conn.run(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        conn.close()
+        q.close()
+
+    return _list_jobs(q, ctx, drop)
