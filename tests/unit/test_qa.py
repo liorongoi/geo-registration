@@ -199,7 +199,23 @@ def test_grade_takes_the_worst_and_lists_every_reason() -> None:
 def test_a_pattern_under_the_minimum_size_does_not_count() -> None:
     small = {"pattern_z": 9.0, "pattern_m": 1.04}  # La Crau aft's size
     assert _r(**small).grade == Grade.A  # under the 1.5 m default
-    assert _r(**small, params=GradeParams(pattern_min_m=0.0)).grade == Grade.B
+    assert _r(**small, params=GradeParams(pattern_min_share=0.0)).grade == Grade.B
+
+
+@pytest.mark.parametrize(
+    ("target", "ce90", "expected"),
+    [(3.0, 2.9, Grade.A), (3.0, 4.0, Grade.B), (3.0, 7.0, Grade.D),
+     (5.0, 4.0, Grade.A), (5.0, 7.0, Grade.B), (10.0, 7.0, Grade.A), (10.0, 21.0, Grade.D)],
+)  # fmt: skip
+def test_the_mission_target_moves_the_gate(target: float, ce90: float, expected: Grade) -> None:
+    r = _r(GradeParams(target_m=target), verifier_ce90_m=ce90, estimated_ce90_m=ce90)
+    assert r.grade == expected
+
+
+def test_the_pattern_minimum_follows_the_target() -> None:
+    pattern = {"pattern_z": 9.0, "pattern_m": 2.0}
+    assert _r(**pattern).grade == Grade.B  # past 1.5 m, half the 3 m target
+    assert _r(GradeParams(target_m=5.0), **pattern).grade == Grade.A  # under 2.5 m
 
 
 def test_unverified_grades_on_the_estimate() -> None:

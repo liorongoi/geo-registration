@@ -49,11 +49,16 @@ class Action(StrEnum):
     NOT_REGISTERED = "report as not registered"
 
 
+#: The CE90 targets a mission may set, in metres (Lior, 12 Dec: 3, 5 or 10 m).
+TARGET_RANGE_M = (3.0, 10.0)
+
+
 @dataclass(frozen=True, slots=True)
 class GradeParams:
     """Grade thresholds. Defaults are the architecture's starting values."""
 
-    #: Accuracy target: CE90 against the orthophoto, in metres.
+    #: Accuracy target: CE90 against the orthophoto, in metres. Set per mission (Lior, 12
+    #: Dec: 3, 5 or 10 m, 3 m by default; see :data:`TARGET_RANGE_M`).
     target_m: float = 3.0
     #: Grade B allows CE90 up to this multiple of the target; beyond it check points fail.
     b_factor: float = 2.0
@@ -68,10 +73,11 @@ class GradeParams:
     #: Residual pattern: Moran's I z-score (the higher of the two axes) at or above this
     #: counts as a pattern.
     pattern_z: float = 3.0
-    #: A pattern smaller than this (metres) does not lower the grade: half the 3 m CE90
-    #: target. Thousands of tie points make sub-metre drifts significant; higher-order
-    #: bias terms gave no cross-validated gain on them. At 0 every significant one counts.
-    pattern_min_m: float = 1.5
+    #: A pattern smaller than this share of the target does not lower the grade (1.5 m at
+    #: the 3 m target). Thousands of tie points make sub-metre drifts significant;
+    #: higher-order bias terms gave no cross-validated gain on them. At 0 every significant
+    #: one counts.
+    pattern_min_share: float = 0.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,7 +181,7 @@ def grade(m: GradeInputs, p: GradeParams = GradeParams()) -> GradeResult:
         found.append((Grade.B, "coverage below grade A"))
     if m.shift_only:
         found.append((Grade.C, "shift-only model"))
-    if m.pattern_z >= p.pattern_z and m.pattern_m >= p.pattern_min_m:
+    if m.pattern_z >= p.pattern_z and m.pattern_m >= p.pattern_min_share * p.target_m:
         found.append((Grade.B, f"residual pattern ({m.pattern_m:.2f} m)"))
     if not verified:
         found.append((Grade.B, "verification not possible"))
