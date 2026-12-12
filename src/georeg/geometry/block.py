@@ -26,7 +26,7 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 from numpy.typing import NDArray
@@ -108,12 +108,15 @@ class BlockFit:
     #: outlier, beyond three Huber thresholds), per control point and sighting.
     control_weights: F64
     tie_weights: F64
-    #: Weighted RMS residual per image (pixels, per axis) over its points within three
-    #: Huber thresholds; NaN for an image with none.
+    #: RMS residual per image (pixels, per axis), weighted by the input weights, over its
+    #: points within three Huber thresholds; NaN for an image with none.
     rmse_px: F64
     iterations: int
-    #: Largest bias change in the last iteration, pixels: below ``tol_px`` if converged.
-    last_step_px: float = field(default=0.0)
+    #: Largest bias change in the last iteration, pixels.
+    last_step_px: float
+    #: Whether the solve converged after the outliers were rejected; False if it ran out of
+    #: iterations first (the gross outliers may then still carry some weight).
+    converged: bool
 
 
 def _check(images: list[BlockImage], control: Control | None, ties: Ties | None) -> None:
@@ -123,6 +126,9 @@ def _check(images: list[BlockImage], control: Control | None, ties: Ties | None)
     for p in images:
         if p.prior_px is not None and not (math.isfinite(p.prior_px) and p.prior_px > 0):
             raise ValueError("prior_px must be a positive number of pixels")
+    if control is not None:
+        _check_arrays("control", control.image.size, control.lon, control.lat, control.height,
+                      control.line, control.samp, control.weight)  # fmt: skip
     for name, obs in (("control", control), ("ties", ties)):
         if obs is None:
             continue
@@ -130,15 +136,35 @@ def _check(images: list[BlockImage], control: Control | None, ties: Ties | None)
             raise ValueError(f"{name}: image index out of range")
         if np.any(obs.weight < 0) or not np.all(np.isfinite(obs.weight)):
             raise ValueError(f"{name}: weights must be finite and non-negative")
-    if ties is not None and ties.point.size:
+    if ties is not None:
+        _check_ties(ties)
+    _check_anchored(n, images, control, ties)
+
+
+def _check_ties(ties: Ties) -> None:
+    _check_arrays("ties", ties.point.size, ties.image, ties.line, ties.samp, ties.weight)
+    _check_arrays("ties", ties.lon.size, ties.lat, ties.height)
+    if ties.height_sigma_m.shape != ties.lon.shape:
+        raise ValueError("ties: height_sigma_m must have one entry per tie point")
+    if ties.point.size:
         npt = ties.lon.size
         if ties.point.min() < 0 or ties.point.max() >= npt:
             raise ValueError("ties: point index out of range")
-        if np.any(np.bincount(ties.point, minlength=npt) < 2):
+        # Distinct images per point: two sightings in one image tie nothing together.
+        pairs = np.unique(np.stack([ties.point, ties.image], axis=1), axis=0)
+        if np.any(np.bincount(pairs[:, 0], minlength=npt) < 2):
             raise ValueError("ties: every tie point must be seen in at least two images")
         if not np.all(ties.height_sigma_m > 0):
             raise ValueError("ties: height_sigma_m must be positive")
-    _check_anchored(n, images, control, ties)
+
+
+def _check_arrays(name: str, size: int, *arrays: F64 | I64) -> None:
+    """Every array has ``size`` entries, all finite (one NaN would poison the whole solve)."""
+    for a in arrays:
+        if a.shape != (size,):
+            raise ValueError(f"{name}: arrays must all be 1-D with {size} entries, got {a.shape}")
+        if not np.all(np.isfinite(a)):
+            raise ValueError(f"{name}: coordinates must be finite (drop the NaN points)")
 
 
 def _check_anchored(n: int, images: list[BlockImage], control: Control | None,
@@ -155,7 +181,8 @@ def _check_anchored(n: int, images: list[BlockImage], control: Control | None,
 
     if ties is not None and ties.point.size:
         first = np.full(ties.lon.size, -1)
-        for pt, im in zip(ties.point.tolist(), ties.image.tolist(), strict=True):
+        used = ties.weight > 0  # a zero-weight sighting ties nothing
+        for pt, im in zip(ties.point[used].tolist(), ties.image[used].tolist(), strict=True):
             if first[pt] < 0:
                 first[pt] = im
             else:
@@ -418,23 +445,23 @@ def adjust_block(
         raise ValueError("huber_px must be positive and iterations at least 1")
     _check(images, control, ties)
     s = _Solver(images, control or _NO_CONTROL, ties or _NO_TIES, huber_px)
-    it, step = 0, math.inf
-    while it < iterations:
+    it, step, converged = 0, math.inf, False
+    while it < iterations and not converged:
         step = s.step()
         it += 1
         if step < tol_px:
-            if s.reject:
-                break
+            converged = s.reject
             s.reject = True
     cr, cw, tr, tw = s.residuals()
     n = s.n
     num, den = np.zeros(n), np.zeros(n)
-    for im, res, w in ((s.control.image, cr, cw), (s.ties.image, tr, tw)):
+    # Input weights, as fit_bias: Huber's would hide the residuals between 1 and 3 thresholds.
+    for im, res, w0 in ((s.control.image, cr, s.control.weight), (s.ties.image, tr, s.ties.weight)):
         r2 = (res**2).sum(axis=1)
         inl = r2 <= (3 * huber_px) ** 2
-        num += np.bincount(im[inl], w[inl] * r2[inl], minlength=n)
-        den += np.bincount(im[inl], w[inl], minlength=n)
+        num += np.bincount(im[inl], w0[inl] * r2[inl], minlength=n)
+        den += np.bincount(im[inl], w0[inl], minlength=n)
     rmse = np.full(n, np.nan)
     np.sqrt(num / 2.0 / np.maximum(den, 1e-300), out=rmse, where=den > 0)
     biases = tuple(RpcBias(tuple(b[:3].tolist()), tuple(b[3:].tolist())) for b in s.biases)
-    return BlockFit(biases, s.ground, cr, tr, cw, tw, rmse, it, step)
+    return BlockFit(biases, s.ground, cr, tr, cw, tw, rmse, it, step, converged)

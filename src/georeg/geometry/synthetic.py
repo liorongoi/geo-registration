@@ -198,10 +198,10 @@ def block_observations(
                                 h + rng.uniform(-height_error_m, height_error_m, lon.size)],
                                axis=1))  # fmt: skip
         first += lon.size
-    tp, ti, tl, ts = (np.concatenate(c) for c in t_cols)
-    st = np.concatenate(starts)
+    tp, ti, tl, ts = (np.concatenate(c) if c else np.zeros(0) for c in t_cols)
+    st = np.concatenate(starts) if starts else np.zeros((0, 3))
     ties = Ties(tp.astype(np.int64), ti.astype(np.int64),
                 tl + rng.normal(0, noise_px, tl.size), ts + rng.normal(0, noise_px, ts.size),
                 np.ones(tp.size), st[:, 0], st[:, 1], st[:, 2],
                 np.full(first, max(height_error_m, 1.0)))  # fmt: skip
-    return control, ties, np.concatenate(truth)
+    return control, ties, np.concatenate(truth) if truth else np.zeros((0, 3))

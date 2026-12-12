@@ -6,6 +6,8 @@ import dataclasses
 
 import numpy as np
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from georeg.geometry.bias import AdjustedRpc, BiasOrder, RpcBias, fit_bias
 from georeg.geometry.block import BlockImage, Control, Ties, adjust_block
@@ -117,6 +119,17 @@ def test_inputs_are_checked() -> None:
                               samp=t.samp[:1], weight=t.weight[:1])  # fmt: skip
     with pytest.raises(ValueError, match="at least two images"):
         adjust_block(_images(10.0), None, one)
+    same = dataclasses.replace(t, image=t.image.min() + 0 * t.image)  # both sightings in one
+    with pytest.raises(ValueError, match="at least two images"):
+        adjust_block(_images(10.0), None, same)
+    nan = c.line.copy()
+    nan[0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        adjust_block(_images(10.0), dataclasses.replace(c, line=nan))
+    with pytest.raises(ValueError, match="entries"):
+        adjust_block(_images(10.0), dataclasses.replace(c, lat=c.lat[:-1]))
+    with pytest.raises(ValueError, match=r"images \[1, 2, 3\] have no control"):
+        adjust_block(_images(), c, dataclasses.replace(t, weight=0 * t.weight))
     with pytest.raises(ValueError, match="point index"):
         adjust_block(_images(10.0), None, dataclasses.replace(t, point=t.point + 10_000))
     with pytest.raises(ValueError, match="height_sigma_m"):
@@ -134,3 +147,24 @@ def test_an_image_held_by_its_prior_alone_keeps_the_vendor_model() -> None:
     assert np.isnan(fit.rmse_px[1:]).all()
     assert fit.ground.shape == (0, 3)
     assert fit.tie_residuals.shape == (0, 2)
+
+
+@settings(max_examples=15, deadline=None)
+@given(seed=st.integers(0, 2**16), images=st.integers(1, 4))
+def test_control_on_every_image_is_the_per_image_fit(seed: int, images: int) -> None:
+    """Without ties, every image's bias is its own fit_bias, for any block."""
+    block = synthetic_block(images, seed=seed)
+    c = block_observations(block, list(range(images)), per_image=20, seed=seed)[0]
+    fit = adjust_block([BlockImage(m) for m in block.vendor], c)
+    assert fit.converged
+    for i in range(images):
+        k = c.image == i
+        own = fit_bias(block.vendor[i], c.lon[k], c.lat[k], c.height[k], c.line[k], c.samp[k])
+        np.testing.assert_allclose(fit.biases[i].line, own.bias.line, atol=1e-6)
+        np.testing.assert_allclose(fit.biases[i].samp, own.bias.samp, atol=1e-6)
+
+
+def test_a_solve_that_runs_out_of_iterations_says_so() -> None:
+    fit = adjust_block(_images(prior_px=10.0), _control([0, 3]), _ties()[0], iterations=2)
+    assert not fit.converged
+    assert fit.iterations == 2
