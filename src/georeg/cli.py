@@ -152,11 +152,12 @@ def cmd_register(args: argparse.Namespace) -> int:
         raise ValueError("--rpc-out, --crop-out and --out must be different files")
     if args.crop_out and args.rpc_scope != RpcScope.AOI:
         raise ValueError("--crop-out goes with --rpc-scope aoi")
-    if args.rpc_out and format_for(args.rpc_out) in (RpcFormat.GEOTIFF, RpcFormat.NITF):
+    fmt = format_for(args.rpc_out) if args.rpc_out else None
+    if fmt in (RpcFormat.GEOTIFF, RpcFormat.NITF):
         if args.rpc_scope == RpcScope.AOI:
             raise ValueError("scope aoi: the image carrying the RPC is the crop (--crop-out); "
                              "give --rpc-out a .txt, .rpc or .rpb name")  # fmt: skip
-        check_image_copy(format_for(args.rpc_out), args.image)  # before the run, not after
+        check_image_copy(fmt, args.image)  # before the run, not after it
     aoi = Aoi.parse(args.aoi) if args.aoi else None
     for o in outputs:
         # Whatever happens next, no earlier run's output stays there looking current.
@@ -188,15 +189,16 @@ def cmd_register(args: argparse.Namespace) -> int:
     return status
 
 
-def _atomic(path: Path, write: Callable[[Path], object]) -> None:
+def _atomic[T](path: Path, write: Callable[[Path], T]) -> T:
     """Write through a temporary file, then rename: never a half-written output."""
     tmp = path.with_name(path.name + ".tmp")
     try:
-        write(tmp)
+        result = write(tmp)
     except BaseException:
         tmp.unlink(missing_ok=True)  # an image copy can be large
         raise
     tmp.replace(path)
+    return result
 
 
 def _write_outputs(
@@ -224,19 +226,15 @@ def _write_outputs(
         entry["error"] = f"fold is off by {folded.max_error_px:.3g} px"
         return entry
     if args.rpc_out:
-        fmt, written = format_for(args.rpc_out), []
-
-        def write(p: Path) -> None:
-            written.append(write_rpc(folded.model, p, args.image, fmt))
-
+        fmt = format_for(args.rpc_out)
         try:
-            _atomic(args.rpc_out, write)
-        except RpcFormatError as e:  # the report still goes out
-            entry["error"] = str(e)
+            error = _atomic(args.rpc_out, lambda p: write_rpc(folded.model, p, args.image, fmt))
+        except (RpcFormatError, OSError) as e:  # the run's report still goes out
+            entry["error"] = f"{type(e).__name__}: {e}" if isinstance(e, OSError) else str(e)
             return entry
         entry["path"] = str(args.rpc_out)
         entry["format"] = str(fmt)
-        entry["format_error_px"] = written[0].error_px
+        entry["format_error_px"] = error
     if args.crop_out and crop is not None:
         _atomic(args.crop_out, lambda p: write_crop(args.image, p, crop, folded.model,
                                                     nodata=args.nodata))  # fmt: skip

@@ -27,16 +27,15 @@ from __future__ import annotations
 import math
 import shutil
 import warnings
-from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import BinaryIO, Final
+from typing import BinaryIO, Final, Literal
 
 import numpy as np
 import rasterio
 from rasterio.errors import NotGeoreferencedWarning
 
-from georeg.geometry.rpc import N_TERMS, RpcModel, unit_cube
+from georeg.geometry.rpc import N_TERMS, RpcModel, max_image_difference
 from georeg.parsers.rpc import RpcFormatError, rpc_to_gdal_metadata, rpc_to_text
 
 #: Largest error, in pixels, that rounding a model into a NITF RPC00B TRE may add. Seven
@@ -68,14 +67,6 @@ def format_for(path: Path) -> RpcFormat:
     return _BY_SUFFIX.get(path.suffix.lower(), RpcFormat.TEXT)
 
 
-@dataclass(frozen=True, slots=True)
-class WrittenRpc:
-    format: RpcFormat
-    #: Largest change the format's precision made to the model, in pixels (0 when the
-    #: format holds the model exactly).
-    error_px: float = 0.0
-
-
 # ------------------------------------------------------------------------------- .RPB
 
 #: ``.RPB`` names of the GDAL RPC keys, in the order Maxar writes them.
@@ -90,14 +81,10 @@ _RPB_NAMES: Final = (
 )  # fmt: skip
 
 
-def rpc_to_rpb(model: RpcModel, sat_id: str = "UNKNOWN", band_id: str = "P") -> str:
+def rpc_to_rpb(model: RpcModel) -> str:
     """The model as a Maxar ``.RPB`` file, at full precision; GDAL reads it back."""
-    for name, value in (("sat_id", sat_id), ("band_id", band_id)):
-        if not value.isalnum():
-            raise ValueError(f"{name} must be letters and digits, got {value!r}")
     md = rpc_to_gdal_metadata(model)
-    lines = [f'satId = "{sat_id}";', f'bandId = "{band_id}";', 'SpecId = "RPC00B";',
-             "BEGIN_GROUP = IMAGE"]  # fmt: skip
+    lines = ['satId = "UNKNOWN";', 'bandId = "P";', 'SpecId = "RPC00B";', "BEGIN_GROUP = IMAGE"]
     for key, name in _RPB_NAMES:
         if key.endswith("_COEFF"):
             values = md[key].split()
@@ -157,24 +144,12 @@ def _nitf_frame(model: RpcModel) -> RpcModel:
     return model.reframed((lon, lat, h, lon_s, lat_s, h_s), (line, samp, line_s, samp_s))
 
 
-def _max_error_px(model: RpcModel, other: RpcModel) -> float:
-    """Largest (line, sample) difference between the two over ``model``'s validity box."""
-    u, v, w = unit_cube(11)
-    lon = u * model.lon_scale + model.lon_off
-    lat = v * model.lat_scale + model.lat_off
-    h = w * model.height_scale + model.height_off
-    a, b = (
-        np.array(model.ground_to_image(lon, lat, h)),
-        np.array(other.ground_to_image(lon, lat, h)),
-    )
-    return float(np.max(np.abs(a - b)))
+RpcTag = Literal["RPC00A", "RPC00B"]
 
 
-def rpc00b(model: RpcModel, tag: str = "RPC00B") -> tuple[bytes, float]:
+def rpc00b(model: RpcModel, tag: RpcTag = "RPC00B") -> tuple[bytes, float]:
     """The model as the data of a NITF ``RPC00B`` (or ``RPC00A``) TRE, and the largest
     error its rounding adds, in pixels."""
-    if tag not in ("RPC00A", "RPC00B"):
-        raise ValueError(f"tag must be RPC00A or RPC00B, got {tag!r}")
     m = _nitf_frame(model)
     # One common factor on numerator and denominator leaves the ratio as it is; with the
     # denominators' constant term at 1, as suppliers write them, rounding treats each
@@ -183,11 +158,12 @@ def rpc00b(model: RpcModel, tag: str = "RPC00B") -> tuple[bytes, float]:
     for k in (0, 2):
         if c[0, k + 1] != 0.0:
             c[:, k : k + 2] /= c[0, k + 1]
-    rounded = np.vectorize(lambda x: float(_coeff(x)))(c)
-    written = m.with_coeffs(rounded)
-    error = _max_error_px(model, written)
+    text = [[_coeff(x) for x in col] for col in c.T]  # each column in RPC00B term order
+    written = m.with_coeffs(np.array([[float(x) for x in col] for col in text]).T)
+    error = max_image_difference(model, written)
 
     def err(v: float) -> str:
+        # The field has no "unknown" (the other formats write -1): 0 stands for it.
         return _fixed(v if math.isfinite(v) else 0.0, 7, 2, signed=False)
 
     fields = [
@@ -199,46 +175,13 @@ def rpc00b(model: RpcModel, tag: str = "RPC00B") -> tuple[bytes, float]:
         _fixed(m.lat_scale, 8, 4, signed=True), _fixed(m.lon_scale, 9, 4, signed=True),
         _fixed(m.height_scale, 5, 0, signed=True),
     ]  # fmt: skip
-    terms = rounded
-    if tag == "RPC00A":
-        terms = np.empty_like(rounded)
-        terms[_IN_A] = rounded
-    for col in range(4):
-        fields += [_coeff(x) for x in terms[:, col]]
+    for col in text:
+        if tag == "RPC00A":  # RPC00A's term _IN_A[i] is RPC00B's term i
+            col = [col[_IN_A.index(j)] for j in range(N_TERMS)]  # noqa: PLW2901
+        fields += col
     data = "".join(fields).encode("ascii")
     assert len(data) == TRE_LENGTH, len(data)  # noqa: S101 (fixed by the field widths)
     return data, error
-
-
-def rpc_from_rpc00b(data: bytes, tag: str = "RPC00B") -> RpcModel:
-    """Parse the data of a NITF ``RPC00B`` (or ``RPC00A``) TRE."""
-    if len(data) != TRE_LENGTH:
-        raise RpcFormatError(f"{tag}: {len(data)} bytes, expected {TRE_LENGTH}")
-    text = data.decode("ascii", errors="replace")
-    widths = (1, 7, 7, 6, 5, 8, 9, 5, 6, 5, 8, 9, 5)
-    pos, values = 0, []
-    for w in widths:
-        values.append(text[pos : pos + w])
-        pos += w
-    coeffs = [text[pos + 12 * i : pos + 12 * (i + 1)] for i in range(4 * N_TERMS)]
-    try:
-        nums = [float(v) for v in values[1:]]
-        cs = np.array([float(x) for x in coeffs]).reshape(4, N_TERMS).T
-    except ValueError:
-        raise RpcFormatError(f"{tag}: a field is not a number") from None
-    if tag == "RPC00A":
-        cs = cs[_IN_A]
-    keys = ("line_off", "samp_off", "lat_off", "lon_off", "height_off", "line_scale",
-            "samp_scale", "lat_scale", "lon_scale", "height_scale")  # fmt: skip
-    try:
-        return RpcModel.from_coefficients(
-            dict(zip(("line_num", "line_den", "samp_num", "samp_den"), cs.T, strict=True)),
-            err_bias=nums[0],
-            err_rand=nums[1],
-            **dict(zip(keys, nums[2:], strict=True)),
-        )
-    except ValueError as e:
-        raise RpcFormatError(f"{tag}: {e}") from None
 
 
 # ------------------------------------------------------------------------------ NITF
@@ -246,6 +189,8 @@ def rpc_from_rpc00b(data: bytes, tag: str = "RPC00B") -> RpcModel:
 #: Bytes of the NITF 2.0 / 2.1 file header before its length fields (FL, HL, NUMI),
 #: when NITF 2.0's optional downgrade event (FSDEVT) is absent.
 _FL_AT: Final = 342
+#: NITF 2.0's FSDWNG field.
+_FSDWNG_AT: Final = 280
 
 
 class _Cursor:
@@ -267,14 +212,14 @@ class _Cursor:
         self.at += n
 
     def int(self, n: int) -> int:
+        """A count or length: digits only (no sign, so the walk only moves forward)."""
         raw = self.text(n)
-        try:
-            return int(raw)
-        except ValueError:
-            raise RpcFormatError(f"NITF field {raw!r} is not a number") from None
+        if not raw.isdigit():
+            raise RpcFormatError(f"NITF field {raw!r} is not a count")
+        return int(raw)
 
 
-def _image_tres(f: BinaryIO, start: int, v20: bool) -> list[tuple[int, str]]:
+def _image_tres(f: BinaryIO, start: int, v20: bool) -> list[tuple[int, RpcTag]]:
     """The RPC TREs in the image subheader at ``start``: walks its fields to the user
     and extended TRE areas (UDID, IXSHD), then their TREs one by one (CETAG, CEL)."""
     c = _Cursor(f, start)
@@ -306,9 +251,9 @@ def _image_tres(f: BinaryIO, start: int, v20: bool) -> list[tuple[int, str]]:
     return _rpc_tres_in_areas(c)
 
 
-def _rpc_tres_in_areas(c: _Cursor) -> list[tuple[int, str]]:
+def _rpc_tres_in_areas(c: _Cursor) -> list[tuple[int, RpcTag]]:
     """The RPC TREs in the two TRE areas the cursor is at, walked TRE by TRE."""
-    found: list[tuple[int, str]] = []
+    found: list[tuple[int, RpcTag]] = []
     for _ in range(2):  # UDIDL / UDOFL / UDID, then IXSHDL / IXSOFL / IXSHD
         length = c.int(5)
         if length == 0:
@@ -317,15 +262,17 @@ def _rpc_tres_in_areas(c: _Cursor) -> list[tuple[int, str]]:
         end = c.at + length - 3
         while c.at < end:
             tag, cel = c.text(6).decode("ascii", errors="replace"), c.int(5)
+            if c.at + cel > end:
+                raise RpcFormatError(f"NITF TRE {tag!r} runs past its TRE area")
             if tag in ("RPC00A", "RPC00B"):
                 if cel != TRE_LENGTH:
                     raise RpcFormatError(f"{tag} TRE is {cel} bytes, expected {TRE_LENGTH}")
-                found.append((c.at, tag))
+                found.append((c.at, "RPC00A" if tag == "RPC00A" else "RPC00B"))
             c.skip(cel)
     return found
 
 
-def nitf_rpc_tres(f: BinaryIO) -> list[tuple[int, str]]:
+def nitf_rpc_tres(f: BinaryIO) -> list[tuple[int, RpcTag]]:
     """Where the RPC TREs of a NITF file are: (file offset of the TRE's data, tag), from
     its image subheaders."""
     c = _Cursor(f, 0)
@@ -333,14 +280,14 @@ def nitf_rpc_tres(f: BinaryIO) -> list[tuple[int, str]]:
     if head[:4] != b"NITF" or head[4:9] not in (b"02.10", b"02.00"):
         raise RpcFormatError("not a NITF 2.0 or 2.1 file")
     v20 = head[4:9] == b"02.00"
-    c = _Cursor(f, 280)
-    c = _Cursor(f, _FL_AT + (40 if v20 and c.text(6) == b"999998" else 0) + 12)  # FSDEVT
+    downgraded = v20 and _Cursor(f, _FSDWNG_AT).text(6) == b"999998"  # then FSDEVT follows
+    c = _Cursor(f, _FL_AT + (40 if downgraded else 0) + 12)
     try:
         hl, numi = c.int(6), c.int(3)
         sizes = [(c.int(6), c.int(10)) for _ in range(numi)]
     except RpcFormatError:
         raise RpcFormatError("NITF file header is malformed") from None
-    found: list[tuple[int, str]] = []
+    found: list[tuple[int, RpcTag]] = []
     start = hl
     for lish, li in sizes:
         found += _image_tres(f, start, v20)
@@ -348,11 +295,21 @@ def nitf_rpc_tres(f: BinaryIO) -> list[tuple[int, str]]:
     return found
 
 
+def _nitf_tre(image: Path) -> tuple[int, RpcTag]:
+    """The one RPC TRE of a NITF image: where its data is, and its tag."""
+    with image.open("rb") as f:
+        tres = nitf_rpc_tres(f)
+    if len(tres) != 1:
+        raise RpcFormatError(
+            f"{image.name}: {len(tres)} RPC TREs; only a NITF with one image segment and one "
+            "RPC TRE can be written"
+        )
+    return tres[0]
+
+
 def _write_nitf(model: RpcModel, image: Path, out: Path) -> float:
     """Copy ``image`` to ``out`` and overwrite the copy's one RPC TRE in place."""
-    check_image_copy(RpcFormat.NITF, image)
-    with image.open("rb") as f:
-        ((at, tag),) = nitf_rpc_tres(f)
+    at, tag = _nitf_tre(image)
     tre, error = rpc00b(model, tag)
     if not error <= MAX_NITF_ERROR_PX:
         raise RpcFormatError(f"the NITF {tag} TRE would move the model by {error:.3g} px")
@@ -367,13 +324,7 @@ def check_image_copy(fmt: RpcFormat, image: Path) -> None:
     """Raise unless ``image`` can carry an RPC written as ``fmt``: a GeoTIFF for a
     GeoTIFF copy, a NITF with one RPC TRE for a NITF copy. Checks the headers only."""
     if fmt is RpcFormat.NITF:
-        with image.open("rb") as f:
-            n = len(nitf_rpc_tres(f))
-        if n != 1:
-            raise RpcFormatError(
-                f"{image.name}: {n} RPC TREs; only a NITF with one image segment and one "
-                "RPC TRE can be written"
-            )
+        _nitf_tre(image)
     elif fmt is RpcFormat.GEOTIFF:
         with rasterio.open(image) as src:
             if src.driver != "GTiff":
@@ -389,37 +340,16 @@ def _write_geotiff(model: RpcModel, image: Path, out: Path) -> None:
             dst.update_tags(ns="RPC", **rpc_to_gdal_metadata(model))
 
 
-def write_rpc(
-    model: RpcModel, out: Path, image: Path | None = None, fmt: RpcFormat | None = None
-) -> WrittenRpc:
+def write_rpc(model: RpcModel, out: Path, image: Path, fmt: RpcFormat | None = None) -> float:
     """Write ``model`` to ``out`` in ``fmt`` (default: the format its name says; see the
-    module notes). GeoTIFF and NITF outputs are copies of ``image`` with the RPC
-    replaced."""
+    module notes); GeoTIFF and NITF outputs are copies of ``image``, the image whose
+    pixels the model describes, with the RPC replaced. Returns the largest change the
+    format's precision made to the model, in pixels (0 when it holds it exactly)."""
     fmt = format_for(out) if fmt is None else fmt
-    if fmt in (RpcFormat.GEOTIFF, RpcFormat.NITF) and image is None:
-        raise ValueError(f"a {fmt} output is a copy of the image: pass the image")
-    if fmt is RpcFormat.TEXT:
-        out.write_text(rpc_to_text(model))
-    elif fmt is RpcFormat.RPB:
-        out.write_text(rpc_to_rpb(model))
-    elif fmt is RpcFormat.GEOTIFF:
-        assert image is not None  # noqa: S101 (checked above)
+    if fmt is RpcFormat.NITF:
+        return _write_nitf(model, image, out)
+    if fmt is RpcFormat.GEOTIFF:
         _write_geotiff(model, image, out)
     else:
-        assert image is not None  # noqa: S101 (checked above)
-        return WrittenRpc(fmt, _write_nitf(model, image, out))
-    return WrittenRpc(fmt)
-
-
-__all__ = [
-    "MAX_NITF_ERROR_PX",
-    "RpcFormat",
-    "WrittenRpc",
-    "check_image_copy",
-    "format_for",
-    "nitf_rpc_tres",
-    "rpc00b",
-    "rpc_from_rpc00b",
-    "rpc_to_rpb",
-    "write_rpc",
-]
+        out.write_text(rpc_to_text(model) if fmt is RpcFormat.TEXT else rpc_to_rpb(model))
+    return 0.0

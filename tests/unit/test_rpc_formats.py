@@ -11,21 +11,24 @@ import numpy as np
 import pytest
 import rasterio
 import rasterio.shutil
+import rasterio.transform
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from rasterio.errors import NotGeoreferencedWarning
 
 from georeg.geometry import RpcModel
+from georeg.geometry.rpc import COEFFS, N_TERMS, SCALARS
+from georeg.geometry.rpc import max_image_difference as max_error_px
 from georeg.geometry.synthetic import SMALL_SCENE, scene_model
 from georeg.parsers.rpc import RpcFormatError, read_rpc, rpc_to_gdal_metadata, rpc_to_text
 from georeg.parsers.rpc_write import (
     MAX_NITF_ERROR_PX,
     TRE_LENGTH,
     RpcFormat,
+    check_image_copy,
     format_for,
     nitf_rpc_tres,
     rpc00b,
-    rpc_from_rpc00b,
     rpc_to_rpb,
     write_rpc,
 )
@@ -40,16 +43,6 @@ CORRECTED = MODEL.reframed(
 )  # fmt: skip
 
 
-def max_error_px(a: RpcModel, b: RpcModel) -> float:
-    """Largest (line, sample) difference over ``a``'s validity box."""
-    t = np.linspace(-1.0, 1.0, 9)
-    u, v, w = (g.ravel() for g in np.meshgrid(t, t, t, indexing="ij"))
-    lon, lat = u * a.lon_scale + a.lon_off, v * a.lat_scale + a.lat_off
-    h = w * a.height_scale + a.height_off
-    return float(np.abs(np.subtract(a.ground_to_image(lon, lat, h),
-                                    b.ground_to_image(lon, lat, h))).max())  # fmt: skip
-
-
 def _image(path: Path, driver: str = "GTiff", rpc: RpcModel | None = None) -> Path:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", NotGeoreferencedWarning)
@@ -61,21 +54,44 @@ def _image(path: Path, driver: str = "GTiff", rpc: RpcModel | None = None) -> Pa
     return path
 
 
+def _copy_nitf(folder: Path, name: str, rpc: RpcModel | None = MODEL, **options: str) -> Path:
+    tif = _image(folder / f"{name}.tif", rpc=rpc)
+    out = folder / f"{name}.ntf"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        rasterio.shutil.copy(tif, out, driver="NITF", **options)
+    out.with_name(out.name + ".aux.xml").unlink(missing_ok=True)
+    return out
+
+
 def _nitf(folder: Path, rpc: RpcModel = MODEL) -> Path:
     """A NITF 2.1 image with an RPC00B TRE and nothing else. GDAL writes the TRE, then
     it is replaced by this module's (GDAL rounds the offsets in place)."""
-    tif = _image(folder / "src.tif", rpc=rpc)
-    out = folder / "image.ntf"
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        rasterio.shutil.copy(tif, out, driver="NITF")
-    out.with_name(out.name + ".aux.xml").unlink(missing_ok=True)  # the TRE only
-    tif.unlink()
+    out = _copy_nitf(folder, "image", rpc)
     data = bytearray(out.read_bytes())
     ((at, _),) = nitf_rpc_tres(io.BytesIO(data))
     data[at : at + TRE_LENGTH] = rpc00b(rpc)[0]
     out.write_bytes(bytes(data))
     return out
+
+
+def parse_rpc00b(data: bytes, tag: str = "RPC00B") -> RpcModel:
+    """The model in a TRE's data, read with the field widths of the NITF standard."""
+    assert len(data) == TRE_LENGTH
+    text = data.decode("ascii")
+    pos, values = 0, []
+    for w in (1, 7, 7, 6, 5, 8, 9, 5, 6, 5, 8, 9, 5):
+        values.append(float(text[pos : pos + w]))
+        pos += w
+    cs = np.array([float(text[pos + 12 * i : pos + 12 * i + 12]) for i in range(4 * N_TERMS)])
+    cs = cs.reshape(4, N_TERMS).T
+    if tag == "RPC00A":  # GDAL's map: RPC00B's term i is RPC00A's term _IN_A[i]
+        cs = cs[[0, 1, 2, 3, 4, 5, 6, 10, 7, 8, 9, 11, 14, 17, 12, 15, 18, 13, 16, 19]]
+    order = ("line_off", "samp_off", "lat_off", "lon_off", "height_off", "line_scale",
+             "samp_scale", "lat_scale", "lon_scale", "height_scale")  # the TRE's order  # fmt: skip
+    assert set(order) == set(SCALARS)
+    return RpcModel.from_coefficients(dict(zip(COEFFS, cs.T, strict=True)),
+                                      **dict(zip(order, values[3:], strict=True)))  # fmt: skip
 
 
 # ------------------------------------------------------------------ reading layouts
@@ -180,15 +196,13 @@ def test_other_names_are_text() -> None:
     [("po_1.tif", "po_1_RPC.TXT"), ("K3_X.tif", "K3_X.RPC"), ("16OCT01.TIF", "16OCT01.RPB")],
 )
 def test_sidecars_round_trip_exactly(tmp_path: Path, image: str, out: str) -> None:
-    written = write_rpc(CORRECTED, tmp_path / out)
-    assert written.error_px == 0.0
+    assert write_rpc(CORRECTED, tmp_path / out, tmp_path / image) == 0.0
     assert max_error_px(CORRECTED, read_rpc(_image(tmp_path / image))) < 1e-6
 
 
 def test_geotiff_copy_carries_the_new_rpc(tmp_path: Path) -> None:
     src = _image(tmp_path / "in.tif", rpc=MODEL)
-    written = write_rpc(CORRECTED, tmp_path / "out.tif", src)
-    assert written.format is RpcFormat.GEOTIFF
+    assert write_rpc(CORRECTED, tmp_path / "out.tif", src) == 0.0
     assert max_error_px(CORRECTED, read_rpc(tmp_path / "out.tif")) < 1e-6
     assert max_error_px(MODEL, read_rpc(src)) < 1e-6  # the input is untouched
 
@@ -196,19 +210,16 @@ def test_geotiff_copy_carries_the_new_rpc(tmp_path: Path) -> None:
 def test_nitf_copy_replaces_only_the_tre(tmp_path: Path) -> None:
     src = _nitf(tmp_path)
     before = src.read_bytes()
-    written = write_rpc(CORRECTED, tmp_path / "out.ntf", src)
+    error = write_rpc(CORRECTED, tmp_path / "out.ntf", src)
     after = (tmp_path / "out.ntf").read_bytes()
-    assert written.format is RpcFormat.NITF
-    assert 0.0 < written.error_px < MAX_NITF_ERROR_PX
+    assert 0.0 < error < MAX_NITF_ERROR_PX
     assert len(after) == len(before)
     ((at, tag),) = nitf_rpc_tres(io.BytesIO(after))
     assert tag == "RPC00B"
     assert before[:at] == after[:at]
     assert before[at + TRE_LENGTH :] == after[at + TRE_LENGTH :]
     # GDAL reads what was written; the error is the one reported.
-    assert max_error_px(CORRECTED, read_rpc(tmp_path / "out.ntf")) == pytest.approx(
-        written.error_px, rel=1e-6
-    )
+    assert max_error_px(CORRECTED, read_rpc(tmp_path / "out.ntf")) == pytest.approx(error, rel=1e-6)
     assert src.read_bytes() == before
 
 
@@ -236,7 +247,7 @@ def test_rpc00b_rounds_only_the_coefficients(scene: dict[str, float] | None, tag
     )  # fmt: skip
     tre, error = rpc00b(corrected, tag)
     assert len(tre) == TRE_LENGTH
-    back = rpc_from_rpc00b(tre, tag)
+    back = parse_rpc00b(tre, tag)
     # The offsets were moved onto the fields' grid, not rounded in place (GDAL's way,
     # which moves the image by up to half a pixel).
     assert back.line_off == round(back.line_off)
@@ -261,16 +272,6 @@ def test_rpc00b_refuses_values_its_fields_cannot_hold(
         rpc00b(m)
 
 
-def test_rpc00b_parse_errors() -> None:
-    tre, _ = rpc00b(MODEL)
-    with pytest.raises(RpcFormatError, match="bytes, expected"):
-        rpc_from_rpc00b(tre[:-1])
-    with pytest.raises(RpcFormatError, match="not a number"):
-        rpc_from_rpc00b(b"x" + tre[1:20] + b"?" * 12 + tre[32:])
-    with pytest.raises(ValueError, match="RPC00A or RPC00B"):
-        rpc00b(MODEL, "RPC00C")
-
-
 def test_nitf_header_errors(tmp_path: Path) -> None:
     with pytest.raises(RpcFormatError, match="not a NITF"):
         nitf_rpc_tres(io.BytesIO(b"GIF89a" + b"\0" * 500))
@@ -290,8 +291,6 @@ def test_nitf_header_errors(tmp_path: Path) -> None:
 
 def test_image_copies_need_the_right_image(tmp_path: Path) -> None:
     tif = _image(tmp_path / "in.tif", rpc=MODEL)
-    with pytest.raises(ValueError, match="pass the image"):
-        write_rpc(MODEL, tmp_path / "out.ntf")
     with pytest.raises(RpcFormatError, match="not a NITF"):
         write_rpc(MODEL, tmp_path / "out.ntf", tif)
     with pytest.raises(RpcFormatError, match="not a GeoTIFF"):
@@ -301,11 +300,6 @@ def test_image_copies_need_the_right_image(tmp_path: Path) -> None:
         write_rpc(MODEL, tmp_path / "out2.ntf", no_rpc)
 
 
-def test_rpb_ids_are_checked() -> None:
-    with pytest.raises(ValueError, match="sat_id"):
-        rpc_to_rpb(MODEL, sat_id='WV"; x')
-
-
 def test_coefficients_outside_the_field() -> None:
     from georeg.parsers import rpc_write  # noqa: PLC0415
 
@@ -313,20 +307,6 @@ def test_coefficients_outside_the_field() -> None:
     assert rpc_write._coeff(-1.25e-3) == "-1.250000E-3"
     with pytest.raises(RpcFormatError, match="too large"):
         rpc_write._coeff(1e10)
-    tre = bytearray(rpc00b(MODEL)[0])
-    tre[321 : 321 + 12 * 20] = b"+0.000000E+0" * 20  # a line denominator of zeros
-    with pytest.raises(RpcFormatError, match="all coefficients are zero"):
-        rpc_from_rpc00b(bytes(tre))
-
-
-def _copy_nitf(folder: Path, name: str, rpc: RpcModel | None = MODEL, **options: str) -> Path:
-    tif = _image(folder / f"{name}.tif", rpc=rpc)
-    out = folder / f"{name}.ntf"
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        rasterio.shutil.copy(tif, out, driver="NITF", **options)
-    out.with_name(out.name + ".aux.xml").unlink(missing_ok=True)
-    return out
 
 
 def test_nitf_2_0_with_and_without_a_downgrade_event(tmp_path: Path) -> None:
@@ -382,8 +362,8 @@ def test_rpc00b_keeps_any_correction_within_its_cap(
         origin=(line, samp),
     )  # fmt: skip
     tre, error = rpc00b(m)
-    back = rpc_from_rpc00b(tre)
-    assert error == pytest.approx(max_error_px(m, back), rel=1e-2)  # 11^3 vs 9^3 points
+    back = parse_rpc00b(tre)
+    assert error == pytest.approx(max_error_px(m, back), rel=1e-9)
     assert error < MAX_NITF_ERROR_PX
     # The written box holds the model's own.
     for field in ("lon", "lat", "height", "line", "samp"):
@@ -391,3 +371,64 @@ def test_rpc00b_keeps_any_correction_within_its_cap(
         b_off, b_scale = getattr(back, f"{field}_off"), getattr(back, f"{field}_scale")
         assert b_off - b_scale <= off - scale + 1e-9
         assert b_off + b_scale >= off + scale - 1e-9
+
+
+def _rich_nitf(folder: Path, kind: str) -> Path:
+    """A NITF with the image subheader's optional fields: corner coordinates (IGEOLO), a
+    compression rate (COMRAT), over nine bands (XBANDS) or a colour table (LUTs)."""
+    profile: dict[str, object] = {"driver": "GTiff", "width": 64, "height": 64, "count": 1,
+                                  "dtype": "uint8"}  # fmt: skip
+    options: dict[str, str] = {}
+    if kind == "geolocated":
+        corner = rasterio.transform.from_origin(35.0, 32.0, 1e-4, 1e-4)
+        profile |= {"crs": "EPSG:4326", "transform": corner}
+    elif kind == "compressed":
+        options["IC"] = "C3"
+    elif kind == "many bands":
+        profile["count"] = 10
+    tif = folder / f"{kind}.tif"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(tif, "w", **profile) as dst:  # type: ignore[arg-type]
+            dst.write(np.zeros((dst.count, 64, 64), np.uint8))
+            dst.update_tags(ns="RPC", **rpc_to_gdal_metadata(MODEL))
+            if kind == "colour table":
+                dst.write_colormap(1, {0: (0, 0, 0, 255), 1: (255, 0, 0, 255)})
+        out = folder / f"{kind}.ntf"
+        rasterio.shutil.copy(tif, out, driver="NITF", **options)
+    return out
+
+
+@pytest.mark.parametrize("kind", ["geolocated", "compressed", "many bands", "colour table"])
+def test_rpc_tre_found_past_optional_subheader_fields(tmp_path: Path, kind: str) -> None:
+    data = _rich_nitf(tmp_path, kind).read_bytes()
+    ((at, tag),) = nitf_rpc_tres(io.BytesIO(data))
+    assert (tag, data[at - 11 : at]) == ("RPC00B", b"RPC00B01041")
+
+
+def test_rpc_tre_of_the_wrong_length(tmp_path: Path) -> None:
+    data = bytearray(_nitf(tmp_path).read_bytes())
+    ((at, _),) = nitf_rpc_tres(io.BytesIO(data))
+    data[at - 5 : at] = b"01040"
+    with pytest.raises(RpcFormatError, match="1040 bytes"):
+        nitf_rpc_tres(io.BytesIO(data))
+    data[at - 5 : at] = b"-1000"  # a negative length would walk backwards
+    with pytest.raises(RpcFormatError, match="not a count"):
+        nitf_rpc_tres(io.BytesIO(data))
+    data[at - 5 : at] = b"99999"
+    with pytest.raises(RpcFormatError, match="runs past its TRE area"):
+        nitf_rpc_tres(io.BytesIO(data))
+
+
+def test_check_image_copy(tmp_path: Path) -> None:
+    check_image_copy(RpcFormat.NITF, _nitf(tmp_path))
+    check_image_copy(RpcFormat.GEOTIFF, _image(tmp_path / "a.tif", rpc=MODEL))
+    check_image_copy(RpcFormat.TEXT, tmp_path / "anything")  # no image to check
+    with pytest.raises(RpcFormatError, match="0 RPC TREs"):
+        check_image_copy(RpcFormat.NITF, _copy_nitf(tmp_path, "plain", None))
+
+
+def test_zero_coefficient() -> None:
+    from georeg.parsers import rpc_write  # noqa: PLC0415
+
+    assert rpc_write._coeff(0.0) == "+0.000000E+0"
