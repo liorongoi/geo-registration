@@ -124,7 +124,10 @@ class OrthoExport(MissionModel):
 class Mission(MissionModel):
     owner: Name
     images: Annotated[tuple[MissionImage, ...], Field(min_length=1, max_length=MAX_IMAGES)]
-    ortho: StoredPath
+    #: The orthophoto the images are registered to. None: the images are adjusted to each
+    #: other alone, with the vendor's accuracy as the block's anchor; each is graded C at
+    #: best and marked as not checked against an orthophoto (Lior, 12 Dec).
+    ortho: StoredPath | None = None
     dem: Annotated[tuple[StoredPath, ...], Field(min_length=1, max_length=MAX_DEM_TILES)]
     #: The geoid grid, when the DEM's heights are above the geoid.
     geoid: StoredPath | None = None
@@ -156,6 +159,9 @@ class Mission(MissionModel):
                              + ", ".join(repeated[:5]))  # fmt: skip
         if self.vendor_ce90_m is None and any(i.vendor_ce90_m is None for i in self.images):
             raise ValueError("give vendor_ce90_m for the mission or for every image")
+        if self.ortho is None and not (len(self.images) > 1 and self.adjustment != "image"):
+            raise ValueError("a mission without an orthophoto needs two or more images, "
+                             "adjusted jointly")  # fmt: skip
         self._by_name = {i.name: i for i in self.images}
         return self
 
@@ -176,7 +182,8 @@ class Mission(MissionModel):
     def inputs(self) -> list[str]:
         """Every file the mission reads, as stored paths."""
         files = [p for i in self.images for p in (i.path, i.rpc) if p]
-        return [*files, self.ortho, *self.dem, *([self.geoid] if self.geoid else [])]
+        ortho, geoid = ([p] if p else [] for p in (self.ortho, self.geoid))
+        return [*files, *ortho, *self.dem, *geoid]
 
     def image(self, name: str) -> MissionImage:
         found = self._by_name.get(name)

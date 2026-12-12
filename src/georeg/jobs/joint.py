@@ -58,6 +58,8 @@ class Member:
     height_sigma_m: float
     #: Tie points with the images it matched with, by image name.
     pairs: dict[str, PairTies]
+    #: A block with no orthophoto: no control, graded by its agreement with the others.
+    relative: bool = False
 
 
 def keep_member(
@@ -70,8 +72,10 @@ def keep_member(
     vendor_ce90_m: float,
     gsd_m: float,
     dem_le90_m: float,
+    relative: bool = False,
 ) -> None:
-    """Keep what the image gives the block in its work folder ``work``."""
+    """Keep what the image gives the block in its work folder ``work``; ``relative``: the
+    block has no orthophoto (``control`` is then empty)."""
     work.mkdir(parents=True, exist_ok=True)
     atomic_write(work / _VENDOR, lambda p: p.write_text(rpc_to_text(model)))
     columns = {f.name: getattr(control, f.name) for f in fields(TiePoints)}
@@ -81,6 +85,7 @@ def keep_member(
         "shift_only": shift_only,
         "prior_px": vendor_ce90_m / CE90_PER_SIGMA / gsd_m,
         "height_sigma_m": max(dem_le90_m / LE90_PER_SIGMA, 0.1),
+        "relative": relative,
     }
     atomic_write(work / _META, lambda p: p.write_text(json.dumps(meta)))
 
@@ -111,19 +116,21 @@ def _load(path: Path) -> dict[str, np.ndarray]:
 
 def member(name: str, work: Path) -> Member | None:
     """The image's part of the block, if it kept one and registered with a grade of A to C
-    (an image that failed, or graded D or F, would pull the others)."""
+    (an image that failed, or graded D or F, would pull the others), or the block has no
+    orthophoto (its images are graded in the adjustment)."""
     if not (work / _META).exists() or not (work / OWN_REPORT).exists():
         return None  # no fit, or the register task did not finish
-    if json.loads((work / OWN_REPORT).read_text())["grade"] not in _GOOD:
-        return None
     meta = json.loads((work / _META).read_text())
+    relative = bool(meta.get("relative", False))
+    if not relative and json.loads((work / OWN_REPORT).read_text())["grade"] not in _GOOD:
+        return None
     control = TiePoints(**_load(work / _CONTROL))
     prefix, suffix = _PAIR.split("{}")
     pairs = {p.name[len(prefix) : -len(suffix)]: PairTies(**_load(p))
              for p in work.glob(_PAIR.format("*"))}  # fmt: skip
     return Member(name, read_rpc_text(work / _VENDOR), control, int(meta["held"]),
                   bool(meta["shift_only"]), float(meta["prior_px"]),
-                  float(meta["height_sigma_m"]), pairs)  # fmt: skip
+                  float(meta["height_sigma_m"]), pairs, relative)  # fmt: skip
 
 
 def members(work_of: dict[str, Path]) -> list[Member]:
@@ -139,6 +146,11 @@ class JointResult:
     names: tuple[str, ...]
     counts: tuple[int, ...]
     tie_points: int
+    #: Per tie sighting (``fit.tie_residuals`` order): its image (index into ``names``),
+    #: line and sample.
+    tie_image: np.ndarray
+    tie_line: np.ndarray
+    tie_samp: np.ndarray
 
     def image_fit(self, name: str) -> BiasFit:
         """The block's correction of image ``name``, as a fit of its control."""
@@ -148,6 +160,15 @@ class JointResult:
         f = self.fit
         return BiasFit(f.biases[k], f.control_residuals[mine], f.control_weights[mine],
                        float(f.rmse_px[k]))  # fmt: skip
+
+    def tie_fit(self, name: str) -> tuple[BiasFit, np.ndarray, np.ndarray]:
+        """The block's correction of image ``name`` as a fit of its tie sightings, and
+        where they are in the image (line, sample)."""
+        k = self.names.index(name)
+        mine = self.tie_image == k
+        f = self.fit
+        return (BiasFit(f.biases[k], f.tie_residuals[mine], f.tie_weights[mine],
+                        float(f.rmse_px[k])), self.tie_line[mine], self.tie_samp[mine])  # fmt: skip
 
 
 def solve(block: Sequence[Member], *, huber_px: float) -> JointResult | None:
@@ -171,7 +192,8 @@ def solve(block: Sequence[Member], *, huber_px: float) -> JointResult | None:
                          m.prior_px if math.isfinite(m.prior_px) else None)
               for m in block]  # fmt: skip
     fit = adjust_block(images, control, ties, huber_px=huber_px)
-    return JointResult(fit, tuple(index), tuple(counts), int(ties.lon.size))
+    return JointResult(fit, tuple(index), tuple(counts), int(ties.lon.size), ties.image,
+                       ties.line, ties.samp)  # fmt: skip
 
 
 def solve_once(work_of: dict[str, Path], cache: Path, *, huber_px: float) -> JointResult | None:
@@ -192,7 +214,8 @@ def solve_once(work_of: dict[str, Path], cache: Path, *, huber_px: float) -> Joi
         columns = {"biases": np.array([[b.line, b.samp] for b in f.biases]), "ground": f.ground,
                    "control_residuals": f.control_residuals, "tie_residuals": f.tie_residuals,
                    "control_weights": f.control_weights, "tie_weights": f.tie_weights,
-                   "rmse_px": f.rmse_px}  # fmt: skip
+                   "rmse_px": f.rmse_px, "tie_image": result.tie_image,
+                   "tie_line": result.tie_line, "tie_samp": result.tie_samp}  # fmt: skip
         atomic_write(arrays, lambda p: _save(p, columns))  # before the key that vouches for it
         doc = {"key": key, "names": result.names, "counts": result.counts,
                "tie_points": result.tie_points, "iterations": f.iterations,
@@ -216,4 +239,5 @@ def _read_result(doc: dict[str, Any], a: dict[str, np.ndarray]) -> JointResult:
     fit = BlockFit(biases, a["ground"], a["control_residuals"], a["tie_residuals"],
                    a["control_weights"], a["tie_weights"], a["rmse_px"], int(doc["iterations"]),
                    float(doc["last_step_px"]), bool(doc["converged"]))  # fmt: skip
-    return JointResult(fit, tuple(doc["names"]), tuple(doc["counts"]), int(doc["tie_points"]))
+    return JointResult(fit, tuple(doc["names"]), tuple(doc["counts"]), int(doc["tie_points"]),
+                       a["tie_image"], a["tie_line"], a["tie_samp"])  # fmt: skip

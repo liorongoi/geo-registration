@@ -61,12 +61,14 @@ from georeg.parsers.rpc import (
 from georeg.parsers.rpc_dimap import RPC_XML_NAME
 from georeg.parsers.rpc_write import IMAGE_COPY, RpcFormat, check_image_copy, format_for, write_rpc
 from georeg.pipeline import (
+    NO_TIE_POINTS,
     RegisterParams,
     RegisterResult,
     footprint_heights,
     prepare,
     register,
     regrade,
+    relative,
 )
 from georeg.qa.grade import Grade, GradeParams
 from georeg.qa.report import atomic_write, report, writable_rpc
@@ -195,19 +197,27 @@ class MissionTasks:
             target_crs(m.ortho_export.crs)  # an unknown CRS fails now, not after the work
         _, work = self._folders(m, lease.job_id, lease.image)
         resolve = self.roots.resolve
-        image, ortho = resolve(img.path), resolve(m.ortho)
+        image = resolve(img.path)
         rpc = resolve(img.rpc) if img.rpc else None
         geoid = resolve(m.geoid) if m.geoid else None
         dem = [resolve(d) for d in m.dem]
         ctx.report(0.0, "reading the image, its RPC and the heights")
         model, band, heights = prepare(image, dem, geoid, rpc)
         ctx.check()
-        ctx.report(0.1, "orthorectifying, matching, fitting and verifying")
         target = m.target_ce90_m
         params = _params(m, band)
-        result = register(image, ortho, heights, model, vendor_ce90_m=m.vendor_ce90(img),
-                          eros_c=img.eros_c, params=params, route=m.route,
-                          matcher=m.matcher, device=_device(ctx.resource))  # fmt: skip
+        dev = _device(ctx.resource)
+        if m.ortho is None:  # graded in the adjustment, by its agreement with the others
+            job = choose_route(dev or select_device(), m.route, m.matcher)
+            result = relative(image, heights, model, None, vendor_ce90_m=m.vendor_ce90(img),
+                              eros_c=img.eros_c, params=params, route=job.route.value,
+                              matcher=job.matcher)  # fmt: skip
+        else:
+            ctx.report(0.1, "orthorectifying, matching, fitting and verifying")
+            result = register(image, resolve(m.ortho), heights, model,
+                              vendor_ce90_m=m.vendor_ce90(img), eros_c=img.eros_c,
+                              params=params, route=m.route, matcher=m.matcher,
+                              device=dev)  # fmt: skip
         ctx.check()
         clear_member(work)  # an earlier try's part of the block
         if m.joint:
@@ -255,13 +265,20 @@ class MissionTasks:
         heights: HeightService,
         result: RegisterResult,
     ) -> None:
-        """Keep the image's part of the joint adjustment: its control, and its tie points
-        with each image it matches with (:func:`_pairs_of`) that overlaps it."""
-        if result.bias is None or result.train is None or not result.train.count:
+        """Keep the image's part of the joint adjustment: its control (none when the mission
+        has no orthophoto), and its tie points with each image it matches with
+        (:func:`_pairs_of`) that overlaps it."""
+        no_ortho = m.ortho is None
+        if no_ortho:
+            control = NO_TIE_POINTS
+        elif result.bias is None or result.train is None or not result.train.count:
             return  # nothing to anchor it: it stays out of the block
-        keep_member(work, model, result.train, held=result.held_out,
+        else:
+            control = result.train
+        keep_member(work, model, control, held=result.held_out,
                     shift_only=result.shift_only, vendor_ce90_m=m.vendor_ce90(img),
-                    gsd_m=result.gsd_m, dem_le90_m=result.dem_le90_m or 1.0)  # fmt: skip
+                    gsd_m=result.gsd_m, dem_le90_m=result.dem_le90_m or 1.0,
+                    relative=no_ortho)  # fmt: skip
         resolve = self.roots.resolve
         partners = _pairs_of(m.images, img)
         route = choose_route(_device(ctx.resource) or select_device(), result.route,
@@ -297,6 +314,8 @@ class MissionTasks:
         img = m.image(lease.image)
         _, work = self._folders(m, lease.job_id, lease.image)
         log = functools.partial(self.orchestrator.log, lease.job_id)
+        # With no orthophoto the image has no fit of its own: it stays graded F.
+        stands = "its own fit stands" if m.ortho else "it is not registered"
         me = member(img.name, work)
         if me is None:
             return  # no fit of its own good enough to join the block: its report stands
@@ -306,10 +325,10 @@ class MissionTasks:
         try:
             joint = solve_once(work_of, work.parent / _BLOCK, huber_px=params.huber_px)
         except ValueError as exc:
-            log(f"{img.name}: the joint adjustment failed ({exc}); its own fit stands")
+            log(f"{img.name}: the joint adjustment failed ({exc}); {stands}")
             return
         if joint is None or img.name not in joint.names:
-            log(f"{img.name}: tied to no other image of the block; its own fit stands")
+            log(f"{img.name}: tied to no other image of the block; {stands}")
             return
         ctx.check()
         own = json.loads((work / OWN_REPORT).read_text())
@@ -320,17 +339,22 @@ class MissionTasks:
             heights = footprint_heights(image, me.model, [resolve(d) for d in m.dem],
                                         resolve(m.geoid) if m.geoid else None)  # fmt: skip
             ctx.check()
-            ctx.report(0.4, "checking the joint correction on the check blocks")
-            result = regrade(image, resolve(m.ortho), heights, me.model,
-                             joint.image_fit(img.name), me.control,
-                             vendor_ce90_m=m.vendor_ce90(img), held=me.held,
-                             shift_only=me.shift_only, eros_c=img.eros_c,
-                             params=params,
-                             device=_device(ctx.resource), route=own["route"],
-                             matcher=own["matcher"])  # fmt: skip
+            if m.ortho is None:
+                ctx.report(0.4, "grading the joint correction by the tie points")
+                result = relative(image, heights, me.model, *joint.tie_fit(img.name),
+                                  vendor_ce90_m=m.vendor_ce90(img), eros_c=img.eros_c,
+                                  params=params, route=own["route"],
+                                  matcher=own["matcher"])  # fmt: skip
+            else:
+                ctx.report(0.4, "checking the joint correction on the check blocks")
+                result = regrade(image, resolve(m.ortho), heights, me.model,
+                                 joint.image_fit(img.name), me.control,
+                                 vendor_ce90_m=m.vendor_ce90(img), held=me.held,
+                                 shift_only=me.shift_only, eros_c=img.eros_c,
+                                 params=params, device=_device(ctx.resource),
+                                 route=own["route"], matcher=own["matcher"])  # fmt: skip
         except ValueError as exc:
-            log(f"{img.name}: the joint correction could not be checked ({exc}); its own "
-                "fit stands")  # fmt: skip
+            log(f"{img.name}: the joint correction could not be checked ({exc}); {stands}")
             return
         ctx.check()
         if _worse(result, own):
@@ -341,7 +365,7 @@ class MissionTasks:
         notes = tuple(w for w in own["warnings"] if w not in result.warnings)
         result = dataclasses.replace(result, warnings=(*result.warnings, *notes))
         f = joint.fit
-        adjustment = {"mode": "joint", "images": len(joint.names),
+        adjustment = {"mode": "joint", "relative": m.ortho is None, "images": len(joint.names),
                       "tie_points": joint.tie_points, "converged": f.converged,
                       "iterations": f.iterations,
                       "own_fit": {"grade": own["grade"], "ce90_m": own["ce90_m"]}}  # fmt: skip

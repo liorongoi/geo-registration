@@ -24,6 +24,7 @@ import warnings
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from typing import Final
 
 import numpy as np
 import rasterio
@@ -178,6 +179,10 @@ class TiePoints:
 
     def subset(self, keep: np.ndarray) -> TiePoints:
         return TiePoints(*(getattr(self, f.name)[keep] for f in fields(self)))
+
+
+#: No tie points (the control of an image in a block with no orthophoto).
+NO_TIE_POINTS: Final = TiePoints(*(np.zeros(0),) * 8)
 
 
 @dataclass(frozen=True, slots=True)
@@ -736,8 +741,8 @@ class _Run:
                           for b in block_sets]  # fmt: skip
             ver = checks[0]
             in_aoi = None if ar is None else ar.contains(train.map_x, train.map_y)
-            measured = _measure(fit, train, (self.src.height, self.src.width), self.gsd,
-                                params.huber_px, keep=in_aoi)  # fmt: skip
+            measured = _measure(fit, train.line, train.samp, (self.src.height, self.src.width),
+                                self.gsd, params.huber_px, keep=in_aoi)  # fmt: skip
             graded = ver
             if ar is not None and in_aoi is not None and dense is not None:  # an AOI
                 inside, outside = _aoi_checks(ar, regular, dense, checks, params.verify)
@@ -834,6 +839,52 @@ def regrade(  # noqa: PLR0917 (the image and its fit)
         return run.grade((fit, shift_only), train, held, [regular], regular)
 
 
+#: Why an image adjusted with no orthophoto is graded C at best (Lior, 12 Dec).
+NOT_CHECKED: Final = (
+    "not checked against an orthophoto: graded by its agreement with the other images"
+)
+
+
+def relative(  # noqa: PLR0917 (the image and its fit)
+    image: str | Path,
+    heights: HeightService,
+    model: RpcModel,
+    fit: BiasFit | None,
+    line: F64 | None = None,
+    samp: F64 | None = None,
+    *,
+    vendor_ce90_m: float,
+    eros_c: bool = False,
+    params: RegisterParams = RegisterParams(),
+    route: str = Route.CPU.value,
+    matcher: str = "cfog",
+) -> RegisterResult:
+    """Grade an image of a block that has no orthophoto, from the joint adjustment ``fit``
+    of its tie points with the other images (sighted at ``line``, ``samp``; the fit's
+    residuals are theirs): its CE90 is how well it agrees with them, its correction a
+    shift, so C at best, and marked as not checked against an orthophoto. ``fit`` None:
+    tied to no other image, graded F. ``route`` and ``matcher`` found its tie points."""
+    le90 = scene_dem_le90_m(heights.grid.steep_share(params.steep_grade), params)
+    with open_image(image) as src:
+        sensor = read_metadata(src)
+        params = dataclasses.replace(params, band=image_band(src.count, sensor, params.band))
+        shape = (src.height, src.width)
+    gsd = gsd_m(model, model.height_off)
+    inputs = GradeInputs.unsolved(vendor_ce90_m, eros_c=eros_c)
+    count = 0
+    if fit is not None and line is not None and samp is not None:
+        count = int(np.count_nonzero(fit.weights))
+        measured = _measure(fit, line, samp, shape, gsd, params.huber_px)
+        inputs = dataclasses.replace(measured, shift_only=True, vendor_ce90_m=vendor_ce90_m,
+                                     eros_c=eros_c)  # fmt: skip
+    g = grade(inputs, params.grade)
+    g = dataclasses.replace(g, reasons=(*g.reasons, NOT_CHECKED))
+    band = 1 if params.band is None else params.band
+    return RegisterResult(g, fit.bias if fit else None, True, count, 0, None, gsd, route,
+                          matcher, None, sensor, band,
+                          *_notes(sensor, params, le90))  # fmt: skip
+
+
 def terrain_error_m(sensor: SensorMetadata, dem_le90_m: float) -> float | None:
     """Image error (metres, 90%) that the DEM's height error causes at the image's view
     angle (:attr:`SensorMetadata.view_angle`): a height error dh moves the image by
@@ -878,9 +929,10 @@ def _warnings(sensor: SensorMetadata, params: RegisterParams, le90: float) -> tu
     return tuple(out)
 
 
-def _measure(
+def _measure(  # noqa: PLR0917 (the fit and where its points are)
     fit: BiasFit,
-    tp: TiePoints,
+    line: F64,
+    samp: F64,
     shape: tuple[int, int],
     gsd: float,
     huber_px: float,
@@ -896,7 +948,7 @@ def _measure(
     inlier = np.isfinite(res).all(axis=1) & (np.hypot(*res.T) <= OUTLIER_THRESHOLDS * huber_px)
     if keep is not None:
         inlier &= keep
-    line, samp, dl, ds = tp.line[inlier], tp.samp[inlier], res[inlier, 0], res[inlier, 1]
+    line, samp, dl, ds = line[inlier], samp[inlier], res[inlier, 0], res[inlier, 1]
     if keep is not None and line.size:
         line, samp = line - line.min(), samp - samp.min()
         shape = (math.ceil(line.max()) + 1, math.ceil(samp.max()) + 1)
