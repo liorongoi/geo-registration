@@ -43,16 +43,11 @@ def test_the_vendor_models_are_off() -> None:
     assert min(_error_px(i, RpcBias()) for i in range(4)) > 1.0
 
 
-def test_control_alone_gives_each_image_its_own_fit() -> None:
-    """With control on every image and no ties, the block is the per-image fits."""
-    c = _control([0, 1, 2, 3])
-    fit = adjust_block(_images(), c)
-    for i in range(4):
-        k = c.image == i
-        own = fit_bias(BLOCK.vendor[i], c.lon[k], c.lat[k], c.height[k], c.line[k], c.samp[k])
-        assert np.allclose(fit.biases[i].line, own.bias.line, atol=1e-6)
-        assert np.allclose(fit.biases[i].samp, own.bias.samp, atol=1e-6)
-        assert _error_px(i, fit.biases[i]) < 0.2
+def test_control_alone_corrects_every_image() -> None:
+    """Control on every image and no ties: each bias is its own fit (the property test
+    below), and corrects the image to the noise."""
+    fit = adjust_block(_images(), _control([0, 1, 2, 3]))
+    assert max(_error_px(i, fit.biases[i]) for i in range(4)) < 0.2
     assert fit.rmse_px == pytest.approx(NOISE_PX, rel=0.3)
 
 

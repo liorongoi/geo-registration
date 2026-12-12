@@ -112,6 +112,17 @@ class BiasFit:
     rmse_px: float
 
 
+#: A point whose residual exceeds this many Huber thresholds is an outlier: left out of
+#: the RMS residual and the grade's inputs (and dropped by the joint solve).
+OUTLIER_THRESHOLDS: Final = 3.0
+
+
+def huber_weights(r: F64, huber_px: float) -> F64:
+    """Huber weights for residual lengths ``r`` (pixels): 1 up to ``huber_px``, then
+    ``huber_px / r``."""
+    return np.minimum(1.0, huber_px / np.maximum(r, 1e-12))
+
+
 def _normalised(model: RpcModel, line: F64, samp: F64) -> tuple[F64, F64]:
     """The RPC's normalised image coordinates (L, S) of pixel positions (line, samp)."""
     return (line - model.line_off) / model.line_scale, (samp - model.samp_off) / model.samp_scale
@@ -181,14 +192,14 @@ def fit_bias(  # noqa: PLR0917 (a tie point is five coordinates)
         coef = _solve(design, obs, used)
         res = obs - design @ coef
         r = np.hypot(res[:, 0], res[:, 1])
-        new = np.minimum(1.0, huber_px / np.maximum(r, 1e-12))
+        new = huber_weights(r, huber_px)
         if np.allclose(new, hub, atol=1e-6):
             break
         hub = new
     full = np.zeros((3, 2))
     full[: coef.shape[0]] = coef
     bias = RpcBias(tuple(full[:, 0].tolist()), tuple(full[:, 1].tolist()))
-    inl = r <= 3 * huber_px
+    inl = r <= OUTLIER_THRESHOLDS * huber_px
     wsum = float(wk[inl].sum())
     rmse = math.sqrt(float((wk[inl] * r[inl] ** 2).sum()) / wsum / 2.0) if wsum > 0 else math.nan
     residuals = np.full((x.size, 2), np.nan)

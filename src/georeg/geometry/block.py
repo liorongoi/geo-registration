@@ -32,7 +32,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from georeg.geometry._kernels import F64
-from georeg.geometry.bias import BiasOrder, RpcBias
+from georeg.geometry.bias import OUTLIER_THRESHOLDS, BiasOrder, RpcBias, huber_weights
 from georeg.geometry.height import M_PER_DEG
 from georeg.geometry.rpc import RpcModel
 
@@ -196,12 +196,11 @@ def _check_anchored(n: int, images: list[BlockImage], control: Control | None,
 
 
 def _sum_by(index: I64, values: F64, size: int) -> F64:
-    """``out[i] = sum(values[index == i])`` for values of any trailing shape (bincount per
-    column: far faster than np.add.at)."""
-    flat = values.reshape(values.shape[0], math.prod(values.shape[1:]))
-    out = np.empty((size, flat.shape[1]))
-    for c in range(flat.shape[1]):
-        out[:, c] = np.bincount(index, flat[:, c], minlength=size)
+    """``out[i] = sum(values[index == i])`` for values of any trailing shape: one bincount
+    over every element (far faster than np.add.at, or a bincount per column)."""
+    cols = math.prod(values.shape[1:])
+    at = (index[:, None] * cols + np.arange(cols)).ravel()
+    out = np.bincount(at, values.ravel(), minlength=size * cols).astype(np.float64, copy=False)
     return out.reshape(size, *values.shape[1:])
 
 
@@ -269,17 +268,18 @@ class _Seen:
 
 
 def _huber(res: F64, huber_px: float, reject: bool) -> F64:
-    """Huber weights on the 2-D residual; with ``reject``, zero beyond three thresholds."""
+    """Huber weights on the 2-D residual; with ``reject``, zero for outliers."""
     r = np.hypot(res[:, 0], res[:, 1])
-    w = np.minimum(1.0, huber_px / np.maximum(r, 1e-12))
+    w = huber_weights(r, huber_px)
     if reject:
-        w[r > 3 * huber_px] = 0.0
+        w[r > OUTLIER_THRESHOLDS * huber_px] = 0.0
     return w
 
 
 @dataclass(frozen=True, slots=True)
 class _Pairs:
-    """For each tie point, every ordered pair of its sightings, as index arrays."""
+    """For each tie point, every pair of two different sightings (each pair once), as
+    index arrays."""
 
     first: I64
     second: I64
@@ -293,7 +293,9 @@ class _Pairs:
         starts = np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(np.int64)
         first = np.repeat(s, m)
         off = np.arange(first.size) - np.repeat(np.cumsum(m) - m, m)
-        return _Pairs(first.astype(np.int64), s[starts[np.repeat(g, m)] + off].astype(np.int64))
+        second = s[starts[np.repeat(g, m)] + off]
+        once = first < second
+        return _Pairs(first[once].astype(np.int64), second[once].astype(np.int64))
 
 
 _NO_CONTROL = Control(np.zeros(0, np.int64), *(np.zeros(0),) * 6)
@@ -306,7 +308,7 @@ class _Solver:
     def __init__(self, images: list[BlockImage], control: Control, ties: Ties,
                  huber_px: float) -> None:  # fmt: skip
         self.n = n = len(images)
-        self.models = [p.model for p in images]
+        models = [p.model for p in images]
         self.control, self.ties, self.huber_px = control, ties, huber_px
         #: Huber alone bends to gross outliers in proportion to their number; once it has
         #: converged, points beyond three thresholds are dropped and the solve goes on.
@@ -323,8 +325,7 @@ class _Solver:
         #: One projection per step: the control, then the ties at their ground points and
         #: one metre east, north and up of them (the derivatives).
         self.cuts = [0, nc, nc + nt, nc + 2 * nt, nc + 3 * nt, nc + 4 * nt]
-        self.project = _Projector(self.models, np.concatenate([control.image, *[ties.image] * 4]))
-        self.project_final = _Projector(self.models, np.concatenate([control.image, ties.image]))
+        self.project = _Projector(models, np.concatenate([control.image, *[ties.image] * 4]))
         self.h_w = ties.height_sigma_m**-2.0
 
     def _seen(self) -> list[_Seen]:
@@ -338,31 +339,30 @@ class _Solver:
                             np.concatenate([c.height, h, h, h, h + _STEP_M]))  # fmt: skip
         return [seen.part(a, b) for a, b in itertools.pairwise(self.cuts)]
 
+    def _fit(self, obs: Control | Ties, seen: _Seen) -> tuple[F64, F64]:
+        """Residuals (k, 2) of ``obs`` seen at ``seen``, and their weights."""
+        res = np.stack([obs.line, obs.samp], axis=1) - seen.corrected(self.biases)
+        return res, obs.weight * _huber(res, self.huber_px, self.reject)
+
     def residuals(self) -> tuple[F64, F64, F64, F64]:
         """Control and tie residuals (k, 2) and their weights at the current solution."""
-        c, t, g = self.control, self.ties, self.ground
-        seen = self.project_final(np.concatenate([c.lon, g[t.point, 0]]),
-                                  np.concatenate([c.lat, g[t.point, 1]]),
-                                  np.concatenate([c.height, g[t.point, 2]]))  # fmt: skip
-        cs, ts = seen.part(*self.cuts[:2]), seen.part(*self.cuts[1:3])
-        cr = np.stack([c.line, c.samp], axis=1) - cs.corrected(self.biases)
-        tr = np.stack([t.line, t.samp], axis=1) - ts.corrected(self.biases)
-        return (cr, c.weight * _huber(cr, self.huber_px, self.reject),
-                tr, t.weight * _huber(tr, self.huber_px, self.reject))  # fmt: skip
+        cs, ts, *_ = self._seen()
+        return (*self._fit(self.control, cs), *self._fit(self.ties, ts))
 
     def step(self) -> float:
         """One iteration; the largest bias change, in pixels."""
-        n, c = self.n, self.control
+        n = self.n
         s_mat = np.zeros((n, n, _NP, _NP))
         diag = np.einsum("iijk->ijk", s_mat)  # a writable view of the diagonal blocks
         diag += self.prior[:, None, None] * np.eye(_NP)
         b_vec = -self.prior[:, None] * self.biases  # the priors pull every bias to zero
         seen, *tie_seen = self._seen()
-        res = np.stack([c.line, c.samp], axis=1) - seen.corrected(self.biases)
-        big, rhs = seen.normal(c.weight * _huber(res, self.huber_px, self.reject), res, n)
-        diag += big
-        b_vec += rhs
-        dx = self._ties(tie_seen, s_mat, b_vec)
+        for obs, sn in ((self.control, seen), (self.ties, tie_seen[0])):
+            res, w = self._fit(obs, sn)
+            big, rhs = sn.normal(w, res, n)
+            diag += big
+            b_vec += rhs
+        dx = self._ties(tie_seen, res, w, s_mat, b_vec)  # the ties' res and w
         a = s_mat.transpose(0, 2, 1, 3).reshape(n * _NP, n * _NP)
         fr = self.free.reshape(-1)
         a[~fr, :] = 0.0
@@ -379,19 +379,18 @@ class _Solver:
         self._move_ground(dx(dc))
         return float(np.abs(dc).max())
 
-    def _ties(self, seen_all: list[_Seen], s_mat: F64, b_vec: F64) -> Callable[[F64], F64]:
-        """Add the tie points' terms, eliminated, to the reduced system; the function from
-        the bias step to the points' steps (east, north, up, metres). ``seen_all``: the
-        ties' projections at their points and one metre east, north and up."""
+    def _ties(
+        self, seen_all: list[_Seen], res: F64, w: F64, s_mat: F64, b_vec: F64
+    ) -> Callable[[F64], F64]:
+        """Subtract the tie points' ground terms, eliminated, from the reduced system (their
+        sightings' bias terms are in it already); the function from the bias step to the
+        points' steps (east, north, up, metres). ``seen_all``: the ties' projections at
+        their points and one metre east, north and up; ``res`` and ``w`` their residuals
+        and weights."""
         n, t, g = self.n, self.ties, self.ground
         im, pt, npt = t.image, t.point, t.lon.size
         seen = seen_all[0]
         pred = seen.corrected(self.biases)
-        res = np.stack([t.line, t.samp], axis=1) - pred
-        w = t.weight * _huber(res, self.huber_px, self.reject)
-        big, rhs = seen.normal(w, res, n)
-        np.einsum("iijk->ijk", s_mat)[...] += big
-        b_vec += rhs
         # The corrected projection's derivatives in local metres (east, north, up).
         jp = np.stack([(m.corrected(self.biases) - pred) / _STEP_M for m in seen_all[1:]],
                       axis=2)  # fmt: skip
@@ -407,10 +406,15 @@ class _Solver:
                               q[:, :, None] * wj[:, None, 1, :]], axis=1)  # fmt: skip
         inv = np.linalg.inv(npp)
         y = ncp @ inv[pt]  # (k, 6, 3)
+        # Point j couples the images of every two of its sightings a, b by Y_a N_b^T; N_pp
+        # is symmetric, so (b, a) is the transpose of (a, b): each pair is computed once.
         pa = self.pairs
-        blocks = y[pa.first] @ ncp[pa.second].transpose(0, 2, 1)
-        flat = im[pa.first] * n + im[pa.second]
-        s_mat -= _sum_by(flat, blocks, n * n).reshape(n, n, _NP, _NP)
+        own = y @ ncp.transpose(0, 2, 1)
+        cross = y[pa.first] @ ncp[pa.second].transpose(0, 2, 1)
+        fi, se = im[pa.first], im[pa.second]
+        at = np.concatenate([im * (n + 1), fi * n + se, se * n + fi])
+        blocks = np.concatenate([own, cross, cross.transpose(0, 2, 1)])
+        s_mat -= _sum_by(at, blocks, n * n).reshape(n, n, _NP, _NP)
         b_vec -= _sum_by(im, (y @ bp[pt][:, :, None])[:, :, 0], n)
 
         def back(dc: F64) -> F64:
@@ -458,7 +462,7 @@ def adjust_block(
     # Input weights, as fit_bias: Huber's would hide the residuals between 1 and 3 thresholds.
     for im, res, w0 in ((s.control.image, cr, s.control.weight), (s.ties.image, tr, s.ties.weight)):
         r2 = (res**2).sum(axis=1)
-        inl = r2 <= (3 * huber_px) ** 2
+        inl = r2 <= (OUTLIER_THRESHOLDS * huber_px) ** 2
         num += np.bincount(im[inl], w0[inl] * r2[inl], minlength=n)
         den += np.bincount(im[inl], w0[inl], minlength=n)
     rmse = np.full(n, np.nan)

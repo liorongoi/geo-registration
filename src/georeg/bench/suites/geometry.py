@@ -200,14 +200,16 @@ def block_adjust(ctx: BenchContext) -> Workload:
 
     n = 6 if ctx.quick else 50
     block = synthetic_block(n, seed=5)
-    control, ties, _ = block_observations(block, list(range(n)), per_image=300, per_pair=200,
-                                          seed=6)  # fmt: skip
+    per_image, per_pair = 300, 200
+    control, ties, _ = block_observations(block, list(range(n)), per_image=per_image,
+                                          per_pair=per_pair, seed=6)  # fmt: skip
     images = [BlockImage(m, prior_px=10.0) for m in block.vendor]
 
     def run() -> object:
         return adjust_block(images, control, ties)
 
-    params: dict[str, object] = {"images": n, "control_per_image": 300, "ties_per_pair": 200}
+    params: dict[str, object] = {"images": n, "control_per_image": per_image,
+                                 "ties_per_pair": per_pair}  # fmt: skip
     return Workload(run, items=n, unit="images", params=params)
 
 
