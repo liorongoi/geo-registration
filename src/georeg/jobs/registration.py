@@ -281,7 +281,8 @@ class MissionTasks:
 
         def write(path: Path) -> OrthoOutput:
             return write_ortho(image, model, heights, path, crs=spec.crs, pixel_m=spec.pixel_m,
-                               work=work, nodata=nodata, progress=progress)  # fmt: skip
+                               work=work, nodata=nodata, layout=spec.format or "COG",
+                               progress=progress)  # fmt: skip
 
         try:
             made = atomic_write(out, write)
@@ -292,4 +293,4 @@ class MissionTasks:
                 "resolution": [g.transform.a, -g.transform.e], "size": [g.width, g.height],
                 "coverage": made.coverage, "resampling": "cubic",
                 "outside": "mask" if nodata is None else "nodata", "nodata": nodata,
-                "format": "COG"}  # fmt: skip
+                "format": spec.format or "COG"}  # fmt: skip

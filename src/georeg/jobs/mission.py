@@ -29,7 +29,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr, 
 from georeg.jobs.model import MAX_IMAGES, ImageSpec, JobSpec, Resource, StageSpec
 from georeg.jobs.storage import normalize
 from georeg.qa.targets import TARGET_RANGE_M
-from georeg.settings import NoData, Outside, Settings
+from georeg.settings import NoData, OrthoFormat, Outside, Settings
 
 #: An owner's name, shown in logs and screens: no control characters.
 NAME_PATTERN: Final = r"^[\w][\w .:@+-]{0,199}$"
@@ -98,7 +98,7 @@ class MissionImage(MissionModel):
 
 class OrthoExport(MissionModel):
     """An orthorectified copy of each image graded A to C, made with its corrected RPC and
-    the DEM: every band, as a Cloud-Optimized GeoTIFF."""
+    the DEM: every band, as a Cloud-Optimized GeoTIFF unless another layout is asked for."""
 
     #: The CRS, chosen by the user (SRS FR-CRS-003: EPSG:4326, a WGS 84 / UTM zone,
     #: EPSG:3857 or any EPSG code); never picked for them. Checked by the worker, which has
@@ -110,6 +110,8 @@ class OrthoExport(MissionModel):
     #: None takes the system's setting (:mod:`georeg.settings`) when the mission is submitted.
     outside: Outside | None = None
     nodata: NoData | None = None
+    #: The file layout; None takes the system's setting (COG unless changed).
+    format: OrthoFormat | None = None
 
 
 class Mission(MissionModel):
@@ -156,6 +158,7 @@ class Mission(MissionModel):
             # A mission that gives a no-data value means it: it is not masked then.
             "outside": spec.outside or ("nodata" if spec.nodata is not None else d.outside),
             "nodata": d.nodata if spec.nodata is None else spec.nodata,
+            "format": spec.format or d.format,
         })  # fmt: skip
         return self.model_copy(update={"ortho_export": filled})
 

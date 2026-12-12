@@ -270,6 +270,11 @@ def _run(q: Orchestrator, tasks: MissionTasks) -> None:
         w.close()
 
 
+#: The image with its RPC embedded, alone: enough for the orthophoto's tests (each image is
+#: a full registration, slow in the coverage run, where kernels run in plain Python).
+EO_ONLY = ({"path": "inputs:eo.tif"},)
+
+
 def _submit(q: Orchestrator, roots: StorageRoots, **kw: Any) -> str:
     roots.folder("outputs").mkdir(exist_ok=True)
     images = [{"path": "inputs:eo.tif"}, {"path": "inputs:side.tif", "name": "side"}]
@@ -334,7 +339,7 @@ def test_an_orthorectified_copy(roots: StorageRoots, share: Path) -> None:
     and the DEM, at the image's own resolution unless the mission sets one; a COG in the
     CRS the user picked (SRS FR-CRS-003)."""
     q = MemoryOrchestrator()
-    job_id = _submit(q, roots, ortho_export={"crs": "EPSG:32636"})
+    job_id = _submit(q, roots, images=EO_ONLY, ortho_export={"crs": "EPSG:32636"})
     _run(q, MissionTasks(q, roots))
     folder = roots.resolve("outputs:runs") / job_id / "eo"
     qa = json.loads((folder / "eo_qa.json").read_text())
@@ -371,18 +376,7 @@ def _on_reference(dst: Any, ref: Any) -> np.ndarray:
     return out
 
 
-def test_ortho_pixel_size_and_crs(roots: StorageRoots) -> None:
-    """A pixel size set in metres becomes degrees in EPSG:4326; an unknown CRS fails the
-    image for good."""
-    q = MemoryOrchestrator()
-    job_id = _submit(q, roots, ortho_export={"crs": "EPSG:4326", "pixel_m": 2.0})
-    _run(q, MissionTasks(q, roots))
-    got = json.loads((roots.resolve("outputs:runs") / job_id / "eo" / "eo_qa.json")
-                     .read_text())["ortho_out"]  # fmt: skip
-    lat = 31.77
-    assert got["resolution"][1] == pytest.approx(2.0 / 111_320, rel=1e-3)
-    assert got["resolution"][0] == pytest.approx(2.0 / (111_320 * np.cos(np.radians(lat))),
-                                                 rel=1e-2)  # fmt: skip
+def test_an_unknown_crs_fails_the_image_for_good(roots: StorageRoots) -> None:
     q = MemoryOrchestrator()
     job_id = _submit(q, roots, ortho_export={"crs": "EPSG:999999"})
     _run(q, MissionTasks(q, roots))
@@ -409,7 +403,7 @@ def test_extra_outputs_that_fail_leave_the_rest(
     monkeypatch.setattr("georeg.jobs.registration._write", no_copy)
     monkeypatch.setattr("georeg.jobs.registration.write_ortho", no_ortho)
     q = MemoryOrchestrator()
-    job_id = _submit(q, roots, ortho_export={"crs": "EPSG:32636"})
+    job_id = _submit(q, roots, images=EO_ONLY, ortho_export={"crs": "EPSG:32636"})
     _run(q, MissionTasks(q, roots))
     assert q.status(job_id).state is JobState.DONE
     folder = roots.resolve("outputs:runs") / job_id / "eo"
@@ -427,7 +421,7 @@ def test_a_stopped_orthophoto_leaves_no_temporary_file(tmp_path: Path, share: Pa
 
     with pytest.raises(TaskCancelledError):
         write_ortho(share / "inputs" / "eo.tif", MODEL, heights, tmp_path / "o.tif",
-                    crs="EPSG:32636", work=tmp_path, progress=stop)  # fmt: skip
+                    crs="EPSG:32636", pixel_m=8.0, work=tmp_path, progress=stop)  # fmt: skip
     assert list(tmp_path.iterdir()) == []
 
 
@@ -438,17 +432,19 @@ def test_the_settings_fill_what_a_mission_leaves_open() -> None:
     m = Mission.model_validate(_mission(ortho_export={"crs": "EPSG:4326"}))
     spec = m.with_settings(settings).ortho_export
     assert spec is not None
-    assert (spec.outside, spec.nodata) == ("nodata", 0.0)
-    own = Mission.model_validate(_mission(ortho_export={"crs": "EPSG:4326", "outside": "mask"}))
+    assert (spec.outside, spec.nodata, spec.format) == ("nodata", 0.0, "COG")
+    own = Mission.model_validate(_mission(ortho_export={"crs": "EPSG:4326", "outside": "mask",
+                                                        "format": "GeoTIFF"}))  # fmt: skip
     spec = own.with_settings(settings).ortho_export
     assert spec is not None
-    assert spec.outside == "mask"
+    assert (spec.outside, spec.format) == ("mask", "GeoTIFF")
     assert Mission.model_validate(_mission()).with_settings(settings).ortho_export is None
     value_only = {"crs": "EPSG:4326", "nodata": -9999}
     spec = Mission.model_validate(_mission(ortho_export=value_only)).with_settings(Settings())
     assert spec.ortho_export is not None
     assert (spec.ortho_export.outside, spec.ortho_export.nodata) == ("nodata", -9999)
     assert Settings().ortho_export.outside == "mask"  # until someone changes it
+    assert Settings().ortho_export.format == "COG"  # Lior, 12 Dec: unless asked for
 
 
 def test_settings_are_changed_in_the_app(roots: StorageRoots) -> None:
@@ -458,7 +454,7 @@ def test_settings_are_changed_in_the_app(roots: StorageRoots) -> None:
     client = TestClient(create_app(q, roots, MemorySettings()), base_url="http://127.0.0.1:8000")
     now = client.get("/settings").json()
     assert now["settings"] == now["defaults"]
-    assert now["settings"]["ortho_export"] == {"outside": "mask", "nodata": 0.0}
+    assert now["settings"]["ortho_export"] == {"outside": "mask", "nodata": 0.0, "format": "COG"}
     change = {"settings": {"ortho_export": {"outside": "nodata", "nodata": 7}}, "by": "lior"}
     assert client.put("/settings", json=change).status_code == 200
     assert client.get("/settings").json()["settings"]["ortho_export"]["outside"] == "nodata"
@@ -474,23 +470,32 @@ def test_settings_are_changed_in_the_app(roots: StorageRoots) -> None:
     assert (stored.outside, stored.nodata) == ("nodata", 7.0)
 
 
-def test_an_orthophoto_with_a_nodata_value(roots: StorageRoots) -> None:
+def test_an_orthophoto_with_its_options(roots: StorageRoots) -> None:
+    """A pixel size set in metres becomes degrees in EPSG:4326; a no-data value instead of
+    the mask; a plain striped GeoTIFF instead of the COG."""
     q = MemoryOrchestrator()
-    spec = {"crs": "EPSG:32636", "outside": "nodata", "nodata": -9999}
-    job_id = _submit(q, roots, ortho_export=spec)
+    spec = {"crs": "EPSG:4326", "pixel_m": 8.0, "outside": "nodata", "nodata": -9999,
+            "format": "GeoTIFF-striped"}  # fmt: skip
+    job_id = _submit(q, roots, images=EO_ONLY, ortho_export=spec)
     _run(q, MissionTasks(q, roots))
     folder = roots.resolve("outputs:runs") / job_id / "eo"
     got = json.loads((folder / "eo_qa.json").read_text())["ortho_out"]
-    assert (got["outside"], got["nodata"]) == ("nodata", -9999)
+    lat = 31.77
+    assert got["resolution"][1] == pytest.approx(8.0 / 111_320, rel=1e-3)
+    assert got["resolution"][0] == pytest.approx(8.0 / (111_320 * np.cos(np.radians(lat))),
+                                                 rel=1e-2)  # fmt: skip
+    assert (got["outside"], got["nodata"], got["format"]) == ("nodata", -9999, "GeoTIFF-striped")
     with rasterio.open(folder / "eo_ortho.tif") as dst:
         assert dst.nodata == -9999
+        assert (dst.profile["tiled"], dst.overviews(1)) == (False, [])
         data = dst.read(1)
     assert (data == -9999).any()
     assert np.isfinite(data).all()
 
 
 @pytest.mark.parametrize("bad", [{"crs": "32636"}, {"crs": "EPSG:4326", "pixel_m": 0},
-                                 {"crs": "EPSG:4326", "pixel_m": "nan"}, {}])  # fmt: skip
+                                 {"crs": "EPSG:4326", "pixel_m": "nan"}, {},
+                                 {"crs": "EPSG:4326", "format": "PNG"}])  # fmt: skip
 def test_ortho_options_are_checked(bad: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
         Mission.model_validate(_mission(ortho_export=bad))

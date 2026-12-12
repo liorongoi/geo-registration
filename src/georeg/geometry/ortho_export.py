@@ -21,6 +21,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import rasterio
@@ -36,6 +37,9 @@ from georeg.geometry.height import M_PER_DEG, HeightService
 from georeg.geometry.ortho import WGS84, Resampling, TargetGrid, ground_coordinates, resample
 from georeg.geometry.rpc import RpcModel, gsd_m
 from georeg.parsers.rpc import open_image, quiet_georef
+
+if TYPE_CHECKING:
+    from georeg.settings import OrthoFormat
 
 #: The COG tile, and the output block computed at once (a multiple of the tile), in pixels.
 TILE = 512
@@ -141,6 +145,19 @@ def _fits(value: float, dtype: np.dtype) -> bool:
     return bool(np.isfinite(stored)) and float(stored) == value
 
 
+# DEFLATE, which every GIS reads, at level 1: much faster to write than the default 6, for
+# a file a little larger; compressed on every core.
+_DEFLATE = {"COMPRESS": "DEFLATE", "BIGTIFF": "IF_SAFER", "NUM_THREADS": "ALL_CPUS"}
+#: GDAL's creation options for each file layout (georeg.settings.OrthoFormat).
+_LAYOUTS: dict[str, dict[str, str]] = {
+    "COG": {"driver": "COG", **_DEFLATE, "LEVEL": "1", "PREDICTOR": "YES",
+            "BLOCKSIZE": str(TILE), "RESAMPLING": "AVERAGE"},
+    "GeoTIFF": {"driver": "GTiff", **_DEFLATE, "ZLEVEL": "1", "TILED": "YES",
+                "BLOCKXSIZE": str(TILE), "BLOCKYSIZE": str(TILE)},
+    "GeoTIFF-striped": {"driver": "GTiff", **_DEFLATE, "ZLEVEL": "1", "TILED": "NO"},
+}  # fmt: skip
+
+
 def write_ortho(
     image: Path,
     model: RpcModel,
@@ -151,11 +168,13 @@ def write_ortho(
     pixel_m: float | None = None,
     work: Path,
     nodata: float | None = None,
+    layout: OrthoFormat = "COG",
     progress: Callable[[float], None] | None = None,
 ) -> OrthoOutput:
-    """Orthorectify every band of ``image`` with ``model`` and ``heights`` into the COG
-    ``out``, in ``crs``; ``work`` holds the intermediate tiled GeoTIFF. Pixels the image
-    does not cover are masked, or given the value ``nodata`` if one is set."""
+    """Orthorectify every band of ``image`` with ``model`` and ``heights`` into ``out``, in
+    ``crs``: a COG, or a tiled or striped GeoTIFF with no overviews (``layout``); ``work``
+    holds the intermediate tiled GeoTIFF. Pixels the image does not cover are masked, or
+    given the value ``nodata`` if one is set."""
     target = target_crs(crs)
     tmp = work / f"{out.stem}.ortho.tif"
     try:
@@ -165,6 +184,9 @@ def write_ortho(
             dtype = np.dtype(src.dtypes[0])
             if nodata is not None and not _fits(nodata, dtype):
                 raise ValueError(f"no-data value {nodata:g} does not fit {dtype} pixels")
+            options = _LAYOUTS[layout]
+            if options["driver"] == "GTiff":  # the COG driver picks its predictor itself
+                options = {**options, "PREDICTOR": "3" if dtype.kind == "f" else "2"}
             profile = {"driver": "GTiff", "width": grid.width, "height": grid.height,
                        "count": src.count, "dtype": dtype, "crs": grid.crs,
                        "transform": grid.transform, "tiled": True, "blockxsize": TILE,
@@ -185,12 +207,8 @@ def write_ortho(
                     covered += _block(src, model, heights, grid.window(win), dst, win, nodata)
                     if progress is not None:
                         progress((i + 1) / len(blocks))
-        # DEFLATE, which every GIS reads, at level 1: much faster to write than the default
-        # 6, for a file a little larger; compressed on every core.
-        with quiet_georef():
-            rasterio.shutil.copy(tmp, out, driver="COG", COMPRESS="DEFLATE", LEVEL="1",
-                                 PREDICTOR="YES", BLOCKSIZE=str(TILE), RESAMPLING="AVERAGE",
-                                 BIGTIFF="IF_SAFER", NUM_THREADS="ALL_CPUS")  # fmt: skip
+        with quiet_georef(), rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True):
+            rasterio.shutil.copy(tmp, out, **options)
     finally:
         tmp.unlink(missing_ok=True)  # the size of the orthophoto, or more
     return OrthoOutput(grid, pixel_m, covered / (grid.width * grid.height))

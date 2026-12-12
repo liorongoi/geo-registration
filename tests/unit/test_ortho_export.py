@@ -28,9 +28,10 @@ UTM = CRS.from_epsg(32636)
 
 @pytest.fixture
 def image(tmp_path: Path) -> Path:
-    """A 4-band uint16 image of 1000 x 1000 pixels with an RPC."""
+    """A 4-band uint16 image of 250 x 250 pixels with an RPC (small: the coverage run
+    resamples it in plain Python)."""
     path = tmp_path / "image.tif"
-    data = np.random.default_rng(3).integers(0, 4096, (4, 1000, 1000), dtype=np.uint16)
+    data = np.random.default_rng(3).integers(0, 4096, (4, 250, 250), dtype=np.uint16)
     open_rpc_image(path, MODEL, data).close()
     return path
 
@@ -56,6 +57,26 @@ def test_a_nodata_value_instead_of_a_mask(image: Path, tmp_path: Path) -> None:
         assert (dst.read(1) == 0).any()
     with pytest.raises(ValueError, match="does not fit uint16"):
         write_ortho(image, MODEL, FLAT, out, crs="EPSG:32636", work=tmp_path, nodata=-1)
+
+
+@pytest.mark.parametrize(("layout", "tiled", "overviews"),
+                         [("GeoTIFF", True, []), ("GeoTIFF-striped", False, [])])  # fmt: skip
+def test_a_plain_geotiff_when_asked_for(
+    image: Path, tmp_path: Path, layout: str, tiled: bool, overviews: list[int]
+) -> None:
+    """Lior, 12 Dec: a COG unless a plain GeoTIFF is asked for; the same pixels either way."""
+    cog, plain = tmp_path / "cog.tif", tmp_path / "plain.tif"
+    write_ortho(image, MODEL, FLAT, cog, crs="EPSG:32636", work=tmp_path)
+    write_ortho(image, MODEL, FLAT, plain, crs="EPSG:32636", work=tmp_path,
+                layout=layout)  # type: ignore[arg-type]  # fmt: skip
+    with rasterio.open(cog) as a, rasterio.open(plain) as b:
+        assert "LAYOUT" not in b.tags(ns="IMAGE_STRUCTURE")
+        assert b.profile["tiled"] is tiled
+        assert b.overviews(1) == overviews
+        assert (b.crs, b.transform) == (a.crs, a.transform)
+        assert (b.read() == a.read()).all()
+        assert (b.read_masks(1) == a.read_masks(1)).all()
+        assert b.mask_flag_enums[0] == [MaskFlags.per_dataset]
 
 
 def test_a_nodata_value_must_fit_the_pixels() -> None:

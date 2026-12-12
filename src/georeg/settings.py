@@ -25,6 +25,11 @@ if TYPE_CHECKING:
 #: given up) or a no-data value, which some tools expect.
 Outside = Literal["mask", "nodata"]
 NoData = Annotated[float, Field(allow_inf_nan=False)]
+#: The orthophoto's file layout; every one is a GeoTIFF (.tif). A COG has 512-pixel tiles
+#: and overviews, for fast viewing over a network; "GeoTIFF" is tiled, with no overviews;
+#: "GeoTIFF-striped" is stored in strips of rows, for older tools. Lior, 12 Dec: COG unless
+#: asked for otherwise.
+OrthoFormat = Literal["COG", "GeoTIFF", "GeoTIFF-striped"]
 #: Who changed the settings, shown in their history (a user's name, after sign-in).
 ChangedBy = Annotated[str, Field(pattern=r"^[\w][\w .:@+-]{0,199}$")]
 
@@ -36,6 +41,7 @@ class _Section(BaseModel):
 class OrthoDefaults(_Section):
     outside: Outside = "mask"
     nodata: NoData = 0.0
+    format: OrthoFormat = "COG"
 
 
 class Settings(_Section):
