@@ -11,7 +11,7 @@ The work is done in blocks of the output: each block's ground positions, heights
 positions are computed once and every band is resampled at them (Keys cubic, as GDAL's
 "cubic"). Blocks the image does not reach are skipped. Pixels outside the image or over
 its no-data are left out through the file's mask, so no valid pixel value is given up as a
-no-data marker.
+no-data marker (Lior, 12 Dec: masked, not a no-data value).
 """
 
 from __future__ import annotations
