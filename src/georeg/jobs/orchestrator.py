@@ -62,8 +62,11 @@ class Orchestrator(Protocol):
         ...
 
     def claim(self, worker: str, resource: Resource) -> Lease | None:
-        """The next task for ``worker``, which runs ``resource`` tasks, leased to it; None
-        when no admitted job has one ready."""
+        """The next task for ``worker``, which runs ``resource`` tasks (GPU or CPU), leased
+        to it; None when no admitted job has one ready. A GPU worker also takes
+        GPU-preferred tasks; a CPU worker takes them only while no GPU worker is on line:
+        none has claimed or renewed within ``lease_s``. Every claim and renewal counts as
+        the worker being on line."""
         ...
 
     def renew(self, lease: Lease, progress: float | None = None, message: str = "") -> Lease:

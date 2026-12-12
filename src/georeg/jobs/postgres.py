@@ -19,6 +19,7 @@ connection per thread.
 from __future__ import annotations
 
 import dataclasses
+import math
 import re
 import threading
 import time
@@ -41,6 +42,7 @@ from georeg.jobs.model import (
     Lease,
     Resource,
     TaskState,
+    check_worker_resource,
 )
 from georeg.jobs.orchestrator import JobStateError, LeaseLostError, UnknownJobError
 
@@ -108,8 +110,57 @@ CREATE INDEX IF NOT EXISTS tasks_by_image ON {s}.tasks (job_id, image_idx, stage
 CREATE INDEX IF NOT EXISTS tasks_ready ON {s}.tasks (job_id, image_idx, ready_seq)
     WHERE state = 'ready';
 CREATE INDEX IF NOT EXISTS tasks_leased ON {s}.tasks (expires_at) WHERE state = 'leased';
+CREATE TABLE IF NOT EXISTS {s}.workers (
+    name text PRIMARY KEY,
+    resource text NOT NULL,
+    last_seen double precision NOT NULL
+);
 """
+#: A GPU worker's row is written at most this many times per lease (the worker's own queue
+#: object keeps count), so its polls stay plain reads; it counts as on line for 3/4 to 1 lease.
+_SEEN_EVERY = 4
 
+#: A claim: pick the first ready task this worker takes, lease it and mark its image
+#: running. ``{seen}`` and ``{takes}`` are filled per worker resource below.
+_CLAIM = (
+    "WITH {seen}picked AS (SELECT tk.id FROM {{s}}.tasks tk "
+    "JOIN {{s}}.jobs j ON j.id = tk.job_id "
+    "JOIN {{s}}.images i ON i.job_id = tk.job_id AND i.idx = tk.image_idx "
+    "WHERE tk.state = 'ready' AND tk.stage = i.stage AND {takes} "
+    "AND j.state = 'running' AND i.state IN ('waiting', 'running') "
+    "ORDER BY j.seq, i.idx, tk.ready_seq LIMIT 1), "
+    "leased AS (UPDATE {{s}}.tasks tk SET state = 'leased', worker = :w, "
+    "attempts = attempts + 1, progress = 0, expires_at = :until FROM picked "
+    "WHERE tk.id = picked.id RETURNING tk.*), "
+    "image AS (UPDATE {{s}}.images i SET state = 'running' FROM leased "
+    "WHERE i.job_id = leased.job_id AND i.idx = leased.image_idx RETURNING i.name) "
+    "SELECT leased.id, leased.job_id, image.name, leased.stage, leased.kind, "
+    "leased.idx, leased.resource, leased.worker, leased.expires_at, "
+    "leased.attempts FROM leased, image"
+)
+#: A GPU worker takes GPU and GPU-preferred tasks; at most _SEEN_EVERY times a lease, its
+#: claim also notes it on line (the rest of the time the claim writes nothing more).
+_GPU_TAKES = "tk.resource IN ('gpu', 'gpu-preferred')"
+_CLAIM_GPU = _CLAIM.format(seen="", takes=_GPU_TAKES)
+_CLAIM_GPU_SEEN = _CLAIM.format(
+    seen="seen AS (INSERT INTO {s}.workers (name, resource, last_seen) "
+    "VALUES (:w, 'gpu', :now) ON CONFLICT (name) DO UPDATE "
+    "SET resource = 'gpu', last_seen = EXCLUDED.last_seen), ",
+    takes=_GPU_TAKES,
+)
+#: A CPU worker takes CPU tasks, and GPU-preferred ones while no GPU worker is on line.
+_CLAIM_CPU = _CLAIM.format(
+    seen="",
+    takes="(tk.resource = 'cpu' OR (tk.resource = 'gpu-preferred' AND NOT EXISTS "
+    "(SELECT 1 FROM {s}.workers WHERE resource = 'gpu' AND last_seen >= :since)))",
+)
+
+_RENEW = (
+    "UPDATE {s}.tasks SET expires_at = :until, "
+    "progress = COALESCE(CAST(:p AS double precision), progress) WHERE id = :id"
+)
+#: A GPU worker's renewal also notes it on line, at most _SEEN_EVERY times a lease.
+_RENEW_SEEN = "WITH seen AS (UPDATE {s}.workers SET last_seen = :now WHERE name = :w) "
 
 _POSITION = (
     "SELECT count(*) FROM {s}.jobs WHERE state IN ('queued', 'running', 'paused') AND seq < :seq"
@@ -146,6 +197,8 @@ class PostgresOrchestrator:
         #: Each connection with the thread it belongs to.
         self._opened: list[tuple[threading.Thread, pg8000.native.Connection]] = []
         self._opened_lock = threading.Lock()
+        #: This process's GPU workers and when each last noted itself on line.
+        self._noted: dict[str, float] = {}
         conn = self._conn()
         # Owners, image names and payloads (paths) may be in any language.
         encoding = str(conn.run("SHOW server_encoding")[0][0])
@@ -301,31 +354,27 @@ class PostgresOrchestrator:
     # ------------------------------------------------------------------------- workers
 
     def claim(self, worker: str, resource: Resource) -> Lease | None:
+        resource = check_worker_resource(resource)
         with self._txn() as t:
             self._expire(t)
             # The admitted jobs are the first max_admitted active ones, so a running job
-            # is always among them.
-            # Pick, lease and mark the image running in one round trip.
-            rows = t.run(
-                "WITH picked AS (SELECT tk.id FROM {s}.tasks tk "
-                "JOIN {s}.jobs j ON j.id = tk.job_id "
-                "JOIN {s}.images i ON i.job_id = tk.job_id AND i.idx = tk.image_idx "
-                "WHERE tk.state = 'ready' AND tk.resource = :r AND tk.stage = i.stage "
-                "AND j.state = 'running' AND i.state IN ('waiting', 'running') "
-                "ORDER BY j.seq, i.idx, tk.ready_seq LIMIT 1), "
-                "leased AS (UPDATE {s}.tasks tk SET state = 'leased', worker = :w, "
-                "attempts = attempts + 1, progress = 0, expires_at = :until FROM picked "
-                "WHERE tk.id = picked.id RETURNING tk.*), "
-                "image AS (UPDATE {s}.images i SET state = 'running' FROM leased "
-                "WHERE i.job_id = leased.job_id AND i.idx = leased.image_idx RETURNING i.name) "
-                "SELECT leased.id, leased.job_id, image.name, leased.stage, leased.kind, "
-                "leased.idx, leased.resource, leased.worker, leased.expires_at, "
-                "leased.attempts FROM leased, image",
-                r=Resource(resource).value,
-                w=worker,
-                until=t.now + self.lease_s,
-            )
+            # is always among them. Pick, lease and mark the image running in one round
+            # trip; a GPU worker also notes itself on line (see model.takes for the rule).
+            if resource is Resource.CPU:
+                sql, more = _CLAIM_CPU, {"since": t.now - self.lease_s}
+            elif self._due(worker, t.now):
+                sql, more = _CLAIM_GPU_SEEN, {"now": t.now}
+            else:
+                sql, more = _CLAIM_GPU, {}
+            rows = t.run(sql, w=worker, until=t.now + self.lease_s, **more)
             return self._to_lease(rows[0]) if rows else None
+
+    def _due(self, worker: str, now: float) -> bool:
+        """Whether GPU ``worker`` should note itself on line now; if so, counts it as done."""
+        if now - self._noted.get(worker, -math.inf) < self.lease_s / _SEEN_EVERY:
+            return False
+        self._noted[worker] = now
+        return True
 
     def _to_lease(self, row: list[Any]) -> Lease:
         task_id, job_id, name, stage, kind, idx, resource, worker, until, attempts = row
@@ -381,12 +430,13 @@ class PostgresOrchestrator:
             raise ValueError(f"progress is 0 to 1, got {progress}")
         with self._holding(lease) as (t, job_id, image, _):
             until = t.now + self.lease_s
+            seen = lease.worker in self._noted and self._due(lease.worker, t.now)
             t.run(
-                "UPDATE {s}.tasks SET expires_at = :until, "
-                "progress = COALESCE(CAST(:p AS double precision), progress) WHERE id = :id",
+                (_RENEW_SEEN if seen else "") + _RENEW,
                 until=until,
                 p=progress,
                 id=lease.task_id,
+                **({"now": t.now, "w": lease.worker} if seen else {}),
             )
             if message:
                 t.run(

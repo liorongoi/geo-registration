@@ -24,7 +24,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 
-from georeg.jobs.model import Lease, Resource
+from georeg.jobs.model import Lease, Resource, check_worker_resource
 from georeg.jobs.orchestrator import LeaseLostError, Orchestrator
 
 log = logging.getLogger(__name__)
@@ -45,6 +45,8 @@ class TaskContext:
     """What a handler sees: its lease, a way to report progress, and the cancel flag."""
 
     lease: Lease
+    #: What the worker runs on: a CPU worker runs a GPU-preferred task on the CPU.
+    resource: Resource
     cancelled: threading.Event = field(default_factory=threading.Event)
     _progress: float | None = None
     _message: str = ""
@@ -87,7 +89,7 @@ class Worker:
             raise ValueError(f"poll_s must be positive, got {poll_s}")
         self.orchestrator = orchestrator
         self.name = name
-        self.resource = Resource(resource)
+        self.resource = check_worker_resource(resource)
         self.handlers = dict(handlers)
         self.poll_s = poll_s
         self._cv = threading.Condition()
@@ -126,7 +128,7 @@ class Worker:
         lease = self.orchestrator.claim(self.name, self.resource)
         if lease is None:
             return False
-        ctx = TaskContext(lease)
+        ctx = TaskContext(lease, self.resource)
         handler = self.handlers.get(lease.kind)
         if handler is None:
             # Retried, not failed for good: another worker of this resource (a newer

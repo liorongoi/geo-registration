@@ -38,6 +38,14 @@ def drain(worker: Worker) -> int:
     return n
 
 
+def test_handlers_know_what_their_worker_runs_on() -> None:
+    q = MemoryOrchestrator()
+    q.submit(job(StageSpec("k", CPU)))
+    seen: list[Resource] = []
+    Worker(q, "w", CPU, {"k": lambda ctx: seen.append(ctx.resource)}).run_once()
+    assert seen == [CPU]
+
+
 def test_tasks_run_in_stage_order_and_the_job_ends_done() -> None:
     q = MemoryOrchestrator()
     seen: list[tuple[str, int]] = []
@@ -198,7 +206,7 @@ def test_progress_must_be_finite() -> None:
     lease = q.claim("w", CPU)
     assert lease is not None
     with pytest.raises(ValueError, match="finite"):
-        TaskContext(lease).report(math.nan)
+        TaskContext(lease, lease.resource).report(math.nan)
 
 
 def test_one_heartbeat_thread_serves_every_task() -> None:
@@ -281,7 +289,7 @@ def test_report_clamps_progress() -> None:
     q.submit(job(StageSpec("a", CPU)))
     lease = q.claim("w", CPU)
     assert lease is not None
-    ctx = TaskContext(lease)
+    ctx = TaskContext(lease, lease.resource)
     ctx.report(1.7, "x")
     assert ctx._latest() == (1.0, "x")
     ctx.report(-1)

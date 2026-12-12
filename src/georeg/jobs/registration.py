@@ -29,8 +29,10 @@ from pathlib import Path
 from typing import Any, Final
 
 import georeg
+from georeg.compute import ComputeDevice, select_device
 from georeg.geometry.rpc import RpcModel
 from georeg.jobs.mission import EXPORT, REGISTER, Mission, MissionImage
+from georeg.jobs.model import Resource
 from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
 from georeg.jobs.worker import Handler, PermanentTaskError, TaskContext
@@ -67,6 +69,12 @@ def native_rpc(image: Path, sidecar: Path | None) -> tuple[str, RpcFormat] | Non
         sidecar = next((f for f in found if f.name.lower().endswith(_SIDECAR_ENDS)
                         or RPC_XML_NAME.match(f.name)), None) or find_sidecar(image)  # fmt: skip
     return None if sidecar is None else (sidecar.name, format_for(sidecar))
+
+
+def _device(resource: Resource) -> ComputeDevice | None:
+    """The device a worker of ``resource`` runs on: the CPU for a CPU worker (it may have
+    taken a GPU-preferred task while no GPU was on line), else the machine's best."""
+    return select_device("cpu") if resource is Resource.CPU else None
 
 
 def _input_errors_final(handler: Handler) -> Handler:
@@ -143,7 +151,7 @@ class MissionTasks:
                                 verify=VerifyParams(outlier_floor_m=target))  # fmt: skip
         result = register(image, ortho, heights, model, vendor_ce90_m=m.vendor_ce90(img),
                           eros_c=img.eros_c, params=params, route=m.route,
-                          matcher=m.matcher)  # fmt: skip
+                          matcher=m.matcher, device=_device(ctx.resource))  # fmt: skip
         ctx.check()
         out = report(image, result, target)
         work.mkdir(parents=True, exist_ok=True)

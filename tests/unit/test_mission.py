@@ -42,7 +42,7 @@ from georeg.jobs import (
     Worker,
 )
 from georeg.jobs.mission import EXPORT, REGISTER, Mission
-from georeg.jobs.registration import MissionTasks, native_rpc
+from georeg.jobs.registration import MissionTasks, _device, native_rpc
 from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
 from georeg.parsers.rpc import open_image, read_rpc, rpc_to_text
 from georeg.parsers.rpc_write import RpcFormat, rpc_to_rpb
@@ -155,15 +155,17 @@ def test_a_mission_becomes_a_job() -> None:
     assert spec.owner == "ana"
     assert [i.name for i in spec.images] == ["eo1", "eo1-b", "eo2"]
     stages = [(s.kind, s.resource) for s in spec.images[0].stages]
-    assert stages == [(REGISTER, Resource.GPU), (EXPORT, Resource.CPU)]
+    assert stages == [(REGISTER, Resource.GPU_PREFERRED), (EXPORT, Resource.CPU)]
     assert Mission.model_validate_json(spec.payload) == m
     assert m.vendor_ce90(m.image("eo1")) == 10.0
     assert m.vendor_ce90(m.image("eo2")) == 5.0
     assert m.target_ce90_m == 3.0
     with pytest.raises(KeyError, match="no image x"):
         m.image("x")
-    cpu = Mission.model_validate(_mission(route="cpu")).job_spec()
-    assert cpu.images[0].stages[0].resource is Resource.CPU
+    for route, where in (("cpu", Resource.CPU), ("gpu", Resource.GPU),
+                         ("auto", Resource.GPU_PREFERRED)):  # fmt: skip
+        spec = Mission.model_validate(_mission(route=route)).job_spec()
+        assert spec.images[0].stages[0].resource is where
 
 
 @pytest.mark.parametrize(
@@ -256,7 +258,7 @@ def _test_layout(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _run(q: Orchestrator, tasks: MissionTasks) -> None:
     """Run every ready task with one worker of each kind until none is left."""
-    workers = [Worker(q, f"w-{r}", r, tasks.handlers()) for r in Resource]
+    workers = [Worker(q, f"w-{r}", r, tasks.handlers()) for r in (Resource.GPU, Resource.CPU)]
     while any(w.run_once() for w in workers):
         pass
     for w in workers:
@@ -355,13 +357,13 @@ def test_a_repeated_export_is_done(roots: StorageRoots) -> None:
     job_id = _submit(q, roots)
     tasks = MissionTasks(q, roots)
     while (lease := q.claim("w", Resource.CPU)) is not None and lease.kind == REGISTER:
-        tasks.register(TaskContext(lease))
+        tasks.register(TaskContext(lease, Resource.CPU))
         q.complete(lease)
     assert lease is not None
-    tasks.export(TaskContext(lease))
+    tasks.export(TaskContext(lease, Resource.CPU))
     qa = roots.resolve("outputs:runs") / job_id / lease.image / f"{lease.image}_qa.json"
     before = qa.read_text()
-    tasks.export(TaskContext(lease))  # the same task again
+    tasks.export(TaskContext(lease, Resource.CPU))  # the same task again
     assert qa.read_text() == before
 
 
@@ -373,7 +375,7 @@ def test_export_needs_the_register_report(roots: StorageRoots) -> None:
     assert lease.kind == REGISTER
     export = dataclasses.replace(lease, kind=EXPORT, stage=1)
     with pytest.raises(PermanentTaskError, match="left no report"):
-        MissionTasks(q, roots).export(TaskContext(export))
+        MissionTasks(q, roots).export(TaskContext(export, Resource.CPU))
 
 
 def test_missions_are_cached_per_worker(roots: StorageRoots) -> None:
@@ -427,7 +429,7 @@ def test_a_mission_through_the_api(roots: StorageRoots, share: Path) -> None:
     tasks = MissionTasks(q, roots)
     threads = [threading.Thread(target=Worker(q, f"w-{r}", r, tasks.handlers(),
                                               poll_s=0.02).run, args=(stop,))
-               for r in Resource]  # fmt: skip
+               for r in (Resource.GPU, Resource.CPU)]  # fmt: skip
     for t in threads:
         t.start()
     try:
@@ -498,7 +500,10 @@ def test_the_api_refuses_a_mission_over_the_job_limits(
 def test_worker_and_serve_options(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     parser = cli.build_parser()
     args = parser.parse_args(["worker", "--dsn", "u@h:1/d", "--root", f"inputs={tmp_path}"])
-    assert (args.resource, args.root) == ([Resource.GPU, Resource.CPU], [f"inputs={tmp_path}"])
+    assert (args.resource, args.root) == (None, [f"inputs={tmp_path}"])  # found at start
+    assert parser.parse_args(["worker", "--dsn", "u@h:1/d", "--resource", "auto"]).resource == []
+    with pytest.raises(SystemExit):
+        parser.parse_args(["worker", "--dsn", "u@h:1/d", "--resource", "gpu-preferred"])
     args = parser.parse_args(["serve", "--workers", "cpu, cpu"])
     assert args.workers == [Resource.CPU]
     with pytest.raises(SystemExit):
@@ -506,6 +511,37 @@ def test_worker_and_serve_options(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     with pytest.raises(SystemExit):
         parser.parse_args(["worker"])  # needs the shared queue
     assert cli.main(["worker", "--dsn", "u@h:1/d", "--root", "bad"]) == 1
+
+
+@pytest.mark.parametrize(("gpu", "expected"), [(True, ["node1/cpu", "node1/gpu"]),
+                                                 (False, ["node1/cpu"])])  # fmt: skip
+def test_serve_finds_the_machines_workers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, gpu: bool, expected: list[str]
+) -> None:
+    seen: list[str] = []
+    monkeypatch.setattr("georeg.coordinator.api.serve", lambda *a: seen.extend(
+        t.name for t in threading.enumerate() if "/" in t.name))  # fmt: skip
+    monkeypatch.setattr("socket.gethostname", lambda: "node1")
+    monkeypatch.setattr("georeg.compute.select_device",
+                        type("D", (), {"is_gpu": gpu}))  # fmt: skip
+    assert cli.main(["serve", "--root", f"inputs={tmp_path}", "--workers", "auto"]) == 0
+    assert sorted(seen) == expected
+
+
+def test_a_cpu_worker_registers_on_the_cpu() -> None:
+    """A CPU worker may take a GPU-preferred task while no GPU is on line: it must not then
+    run it on the machine's GPU, which a GPU worker may be using."""
+    assert _device(Resource.CPU).kind == "cpu"
+    assert _device(Resource.GPU) is None  # the machine's best
+
+
+def test_detection_fails_cleanly_on_a_missing_device(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("GEOREG_DEVICE", "cuda:7")
+    monkeypatch.setattr("georeg.coordinator.api.serve", lambda *a: None)
+    assert cli.main(["serve", "--root", f"inputs={tmp_path}", "--workers", "auto"]) == 1
+    assert "or pass --resource" in capsys.readouterr().err
 
 
 def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

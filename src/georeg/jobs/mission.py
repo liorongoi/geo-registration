@@ -6,8 +6,8 @@ and the output folder, every file as a stored path under a named storage root
 image runs two stages,
 
 1. ``register`` (one task): orthorectify, match, fit the RPC bias, verify and grade
-   (:func:`georeg.pipeline.register`), on a GPU worker unless the mission asks for the CPU
-   route;
+   (:func:`georeg.pipeline.register`): on a GPU worker when one is on line and on a CPU
+   worker otherwise; only on a GPU or only on a CPU when the mission names that route;
 2. ``export`` (one task, CPU): write the corrected RPC and the QA JSON to the output folder
    (:mod:`georeg.jobs.registration`).
 
@@ -54,6 +54,10 @@ def _not_reserved(name: str) -> str:
 
 
 PositiveM = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
+
+#: Where a mission's registration runs, by its route; auto (or none) prefers a GPU.
+_WHERE: dict[str | None, Resource] = {"cpu": Resource.CPU, "gpu": Resource.GPU}
 
 
 class MissionModel(BaseModel):
@@ -139,7 +143,7 @@ class Mission(MissionModel):
 
     def job_spec(self) -> JobSpec:
         """The queue's job for this mission, carrying the mission as its payload."""
-        where = Resource.CPU if self.route == "cpu" else Resource.GPU
+        where = _WHERE.get(self.route, Resource.GPU_PREFERRED)
         stages = (StageSpec(REGISTER, where), StageSpec(EXPORT, Resource.CPU))
         images = tuple(ImageSpec(i.name, stages) for i in self.images)
         # Every field, defaults included: a worker of a later version reads the same mission.

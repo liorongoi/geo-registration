@@ -36,7 +36,7 @@ from rasterio.errors import RasterioError
 from georeg.aoi import Aoi, RpcScope
 from georeg.geometry.ortho import Band
 from georeg.geometry.rpc import RpcModel
-from georeg.jobs.model import Resource
+from georeg.jobs.model import Resource, check_worker_resource
 from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
 from georeg.parsers.rpc import RpcFormatError, open_image
@@ -207,12 +207,16 @@ def _start_workers(
 
 
 def _resources(text: str) -> list[Resource]:
+    """``gpu``, ``cpu`` or both, comma separated; ``auto`` (an empty list) for what this
+    machine has, found when the workers start."""
+    if text.strip() == "auto":
+        return []
     try:
-        values = [Resource(v.strip()) for v in text.split(",") if v.strip()]
+        values = [check_worker_resource(v.strip()) for v in text.split(",") if v.strip()]
     except ValueError:
         values = []
     if not values:
-        raise argparse.ArgumentTypeError(f"give gpu, cpu or gpu,cpu, got {text!r}")
+        raise argparse.ArgumentTypeError(f"give gpu, cpu, gpu,cpu or auto, got {text!r}")
     return list(dict.fromkeys(values))
 
 
@@ -238,8 +242,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
               file=sys.stderr)  # fmt: skip
         orchestrator = MemoryOrchestrator()
     stop = None
-    if args.workers:  # the engine loads into this process
-        stop, _ = _start_workers(orchestrator, roots, args.workers, socket.gethostname())
+    if args.workers is not None:  # the engine loads into this process
+        resources = args.workers or _local_resources()
+        stop, _ = _start_workers(orchestrator, roots, resources, socket.gethostname())
     try:
         serve(orchestrator, args.host, args.port, roots)
     finally:
@@ -248,10 +253,22 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _local_resources() -> list[Resource]:
+    """GPU and CPU workers on a machine with a CUDA or Apple GPU; a CPU worker otherwise."""
+    from georeg.compute import select_device  # noqa: PLC0415 (loads torch)
+
+    try:
+        gpu = select_device().is_gpu
+    except RuntimeError as e:  # GEOREG_DEVICE names a device this machine lacks
+        raise ValueError(f"{e}; or pass --resource") from e
+    return [Resource.GPU, Resource.CPU] if gpu else [Resource.CPU]
+
+
 def cmd_worker(args: argparse.Namespace) -> int:
     roots = StorageRoots.parse(args.root)
-    stop, threads = _start_workers(_queue(args), roots, args.resource, args.name)
-    print(f"worker {args.name}: running {', '.join(args.resource)} tasks; Ctrl+C stops",
+    resources = args.resource or _local_resources()
+    stop, threads = _start_workers(_queue(args), roots, resources, args.name)
+    print(f"worker {args.name}: running {', '.join(resources)} tasks; Ctrl+C stops",
           file=sys.stderr)  # fmt: skip
     try:
         while any(t.is_alive() for t in threads):
@@ -342,7 +359,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--workers",
         type=_resources,
         metavar="gpu,cpu",
-        help="also run workers for these resources in this process",
+        help="also run workers in this process: gpu, cpu, gpu,cpu, or auto for what "
+        "this machine has",
     )
     sp.set_defaults(fn=cmd_serve)
 
@@ -351,10 +369,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument(
         "--resource",
         type=_resources,
-        default=[Resource.GPU, Resource.CPU],
         metavar="gpu,cpu",
-        help="the tasks to run (default both: a CPU-only node runs the "
-        "registration tasks on its CPU)",
+        help="the tasks to run (default: what this machine has, gpu,cpu with a CUDA or "
+        "Apple GPU, cpu without; a CPU worker also runs GPU-preferred tasks while no GPU "
+        "worker is on line)",
     )
     sp.add_argument(
         "--name",

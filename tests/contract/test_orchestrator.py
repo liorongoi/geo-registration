@@ -477,6 +477,41 @@ def test_delete(q: Orchestrator, clock: Clock) -> None:
         q.log(jid, "x")
 
 
+PREFER = Resource.GPU_PREFERRED
+
+
+def test_cpu_workers_run_gpu_preferred_tasks_while_no_gpu_is_on_line(
+    q: Orchestrator, clock: Clock
+) -> None:
+    """Lior, 12 Dec: the run adapts to the hardware there is, and to GPU machines that join
+    later. Plain GPU tasks still wait for a GPU."""
+    q.submit(job(image("a", ("register", PREFER, 1)), image("b", ("register", PREFER, 1)),
+                 image("c", ("register", PREFER, 1)), image("d", ("match", GPU, 1))))  # fmt: skip
+    first = take(q, "cpu1", CPU)  # no GPU worker: the CPU runs it
+    assert (first.image, first.resource) == ("a", PREFER)
+    q.complete(first)
+    gpu = take(q, "gpu1", GPU)  # a GPU machine joins
+    assert gpu.image == "b"
+    assert q.claim("cpu1", CPU) is None  # c waits for the GPU now; d is GPU only
+    clock.now += LEASE_S / 2
+    q.renew(gpu)  # busy on a long task, but on line
+    clock.now += LEASE_S / 2 + 0.5
+    assert q.claim("cpu1", CPU) is None
+    q.complete(q.renew(gpu))
+    clock.now += LEASE_S + 1  # the GPU machine has gone quiet: c falls back to the CPU
+    left = take(q, "cpu1", CPU)
+    assert (left.image, left.resource) == ("c", PREFER)
+    assert q.claim("cpu1", CPU) is None  # d (GPU only) never goes to a CPU
+    assert take(q, "gpu1", GPU).image == "d"  # it waits for a GPU to come back
+
+
+def test_workers_run_gpu_or_cpu_tasks(q: Orchestrator) -> None:
+    with pytest.raises(ValueError, match="gpu-preferred is for tasks"):
+        q.claim("w", PREFER)
+    with pytest.raises(ValueError, match="gpu-preferred is for tasks"):
+        Worker(q, "w", PREFER, {})
+
+
 def test_the_payload_comes_back_unread(q: Orchestrator) -> None:
     text = '{"mission": "dead sea", "note": "\u05e9\u05dc\u05d5\u05dd \'quoted\'"}'
     jid = q.submit(dataclasses.replace(job(scene("a")), payload=text))

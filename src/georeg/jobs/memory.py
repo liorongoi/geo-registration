@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import heapq
 import itertools
+import math
 import threading
 import time
 import uuid
@@ -28,6 +29,8 @@ from georeg.jobs.model import (
     Lease,
     Resource,
     TaskState,
+    check_worker_resource,
+    takes,
 )
 from georeg.jobs.orchestrator import JobStateError, LeaseLostError, UnknownJobError
 
@@ -107,6 +110,10 @@ class MemoryOrchestrator:
         self._active: list[_Job] = []  # the jobs not done or stopped, in submission order
         self._order = itertools.count()
         self._lock = threading.Lock()
+        #: The GPU workers, and when any of them last claimed or renewed (CPU workers need
+        #: no record: only "is a GPU on line?" is asked).
+        self._gpus: set[str] = set()
+        self._gpu_seen = -math.inf
 
     # ------------------------------------------------------------------ submit and admit
 
@@ -137,21 +144,26 @@ class MemoryOrchestrator:
     # ------------------------------------------------------------------------- workers
 
     def claim(self, worker: str, resource: Resource) -> Lease | None:
+        resource = check_worker_resource(resource)
         with self._lock:
             self._expire()
+            now = self._clock()
+            if resource is Resource.GPU:
+                self._gpus.add(worker)
+                self._gpu_seen = now
+            wanted = takes(resource, self._gpu_seen >= now - self.lease_s)
             for job in self._active[: self.max_admitted]:
                 if job.state is not JobState.RUNNING:
                     continue
                 for image in job.images:
                     if image.state is ImageState.PAUSED or image.state in IMAGE_ENDED:
                         continue
-                    # != so that a plain "gpu" string matches too.
-                    if image.ready and image.spec.stages[image.stage].resource == resource:
+                    if image.ready and image.spec.stages[image.stage].resource in wanted:
                         task = image.ready.popleft()
                         task.state, task.worker = TaskState.LEASED, worker
                         task.attempts += 1
                         task.progress = 0.0
-                        self._lease_until(task, self._clock() + self.lease_s)
+                        self._lease_until(task, now + self.lease_s)
                         image.state = ImageState.RUNNING
                         return self._lease(job, image, task)
             return None
@@ -185,6 +197,8 @@ class MemoryOrchestrator:
                 task.progress = progress
             if message:
                 image.message = message
+            if lease.worker in self._gpus:
+                self._gpu_seen = self._clock()
             self._lease_until(task, self._clock() + self.lease_s)
             return self._lease(job, image, task)
 
