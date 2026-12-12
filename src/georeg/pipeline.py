@@ -20,7 +20,7 @@ import functools
 import itertools
 import math
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
@@ -33,7 +33,7 @@ from rasterio.windows import Window, from_bounds
 
 from georeg.aoi import Aoi, AoiRaster, RpcScope
 from georeg.compute.device import ComputeDevice, select_device
-from georeg.geometry._kernels import F64
+from georeg.geometry._kernels import F32, F64
 from georeg.geometry.bias import (
     OUTLIER_THRESHOLDS,
     AdjustedRpc,
@@ -45,7 +45,14 @@ from georeg.geometry.bias import (
     fold_bias,
 )
 from georeg.geometry.height import HeightService
-from georeg.geometry.ortho import WGS84, Band, TargetGrid, orthorectify, read_reference
+from georeg.geometry.ortho import (
+    WGS84,
+    Band,
+    OrthoResult,
+    TargetGrid,
+    orthorectify,
+    read_reference,
+)
 from georeg.geometry.rpc import RpcModel, gsd_m
 from georeg.matching.route import (
     MATCHERS,
@@ -303,6 +310,10 @@ class _Tile:
         return own
 
 
+#: A tile is matched only if at least this share of it is covered by the image.
+MIN_VALID_SHARE = 0.1
+
+
 def _tiles(width: int, height: int, size: int, overlap: int = 0) -> list[_Tile]:
     """Tiles of at most ``size`` covering the grid, overlapping by ``overlap`` on each side.
 
@@ -329,7 +340,7 @@ def _tiles(width: int, height: int, size: int, overlap: int = 0) -> list[_Tile]:
     ]
 
 
-def _sample(a: F64, x: F64, y: F64) -> F64:
+def sample_at(a: F64, x: F64, y: F64) -> F64:
     """Bilinear sample of ``a`` at pixel-centre coordinates (x, y)."""
     h, w = a.shape
     x0 = np.clip(np.floor(x).astype(np.intp), 0, w - 2)
@@ -443,6 +454,48 @@ def corrected_rpc(model: RpcModel, result: RegisterResult) -> FoldedRpc | None:
     return fold_bias(adjusted, frame=a.frame, origin=(a.crop[0], a.crop[1]))
 
 
+@dataclass(frozen=True, slots=True)
+class TileMatch[R]:
+    """The matches of one tile that it owns, from :func:`match_tiles`."""
+
+    tile: TargetGrid
+    #: The image orthorectified onto the tile.
+    eo: OrthoResult
+    #: What the caller's reference function kept with the tile's reference.
+    ref: R
+    #: (n, 2) image and reference positions, (x, y) pixel centres on the tile grid.
+    eo_xy: F64
+    ref_xy: F64
+    score: F64
+
+
+def match_tiles[R](  # noqa: PLR0917 (the pipeline's inputs)
+    src: DatasetReader,
+    model: RpcModel,
+    heights: HeightService,
+    grid: TargetGrid,
+    route: JobRoute,
+    params: RegisterParams,
+    reference: Callable[[TargetGrid], tuple[F32, F32, R] | None],
+    band: Band = 1,
+) -> Iterator[TileMatch[R]]:
+    """Orthorectify ``band`` of the image onto each tile of ``grid``, harmonise it with the
+    tile's reference and match them. ``reference(tile)`` gives the reference's values,
+    their weight and anything to keep with them, or None to skip the tile."""
+    for t in _tiles(grid.width, grid.height, params.tile_px, params.tile_overlap_px):
+        tile = grid.window(t.window)
+        eo = orthorectify(src, model, heights, tile, nodata=params.nodata, band=band)
+        if eo.valid.mean() < MIN_VALID_SHARE or (r := reference(tile)) is None:
+            continue
+        values, weight, kept = r
+        ew = eo.valid.astype(np.float32)
+        e, o = harmonise(eo.values, values, ew, weight)
+        m = route.match_tile(e, o, ew, weight)
+        own = t.owns(m.ref_xy[:, 0], m.ref_xy[:, 1])
+        if own.any():
+            yield TileMatch(tile, eo, kept, m.eo_xy[own], m.ref_xy[own], m.score[own])
+
+
 def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
     src: DatasetReader,
     model: RpcModel,
@@ -454,29 +507,20 @@ def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
 ) -> TiePoints:
     """Orthorectify the image (``params.band``, band 1 if None), harmonise and match every
     tile of ``grid``; return the tie points."""
+
+    def orthophoto(tile: TargetGrid) -> tuple[F32, F32, None]:
+        rt = read_reference(ref, tile)
+        return rt, nodata_weight(rt), None
+
     band = 1 if params.band is None else params.band
     parts: list[tuple[F64, ...]] = []
-    for t in _tiles(grid.width, grid.height, params.tile_px, params.tile_overlap_px):
-        tile = grid.window(t.window)
-        tt = tile.transform
-        ortho = orthorectify(src, model, heights, tile, nodata=params.nodata, band=band)
-        if ortho.valid.mean() < 0.1:
-            continue
-        rt = read_reference(ref, tile)
-        ew = ortho.valid.astype(np.float32)
-        rw = nodata_weight(rt)
-        e, o = harmonise(ortho.values, rt, ew, rw)
-        m = route.match_tile(e, o, ew, rw)
-        own = t.owns(m.ref_xy[:, 0], m.ref_xy[:, 1])
-        if not own.any():
-            continue
-        eo, rf = m.eo_xy[own], m.ref_xy[own]
-        ex, ey, rx, ry = eo[:, 0], eo[:, 1], rf[:, 0], rf[:, 1]
-        line = _sample(ortho.line, ex, ey)
-        samp = _sample(ortho.samp, ex, ey)
+    for m in match_tiles(src, model, heights, grid, route, params, orthophoto, band):
+        tt = m.tile.transform
+        (ex, ey), (rx, ry) = m.eo_xy.T, m.ref_xy.T
+        line, samp = sample_at(m.eo.line, ex, ey), sample_at(m.eo.samp, ex, ey)
         mx = tt.c + (rx + 0.5) * tt.a
         my = tt.f + (ry + 0.5) * tt.e
-        parts.append((line, samp, mx, my, m.score[own]))
+        parts.append((line, samp, mx, my, m.score))
     if not parts:
         empty = np.zeros(0)
         return TiePoints(*([empty] * 8))

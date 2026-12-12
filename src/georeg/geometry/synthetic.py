@@ -14,10 +14,11 @@ import rasterio
 from numpy.typing import NDArray
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.rpc import RPC
+from rasterio.transform import from_origin
 
 from georeg.geometry._kernels import F32, F64
 from georeg.geometry.block import I64, Control, Ties
-from georeg.geometry.height import M_PER_DEG
+from georeg.geometry.height import M_PER_DEG, Grid, HeightService
 from georeg.geometry.rpc import N_TERMS, RpcModel
 from georeg.parsers.rpc import rpc_to_gdal_metadata
 
@@ -143,8 +144,8 @@ def synthetic_block(images: int, *, bias_px: float = 4.0, seed: int = 0) -> Synt
         c[3, 0] += rng.uniform(-0.05, 0.05)  # line parallax: an along-track view angle
         model = model.with_coeffs(c)
         true.append(model)
-        shift = rng.normal(0.0, bias_px, 2)
-        drift = rng.normal(0.0, bias_px / 4, 2)
+        shift = rng.normal(0.0, bias_px, 2).tolist()  # floats, as an RPC file holds
+        drift = rng.normal(0.0, bias_px / 4, 2).tolist()
         vendor.append(dataclasses.replace(
             model,
             line_off=model.line_off + shift[0],
@@ -212,3 +213,40 @@ def _stack(rows: Sequence[tuple[NDArray[Any], ...]], width: int) -> list[NDArray
     if not rows:
         return [np.zeros(0) for _ in range(width)]
     return [np.concatenate(col) for col in zip(*rows, strict=True)]
+
+
+def flat_heights(model: RpcModel, height: float | None = None) -> HeightService:
+    """Flat terrain at ``height`` (default: the model's height offset), from 0.02 degrees
+    west and north of the model's centre to 0.04 east and south: a block in a row."""
+    h = model.height_off if height is None else height
+    t = from_origin(model.lon_off - 0.02, model.lat_off + 0.02, 0.0005, 0.0005)
+    return HeightService.from_dem(Grid(np.full((80, 120), h, np.float32), t), None)
+
+
+def photograph(models: Sequence[RpcModel], height: float, seed: int = 0) -> list[F32]:
+    """What each of ``models`` (exact models of 1000 x 1000 px images) sees of one textured
+    flat ground at ``height``: images whose overlaps show the same ground, to match.
+
+    The ground position is projected exactly every few pixels and interpolated between
+    (the models are smooth: the interpolation is good to a thousandth of a pixel)."""
+    import cv2  # noqa: PLC0415 (only tests and benchmarks need it)
+
+    side, k = 1000, 112  # the image side; nodes per side, every 9 pixels
+    nodes = np.linspace(0.0, side - 1.0, k)
+    line, samp = (a.ravel() for a in np.meshgrid(nodes, nodes, indexing="ij"))
+    grounds = [m.image_to_ground(line, samp, np.full(line.size, height)) for m in models]
+    lon0 = min(float(g.lon.min()) for g in grounds)
+    lat0 = max(float(g.lat.max()) for g in grounds)
+    east = M_PER_DEG * np.cos(np.radians(lat0))  # metres per degree east; 1 m ground pixels
+    px = np.arange(float(side))
+
+    def upsample(v: F64) -> F32:  # bilinear, from the nodes to every pixel, in float64
+        across = np.stack([np.interp(px, nodes, row) for row in v.reshape(k, k)])
+        return np.stack([np.interp(px, nodes, col) for col in across.T], axis=1).astype(np.float32)
+
+    cols = [upsample((g.lon - lon0) * east) for g in grounds]
+    rows = [upsample((lat0 - g.lat) * M_PER_DEG) for g in grounds]
+    size = (int(max(r.max() for r in rows)) + 2, int(max(c.max() for c in cols)) + 2)
+    ground = (1000.0 + 400.0 * texture(size, seed)).astype(np.float32)
+    return [np.asarray(cv2.remap(ground, c, r, cv2.INTER_LINEAR), np.float32)
+            for c, r in zip(cols, rows, strict=True)]  # fmt: skip

@@ -13,6 +13,7 @@ import rasterio.shutil
 import rasterio.warp
 from rasterio.crs import CRS
 from rasterio.transform import from_origin
+from rasterio.windows import Window
 
 from georeg.bench.registry import BenchContext, Workload, register
 from georeg.geometry.bias import AdjustedRpc, RpcBias, fit_bias
@@ -211,6 +212,42 @@ def block_adjust(ctx: BenchContext) -> Workload:
     params: dict[str, object] = {"images": n, "control_per_image": per_image,
                                  "ties_per_pair": per_pair}  # fmt: skip
     return Workload(run, items=n, unit="images", params=params)
+
+
+@register(
+    "geometry.pair_match",
+    "Tie points between two overlapping 1000 x 1000 px images: both orthorectified over "
+    "their overlap, harmonised and matched (the CPU route's matcher).",
+)
+def pair_match(ctx: BenchContext) -> Workload:
+    from georeg.geometry.synthetic import flat_heights, photograph, synthetic_block  # noqa: PLC0415
+    from georeg.matching.route import choose_route  # noqa: PLC0415
+    from georeg.pairs import PairImage, match_pair, pair_grid  # noqa: PLC0415
+
+    block = synthetic_block(2, seed=1)
+    heights = flat_heights(block.true[0])
+    pics = photograph(block.true, block.true[0].height_off, seed=3)
+    srcs = [open_rpc_image(f"/vsimem/bench_pair{i}.tif", m, p[np.newaxis])
+            for i, (m, p) in enumerate(zip(block.vendor, pics, strict=True))]  # fmt: skip
+    a, b = (PairImage(s, m) for s, m in zip(srcs, block.vendor, strict=True))
+    grid = pair_grid(a, b, heights)
+    if grid is None:
+        raise RuntimeError("the synthetic images do not overlap")
+    if ctx.quick:  # a quarter of the overlap
+        grid = grid.window(Window(0, 0, grid.width // 2, grid.height // 2))
+    route = choose_route(ctx.device, "cpu")
+
+    def run() -> object:  # one tile: the overlap is about 540 x 1000 px
+        return match_pair(a, b, heights, grid, route)
+
+    def close() -> None:
+        for s in srcs:
+            s.close()
+
+    params: dict[str, object] = {"overlap": f"{grid.width}x{grid.height}",
+                                 "matcher": route.matcher}  # fmt: skip
+    return Workload(run, items=grid.width * grid.height / 1e6, unit="Mpx", close=close,
+                    params=params)  # fmt: skip
 
 
 @register(
