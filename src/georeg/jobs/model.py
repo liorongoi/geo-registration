@@ -1,0 +1,155 @@
+"""The job model the queue works on (SRS section 7; plan, Phase 2).
+
+A job is a list of images. Each image runs its stages in order (ingest, orthorectify,
+mask, match, adjust, verify, export, report: FR-JOB-002); a stage is one or more tasks that
+may run in parallel (one per tile batch when matching), each on a GPU or a CPU worker. A
+stage's tasks become ready when every task of the stage before it is done. Each image
+succeeds or fails on its own (FR-JOB-008).
+
+These are plain values: an orchestrator (:mod:`georeg.jobs.orchestrator`) owns their state
+and hands out copies.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+
+
+class Resource(StrEnum):
+    """What a task runs on. GPU and CPU tasks are scheduled separately (FR-JOB-002)."""
+
+    GPU = "gpu"
+    CPU = "cpu"
+
+
+class JobState(StrEnum):
+    QUEUED = "queued"  # submitted, waiting for a place among the admitted jobs
+    RUNNING = "running"  # admitted: its ready tasks are handed out
+    PAUSED = "paused"  # admitted, but no new task is handed out
+    STOPPED = "stopped"  # ended by a user; can be re-run (FR-JOB-006)
+    DONE = "done"  # every image succeeded or failed
+
+
+class ImageState(StrEnum):
+    WAITING = "waiting"
+    RUNNING = "running"
+    PAUSED = "paused"
+    STOPPED = "stopped"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
+#: Image states that end it (until a re-run).
+IMAGE_ENDED: frozenset[ImageState] = frozenset(
+    {ImageState.STOPPED, ImageState.SUCCEEDED, ImageState.FAILED}
+)
+
+
+class TaskState(StrEnum):
+    BLOCKED = "blocked"  # an earlier stage of its image is not done
+    READY = "ready"
+    LEASED = "leased"  # handed to a worker, which must report before its lease runs out
+    DONE = "done"
+    FAILED = "failed"
+    CANCELLED = "cancelled"  # its image was stopped or failed
+
+
+@dataclass(frozen=True, slots=True)
+class StageSpec:
+    """One stage of an image: ``tasks`` parallel tasks of ``kind`` on ``resource``."""
+
+    kind: str
+    resource: Resource
+    tasks: int = 1
+
+    def __post_init__(self) -> None:
+        if not self.kind:
+            raise ValueError("a stage needs a kind (for example 'match')")
+        if not isinstance(self.tasks, int) or isinstance(self.tasks, bool):
+            raise ValueError(f"stage {self.kind}: a whole number of tasks, got {self.tasks!r}")
+        if self.tasks < 1:
+            raise ValueError(f"stage {self.kind}: at least one task, got {self.tasks}")
+        # A spec read from JSON carries "gpu", not Resource.GPU: check and convert it.
+        object.__setattr__(self, "resource", Resource(self.resource))
+
+
+@dataclass(frozen=True, slots=True)
+class ImageSpec:
+    """An image of a job: its name (unique in the job) and its stages, in order."""
+
+    name: str
+    stages: tuple[StageSpec, ...]
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("an image needs a name")
+        if not self.stages:
+            raise ValueError(f"image {self.name}: no stages")
+
+
+@dataclass(frozen=True, slots=True)
+class JobSpec:
+    """What a user (or the MCP connector, as the user who authorized it) submits."""
+
+    owner: str
+    images: tuple[ImageSpec, ...]
+
+    def __post_init__(self) -> None:
+        if not self.owner:
+            raise ValueError("a job needs an owner")
+        if not self.images:
+            raise ValueError("a job needs at least one image")
+        names = [i.name for i in self.images]
+        if len(set(names)) < len(names):
+            raise ValueError("image names must be unique within a job")
+
+
+@dataclass(frozen=True, slots=True)
+class Lease:
+    """A task handed to a worker: its id, which image and stage it belongs to, and which
+    try. The worker reports or renews within ``lease_s`` seconds of being given (or
+    renewing) it; ``expires_at`` is that moment on the orchestrator's own clock, which
+    need not be the worker's."""
+
+    task_id: str
+    job_id: str
+    image: str
+    stage: int
+    kind: str
+    index: int  # the task's place within its stage (the tile batch)
+    resource: Resource
+    worker: str
+    expires_at: float
+    attempt: int
+    lease_s: float
+
+
+@dataclass(frozen=True, slots=True)
+class ImageStatus:
+    name: str
+    state: ImageState
+    stage: int  # the stage running or next to run; len(stages) once ended
+    tasks_done: int
+    tasks_total: int
+    progress: float  # 0 to 1, the done tasks plus the running tasks' reported fractions
+    message: str  # the current step in plain words (FR-PRG-001), or why it ended
+
+
+@dataclass(frozen=True, slots=True)
+class JobStatus:
+    job_id: str
+    owner: str
+    state: JobState
+    submitted_at: float
+    #: Place among the jobs not yet done or stopped, 0 for the head (FR-PRG-003).
+    position: int | None
+    images: tuple[ImageStatus, ...]
+    #: The decisions and warnings logged for the job, oldest first (FR-PRG-004).
+    events: tuple[str, ...]
+
+    @property
+    def progress(self) -> float:
+        """0 to 1, weighted by task count."""
+        total = sum(i.tasks_total for i in self.images)
+        return sum(i.progress * i.tasks_total for i in self.images) / total

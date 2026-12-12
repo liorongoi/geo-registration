@@ -1,0 +1,117 @@
+"""The orchestration interface: the one way the rest of the app drives the queue.
+
+Every deployment implements it: the single-node and plain-container scheduler, and the
+OpenShift-native layer of Phase 5 (Kueue admission, worker pods). The engine and the API
+only see this interface, and every implementation must pass the same contract tests
+(``tests/contract``), so all of them run jobs the same way (plan, Phase 2).
+
+The rules every implementation keeps:
+
+* **Order** (FR-JOB-005): jobs run strictly in submission order, with no priorities. At most
+  ``max_admitted`` jobs are admitted at once; a worker is given a task of the earliest
+  admitted job that has one ready for its resource, so later jobs only use what the head
+  job cannot.
+* **Leases** (FR-JOB-007, NFR on node failure): a task handed to a worker is leased for
+  ``lease_s`` seconds, and the worker reports with that lease: a report from an earlier
+  try of the task is refused. The worker renews the lease while it works (reporting its progress)
+  and reports the outcome. A lease that runs out puts the task back in the queue, so a lost
+  node costs only its running tasks; after ``max_attempts`` the task, and so its image,
+  fails.
+* **Control** (FR-JOB-006): jobs and single images can be paused, resumed, stopped and
+  deleted; a stopped or done job can be re-run (it joins the end of the queue, and images
+  that succeeded are kept). A worker whose task was stopped or deleted learns it when it
+  next renews or reports (:class:`LeaseLostError`) and drops its work.
+* **Independence** (FR-JOB-008): an image that fails ends only itself.
+
+Users and permissions (who may stop what) belong to the API layer above this one.
+"""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+from georeg.jobs.model import JobSpec, JobStatus, Lease, Resource
+
+
+class JobError(Exception):
+    """A request the queue cannot carry out."""
+
+
+class UnknownJobError(JobError, KeyError):
+    """No such job (or image), or it was deleted."""
+
+    def __str__(self) -> str:  # KeyError would quote the message
+        return str(self.args[0]) if self.args else ""
+
+
+class JobStateError(JobError):
+    """The job or image is not in a state that allows the request."""
+
+
+class LeaseLostError(JobError):
+    """The worker no longer holds this task: its lease ran out, or the task was stopped,
+    deleted or completed. The worker drops its work."""
+
+
+class Orchestrator(Protocol):
+    """Submit, admit, assign tasks and report progress. Times are seconds on the
+    orchestrator's clock."""
+
+    def submit(self, spec: JobSpec) -> str:
+        """Queue a job; returns its id."""
+        ...
+
+    def claim(self, worker: str, resource: Resource) -> Lease | None:
+        """The next task for ``worker``, which runs ``resource`` tasks, leased to it; None
+        when no admitted job has one ready."""
+        ...
+
+    def renew(self, lease: Lease, progress: float | None = None, message: str = "") -> Lease:
+        """Extend the lease and record the task's ``progress`` (0 to 1) and current step in
+        plain words; returns the lease with its new expiry. Raises :class:`LeaseLostError`
+        if this lease (this worker, this try) no longer holds the task."""
+        ...
+
+    def complete(self, lease: Lease) -> None:
+        """The task is done. Raises :class:`LeaseLostError` as :meth:`renew` does."""
+        ...
+
+    def fail(self, lease: Lease, error: str, *, retry: bool = True) -> None:
+        """The task failed with ``error``: it is tried again (unless ``retry`` is False or
+        it has had ``max_attempts``), else its image fails. Raises
+        :class:`LeaseLostError` as :meth:`renew` does."""
+        ...
+
+    def expire(self) -> list[str]:
+        """Put back every task whose lease ran out; returns their ids. Run periodically
+        (and by :meth:`claim`)."""
+        ...
+
+    def pause(self, job_id: str, image: str | None = None) -> None:
+        """Hand out no new task of the job (or of one image of it). Running tasks finish."""
+        ...
+
+    def resume(self, job_id: str, image: str | None = None) -> None: ...
+
+    def stop(self, job_id: str, image: str | None = None) -> None:
+        """End the job (or one image): its tasks are cancelled, running ones included."""
+        ...
+
+    def rerun(self, job_id: str) -> None:
+        """Queue a stopped or done job again, at the end of the queue; images that
+        succeeded are kept, the others start over."""
+        ...
+
+    def delete(self, job_id: str) -> None:
+        """Remove the job; its running tasks are cancelled."""
+        ...
+
+    def log(self, job_id: str, event: str) -> None:
+        """Add a line to the job's event log (FR-PRG-004)."""
+        ...
+
+    def status(self, job_id: str) -> JobStatus: ...
+
+    def jobs(self) -> list[JobStatus]:
+        """Every job, in submission order."""
+        ...
