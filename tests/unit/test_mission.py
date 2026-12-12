@@ -445,6 +445,10 @@ def test_the_site_sets_what_a_mission_leaves_open(tmp_path: Path) -> None:
     assert m.ortho_export is not None
     assert m.ortho_export.outside == "mask"
     assert Mission.model_validate(_mission()).with_site(site).ortho_export is None
+    value_only = {"crs": "EPSG:4326", "nodata": -9999}
+    m = Mission.model_validate(_mission(ortho_export=value_only)).with_site(SiteConfig())
+    assert m.ortho_export is not None
+    assert (m.ortho_export.outside, m.ortho_export.nodata) == ("nodata", -9999)
     assert SiteConfig().ortho_export.outside == "mask"  # no file: masked
     conf.write_text('[ortho_export]\noutside = "transparent"\n')
     with pytest.raises(ValueError, match="outside"):

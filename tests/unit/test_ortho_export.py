@@ -14,7 +14,7 @@ from rasterio.transform import from_origin
 
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid
-from georeg.geometry.ortho_export import _block, _cast, ortho_grid, target_crs, write_ortho
+from georeg.geometry.ortho_export import _block, _cast, _fits, ortho_grid, target_crs, write_ortho
 from georeg.geometry.rpc import InverseResult
 from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model
 from georeg.parsers.rpc import open_image
@@ -56,6 +56,14 @@ def test_a_nodata_value_instead_of_a_mask(image: Path, tmp_path: Path) -> None:
         assert (dst.read(1) == 0).any()
     with pytest.raises(ValueError, match="does not fit uint16"):
         write_ortho(image, MODEL, FLAT, out, crs="EPSG:32636", work=tmp_path, nodata=-1)
+
+
+def test_a_nodata_value_must_fit_the_pixels() -> None:
+    assert _fits(0, np.dtype(np.uint16))
+    assert not _fits(-1, np.dtype(np.uint16))
+    assert not _fits(0.5, np.dtype(np.uint8))
+    assert _fits(-9999, np.dtype(np.float32))
+    assert not _fits(0.1, np.dtype(np.float32))  # float32 holds 0.1 only approximately
 
 
 def test_values_are_rounded_and_kept_in_range() -> None:

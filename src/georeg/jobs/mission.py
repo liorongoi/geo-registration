@@ -153,7 +153,8 @@ class Mission(MissionModel):
             return self
         d = site.ortho_export
         filled = spec.model_copy(update={
-            "outside": spec.outside or d.outside,
+            # A mission that gives a no-data value means it: it is not masked then.
+            "outside": spec.outside or ("nodata" if spec.nodata is not None else d.outside),
             "nodata": d.nodata if spec.nodata is None else spec.nodata,
         })  # fmt: skip
         return self.model_copy(update={"ortho_export": filled})

@@ -137,7 +137,8 @@ def _fits(value: float, dtype: np.dtype) -> bool:
     if np.issubdtype(dtype, np.integer):
         info = np.iinfo(dtype)
         return float(value).is_integer() and info.min <= value <= info.max
-    return bool(np.isfinite(dtype.type(value)))
+    stored = dtype.type(value)
+    return bool(np.isfinite(stored)) and float(stored) == value
 
 
 def write_ortho(
