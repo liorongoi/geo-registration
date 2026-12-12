@@ -7,13 +7,18 @@ keeps its report and, for grades A to C, the corrected RPC in the job's work fol
 
 * for grades A to C, the corrected RPC twice: in the supplier's format and file name when
   it came in a sidecar (``.RPB``, ``_RPC.TXT``, DIMAP ``RPC_*.XML``), and as a standard
-  ``<image>.RPB``; an RPC embedded in a GeoTIFF or NITF is written as the ``.RPB`` only;
+  ``<image>.RPB``; an RPC embedded in a GeoTIFF or NITF goes in the ``.RPB`` and in a copy
+  of the image, ``<image>.tif`` or ``<image>.ntf``, that carries it as the supplier's did;
+* for grades A to C, when the mission asks for it, ``<image>_ortho.tif``: the image
+  orthorectified with its corrected RPC (:mod:`georeg.geometry.ortho_export`);
 * for every grade, the QA JSON ``<image>_qa.json``: the run's report, the files written and
   the job's provenance.
 
 Every file is written through a temporary file and renamed, so a stopped or failed task
-never leaves a half-written output. Input errors (a missing root, an unreadable RPC, an
-unknown matcher) fail the image for good; anything else is tried again.
+never leaves a half-written output. An image copy or orthophoto that cannot be made is
+recorded in the QA JSON with the reason; the RPC files and the QA JSON are still written.
+Input errors (a missing root, an unreadable RPC, an unknown matcher or CRS) fail the image
+for good; anything else is tried again.
 """
 
 from __future__ import annotations
@@ -30,7 +35,7 @@ from typing import Any, Final
 
 import georeg
 from georeg.compute import ComputeDevice, select_device
-from georeg.geometry.ortho_export import OrthoOutput, write_ortho
+from georeg.geometry.ortho_export import OrthoOutput, target_crs, write_ortho
 from georeg.geometry.rpc import RpcModel
 from georeg.jobs.mission import EXPORT, REGISTER, Mission, MissionImage, OrthoExport
 from georeg.jobs.model import Resource
@@ -141,6 +146,8 @@ class MissionTasks:
         lease = ctx.lease
         m = self.mission(lease.job_id)
         img = m.image(lease.image)
+        if m.ortho_export is not None:
+            target_crs(m.ortho_export.crs)  # an unknown CRS fails now, not after the work
         _, work = self._folders(m, lease.job_id, lease.image)
         resolve = self.roots.resolve
         image, ortho = resolve(img.path), resolve(m.ortho)
@@ -191,7 +198,7 @@ class MissionTasks:
         out["rpc_out"] = out["ortho_out"] = None
         if corrected.exists():  # graded A to C (D and F are not exported: FR-OUT-010)
             model = read_rpc_text(corrected)
-            out["rpc_out"] = self._write_rpcs(img, model, folder)
+            out["rpc_out"] = self._write_rpcs(ctx, img, model, folder)
             if (spec := m.ortho_export) is not None:
                 out["ortho_out"] = self._write_ortho(ctx, m, img, spec=spec, model=model,
                                                      folder=folder, work=work)  # fmt: skip
@@ -211,7 +218,9 @@ class MissionTasks:
         with contextlib.suppress(OSError):  # other images' work is still there
             work.parent.rmdir()
 
-    def _write_rpcs(self, img: MissionImage, model: RpcModel, folder: Path) -> dict[str, Any]:
+    def _write_rpcs(
+        self, ctx: TaskContext, img: MissionImage, model: RpcModel, folder: Path
+    ) -> dict[str, Any]:
         """Write the corrected RPC in the supplier's format and as ``<image>.RPB`` (and an
         image copy carrying it, when it came inside the image); the QA JSON's ``rpc_out``
         entry, with each file's stored path."""
@@ -225,14 +234,20 @@ class MissionTasks:
         # An RPC inside a GeoTIFF or NITF: also a copy of the image carrying the corrected
         # one (Lior, 12 Dec), as the supplier delivered it. Other images get none.
         if native is None and (fmt := format_for(image)) in _IMAGE_COPIES:
-            targets.append(("image", image.name, fmt))
+            targets.append(("image", f"{img.name}{image.suffix}", fmt))
         # None: the RPC was embedded (the .RPB carries it), or no image copy was made.
         written: dict[str, Any] = {"native": None, "image": None}
         for role, name, fmt in targets:
             out = folder / name
+            if role == "image":
+                ctx.check()
+                ctx.report(0.05, "copying the image with the corrected RPC inside")
             try:
                 error = atomic_write(out, functools.partial(_write, model, image, fmt))
             except RpcFormatError as exc:
+                if role == "image":  # the RPC files stand without it
+                    written["image"] = {"error": str(exc)}
+                    continue
                 raise PermanentTaskError(str(exc)) from exc
             written[role] = {"path": self.roots.store(out), "format": str(fmt),
                              "format_error_px": error}  # fmt: skip
@@ -270,8 +285,8 @@ class MissionTasks:
 
         try:
             made = atomic_write(out, write)
-        except ValueError as exc:  # an unknown CRS, or a grid too large: the same next time
-            raise PermanentTaskError(f"orthophoto: {exc}") from exc
+        except ValueError as exc:  # a grid too large, edges off the DEM: the RPC files stand
+            return {"error": str(exc)}
         g = made.grid
         return {"path": self.roots.store(out), "crs": spec.crs, "pixel_m": made.pixel_m,
                 "resolution": [g.transform.a, -g.transform.e], "size": [g.width, g.height],

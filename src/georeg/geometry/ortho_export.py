@@ -73,11 +73,14 @@ def _footprint(
     z = np.full(line.shape, model.height_off)
     for _ in range(4):  # the ray meets the terrain: a few passes settle the height
         g = model.image_to_ground(line, samp, z)
-        z = np.where(np.isfinite(g.lon), heights.heights(g.lon, g.lat), z)
+        dem = heights.heights(g.lon, g.lat)
+        z = np.where(np.isfinite(dem), dem, z)  # over a DEM void: the last height stands
     ok = g.converged & np.isfinite(g.lon)
     if not ok.any():
         raise ValueError("the image edges do not project to the ground")
-    return g.lon[ok], g.lat[ok]
+    lon, lat = g.lon[ok], g.lat[ok]
+    # Continuous across the antimeridian (longitudes past 180 then), as the grid needs.
+    return lon[0] + (lon - lon[0] + 180.0) % 360.0 - 180.0, lat
 
 
 def _units_per_metre(crs: CRS, lon: float, lat: float) -> tuple[float, float]:
@@ -141,6 +144,22 @@ def write_ortho(
     ``out``, in ``crs``; ``work`` holds the intermediate tiled GeoTIFF."""
     target = target_crs(crs)
     tmp = work / f"{out.stem}.ortho.tif"
+    try:
+        return _write(image, model, heights, out, tmp, target, pixel_m, progress)
+    finally:
+        tmp.unlink(missing_ok=True)  # the size of the orthophoto, or more
+
+
+def _write(  # noqa: PLR0917 (the private body of write_ortho)
+    image: Path,
+    model: RpcModel,
+    heights: HeightService,
+    out: Path,
+    tmp: Path,
+    target: CRS,
+    pixel_m: float | None,
+    progress: Callable[[float], None] | None,
+) -> OrthoOutput:
     with rasterio.open(image) as src:
         grid, pixel_m = ortho_grid(model, heights, (src.height, src.width), target, pixel_m)
         dtype = np.dtype(src.dtypes[0])
@@ -166,7 +185,6 @@ def write_ortho(
         rasterio.shutil.copy(tmp, out, driver="COG", COMPRESS="DEFLATE", LEVEL="1", PREDICTOR="YES",
                              BLOCKSIZE=str(TILE), RESAMPLING="AVERAGE",
                              BIGTIFF="IF_SAFER", NUM_THREADS="ALL_CPUS")  # fmt: skip
-    tmp.unlink()
     return OrthoOutput(grid, pixel_m, covered / (grid.width * grid.height))
 
 

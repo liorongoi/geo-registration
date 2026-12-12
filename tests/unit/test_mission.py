@@ -24,6 +24,7 @@ from georeg import cli
 from georeg.coordinator.api import create_app, missing_files
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
+from georeg.geometry.ortho_export import write_ortho
 from georeg.geometry.rpc import RpcModel
 from georeg.geometry.synthetic import (
     SMALL_SCENE,
@@ -39,13 +40,15 @@ from georeg.jobs import (
     Orchestrator,
     PermanentTaskError,
     Resource,
+    TaskCancelledError,
     TaskContext,
     Worker,
+    registration,
 )
 from georeg.jobs.mission import EXPORT, REGISTER, Mission
 from georeg.jobs.registration import MissionTasks, _device, native_rpc
 from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
-from georeg.parsers.rpc import open_image, read_rpc, rpc_to_text
+from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc, rpc_to_text
 from georeg.parsers.rpc_write import RpcFormat, rpc_to_rpb
 from georeg.pipeline import RegisterParams
 
@@ -387,6 +390,47 @@ def test_ortho_pixel_size_and_crs(roots: StorageRoots) -> None:
     images = q.status(job_id).images
     assert {i.state for i in images} == {ImageState.FAILED}
     assert all("unknown CRS" in i.message for i in images), [i.message for i in images]
+
+
+def test_extra_outputs_that_fail_leave_the_rest(
+    roots: StorageRoots, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An image copy or orthophoto that cannot be made is noted in the QA JSON; the RPC
+    files and the QA JSON are still written. A stopped orthophoto leaves no large file."""
+    real = registration._write
+
+    def no_copy(model: RpcModel, image: Path, fmt: RpcFormat, out: Path) -> float:
+        if fmt is RpcFormat.GEOTIFF:
+            raise RpcFormatError("eo.tif: not a GeoTIFF")
+        return real(model, image, fmt, out)
+
+    def no_ortho(*a: Any, work: Path, progress: Any, **kw: Any) -> Any:
+        (work / "big.ortho.tif").write_text("x")
+        raise ValueError("an orthophoto of 9 x 9 pixels is too large")
+
+    monkeypatch.setattr("georeg.jobs.registration._write", no_copy)
+    monkeypatch.setattr("georeg.jobs.registration.write_ortho", no_ortho)
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, ortho_export={"crs": "EPSG:32636"})
+    _run(q, MissionTasks(q, roots))
+    assert q.status(job_id).state is JobState.DONE
+    folder = roots.resolve("outputs:runs") / job_id / "eo"
+    qa = json.loads((folder / "eo_qa.json").read_text())
+    assert qa["rpc_out"]["image"] == {"error": "eo.tif: not a GeoTIFF"}
+    assert qa["ortho_out"] == {"error": "an orthophoto of 9 x 9 pixels is too large"}
+    assert sorted(p.name for p in folder.iterdir()) == ["eo.RPB", "eo_qa.json"]
+
+
+def test_a_stopped_orthophoto_leaves_no_temporary_file(tmp_path: Path, share: Path) -> None:
+    heights = HeightService.from_dem(Grid(DEM.astype(np.float32), DEM_T), None)
+
+    def stop(done: float) -> None:
+        raise TaskCancelledError("t")
+
+    with pytest.raises(TaskCancelledError):
+        write_ortho(share / "inputs" / "eo.tif", MODEL, heights, tmp_path / "o.tif",
+                    crs="EPSG:32636", work=tmp_path, progress=stop)  # fmt: skip
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize("bad", [{"crs": "32636"}, {"crs": "EPSG:4326", "pixel_m": 0},
