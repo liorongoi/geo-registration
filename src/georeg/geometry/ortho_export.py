@@ -1,0 +1,200 @@
+"""An orthorectified copy of a whole image: every band, through the (corrected) RPC and
+the DEM, onto a north-up grid in the CRS the user chose (SRS FR-CRS-003), written as a
+Cloud-Optimized GeoTIFF.
+
+The grid covers the image's footprint on the DEM. Its pixel is the image's own ground
+sample distance at the scene centre unless the mission sets one, in metres on the ground;
+it is converted to the CRS's units where the footprint lies (degrees for EPSG:4326, and
+the map scale for Web Mercator), so the copy keeps the image's resolution in any CRS.
+
+The work is done in blocks of the output: each block's ground positions, heights and image
+positions are computed once and every band is resampled at them (Keys cubic, as GDAL's
+"cubic"). Blocks the image does not reach are skipped. Pixels outside the image or over
+its no-data are left out through the file's mask, so no valid pixel value is given up as a
+no-data marker.
+"""
+
+from __future__ import annotations
+
+import math
+import warnings
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import rasterio
+import rasterio.shutil
+import rasterio.warp
+from rasterio.crs import CRS
+from rasterio.errors import CRSError
+from rasterio.transform import Affine
+from rasterio.windows import Window
+
+from georeg.geometry.height import M_PER_DEG, HeightService
+from georeg.geometry.ortho import WGS84, Resampling, TargetGrid, ground_coordinates, resample
+from georeg.geometry.rpc import RpcModel, gsd_m
+
+#: Output blocks, in pixels: a multiple of the COG tile.
+BLOCK = 1024
+TILE = 512
+#: Points per image edge used to trace the footprint.
+_EDGE_POINTS = 33
+
+
+@dataclass(frozen=True, slots=True)
+class OrthoOutput:
+    grid: TargetGrid
+    #: The ground pixel size asked for (or the image's own), in metres.
+    pixel_m: float
+    #: Share of the grid's pixels the image covers.
+    coverage: float
+
+
+def target_crs(code: str) -> CRS:
+    """``code`` (such as "EPSG:32636") as a CRS; ValueError if PROJ does not know it."""
+    try:
+        crs = CRS.from_user_input(code)
+    except CRSError as exc:
+        raise ValueError(f"unknown CRS {code!r}") from exc
+    if not (crs.is_geographic or crs.is_projected):
+        raise ValueError(f"{code} is not a map CRS")
+    return crs
+
+
+def _footprint(
+    model: RpcModel, heights: HeightService, size: tuple[int, int]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Longitude and latitude of points along the image's edges, on the DEM."""
+    h, w = size[0] - 1.0, size[1] - 1.0
+    t = np.linspace(0.0, 1.0, _EDGE_POINTS)
+    line = np.concatenate([0 * t, t * h, h + 0 * t, (1 - t) * h])
+    samp = np.concatenate([t * w, w + 0 * t, (1 - t) * w, 0 * t])
+    z = np.full(line.shape, model.height_off)
+    for _ in range(4):  # the ray meets the terrain: a few passes settle the height
+        g = model.image_to_ground(line, samp, z)
+        z = np.where(np.isfinite(g.lon), heights.heights(g.lon, g.lat), z)
+    ok = g.converged & np.isfinite(g.lon)
+    if not ok.any():
+        raise ValueError("the image edges do not project to the ground")
+    return g.lon[ok], g.lat[ok]
+
+
+def _units_per_metre(crs: CRS, lon: float, lat: float) -> tuple[float, float]:
+    """The CRS's units per ground metre east and north at (lon, lat)."""
+    d = 1.0 / M_PER_DEG  # one metre north, in degrees
+    e = d / math.cos(math.radians(lat))  # one metre east
+    xs, ys = rasterio.warp.transform(WGS84, crs, [lon, lon + e, lon], [lat, lat, lat + d])
+    return math.hypot(xs[1] - xs[0], ys[1] - ys[0]), math.hypot(xs[2] - xs[0], ys[2] - ys[0])
+
+
+def ortho_grid(
+    model: RpcModel,
+    heights: HeightService,
+    size: tuple[int, int],
+    crs: CRS,
+    pixel_m: float | None = None,
+) -> tuple[TargetGrid, float]:
+    """The north-up grid in ``crs`` that covers an image of ``size`` (rows, columns), with
+    pixels of ``pixel_m`` metres on the ground (default: the image's own GSD); and that
+    pixel size."""
+    lon, lat = _footprint(model, heights, size)
+    clon, clat = float(np.mean(lon)), float(np.mean(lat))
+    if pixel_m is None:
+        pixel_m = gsd_m(model, float(heights.heights([clon], [clat])[0]))
+    if not (math.isfinite(pixel_m) and pixel_m > 0):
+        raise ValueError(f"pixel size must be a positive number of metres, got {pixel_m}")
+    sx, sy = _units_per_metre(crs, clon, clat)
+    rx, ry = pixel_m * sx, pixel_m * sy
+    x, y = rasterio.warp.transform(WGS84, crs, lon, lat)
+    # Snap to whole pixels of the grid's own resolution, so tiles of one job line up.
+    x0, x1 = math.floor(min(x) / rx) * rx, math.ceil(max(x) / rx) * rx
+    y0, y1 = math.floor(min(y) / ry) * ry, math.ceil(max(y) / ry) * ry
+    width, height = round((x1 - x0) / rx), round((y1 - y0) / ry)
+    if width * height > 2**34:
+        raise ValueError(f"an orthophoto of {width} x {height} pixels is too large")
+    return TargetGrid(crs, Affine(rx, 0.0, x0, 0.0, -ry, y1), width, height), pixel_m
+
+
+def _cast(values: np.ndarray, dtype: np.dtype) -> np.ndarray:
+    """Resampled float values as ``dtype``, rounded and kept in its range (cubic
+    resampling overshoots at edges)."""
+    if np.issubdtype(dtype, np.integer):
+        info = np.iinfo(dtype)
+        values = np.clip(np.rint(values), info.min, info.max)
+    out: np.ndarray = np.nan_to_num(values, nan=0.0).astype(dtype, copy=False)
+    return out
+
+
+def write_ortho(
+    image: Path,
+    model: RpcModel,
+    heights: HeightService,
+    out: Path,
+    *,
+    crs: str,
+    pixel_m: float | None = None,
+    work: Path,
+    progress: Callable[[float], None] | None = None,
+) -> OrthoOutput:
+    """Orthorectify every band of ``image`` with ``model`` and ``heights`` into the COG
+    ``out``, in ``crs``; ``work`` holds the intermediate tiled GeoTIFF."""
+    target = target_crs(crs)
+    tmp = work / f"{out.stem}.ortho.tif"
+    with rasterio.open(image) as src:
+        grid, pixel_m = ortho_grid(model, heights, (src.height, src.width), target, pixel_m)
+        dtype = np.dtype(src.dtypes[0])
+        profile = {"driver": "GTiff", "width": grid.width, "height": grid.height,
+                   "count": src.count, "dtype": dtype, "crs": grid.crs,
+                   "transform": grid.transform, "tiled": True, "blockxsize": TILE,
+                   "blockysize": TILE, "compress": "ZSTD", "zstd_level": 1,
+                   "bigtiff": "IF_SAFER", "num_threads": "ALL_CPUS"}  # fmt: skip
+        blocks = [Window(c, r, min(BLOCK, grid.width - c), min(BLOCK, grid.height - r))
+                  for r in range(0, grid.height, BLOCK)
+                  for c in range(0, grid.width, BLOCK)]  # fmt: skip
+        covered = 0
+        with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True), rasterio.open(tmp, "w", **profile) as dst:
+            for i, win in enumerate(blocks):
+                covered += _block(src, model=model, heights=heights, grid=grid, win=win,
+                                  dst=dst, dtype=dtype)  # fmt: skip
+                if progress is not None:
+                    progress((i + 1) / len(blocks))
+    # DEFLATE, which every GIS reads, at level 1: much faster to write than the default 6,
+    # for a file a little larger; compressed on every core.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", rasterio.errors.NotGeoreferencedWarning)
+        rasterio.shutil.copy(tmp, out, driver="COG", COMPRESS="DEFLATE", LEVEL="1", PREDICTOR="YES",
+                             BLOCKSIZE=str(TILE), RESAMPLING="AVERAGE",
+                             BIGTIFF="IF_SAFER", NUM_THREADS="ALL_CPUS")  # fmt: skip
+    tmp.unlink()
+    return OrthoOutput(grid, pixel_m, covered / (grid.width * grid.height))
+
+
+def _block(
+    src: rasterio.io.DatasetReader,
+    *,
+    model: RpcModel,
+    heights: HeightService,
+    grid: TargetGrid,
+    win: Window,
+    dst: rasterio.io.DatasetWriter,
+    dtype: np.dtype,
+) -> int:
+    """Write one block of the orthophoto; the number of its pixels the image covers."""
+    part = grid.window(win)
+    lon, lat = ground_coordinates(part)
+    line, samp = model.ground_to_image(lon, lat, heights.heights(lon, lat))
+    inside = (line > -1) & (line < src.height) & (samp > -1) & (samp < src.width)
+    mask = np.zeros(line.shape, dtype=bool)
+    if inside.any():
+        line[~inside] = np.nan  # outside: not read, not resampled
+        data = np.empty((src.count, *line.shape), dtype=dtype)
+        mask[:] = True
+        for b in range(src.count):
+            values, valid = resample(src, line, samp, band=b + 1, method=Resampling.CUBIC)
+            mask &= valid
+            data[b] = _cast(values, dtype)
+        data[:, ~mask] = 0
+        dst.write(data, window=win)
+    dst.write_mask(np.where(mask, 255, 0).astype(np.uint8), window=win)
+    return int(mask.sum())

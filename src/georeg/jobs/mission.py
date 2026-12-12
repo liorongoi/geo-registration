@@ -9,7 +9,9 @@ image runs two stages,
    (:func:`georeg.pipeline.register`): on a GPU worker when one is on line and on a CPU
    worker otherwise; only on a GPU or only on a CPU when the mission names that route;
 2. ``export`` (one task, CPU): write the corrected RPC and the QA JSON to the output folder
-   (:mod:`georeg.jobs.registration`).
+   (:mod:`georeg.jobs.registration`); when the RPC came inside the image, also a copy of the
+   image carrying the corrected one; and when the mission asks for it, an orthorectified
+   copy of the image (:mod:`georeg.geometry.ortho_export`).
 
 The mission travels with the job as its payload, in JSON, so every worker reads the same
 mission from the queue.
@@ -93,6 +95,18 @@ class MissionImage(MissionModel):
         return data
 
 
+class OrthoExport(MissionModel):
+    """An orthorectified copy of each image graded A to C, made with its corrected RPC and
+    the DEM: every band, as a Cloud-Optimized GeoTIFF."""
+
+    #: The CRS, chosen by the user (SRS FR-CRS-003: EPSG:4326, a WGS 84 / UTM zone,
+    #: EPSG:3857 or any EPSG code); never picked for them. Checked by the worker, which has
+    #: PROJ.
+    crs: Annotated[str, Field(pattern=r"^EPSG:[0-9]{4,6}$")]
+    #: The pixel size on the ground, in metres; None keeps the image's own (Lior, 12 Dec).
+    pixel_m: Annotated[float, Field(gt=0, le=1000, allow_inf_nan=False)] | None = None
+
+
 class Mission(MissionModel):
     owner: Name
     images: Annotated[tuple[MissionImage, ...], Field(min_length=1, max_length=MAX_IMAGES)]
@@ -110,6 +124,8 @@ class Mission(MissionModel):
     #: matcher's name is checked by the worker: the coordinator does not load the matchers.
     route: Literal["auto", "cpu", "gpu"] | None = None
     matcher: Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{0,39}$")] | None = None
+    #: An orthorectified copy of each image, if asked for.
+    ortho_export: OrthoExport | None = None
 
     _by_name: dict[str, MissionImage] = PrivateAttr(default_factory=dict)
 

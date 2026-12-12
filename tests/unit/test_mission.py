@@ -24,6 +24,7 @@ from georeg import cli
 from georeg.coordinator.api import create_app, missing_files
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
+from georeg.geometry.rpc import RpcModel
 from georeg.geometry.synthetic import (
     SMALL_SCENE,
     ground_points,
@@ -279,6 +280,10 @@ def _assert_corrected(path: Path, share: Path) -> None:
     shutil.copyfile(share / "inputs" / "side.tif", image)
     model = read_rpc(image)
     image.unlink()
+    _assert_model(model)
+
+
+def _assert_model(model: RpcModel) -> None:
     lon, lat, h = ground_points(MODEL, 200)
     got, want = model.ground_to_image(lon, lat, h), MODEL.ground_to_image(lon, lat, h)
     assert np.hypot(got[0] - want[0], got[1] - want[1]).max() < 0.1
@@ -299,6 +304,12 @@ def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path) -> None:
     assert qa["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
     assert qa["rpc_out"]["native"] is None
     assert qa["rpc_out"]["rpb"]["path"] == f"outputs:runs/{job_id}/eo/eo.RPB"
+    # ... and a copy of the image carries it inside, as the supplier delivered it.
+    assert qa["rpc_out"]["image"]["path"] == f"outputs:runs/{job_id}/eo/eo.tif"
+    assert qa["rpc_out"]["image"]["format"] == "geotiff"
+    _assert_model(read_rpc(out / "eo" / "eo.tif"))
+    with open_image(out / "eo" / "eo.tif") as copy, open_image(share / "inputs" / "eo.tif") as src:
+        assert np.array_equal(copy.read(), src.read())  # every pixel as it was
     assert qa["job"]["image"] == "inputs:eo.tif"
     assert qa["job"]["owner"] == "ana"
     assert qa["job"]["engine"].startswith("georeg ")
@@ -307,20 +318,99 @@ def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path) -> None:
     side = json.loads((out / "side" / "side_qa.json").read_text())
     assert side["rpc_out"]["native"] == side["rpc_out"]["rpb"]
     assert side["rpc_out"]["native"]["format"] == "rpb"
+    assert side["rpc_out"]["image"] is None  # a sidecar RPC: no image copy
+    assert qa["ortho_out"] is None  # not asked for
     assert sorted(p.name for p in (out / "side").iterdir()) == ["side.RPB", "side_qa.json"]
     _assert_corrected(out / "side" / "side.RPB", share)
     assert any("eo: graded A, CE90" in e and "(cpu route, sift)" in e for e in status.events)
 
 
+def test_an_orthorectified_copy(roots: StorageRoots, share: Path) -> None:
+    """Lior, 12 Dec: an option to export each image orthorectified, with its corrected RPC
+    and the DEM, at the image's own resolution unless the mission sets one; a COG in the
+    CRS the user picked (SRS FR-CRS-003)."""
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, ortho_export={"crs": "EPSG:32636"})
+    _run(q, MissionTasks(q, roots))
+    folder = roots.resolve("outputs:runs") / job_id / "eo"
+    qa = json.loads((folder / "eo_qa.json").read_text())
+    got = qa["ortho_out"]
+    assert got["path"] == f"outputs:runs/{job_id}/eo/eo_ortho.tif"
+    assert (got["crs"], got["format"], got["resampling"]) == ("EPSG:32636", "COG", "cubic")
+    assert got["pixel_m"] == pytest.approx(qa["gsd_m"], rel=0.02)  # the image's own
+    assert got["coverage"] > 0.5
+    with rasterio.open(folder / "eo_ortho.tif") as dst:
+        assert dst.tags(ns="IMAGE_STRUCTURE")["LAYOUT"] == "COG"
+        assert dst.crs == CRS.from_epsg(32636)
+        assert dst.res == pytest.approx(got["resolution"])
+        assert (dst.count, dst.dtypes[0]) == (1, "float32")
+        mine = _on_reference(dst, share)
+    with rasterio.open(share / "refs" / "ortho.tif") as ref:
+        truth = ref.read(1)
+    # Made with the corrected RPC, it lies on the reference; the vendor's is 3 m off.
+    ok = np.isfinite(mine) & np.isfinite(truth)
+    assert ok.mean() > 0.3
+    err = np.median(np.abs(mine[ok] - truth[ok]))
+    assert err < 0.1 * np.std(truth[ok]), err
+    assert sorted(p.name for p in folder.iterdir()) == ["eo.RPB", "eo.tif", "eo_ortho.tif",
+                                                        "eo_qa.json"]  # fmt: skip
+
+
+def _on_reference(dst: Any, share: Path) -> np.ndarray:
+    """``dst``'s first band resampled onto the reference orthophoto's grid, NaN outside."""
+    with rasterio.open(share / "refs" / "ortho.tif") as ref:
+        out = np.full((ref.height, ref.width), np.nan, dtype=np.float32)
+        rasterio.warp.reproject(
+            np.where(dst.read_masks(1) > 0, dst.read(1), np.nan), out,
+            src_transform=dst.transform, src_crs=dst.crs, dst_transform=ref.transform,
+            dst_crs=ref.crs, src_nodata=np.nan, dst_nodata=np.nan,
+            resampling=rasterio.enums.Resampling.bilinear,
+        )  # fmt: skip
+    return out
+
+
+def test_ortho_pixel_size_and_crs(roots: StorageRoots) -> None:
+    """A pixel size set in metres becomes degrees in EPSG:4326; an unknown CRS fails the
+    image for good."""
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, ortho_export={"crs": "EPSG:4326", "pixel_m": 2.0})
+    _run(q, MissionTasks(q, roots))
+    got = json.loads((roots.resolve("outputs:runs") / job_id / "eo" / "eo_qa.json")
+                     .read_text())["ortho_out"]  # fmt: skip
+    lat = 31.77
+    assert got["resolution"][1] == pytest.approx(2.0 / 111_320, rel=1e-3)
+    assert got["resolution"][0] == pytest.approx(2.0 / (111_320 * np.cos(np.radians(lat))),
+                                                 rel=1e-2)  # fmt: skip
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, ortho_export={"crs": "EPSG:999999"})
+    _run(q, MissionTasks(q, roots))
+    images = q.status(job_id).images
+    assert {i.state for i in images} == {ImageState.FAILED}
+    assert all("unknown CRS" in i.message for i in images), [i.message for i in images]
+
+
+@pytest.mark.parametrize("bad", [{"crs": "32636"}, {"crs": "EPSG:4326", "pixel_m": 0},
+                                 {"crs": "EPSG:4326", "pixel_m": "nan"}, {}])  # fmt: skip
+def test_ortho_options_are_checked(bad: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        Mission.model_validate(_mission(ortho_export=bad))
+
+
 def test_a_failed_grade_exports_no_rpc(roots: StorageRoots) -> None:
     """FR-OUT-010: an image graded D or F gets its QA JSON and no corrected RPC."""
     q = MemoryOrchestrator()
-    job_id = _submit(q, roots, vendor_ce90_m=0.001)  # every correction is "too large"
+    job_id = _submit(
+        q,
+        roots,
+        vendor_ce90_m=0.001,  # every correction is "too large"
+        ortho_export={"crs": "EPSG:32636"},
+    )
     _run(q, MissionTasks(q, roots))
     folder = roots.resolve("outputs:runs") / job_id / "eo"
     qa = json.loads((folder / "eo_qa.json").read_text())
     assert qa["grade"] in {"D", "F"}
     assert qa["rpc_out"] is None
+    assert qa["ortho_out"] is None  # not for a grade D or F, even when asked for
     assert qa["rpc_error"] is None  # none is due
     assert [p.name for p in folder.iterdir()] == ["eo_qa.json"]
 
