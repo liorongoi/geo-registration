@@ -327,8 +327,10 @@ def test_check_fails_a_baseline_benchmark_that_cannot_run(
 def test_every_cpu_benchmark_runs_in_quick_mode(bench: Benchmark) -> None:
     if (why := bench.missing()) is not None:
         pytest.skip(why)  # for example the persistent queue's, without a database
-    res = run_one(bench, BenchContext(CPU, quick=True), QUICK_CONFIG)
-    assert res.summary.n >= QUICK_CONFIG.min_reps
+    # One call proves it runs; the coverage run executes the kernels in plain Python.
+    once = RunConfig(warmup=0, min_reps=1, max_reps=1, min_time=0.0)
+    res = run_one(bench, BenchContext(CPU, quick=True), once)
+    assert res.summary.n == 1
     assert res.throughput > 0
     assert res.params
 
