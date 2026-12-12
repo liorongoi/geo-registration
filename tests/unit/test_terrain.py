@@ -18,7 +18,8 @@ from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
 from georeg.geometry.rpc import RpcModel
 from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model, texture
-from georeg.pipeline import RegisterParams, RegisterResult, open_image, register
+from georeg.parsers.rpc import open_image
+from georeg.pipeline import RegisterParams, RegisterResult, register
 from georeg.qa.grade import Grade
 
 #: DEM posts of about 50 m over the 1 km scene; 700 m of relief.

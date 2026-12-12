@@ -76,6 +76,17 @@ def unit_cube(n: int, *, mid: bool = False) -> tuple[F64, F64, F64]:
     return u, v, w
 
 
+def max_image_difference(model: RpcModel, other: RpcModel, n: int = 11) -> float:
+    """Largest (line, sample) difference, in pixels, between two models over ``model``'s
+    validity box (an n^3 grid)."""
+    u, v, w = unit_cube(n)
+    lon = u * model.lon_scale + model.lon_off
+    lat = v * model.lat_scale + model.lat_off
+    h = w * model.height_scale + model.height_off
+    a, b = model.ground_to_image(lon, lat, h), other.ground_to_image(lon, lat, h)
+    return float(max(np.max(np.abs(a[0] - b[0])), np.max(np.abs(a[1] - b[1]))))
+
+
 def rpc_terms(u: F64, v: F64, w: F64) -> F64:
     """(n, 20) RPC00B terms at normalised (lon, lat, height), in :func:`_poly4`'s order."""
     uv, uw, vw, uu, vv, ww = u * v, u * w, v * w, u * u, v * v, w * w

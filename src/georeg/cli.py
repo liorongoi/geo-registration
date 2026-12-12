@@ -2,10 +2,12 @@
 
 ``georeg register IMAGE ORTHO --dem TILE [TILE ...] --vendor-ce90 M`` runs one image
 through the whole chain (orthorectify, match, fit the RPC bias, verify, grade) and writes
-a JSON report. With ``--rpc-out`` it also writes the corrected RPC as ``_RPC.TXT`` text,
-for grades A to C only (removing any older file there otherwise). The exit status is 0
-for grades A to C, 2 for D and F, and 1 on errors, including a corrected RPC that was
-asked for but could not be written.
+a JSON report. With ``--rpc-out`` it also writes the corrected RPC, in the format its file
+name says (``_RPC.TXT`` or ``.rpc`` text, ``.RPB``, a GeoTIFF or NITF copy of the image, or
+a copy of its DIMAP ``RPC_*.XML``;
+see :mod:`georeg.parsers.rpc_write`), for grades A to C only (removing any older file
+there otherwise). The exit status is 0 for grades A to C, 2 for D and F, and 1 on errors,
+including a corrected RPC that was asked for but could not be written.
 """
 
 from __future__ import annotations
@@ -25,14 +27,14 @@ from georeg.geometry.height import HeightService
 from georeg.geometry.ortho import Band
 from georeg.geometry.rpc import RpcModel
 from georeg.parsers.metadata import image_band, read_metadata
-from georeg.parsers.rpc import RpcFormatError, read_rpc, read_rpc_text, rpc_to_text
+from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc, read_rpc_text
+from georeg.parsers.rpc_write import IMAGE_COPY, check_image_copy, format_for, write_rpc
 from georeg.pipeline import (
     AoiResult,
     RegisterParams,
     RegisterResult,
     corrected_rpc,
     footprint_bounds,
-    open_image,
     register,
     write_crop,
 )
@@ -137,9 +139,19 @@ def _bands(text: str) -> Band:
     return values[0] if len(values) == 1 else (values[0], values[1], values[2])
 
 
-def cmd_register(args: argparse.Namespace) -> int:
+def _input_files(args: argparse.Namespace) -> list[Path]:
+    """The input files that exist, with every file GDAL reads with the image (its RPC
+    sidecar, DIMAP ``RPC_*.XML``, vendor metadata)."""
     given = (args.image, args.rpc, args.ortho, *args.dem, args.geoid)
     inputs = [p for p in given if p is not None and p.exists()]
+    if args.image.exists():
+        with open_image(args.image) as src:
+            inputs += [Path(f) for f in src.files]
+    return inputs
+
+
+def cmd_register(args: argparse.Namespace) -> int:
+    inputs = _input_files(args)
     outputs = [p for p in (args.rpc_out, args.crop_out) if p is not None]
     for o in outputs:
         # samefile, not path equality: macOS and Windows file names ignore case.
@@ -150,6 +162,12 @@ def cmd_register(args: argparse.Namespace) -> int:
         raise ValueError("--rpc-out, --crop-out and --out must be different files")
     if args.crop_out and args.rpc_scope != RpcScope.AOI:
         raise ValueError("--crop-out goes with --rpc-scope aoi")
+    fmt = format_for(args.rpc_out) if args.rpc_out else None
+    if fmt in IMAGE_COPY:
+        if args.rpc_scope == RpcScope.AOI:
+            raise ValueError("scope aoi: the image carrying the RPC is the crop (--crop-out); "
+                             "give --rpc-out a .txt, .rpc or .rpb name")  # fmt: skip
+        check_image_copy(fmt, args.image)  # before the run, not after it
     aoi = Aoi.parse(args.aoi) if args.aoi else None
     for o in outputs:
         # Whatever happens next, no earlier run's output stays there looking current.
@@ -181,11 +199,16 @@ def cmd_register(args: argparse.Namespace) -> int:
     return status
 
 
-def _atomic(path: Path, write: Callable[[Path], object]) -> None:
+def _atomic[T](path: Path, write: Callable[[Path], T]) -> T:
     """Write through a temporary file, then rename: never a half-written output."""
     tmp = path.with_name(path.name + ".tmp")
-    write(tmp)
+    try:
+        result = write(tmp)
+    except BaseException:
+        tmp.unlink(missing_ok=True)  # an image copy can be large
+        raise
     tmp.replace(path)
+    return result
 
 
 def _write_outputs(
@@ -196,6 +219,8 @@ def _write_outputs(
     entry: dict[str, Any] = {
         "path": None,
         "crop_path": None,
+        "format": None,
+        "format_error_px": None,
         "fold_error_px": None,
         "review": result.grade.review,
         "shift_only": result.shift_only,
@@ -211,8 +236,15 @@ def _write_outputs(
         entry["error"] = f"fold is off by {folded.max_error_px:.3g} px"
         return entry
     if args.rpc_out:
-        _atomic(args.rpc_out, lambda p: p.write_text(rpc_to_text(folded.model)))
+        fmt = format_for(args.rpc_out)
+        try:
+            error = _atomic(args.rpc_out, lambda p: write_rpc(folded.model, p, args.image, fmt))
+        except (RpcFormatError, OSError) as e:  # the run's report still goes out
+            entry["error"] = f"{type(e).__name__}: {e}" if isinstance(e, OSError) else str(e)
+            return entry
         entry["path"] = str(args.rpc_out)
+        entry["format"] = str(fmt)
+        entry["format_error_px"] = error
     if args.crop_out and crop is not None:
         _atomic(args.crop_out, lambda p: write_crop(args.image, p, crop, folded.model,
                                                     nodata=args.nodata))  # fmt: skip
@@ -252,7 +284,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--rpc-out",
         type=Path,
         metavar="PATH",
-        help="write the corrected RPC (_RPC.TXT text); grades A to C only. Scope aoi: "
+        help="write the corrected RPC, as its name says: _RPC.TXT or .rpc text, .RPB, or a "
+        "copy of a GeoTIFF (.tif) or NITF (.ntf) image or of its DIMAP RPC_*.XML (.xml); "
+        "grades A to C only. Scope aoi: "
         "the RPC of the cropped image (see --crop-out), not of the input image",
     )
     sp.add_argument(

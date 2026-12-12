@@ -55,6 +55,7 @@ from georeg.matching.route import (
     fallback_route,
 )
 from georeg.parsers.metadata import SensorMetadata, image_band, read_metadata
+from georeg.parsers.rpc import open_image
 from georeg.preprocess.masks import nodata_weight
 from georeg.preprocess.radiometry import harmonise
 from georeg.qa.grade import Grade, GradeInputs, GradeParams, GradeResult, grade
@@ -213,13 +214,6 @@ class AoiResult:
     #: otherwise, or when nothing was fitted.
     crop: tuple[int, int, int, int] | None = None
     frame: RpcModel | None = None
-
-
-def open_image(path: str | Path) -> DatasetReader:
-    """Open a raw image: it has an RPC, not a geotransform, so GDAL's warning is expected."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        return rasterio.open(path)
 
 
 def write_crop(

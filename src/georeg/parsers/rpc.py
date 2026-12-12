@@ -26,6 +26,7 @@ from typing import Final
 
 import rasterio
 from rasterio.errors import NotGeoreferencedWarning
+from rasterio.io import DatasetReader
 
 from georeg.geometry.rpc import COEFFS, N_TERMS, SCALARS, RpcModel
 
@@ -33,11 +34,11 @@ from georeg.geometry.rpc import COEFFS, N_TERMS, SCALARS, RpcModel
 MAX_TEXT_BYTES: Final = 256 * 1024
 
 #: RPC field -> GDAL RPC metadata key, for the ten offsets and scales.
-_GDAL_KEYS: Final = {s: s.replace("lon_", "long_").upper() for s in SCALARS}
+GDAL_KEYS: Final = {s: s.replace("lon_", "long_").upper() for s in SCALARS}
 #: Coefficient field -> GDAL key (``line_num`` -> ``LINE_NUM_COEFF``).
 _COEFF_KEYS: Final = {c: f"{c.upper()}_COEFF" for c in COEFFS}
 #: Single-value keys of ``_RPC.TXT`` text, in the order it is written.
-_SCALAR_TEXT_KEYS: Final = (*_GDAL_KEYS.values(), "ERR_BIAS", "ERR_RAND")
+_SCALAR_TEXT_KEYS: Final = (*GDAL_KEYS.values(), "ERR_BIAS", "ERR_RAND")
 #: Keys read from ``_RPC.TXT`` text; anything else is ignored.
 _TEXT_KEYS: Final = frozenset(
     [*_SCALAR_TEXT_KEYS] + [f"{k}_{i}" for k in _COEFF_KEYS.values() for i in range(1, N_TERMS + 1)]
@@ -66,7 +67,7 @@ def _number(key: str, raw: str) -> float:
 def rpc_from_gdal_metadata(md: Mapping[str, str]) -> RpcModel:
     """Build a model from GDAL's ``RPC`` metadata domain (``LINE_OFF``, ...)."""
     try:
-        scalars = {f: _number(k, md[k]) for f, k in _GDAL_KEYS.items()}
+        scalars = {f: _number(k, md[k]) for f, k in GDAL_KEYS.items()}
         coeffs = {}
         for f, k in _COEFF_KEYS.items():
             parts = md[k].split()
@@ -93,7 +94,7 @@ def rpc_from_gdal_metadata(md: Mapping[str, str]) -> RpcModel:
 
 def rpc_to_gdal_metadata(model: RpcModel) -> dict[str, str]:
     """The inverse of :func:`rpc_from_gdal_metadata`, with values at full precision."""
-    md = {k: repr(getattr(model, f)) for f, k in _GDAL_KEYS.items()}
+    md = {k: repr(getattr(model, f)) for f, k in GDAL_KEYS.items()}
     for i, k in enumerate(_COEFF_KEYS.values()):
         md[k] = " ".join(repr(float(x)) for x in model.coeffs[:, i])
     for f in ("err_bias", "err_rand"):
@@ -167,17 +168,21 @@ def _sidecar(image: Path) -> Path | None:
     return next((by_lower[n] for n in names if n in by_lower), None)
 
 
+def open_image(path: str | Path, mode: str = "r") -> DatasetReader:
+    """Open a raw image: it has an RPC, not a geotransform, so GDAL's warning is expected."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        return rasterio.open(path, mode)
+
+
 def read_rpc(image: Path) -> RpcModel:
     """The RPC model of an image, from GDAL or a known sidecar.
 
     Raises :class:`RpcFormatError` if none is found or it is invalid. Errors opening the
     image itself (missing file, unsupported format) come from rasterio unchanged.
     """
-    with warnings.catch_warnings():
-        # Raw (Level-1) imagery has no geotransform, which is expected here.
-        warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        with rasterio.open(image) as src:
-            md = src.tags(ns="RPC")
+    with open_image(image) as src:
+        md = src.tags(ns="RPC")
     if md:
         try:
             return rpc_from_gdal_metadata(md)

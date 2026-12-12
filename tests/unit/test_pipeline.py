@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import math
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -222,16 +224,18 @@ def test_cli_register(cli_args: list[str], tmp_path: Path) -> None:
 
 def test_cli_writes_the_corrected_rpc(cli_args: list[str], tmp_path: Path) -> None:
     """The written RPC projects like the true model: the bias is in its coefficients."""
-    rpc_out, out = tmp_path / "corrected_RPC.TXT", tmp_path / "report.json"
+    # A GeoTIFF copy of the image with the RPC in its tag (the scene image is a GeoTIFF).
+    rpc_out, out = tmp_path / "corrected.tif", tmp_path / "report.json"
     args = [*cli_args, "--vendor-ce90", "10", "--route", "cpu", "--out", str(out)]
     assert cli.main([*args, "--rpc-out", str(rpc_out)]) == 0
     rep = json.loads(out.read_text())
     assert rep["rpc_out"]["fold_error_px"] < cli.MAX_FOLD_ERROR_PX
     assert rep["rpc_out"]["path"] == str(rpc_out)
+    assert (rep["rpc_out"]["format"], rep["rpc_out"]["format_error_px"]) == ("geotiff", 0.0)
     assert not rpc_out.with_name(rpc_out.name + ".tmp").exists()
     lon, lat, h = ground_points(MODEL, 200)
     got, want = (
-        read_rpc_text(rpc_out).ground_to_image(lon, lat, h),
+        read_rpc(rpc_out).ground_to_image(lon, lat, h),
         MODEL.ground_to_image(lon, lat, h),
     )
     assert np.hypot(got[0] - want[0], got[1] - want[1]).max() < 0.1
@@ -336,6 +340,23 @@ def test_cli_refuses_to_overwrite_the_input_rpc(
     assert rpc_in.read_text().startswith("LINE_OFF")
 
 
+def test_cli_refuses_to_overwrite_a_file_read_with_the_image(
+    cli_args: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Any file GDAL reads with the image (here its DIMAP RPC_*.XML) is an input.
+    supplier = tmp_path / "RPC_X.XML"
+    supplier.write_text("<supplier/>")
+    monkeypatch.setattr(cli, "check_image_copy", lambda *_: None)
+    image = SimpleNamespace(files=[str(supplier)])
+    monkeypatch.setattr(cli, "open_image", lambda _: contextlib.nullcontext(image))
+    assert cli.main([*cli_args, "--vendor-ce90", "10", "--rpc-out", str(supplier)]) == 1
+    assert "must not overwrite" in capsys.readouterr().err
+    assert supplier.read_text() == "<supplier/>"
+
+
 def test_cli_refuses_to_overwrite_the_orthophoto(
     cli_args: list[str], scene: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -343,6 +364,39 @@ def test_cli_refuses_to_overwrite_the_orthophoto(
     assert cli.main([*args, "--crop-out", str(scene[1])]) == 1
     assert "must not overwrite" in capsys.readouterr().err
     assert scene[1].exists()
+
+
+def test_cli_reports_an_rpc_it_could_not_write(
+    cli_args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run's report still goes out, and no partial file stays behind."""
+    from georeg.parsers.rpc import RpcFormatError  # noqa: PLC0415
+
+    def fail(model: object, path: Path, *_: object) -> None:
+        path.write_text("partial")
+        raise RpcFormatError("the NITF RPC00B TRE would move the model by 0.2 px")
+
+    monkeypatch.setattr(cli, "write_rpc", fail)
+    rpc_out, out = tmp_path / "corrected_RPC.TXT", tmp_path / "report.json"
+    args = [*cli_args, "--vendor-ce90", "10", "--route", "cpu", "--out", str(out)]
+    assert cli.main([*args, "--rpc-out", str(rpc_out)]) == 1
+    entry = json.loads(out.read_text())["rpc_out"]
+    assert entry["path"] is None
+    assert "would move the model" in entry["error"]
+    assert list(tmp_path.glob("corrected*")) == []
+
+
+def test_cli_checks_an_image_copy_output_first(
+    cli_args: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = [*cli_args, "--vendor-ce90", "10"]
+    aoi = ["--rpc-scope", "aoi", "--aoi", "0,0,1,1"]
+    for extra, name, message in (
+        (aoi, "out.tif", "the crop"),
+        ([], "out.ntf", "not a NITF"),
+    ):
+        assert cli.main([*args, *extra, "--rpc-out", str(tmp_path / name)]) == 1
+        assert message in capsys.readouterr().err
 
 
 def test_cli_refuses_one_path_for_two_outputs(
