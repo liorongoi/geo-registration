@@ -38,7 +38,7 @@ MAX_XML_BYTES: Final = 1024 * 1024
 #: through the ground-to-image model, over the validity box).
 MAX_DIRECT_ERROR_PX: Final = 0.05
 
-_RPC_NAME: Final = re.compile(r"^RPC_.*\.XML$", re.IGNORECASE)
+RPC_XML_NAME: Final = re.compile(r"^RPC_.*\.XML$", re.IGNORECASE)
 #: (ground-to-image block, image-to-ground block, its longitude and latitude names), by
 #: product family.
 _LAYOUTS: Final = (
@@ -50,7 +50,7 @@ _LAYOUTS: Final = (
 def dimap_rpc_file(image: Path) -> Path:
     """The DIMAP ``RPC_*.XML`` GDAL found with ``image``."""
     with open_image(image) as src:
-        found = [Path(f) for f in src.files if _RPC_NAME.match(Path(f).name)]
+        found = [Path(f) for f in src.files if RPC_XML_NAME.match(Path(f).name)]
     if len(found) != 1:
         raise RpcFormatError(f"{image.name}: {len(found)} DIMAP RPC_*.XML files found with it")
     return found[0]

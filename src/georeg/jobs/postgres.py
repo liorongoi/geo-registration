@@ -66,8 +66,10 @@ CREATE TABLE IF NOT EXISTS {s}.jobs (
     seq bigint NOT NULL,
     submitted_at double precision NOT NULL,
     state text NOT NULL,
-    paused boolean NOT NULL DEFAULT false
+    paused boolean NOT NULL DEFAULT false,
+    payload text NOT NULL DEFAULT ''
 );
+ALTER TABLE {s}.jobs ADD COLUMN IF NOT EXISTS payload text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS jobs_active ON {s}.jobs (seq) WHERE state IN ('queued', 'running',
     'paused');
 CREATE TABLE IF NOT EXISTS {s}.job_events (
@@ -145,6 +147,13 @@ class PostgresOrchestrator:
         self._opened: list[tuple[threading.Thread, pg8000.native.Connection]] = []
         self._opened_lock = threading.Lock()
         conn = self._conn()
+        # Owners, image names and payloads (paths) may be in any language.
+        encoding = str(conn.run("SHOW server_encoding")[0][0])
+        if encoding.upper() not in {"UTF8", "UTF-8"}:
+            raise ValueError(
+                f"the queue's database must use UTF8 encoding, not {encoding} "
+                "(CREATE DATABASE ... ENCODING 'UTF8' TEMPLATE template0)"
+            )
         conn.run("SELECT pg_advisory_lock(hashtext('georeg.jobs.schema'))")
         try:
             for statement in _DDL.format(s=self._quoted).split(";"):
@@ -223,10 +232,11 @@ class PostgresOrchestrator:
             job_id = uuid.uuid4().hex
             seq = t.one("SELECT nextval('{s}.job_seq')")
             t.run(
-                "INSERT INTO {s}.jobs (id, owner, seq, submitted_at, state) "
-                "VALUES (:id, :owner, :seq, :at, 'queued')",
+                "INSERT INTO {s}.jobs (id, owner, seq, submitted_at, state, payload) "
+                "VALUES (:id, :owner, :seq, :at, 'queued', :payload)",
                 id=job_id,
                 owner=spec.owner,
+                payload=spec.payload,
                 seq=seq,
                 at=self._wall(),
             )
@@ -617,6 +627,13 @@ class PostgresOrchestrator:
             t.event(job_id, event)
 
     # -------------------------------------------------------------------------- status
+
+    def payload(self, job_id: str) -> str:
+        with self._txn(write=False) as t:
+            rows = t.run("SELECT payload FROM {s}.jobs WHERE id = :id", id=job_id)
+            if not rows:
+                raise UnknownJobError(f"no job {job_id}")
+            return str(rows[0][0])
 
     def status(self, job_id: str) -> JobStatus:
         with self._txn(write=False) as t:

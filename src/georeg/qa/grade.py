@@ -49,16 +49,12 @@ class Action(StrEnum):
     NOT_REGISTERED = "report as not registered"
 
 
-#: The CE90 targets a mission may set, in metres (Lior, 12 Dec: 3, 5 or 10 m).
-TARGET_RANGE_M = (3.0, 10.0)
-
-
 @dataclass(frozen=True, slots=True)
 class GradeParams:
     """Grade thresholds. Defaults are the architecture's starting values."""
 
     #: Accuracy target: CE90 against the orthophoto, in metres. Set per mission (Lior, 12
-    #: Dec: 3, 5 or 10 m, 3 m by default; see :data:`TARGET_RANGE_M`).
+    #: Dec: 3, 5 or 10 m, 3 m by default; see :data:`georeg.qa.targets.TARGET_RANGE_M`).
     target_m: float = 3.0
     #: Grade B allows CE90 up to this multiple of the target; beyond it check points fail.
     b_factor: float = 2.0

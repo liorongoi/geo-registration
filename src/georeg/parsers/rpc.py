@@ -160,7 +160,7 @@ def read_rpc_text(path: Path) -> RpcModel:
         raise RpcFormatError(f"{path.name}: {e}") from None
 
 
-def _sidecar(image: Path) -> Path | None:
+def find_sidecar(image: Path) -> Path | None:
     """The first sidecar GDAL does not associate itself, matched case-insensitively."""
     names = [f"{image.stem.lower()}_rpc_org.txt"]
     if _BAND_RE.match(image.stem):
@@ -197,7 +197,7 @@ def read_rpc(image: Path) -> RpcModel:
             return rpc_from_gdal_metadata(md)
         except RpcFormatError as e:
             raise RpcFormatError(f"{image.name}: {e}") from None
-    side = _sidecar(image)
+    side = find_sidecar(image)
     if side is None:
         raise RpcFormatError(f"{image.name}: no RPC found (embedded, GDAL sidecar or known file)")
     return read_rpc_text(side)

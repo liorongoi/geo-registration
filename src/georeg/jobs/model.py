@@ -19,6 +19,8 @@ from enum import StrEnum
 MAX_IMAGES = 10_000
 MAX_STAGES = 32
 MAX_TASKS = 100_000
+#: Largest payload a job carries, in bytes of UTF-8 (a 10,000-image mission is about 3 MB).
+MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
 
 
 class Resource(StrEnum):
@@ -101,10 +103,15 @@ class ImageSpec:
 
 @dataclass(frozen=True, slots=True)
 class JobSpec:
-    """What a user (or the MCP connector, as the user who authorized it) submits."""
+    """What a user (or the MCP connector, as the user who authorized it) submits.
+
+    ``payload`` is what the job's workers need to run its tasks, as text the queue stores
+    and hands back unread (:meth:`Orchestrator.payload`): for a registration job, its
+    mission in JSON (:mod:`georeg.jobs.mission`)."""
 
     owner: str
     images: tuple[ImageSpec, ...]
+    payload: str = ""
 
     def __post_init__(self) -> None:
         if not self.owner:
@@ -115,6 +122,8 @@ class JobSpec:
             raise ValueError(f"a job may hold at most {MAX_IMAGES} images")
         if sum(s.tasks for i in self.images for s in i.stages) > MAX_TASKS:
             raise ValueError(f"a job may hold at most {MAX_TASKS} tasks")
+        if len(self.payload.encode()) > MAX_PAYLOAD_BYTES:
+            raise ValueError(f"a job's payload may hold at most {MAX_PAYLOAD_BYTES} bytes")
         names = [i.name for i in self.images]
         if len(set(names)) < len(names):
             raise ValueError("image names must be unique within a job")

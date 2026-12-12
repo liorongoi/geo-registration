@@ -1,0 +1,216 @@
+"""The task handlers that run a mission's images (:mod:`georeg.jobs.mission`).
+
+``register`` runs the Phase 1 chain on one image (:func:`georeg.pipeline.register`) and
+keeps its report and, for grades A to C, the corrected RPC in the job's work folder,
+``<output>/<job id>/.work/<image>/``. ``export`` then writes the image's outputs to
+``<output>/<job id>/<image>/`` (FR-OUT-004, FR-OUT-010):
+
+* for grades A to C, the corrected RPC twice: in the supplier's format and file name when
+  it came in a sidecar (``.RPB``, ``_RPC.TXT``, DIMAP ``RPC_*.XML``), and as a standard
+  ``<image>.RPB``; an RPC embedded in a GeoTIFF or NITF is written as the ``.RPB`` only;
+* for every grade, the QA JSON ``<image>_qa.json``: the run's report, the files written and
+  the job's provenance.
+
+Every file is written through a temporary file and renamed, so a stopped or failed task
+never leaves a half-written output. Input errors (a missing root, an unreadable RPC, an
+unknown matcher) fail the image for good; anything else is tried again.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import json
+import shutil
+import threading
+import time
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any, Final
+
+import georeg
+from georeg.geometry.rpc import RpcModel
+from georeg.jobs.mission import EXPORT, REGISTER, Mission, MissionImage
+from georeg.jobs.orchestrator import Orchestrator
+from georeg.jobs.storage import StorageRoots
+from georeg.jobs.worker import Handler, PermanentTaskError, TaskContext
+from georeg.parsers.rpc import (
+    RpcFormatError,
+    find_sidecar,
+    open_image,
+    read_rpc_text,
+    rpc_to_text,
+)
+from georeg.parsers.rpc_dimap import RPC_XML_NAME
+from georeg.parsers.rpc_write import RpcFormat, format_for, write_rpc
+from georeg.pipeline import RegisterParams, prepare, register
+from georeg.qa.grade import GradeParams
+from georeg.qa.report import atomic_write, report, writable_rpc
+from georeg.qa.verify import VerifyParams
+
+#: Missions kept parsed per worker (a worker runs one or two jobs at a time).
+_CACHED_MISSIONS: Final = 16
+#: The ends of sidecar names GDAL reads an RPC from: .RPB, _RPC.TXT, KOMPSAT and EROS .RPC
+#: (other .txt files, such as Maxar's README, are not RPCs).
+_SIDECAR_ENDS: Final = (".rpb", "_rpc.txt", ".rpc")
+_WORK: Final = ".work"
+
+
+def native_rpc(image: Path, sidecar: Path | None) -> tuple[str, RpcFormat] | None:
+    """The file name and format the supplier delivered ``image``'s RPC in, when it is a
+    file of its own (``sidecar`` if given, else one found with the image, as
+    :func:`~georeg.parsers.rpc.read_rpc` finds it); None when the RPC is embedded in the
+    image."""
+    if sidecar is None:
+        with open_image(image) as src:
+            found = [Path(f) for f in src.files[1:]]
+        sidecar = next((f for f in found if f.name.lower().endswith(_SIDECAR_ENDS)
+                        or RPC_XML_NAME.match(f.name)), None) or find_sidecar(image)  # fmt: skip
+    return None if sidecar is None else (sidecar.name, format_for(sidecar))
+
+
+def _input_errors_final(handler: Handler) -> Handler:
+    """``handler``, with input errors (a value it cannot use, a root this machine lacks, an
+    image not in the mission) failing the image for good: another try gives the same."""
+
+    @functools.wraps(handler)
+    def run(ctx: TaskContext) -> None:
+        try:
+            handler(ctx)
+        except (ValueError, KeyError) as exc:
+            raise PermanentTaskError(f"{type(exc).__name__}: {exc}") from exc
+
+    return run
+
+
+def _write(model: RpcModel, image: Path, fmt: RpcFormat, out: Path) -> float:
+    return write_rpc(model, out, image, fmt)
+
+
+class MissionTasks:
+    """The ``register`` and ``export`` handlers for missions on ``orchestrator``, with the
+    files under ``roots`` (this machine's storage roots)."""
+
+    def __init__(self, orchestrator: Orchestrator, roots: StorageRoots) -> None:
+        self.orchestrator, self.roots = orchestrator, roots
+        self._missions: OrderedDict[str, Mission] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def handlers(self) -> dict[str, Handler]:
+        return {REGISTER: _input_errors_final(self.register),
+                EXPORT: _input_errors_final(self.export)}  # fmt: skip
+
+    # ----------------------------------------------------------------------- the mission
+
+    def mission(self, job_id: str) -> Mission:
+        with self._lock:
+            if (m := self._missions.get(job_id)) is not None:
+                self._missions.move_to_end(job_id)
+                return m
+        try:
+            m = Mission.model_validate_json(self.orchestrator.payload(job_id))
+        except ValueError as exc:
+            raise PermanentTaskError(f"the job carries no valid mission: {exc}") from exc
+        with self._lock:
+            self._missions[job_id] = m
+            while len(self._missions) > _CACHED_MISSIONS:
+                self._missions.popitem(last=False)
+        return m
+
+    def _folders(self, m: Mission, job_id: str, image: str) -> tuple[Path, Path]:
+        """The image's output folder and work folder."""
+        job = self.roots.resolve(m.output) / job_id
+        return job / image, job / _WORK / image
+
+    # -------------------------------------------------------------------------- register
+
+    def register(self, ctx: TaskContext) -> None:
+        lease = ctx.lease
+        m = self.mission(lease.job_id)
+        img = m.image(lease.image)
+        _, work = self._folders(m, lease.job_id, lease.image)
+        resolve = self.roots.resolve
+        image, ortho = resolve(img.path), resolve(m.ortho)
+        rpc = resolve(img.rpc) if img.rpc else None
+        geoid = resolve(m.geoid) if m.geoid else None
+        dem = [resolve(d) for d in m.dem]
+        ctx.report(0.0, "reading the image, its RPC and the heights")
+        model, band, heights = prepare(image, dem, geoid, rpc)
+        ctx.check()
+        ctx.report(0.1, "orthorectifying, matching, fitting and verifying")
+        target = m.target_ce90_m
+        params = RegisterParams(band=band, grade=GradeParams(target_m=target),
+                                verify=VerifyParams(outlier_floor_m=target))  # fmt: skip
+        result = register(image, ortho, heights, model, vendor_ce90_m=m.vendor_ce90(img),
+                          eros_c=img.eros_c, params=params, route=m.route,
+                          matcher=m.matcher)  # fmt: skip
+        ctx.check()
+        out = report(image, result, target)
+        work.mkdir(parents=True, exist_ok=True)
+        corrected = work / "corrected_rpc.txt"
+        corrected.unlink(missing_ok=True)  # an earlier try's
+        # rpc_error: why a grade A to C gets no corrected RPC (D and F never get one).
+        folded, out["rpc_error"], out["rpc_fold_error_px"] = writable_rpc(model, result)
+        if folded is not None:
+            atomic_write(corrected, lambda p: p.write_text(rpc_to_text(folded.model)))
+        atomic_write(work / "report.json", lambda p: p.write_text(json.dumps(out)))
+        ce90 = "no CE90" if out["ce90_m"] is None else f"CE90 {out['ce90_m']:.2f} m"
+        how = f"{result.route} route, {result.matcher}"
+        self.orchestrator.log(lease.job_id, f"{lease.image}: graded {out['grade']}, {ce90} ({how})")
+
+    # ---------------------------------------------------------------------------- export
+
+    def export(self, ctx: TaskContext) -> None:
+        lease = ctx.lease
+        m = self.mission(lease.job_id)
+        img = m.image(lease.image)
+        folder, work = self._folders(m, lease.job_id, lease.image)
+        qa = folder / f"{lease.image}_qa.json"
+        try:
+            out: dict[str, Any] = json.loads((work / "report.json").read_text())
+        except FileNotFoundError as exc:
+            if qa.exists():  # an earlier try exported and cleaned up, then lost its lease
+                return
+            raise PermanentTaskError("the register stage left no report") from exc
+        folder.mkdir(parents=True, exist_ok=True)
+        corrected = work / "corrected_rpc.txt"
+        ctx.report(0.0, "writing the corrected RPC and the QA report")
+        out["rpc_out"] = self._write_rpcs(img, corrected, folder) if corrected.exists() else None
+        out["job"] = {
+            "job_id": lease.job_id,
+            "owner": m.owner,
+            "image": img.path,
+            "ortho": m.ortho,
+            "dem": list(m.dem),
+            "geoid": m.geoid,
+            "engine": f"georeg {georeg.__version__}",
+            "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        ctx.check()
+        atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
+        shutil.rmtree(work, ignore_errors=True)
+        with contextlib.suppress(OSError):  # other images' work is still there
+            work.parent.rmdir()
+
+    def _write_rpcs(self, img: MissionImage, corrected: Path, folder: Path) -> dict[str, Any]:
+        """Write the corrected RPC in the supplier's format and as ``<image>.RPB``; the
+        QA JSON's ``rpc_out`` entry, with each file's stored path."""
+        model = read_rpc_text(corrected)
+        image = self.roots.resolve(img.path)
+        sidecar = self.roots.resolve(img.rpc) if img.rpc else None
+        native = native_rpc(image, sidecar)
+        rpb = f"{img.name}.RPB"
+        targets = [] if native is None else [("native", *native)]
+        if native is None or native[0].casefold() != rpb.casefold():
+            targets.append(("rpb", rpb, RpcFormat.RPB))
+        written: dict[str, Any] = {"native": None}  # None: embedded, the .RPB carries it
+        for role, name, fmt in targets:
+            out = folder / name
+            try:
+                error = atomic_write(out, functools.partial(_write, model, image, fmt))
+            except RpcFormatError as exc:
+                raise PermanentTaskError(str(exc)) from exc
+            written[role] = {"path": self.roots.store(out), "format": str(fmt),
+                             "format_error_px": error}  # fmt: skip
+        written.setdefault("rpb", written["native"])  # the supplier's file is an .RPB
+        return written

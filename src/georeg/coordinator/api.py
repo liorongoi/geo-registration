@@ -1,6 +1,7 @@
 """The coordinator's job API (FR-JOB-001, FR-JOB-006, FR-PRG-001 to 004; plan, Phase 2).
 
-An HTTP front to one :class:`~georeg.jobs.orchestrator.Orchestrator`: submit a job, list
+An HTTP front to one :class:`~georeg.jobs.orchestrator.Orchestrator`: submit a mission
+(:mod:`georeg.jobs.mission`) or a bare job, list
 jobs and read one, pause, resume or stop a job or one of its images, re-run and delete. The
 API holds no state of its own; everything lives in the queue, so several coordinators can
 serve one PostgreSQL queue.
@@ -14,18 +15,22 @@ open in a browser on that machine cannot drive it either, a request must name a 
 
 from __future__ import annotations
 
-import ipaddress
+import contextlib
 import json
+import os
+from collections import defaultdict
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from georeg.jobs.mission import NAME_PATTERN, Mission, MissionModel
 from georeg.jobs.model import (
     MAX_IMAGES,
     MAX_STAGES,
@@ -36,14 +41,14 @@ from georeg.jobs.model import (
     StageSpec,
 )
 from georeg.jobs.orchestrator import JobStateError, Orchestrator, UnknownJobError
+from georeg.jobs.storage import StorageRoots, split
 
 #: Host names a request may carry (TrustedHostMiddleware compares them without the port).
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
-_NAME = r"^[\w][\w .:@+-]{0,199}$"  # a name, shown in logs and screens: no control characters
-
-
-class _Model(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+_NAME = NAME_PATTERN
+_Model = MissionModel
+#: A folder holding this many of a mission's files is listed instead of looked up file by file.
+_LIST_FROM = 8
 
 
 # The request's shape and its names only: the job's rules and limits are the model's
@@ -106,8 +111,43 @@ def _json(value: object) -> Response:
     return Response(json.dumps(value, separators=(",", ":")), media_type="application/json")
 
 
-def create_app(orchestrator: Orchestrator) -> FastAPI:
-    """The API over ``orchestrator``."""
+def missing_files(mission: Mission, roots: StorageRoots) -> list[str]:
+    """What the mission names that this machine cannot find: unknown roots, missing input
+    files, a missing output root. The coordinator sees the same shared storage as the
+    workers, so a mistyped path is refused at submission, not found by a worker later.
+
+    A folder holding many of the files is listed once rather than each file looked up: on
+    a network share every look-up is a round trip."""
+    problems: list[str] = []
+    by_folder: dict[Path, list[tuple[str, Path]]] = defaultdict(list)
+    for stored in mission.inputs():
+        try:
+            path = roots.resolve(stored)
+        except ValueError as exc:
+            problems.append(str(exc))
+            continue
+        by_folder[path.parent].append((stored, path))
+    for folder, files in by_folder.items():
+        listed: set[str] = set()
+        if len(files) >= _LIST_FROM:
+            with contextlib.suppress(OSError), os.scandir(folder) as entries:
+                listed = {e.name for e in entries if e.is_file()}
+        # Not listed (a few files, or another case on a case-blind share): look it up.
+        problems += [f"{stored}: no such file" for stored, path in files
+                     if path.name not in listed and not path.is_file()]  # fmt: skip
+    root = split(mission.output)[0]
+    try:
+        if not roots.folder(root).is_dir():
+            problems.append(f"output root {root}: no such folder")
+    except ValueError as exc:
+        problems.append(str(exc))
+    return problems
+
+
+def create_app(orchestrator: Orchestrator, roots: StorageRoots | None = None) -> FastAPI:
+    """The API over ``orchestrator``; missions are checked against ``roots``, this
+    machine's storage roots."""
+    roots = roots or StorageRoots()
     app = FastAPI(title="georeg coordinator", version="1", docs_url=None, redoc_url=None)
     app.add_middleware(_LocalOrigin)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(LOCAL_HOSTS))
@@ -132,6 +172,16 @@ def create_app(orchestrator: Orchestrator) -> FastAPI:
         try:
             spec = job.spec()
         except ValueError as exc:  # the model's rules (limits, unique image names)
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        return {"job_id": orchestrator.submit(spec)}
+
+    @app.post("/missions", status_code=status.HTTP_201_CREATED)
+    def submit_mission(mission: Mission) -> dict[str, str]:
+        if problems := missing_files(mission, roots):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, problems[:50])
+        try:
+            spec = mission.job_spec()
+        except ValueError as exc:  # the model's rules (limits)
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
         return {"job_id": orchestrator.submit(spec)}
 
@@ -165,23 +215,24 @@ def create_app(orchestrator: Orchestrator) -> FastAPI:
 
 
 def check_local(host: str) -> None:
-    """Refuse any address but the machine's own (the API has no sign-in until Phase 3)."""
-    if host == "localhost":
-        return
-    try:
-        local = ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        local = False
-    if not local:
+    """Refuse any address but the machine's own (the API has no sign-in until Phase 3):
+    one of the host names a request may carry (:data:`LOCAL_HOSTS`), so that every request
+    to the address it listens on is accepted."""
+    if host not in LOCAL_HOSTS or host == "[::1]":
         raise ValueError(
             f"the job API has no sign-in until Phase 3, so it listens only on this machine "
             f"(127.0.0.1, ::1 or localhost), not on {host!r}"
         )
 
 
-def serve(orchestrator: Orchestrator, host: str = "127.0.0.1", port: int = 8000) -> None:
+def serve(
+    orchestrator: Orchestrator,
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    roots: StorageRoots | None = None,
+) -> None:
     """Run the API until interrupted."""
     check_local(host)
     import uvicorn  # noqa: PLC0415 (only the server needs it)
 
-    uvicorn.run(create_app(orchestrator), host=host, port=port, log_level="info")
+    uvicorn.run(create_app(orchestrator, roots), host=host, port=port, log_level="info")

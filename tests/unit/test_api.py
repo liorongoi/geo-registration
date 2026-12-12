@@ -151,12 +151,15 @@ def test_a_job_may_not_exceed_the_task_limit(
     assert "at most 5 tasks" in r.json()["detail"]
 
 
-@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost", "127.0.0.2"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost"])
 def test_local_addresses_are_allowed(host: str) -> None:
     api.check_local(host)
 
 
-@pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.10", "::", "example.org", ""])  # noqa: S104
+@pytest.mark.parametrize(
+    "host",
+    ["0.0.0.0", "192.168.1.10", "::", "example.org", "", "127.0.0.2", "[::1]"],  # noqa: S104
+)
 def test_other_addresses_are_refused(host: str) -> None:
     with pytest.raises(ValueError, match="only on this machine"):
         api.check_local(host)
@@ -178,7 +181,7 @@ def test_the_cli_serves_an_in_memory_queue_on_this_machine(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     served: list[tuple[object, str, int]] = []
-    monkeypatch.setattr(api, "serve", lambda q, host, port: served.append((q, host, port)))
+    monkeypatch.setattr(api, "serve", lambda q, host, port, roots: served.append((q, host, port)))
     assert main(["serve", "--port", "8124"]) == 0
     assert isinstance(served[0][0], MemoryOrchestrator)
     assert served[0][1:] == ("127.0.0.1", 8124)
@@ -198,7 +201,7 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> N
             made.append(schema)
 
     monkeypatch.setattr(postgres, "PostgresOrchestrator", Fake)
-    monkeypatch.setattr(api, "serve", lambda q, host, port: None)
+    monkeypatch.setattr(api, "serve", lambda q, host, port, roots: None)
     monkeypatch.setenv("PGPASSWORD", "x")
     assert main(["serve", "--dsn", "u@h:1/d", "--schema", "s1"]) == 0
     assert made == ["s1"]

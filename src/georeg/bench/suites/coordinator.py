@@ -74,3 +74,41 @@ def pg_list_jobs(ctx: BenchContext) -> Workload:
         q.close()
 
     return _list_jobs(q, ctx, drop)
+
+
+@register(
+    "coordinator.submit_mission",
+    "POST /missions of 1,000 images on an in-memory queue: validate, check every file, queue.",
+)
+def submit_mission(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    from fastapi.testclient import TestClient  # noqa: PLC0415 (server-side only)
+
+    from georeg.coordinator.api import create_app  # noqa: PLC0415
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+
+    images = 50 if ctx.quick else 1000
+    calls = 5 if ctx.quick else 20
+    tmp = tempfile.TemporaryDirectory(prefix="georeg-bench-")
+    share = Path(tmp.name)
+    for name in ("ortho.tif", "dem.tif", *(f"eo_{i:05d}.tif" for i in range(images))):
+        (share / name).touch()
+    roots = StorageRoots({"share": share})
+    body = {"owner": "bench", "ortho": "share:ortho.tif", "dem": ["share:dem.tif"],
+            "output": "share:out", "vendor_ce90_m": 5.0,
+            "images": [{"path": f"share:eo_{i:05d}.tif"} for i in range(images)]}  # fmt: skip
+    client = TestClient(create_app(MemoryOrchestrator(), roots), base_url="http://127.0.0.1:8000")
+
+    def run() -> object:
+        for _ in range(calls):
+            client.post("/missions", json=body).raise_for_status()
+        return calls
+
+    def done() -> None:
+        client.close()
+        tmp.cleanup()
+
+    return Workload(run, items=calls * images, unit="images", close=done,
+                    params={"images": images, "calls": calls})  # fmt: skip

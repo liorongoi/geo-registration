@@ -91,6 +91,31 @@ def test_settings_are_checked(pg_schema: tuple[Connect, str]) -> None:
             PostgresOrchestrator(connect, schema=bad)
 
 
+def test_a_database_not_in_utf8_is_refused(pg_schema: tuple[Connect, str]) -> None:
+    connect, prefix = pg_schema
+
+    class Ascii:
+        def __init__(self) -> None:
+            self.conn = connect()
+
+        def run(self, sql: str, **params: object) -> object:
+            return [["SQL_ASCII"]] if sql == "SHOW server_encoding" else self.conn.run(sql)
+
+        def close(self) -> None:
+            self.conn.close()
+
+    opened: list[Ascii] = []
+
+    def open_ascii() -> Ascii:
+        opened.append(Ascii())
+        return opened[-1]
+
+    with pytest.raises(ValueError, match="UTF8 encoding, not SQL_ASCII"):
+        PostgresOrchestrator(open_ascii, schema=prefix)  # type: ignore[arg-type]
+    for c in opened:
+        c.close()
+
+
 class Flaky:
     """A connection that fails the next statement starting with one of ``fail``."""
 

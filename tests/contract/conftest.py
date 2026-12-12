@@ -58,7 +58,8 @@ def pg_connect() -> Iterator[Connect | None]:
     with tempfile.TemporaryDirectory(prefix="georeg-pg-") as tmp:
         data = Path(tmp) / "data"
         try:
-            subprocess.run([bin_dir / "initdb", "-D", data, "-A", "trust", "-U", "georeg"],
+            subprocess.run([bin_dir / "initdb", "-D", data, "-A", "trust", "-U", "georeg",
+                            "-E", "UTF8", "--no-locale"],
                            check=True, capture_output=True)  # fmt: skip
             # The free port can be taken before the server binds it (another pytest-xdist
             # worker starting its own cluster): then try another.

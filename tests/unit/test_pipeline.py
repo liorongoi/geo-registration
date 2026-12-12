@@ -53,6 +53,7 @@ from georeg.pipeline import (
     terrain_error_m,
 )
 from georeg.qa.grade import Action, Grade, GradeInputs, grade
+from georeg.qa.report import MAX_FOLD_ERROR_PX
 from georeg.qa.verify import CheckBlocks
 
 MODEL = scene_model(scene=SMALL_SCENE)
@@ -230,7 +231,7 @@ def test_cli_writes_the_corrected_rpc(cli_args: list[str], tmp_path: Path) -> No
     args = [*cli_args, "--vendor-ce90", "10", "--route", "cpu", "--out", str(out)]
     assert cli.main([*args, "--rpc-out", str(rpc_out)]) == 0
     rep = json.loads(out.read_text())
-    assert rep["rpc_out"]["fold_error_px"] < cli.MAX_FOLD_ERROR_PX
+    assert rep["rpc_out"]["fold_error_px"] < MAX_FOLD_ERROR_PX
     assert rep["rpc_out"]["path"] == str(rpc_out)
     assert (rep["rpc_out"]["format"], rep["rpc_out"]["format_error_px"]) == ("geotiff", 0.0)
     assert not rpc_out.with_name(rpc_out.name + ".tmp").exists()
@@ -330,7 +331,7 @@ def test_cli_reports_a_failed_fold(
 ) -> None:  # fmt: skip
     """A passing run whose RPC cannot be folded keeps its report and exits 1."""
     _canned(monkeypatch, Grade.A)
-    monkeypatch.setattr(cli, "MAX_FOLD_ERROR_PX", 0.0)
+    monkeypatch.setattr("georeg.qa.report.MAX_FOLD_ERROR_PX", 0.0)
     rpc_out = tmp_path / "corrected_RPC.TXT"
     assert cli.main([*cli_args, "--vendor-ce90", "10", "--rpc-out", str(rpc_out)]) == 1
     rep = json.loads(capsys.readouterr().out)

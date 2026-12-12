@@ -9,9 +9,13 @@ see :mod:`georeg.parsers.rpc_write`), for grades A to C only (removing any older
 there otherwise). The exit status is 0 for grades A to C, 2 for D and F, and 1 on errors,
 including a corrected RPC that was asked for but could not be written.
 
-``georeg serve [--dsn USER@HOST:PORT/DB]`` runs the coordinator's job API on this machine,
-over the PostgreSQL queue (password from ``PGPASSWORD``) or, without ``--dsn``, an
-in-memory queue that a restart empties.
+``georeg serve [--dsn USER@HOST:PORT/DB] [--root NAME=FOLDER ...] [--workers gpu,cpu]``
+runs the coordinator's job API on this machine, over the PostgreSQL queue (password from
+``PGPASSWORD``) or, without ``--dsn``, an in-memory queue that a restart empties; with
+``--workers`` it also runs the missions' tasks itself (one node).
+
+``georeg worker --dsn USER@HOST:PORT/DB --root NAME=FOLDER ...`` runs missions' tasks from
+the PostgreSQL queue on this machine, with its files under the storage roots given.
 """
 
 from __future__ import annotations
@@ -20,112 +24,34 @@ import argparse
 import json
 import math
 import os
+import socket
 import sys
-from collections.abc import Callable, Sequence
+import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from rasterio.errors import RasterioError
 
 from georeg.aoi import Aoi, RpcScope
-from georeg.geometry.height import HeightService
 from georeg.geometry.ortho import Band
 from georeg.geometry.rpc import RpcModel
-from georeg.parsers.metadata import image_band, read_metadata
-from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc, read_rpc_text
+from georeg.jobs.model import Resource
+from georeg.jobs.orchestrator import Orchestrator
+from georeg.jobs.storage import StorageRoots
+from georeg.parsers.rpc import RpcFormatError, open_image
 from georeg.parsers.rpc_write import IMAGE_COPY, check_image_copy, format_for, write_rpc
 from georeg.pipeline import (
-    AoiResult,
     RegisterParams,
     RegisterResult,
-    corrected_rpc,
-    footprint_bounds,
+    prepare,
     register,
     write_crop,
 )
-from georeg.qa.grade import TARGET_RANGE_M, Grade, GradeParams
-from georeg.qa.verify import VerifyParams, VerifyResult
-
-#: A folded RPC must project within this of the corrected model (pixels) to be written.
-MAX_FOLD_ERROR_PX = 0.01
-
-
-def _finite(x: float | None) -> float | None:
-    """JSON has no NaN or infinity: report them as null."""
-    return x if x is not None and math.isfinite(x) else None
-
-
-def _check(v: VerifyResult | None) -> dict[str, Any] | None:
-    """The report entry of an independent check."""
-    if v is None:
-        return None
-    return {
-        "family": v.family.value,
-        "possible": v.possible,
-        "usable_blocks": v.usable,
-        "measured_blocks": v.measured,
-        "rejected_blocks": v.measured - v.error.n,
-        "check_blocks": v.error.n,  # measured and kept: the CE90's sample
-        "ce90_m": _finite(v.error.ce90),
-        "rmse_m": _finite(v.error.rmse),
-    }
-
-
-def _aoi(a: AoiResult | None) -> dict[str, Any] | None:
-    if a is None:
-        return None
-    return {
-        "scope": a.scope.value,
-        "tie_points": a.tie_points,
-        "inside": _check(a.inside),
-        "outside": _check(a.outside),
-        "crop": None
-        if a.crop is None
-        else dict(zip(("row0", "col0", "rows", "cols"), a.crop, strict=True)),
-    }
-
-
-def report(image: Path, result: RegisterResult, target_m: float) -> dict[str, Any]:
-    """The JSON report of one run against the mission's CE90 target ``target_m``."""
-    g, b = result.grade, result.bias
-    return {
-        "image": image.name,
-        "grade": g.grade.name,
-        "action": g.action.value,
-        "reasons": list(g.reasons),
-        "review": g.review,
-        "ce90_m": _finite(g.ce90_m),
-        "target_ce90_m": target_m,
-        "verified": g.verified,
-        "verifier": _check(result.verify),
-        "bias": None
-        if b is None
-        else {"shift_only": result.shift_only, "line": list(b.line), "samp": list(b.samp)},
-        "tie_points": result.tie_points,
-        "held_out": result.held_out,
-        "gsd_m": _finite(result.gsd_m),
-        "route": result.route,
-        "matcher": result.matcher,
-        "aoi": _aoi(result.aoi),
-        "sensor": _sensor(result),
-        "band": list(result.band) if isinstance(result.band, tuple) else result.band,
-        "terrain_error_m": _finite(result.terrain_error_m),
-        "dem_le90_m": _finite(result.dem_le90_m),
-        "warnings": list(result.warnings),
-    }
-
-
-def _sensor(result: RegisterResult) -> dict[str, Any]:
-    m = result.sensor
-    return {
-        "satellite": m.satellite,
-        "acquired": None if m.acquired is None else m.acquired.isoformat(),
-        "off_nadir_deg": _finite(m.off_nadir_deg),
-        "incidence_deg": _finite(m.incidence_deg),
-        "sun_elevation_deg": _finite(m.sun_elevation_deg),
-        "gsd_m": _finite(m.gsd_m),
-        "bands": None if m.bands is None else list(m.bands),
-    }
+from georeg.qa.grade import Grade, GradeParams
+from georeg.qa.report import atomic_write, report, writable_rpc
+from georeg.qa.targets import TARGET_RANGE_M
+from georeg.qa.verify import VerifyParams
 
 
 def _target(text: str) -> float:
@@ -188,12 +114,7 @@ def cmd_register(args: argparse.Namespace) -> int:
     for o in outputs:
         # Whatever happens next, no earlier run's output stays there looking current.
         o.unlink(missing_ok=True)
-    model = read_rpc_text(args.rpc) if args.rpc else read_rpc(args.image)
-    with open_image(args.image) as src:
-        # Chosen (or refused) here, before the DEM is loaded; register then uses it.
-        band = image_band(src.count, read_metadata(src), args.bands)
-        bounds = footprint_bounds(src, model)
-    heights = HeightService.from_files(args.dem, args.geoid, bounds)
+    model, band, heights = prepare(args.image, args.dem, args.geoid, args.rpc, args.bands)
     params = RegisterParams(tile_px=args.tile_px, nodata=args.nodata, scope=args.rpc_scope,
                             aoi_falloff=args.aoi_falloff, band=band,
                             dem_le90_m=args.dem_le90,
@@ -218,18 +139,6 @@ def cmd_register(args: argparse.Namespace) -> int:
     return status
 
 
-def _atomic[T](path: Path, write: Callable[[Path], T]) -> T:
-    """Write through a temporary file, then rename: never a half-written output."""
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        result = write(tmp)
-    except BaseException:
-        tmp.unlink(missing_ok=True)  # an image copy can be large
-        raise
-    tmp.replace(path)
-    return result
-
-
 def _write_outputs(
     args: argparse.Namespace, model: RpcModel, result: RegisterResult
 ) -> dict[str, Any]:
@@ -245,19 +154,15 @@ def _write_outputs(
         "shift_only": result.shift_only,
         "error": None,
     }
-    folded = corrected_rpc(model, result)
+    folded, entry["error"], entry["fold_error_px"] = writable_rpc(model, result)
     if folded is None:
-        entry["error"] = "no bias was fitted"
         return entry
     crop = result.aoi.crop if result.aoi is not None else None
-    entry["fold_error_px"] = _finite(folded.max_error_px)
-    if not folded.max_error_px <= MAX_FOLD_ERROR_PX:
-        entry["error"] = f"fold is off by {folded.max_error_px:.3g} px"
-        return entry
     if args.rpc_out:
         fmt = format_for(args.rpc_out)
         try:
-            error = _atomic(args.rpc_out, lambda p: write_rpc(folded.model, p, args.image, fmt))
+            error = atomic_write(args.rpc_out,
+                                 lambda p: write_rpc(folded.model, p, args.image, fmt))  # fmt: skip
         except (RpcFormatError, OSError) as e:  # the run's report still goes out
             entry["error"] = f"{type(e).__name__}: {e}" if isinstance(e, OSError) else str(e)
             return entry
@@ -265,36 +170,98 @@ def _write_outputs(
         entry["format"] = str(fmt)
         entry["format_error_px"] = error
     if args.crop_out and crop is not None:
-        _atomic(args.crop_out, lambda p: write_crop(args.image, p, crop, folded.model,
+        atomic_write(args.crop_out, lambda p: write_crop(args.image, p, crop, folded.model,
                                                     nodata=args.nodata))  # fmt: skip
         entry["crop_path"] = str(args.crop_out)
     return entry
 
 
+def _queue(args: argparse.Namespace) -> Orchestrator:
+    """The PostgreSQL queue ``--dsn`` names (password from ``PGPASSWORD``), or none."""
+    import pg8000.exceptions  # noqa: PLC0415 (the queue's commands only)
+
+    from georeg.jobs.postgres import PostgresOrchestrator, connect_from_dsn  # noqa: PLC0415
+
+    connect = connect_from_dsn(args.dsn, os.environ.get("PGPASSWORD"))
+    try:
+        return PostgresOrchestrator(connect, schema=args.schema)
+    except pg8000.exceptions.Error as exc:
+        raise ValueError(f"cannot open the queue at {args.dsn}: {exc}") from exc
+
+
+def _start_workers(
+    orchestrator: Orchestrator, roots: StorageRoots, resources: Sequence[Resource], name: str
+) -> tuple[threading.Event, list[threading.Thread]]:
+    """One worker thread per resource, running missions' tasks; set the event to stop."""
+    from georeg.jobs import Worker  # noqa: PLC0415
+    from georeg.jobs.registration import MissionTasks  # noqa: PLC0415 (loads the engine)
+
+    handlers = MissionTasks(orchestrator, roots).handlers()
+    stop = threading.Event()
+    threads = []
+    for r in resources:
+        w = Worker(orchestrator, f"{name}/{r}", r, handlers)
+        threads.append(threading.Thread(target=w.run, args=(stop,), name=w.name, daemon=True))
+        threads[-1].start()
+    return stop, threads
+
+
+def _resources(text: str) -> list[Resource]:
+    try:
+        values = [Resource(v.strip()) for v in text.split(",") if v.strip()]
+    except ValueError:
+        values = []
+    if not values:
+        raise argparse.ArgumentTypeError(f"give gpu, cpu or gpu,cpu, got {text!r}")
+    return list(dict.fromkeys(values))
+
+
+def _queue_args(sp: argparse.ArgumentParser, *, dsn_help: str, dsn_required: bool) -> None:
+    """The options naming the queue and this machine's storage roots."""
+    sp.add_argument("--dsn", required=dsn_required, metavar="USER@HOST:PORT/DB", help=dsn_help)
+    sp.add_argument("--schema", default="georeg_jobs", help="the queue's schema")
+    sp.add_argument("--root", action="append", default=[], metavar="NAME=FOLDER",
+                    help="a storage root missions name files under (repeat for each)")  # fmt: skip
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     from georeg.coordinator.api import check_local, serve  # noqa: PLC0415 (server only)
-    from georeg.jobs import MemoryOrchestrator, Orchestrator  # noqa: PLC0415
+    from georeg.jobs import MemoryOrchestrator  # noqa: PLC0415
 
     check_local(args.host)  # before connecting to anything
+    roots = StorageRoots.parse(args.root)
     orchestrator: Orchestrator
     if args.dsn:
-        import pg8000.exceptions  # noqa: PLC0415
-
-        from georeg.jobs.postgres import (  # noqa: PLC0415
-            PostgresOrchestrator,
-            connect_from_dsn,
-        )
-
-        connect = connect_from_dsn(args.dsn, os.environ.get("PGPASSWORD"))
-        try:
-            orchestrator = PostgresOrchestrator(connect, schema=args.schema)
-        except pg8000.exceptions.Error as exc:
-            raise ValueError(f"cannot open the queue at {args.dsn}: {exc}") from exc
+        orchestrator = _queue(args)
     else:
         print("warning: no --dsn: the queue is in memory and a restart empties it",
               file=sys.stderr)  # fmt: skip
         orchestrator = MemoryOrchestrator()
-    serve(orchestrator, args.host, args.port)
+    stop = None
+    if args.workers:  # the engine loads into this process
+        stop, _ = _start_workers(orchestrator, roots, args.workers, socket.gethostname())
+    try:
+        serve(orchestrator, args.host, args.port, roots)
+    finally:
+        if stop is not None:
+            stop.set()  # the threads are daemons: a running task ends with the process
+    return 0
+
+
+def cmd_worker(args: argparse.Namespace) -> int:
+    roots = StorageRoots.parse(args.root)
+    stop, threads = _start_workers(_queue(args), roots, args.resource, args.name)
+    print(f"worker {args.name}: running {', '.join(args.resource)} tasks; Ctrl+C stops",
+          file=sys.stderr)  # fmt: skip
+    try:
+        while any(t.is_alive() for t in threads):
+            for t in threads:
+                t.join(timeout=1.0)
+    except KeyboardInterrupt:
+        print("stopping after the running tasks", file=sys.stderr)
+        stop.set()
+        for t in threads:
+            t.join()
     return 0
 
 
@@ -363,16 +330,38 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(fn=cmd_register)
 
     sp = sub.add_parser("serve", help="run the job API on this machine")
-    sp.add_argument(
-        "--dsn",
-        metavar="USER@HOST:PORT/DB",
-        help="the PostgreSQL queue (password from PGPASSWORD); default: in memory",
+    _queue_args(
+        sp,
+        dsn_required=False,
+        dsn_help="the PostgreSQL queue (password from PGPASSWORD); default: in memory",
     )
-    sp.add_argument("--schema", default="georeg_jobs", help="the queue's schema")
     sp.add_argument("--host", default="127.0.0.1",
                     help="this machine's own address only, until sign-in (Phase 3)")  # fmt: skip
     sp.add_argument("--port", type=int, default=8000)
+    sp.add_argument(
+        "--workers",
+        type=_resources,
+        metavar="gpu,cpu",
+        help="also run workers for these resources in this process",
+    )
     sp.set_defaults(fn=cmd_serve)
+
+    sp = sub.add_parser("worker", help="run missions' tasks from the PostgreSQL queue")
+    _queue_args(sp, dsn_required=True, dsn_help="the PostgreSQL queue (password from PGPASSWORD)")
+    sp.add_argument(
+        "--resource",
+        type=_resources,
+        default=[Resource.GPU, Resource.CPU],
+        metavar="gpu,cpu",
+        help="the tasks to run (default both: a CPU-only node runs the "
+        "registration tasks on its CPU)",
+    )
+    sp.add_argument(
+        "--name",
+        default=socket.gethostname(),
+        help="this worker's name, unique among the queue's workers",
+    )
+    sp.set_defaults(fn=cmd_worker)
     return p
 
 

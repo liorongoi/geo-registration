@@ -20,7 +20,7 @@ import functools
 import itertools
 import math
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
@@ -55,7 +55,7 @@ from georeg.matching.route import (
     fallback_route,
 )
 from georeg.parsers.metadata import SensorMetadata, image_band, read_metadata
-from georeg.parsers.rpc import open_image
+from georeg.parsers.rpc import open_image, read_rpc, read_rpc_text
 from georeg.preprocess.masks import nodata_weight
 from georeg.preprocess.radiometry import harmonise
 from georeg.qa.grade import Grade, GradeInputs, GradeParams, GradeResult, grade
@@ -506,6 +506,25 @@ def _fit(model: RpcModel, tp: TiePoints, huber_px: float) -> tuple[BiasFit, bool
             continue
         return fit, order is BiasOrder.SHIFT
     return None
+
+
+def prepare(
+    image: Path,
+    dem: Sequence[Path],
+    geoid: Path | None = None,
+    rpc: Path | None = None,
+    bands: Band | None = None,
+) -> tuple[RpcModel, Band, HeightService]:
+    """What :func:`register` needs besides the orthophoto: the image's RPC (from ``rpc``,
+    a text sidecar, or else the image), the band to match (``bands``, or chosen from the
+    file and its metadata), and the heights over the image's footprint from the DEM tiles
+    ``dem`` (with ``geoid``, if the DEM's heights are above it). The band is chosen (or
+    refused) before the DEM is read."""
+    model = read_rpc_text(rpc) if rpc else read_rpc(image)
+    with open_image(image) as src:
+        band = image_band(src.count, read_metadata(src), bands)
+        bounds = footprint_bounds(src, model)
+    return model, band, HeightService.from_files(dem, geoid, bounds)
 
 
 def register(

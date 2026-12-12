@@ -202,12 +202,14 @@ def test_progress_must_be_finite() -> None:
 
 
 def test_one_heartbeat_thread_serves_every_task() -> None:
-    q = MemoryOrchestrator(lease_s=0.15)
+    # Leases long enough that a busy CI runner's thread scheduling (tenths of a second on
+    # the hosted macOS runners) cannot let one run out; beats come every lease_s / 3.
+    q = MemoryOrchestrator(lease_s=1.2)
     q.submit(job(StageSpec("a", CPU, 3)))
     threads: set[str] = set()
 
     def slow(ctx: TaskContext) -> None:
-        time.sleep(0.12)  # past a beat
+        time.sleep(0.45)  # past a beat
         threads.update(t.name for t in threading.enumerate() if "heartbeat" in t.name)
 
     w = Worker(q, "solo", CPU, {"a": slow})
@@ -287,7 +289,8 @@ def test_report_clamps_progress() -> None:
 
 
 def test_an_unreachable_queue_does_not_end_the_heartbeat() -> None:
-    q = MemoryOrchestrator(lease_s=0.15)
+    # Beats at 0.4 s (fails), 0.8 and 1.2 s; the task outlives its first lease.
+    q = MemoryOrchestrator(lease_s=1.2)
     jid = q.submit(job(StageSpec("a", CPU)))
     real_renew = q.renew
     fails = iter([True])
@@ -298,7 +301,7 @@ def test_an_unreachable_queue_does_not_end_the_heartbeat() -> None:
         return real_renew(*args, **kw)  # type: ignore[arg-type]
 
     q.renew = renew  # type: ignore[method-assign]
-    drain(Worker(q, "w", CPU, {"a": lambda ctx: time.sleep(0.3)}))
+    drain(Worker(q, "w", CPU, {"a": lambda ctx: time.sleep(1.5)}))
     assert q.status(jid).images[0].state is ImageState.SUCCEEDED
 
 
