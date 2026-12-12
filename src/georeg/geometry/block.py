@@ -43,6 +43,8 @@ I64 = NDArray[np.int64]
 _STEP_M = 1.0
 #: Bias parameters per image: (a0, a1, a2) on lines, (b0, b1, b2) on samples.
 _NP = 6
+#: A Cholesky pivot at or below this share of its diagonal entry: an unfixed bias.
+_RANK_TOL = 1e-10
 #: The drift parameters, held at zero for a shift-only image.
 _DRIFT = (1, 2, 4, 5)
 
@@ -369,6 +371,11 @@ class _Solver:
         a[:, ~fr] = 0.0
         a[~fr, ~fr] = 1.0  # a shift-only image's drift stays at zero
         try:
+            # A Cholesky pivot near zero is a bias the points do not fix; LAPACK's solve
+            # can return large finite numbers for it instead of failing.
+            pivots = np.diagonal(np.linalg.cholesky(a)) ** 2
+            if np.any(pivots <= _RANK_TOL * np.diagonal(a)):
+                raise np.linalg.LinAlgError
             dc = np.linalg.solve(a, np.where(fr, b_vec.reshape(-1), 0.0)).reshape(n, _NP)
         except np.linalg.LinAlgError:
             dc = np.full((n, _NP), np.nan)
