@@ -236,11 +236,17 @@ class MissionTasks:
                               matcher=job.matcher)  # fmt: skip
         else:
             ctx.report(0.1, "orthorectifying, matching, fitting and verifying")
+            gcps = self.gcps(m, lease.job_id).get(img.name)
+            # GCPs alone where the image has control points; elsewhere automatic matching.
+            only = m.gcps is not None and m.gcps.mode == "only"
+            control = gcps is not None and not gcps.check.all()
+            if only and not control:
+                self.orchestrator.log(lease.job_id, f"{img.name}: no GCP control points; "
+                                      "matched automatically")  # fmt: skip
             result = register(image, resolve(m.ortho), heights, model,
                               vendor_ce90_m=m.vendor_ce90(img), eros_c=img.eros_c,
                               params=params, route=m.route, matcher=m.matcher, device=dev,
-                              gcps=self.gcps(m, lease.job_id).get(img.name),
-                              gcp_only=m.gcps is not None and m.gcps.mode == "only")  # fmt: skip
+                              gcps=gcps, gcp_only=only and control)  # fmt: skip
         ctx.check()
         clear_member(work)  # an earlier try's part of the block
         if m.joint:

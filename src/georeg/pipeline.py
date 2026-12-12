@@ -630,6 +630,8 @@ def register(
                             gcp_only=gcp_only)  # fmt: skip
     job = choose_route(dev, route, matcher)
     result = run(job)
+    if gcp_only:  # no matching: another matcher would fit the same points
+        return result
     notes: list[str] = []  # how the result came to be, added to its own warnings
     while result.grade.grade >= Grade.D and (alt := fallback_route(job)) is not None:
         job = alt
@@ -697,6 +699,8 @@ class _Run:
     eros_c: bool
     le90: float
     gcps: Gcps | None = None
+    #: The GCPs' heights (theirs, or the DEM's), checked to lie in the image.
+    gcp_heights: F64 | None = None
 
     @classmethod
     @contextlib.contextmanager
@@ -719,8 +723,9 @@ class _Run:
             params = dataclasses.replace(params, band=image_band(src.count, sensor, params.band))
             h0 = model.height_off
             grid = footprint_grid(src, model, ref, h0)
+            gh = gcps.heights_from(heights, (src.height, src.width)) if gcps else None
             yield cls(*job, src, ref, model, heights, sensor, params, dev, grid,
-                      gsd_m(model, h0), vendor_ce90_m, eros_c, le90, gcps)  # fmt: skip
+                      gsd_m(model, h0), vendor_ce90_m, eros_c, le90, gcps, gh)  # fmt: skip
 
     @property
     def band(self) -> Band:
@@ -749,10 +754,9 @@ class _Run:
         inputs = GradeInputs.unsolved(self.vendor_ce90_m, eros_c=self.eros_c)
         aoi_result = None
         gcheck = None
-        if self.gcps is not None:
+        if self.gcps is not None and self.gcp_heights is not None:
             bias = fitted[0].bias if fitted is not None else None
-            gcheck = check_gcps(self.gcps, self.model, bias,
-                                self.gcps.heights_from(self.heights), self.gsd)  # fmt: skip
+            gcheck = check_gcps(self.gcps, self.model, bias, self.gcp_heights, self.gsd)
         if fitted is not None:
             fit, shift_only = fitted
             family = verifier_family([Family(self.family)])
@@ -791,14 +795,14 @@ class _Run:
 
     def gcp_control(self) -> TiePoints:
         """The GCPs' control points as tie points of the fit (none without GCPs)."""
-        g = self.gcps
-        if g is None or g.check.all():
+        g, h = self.gcps, self.gcp_heights
+        if g is None or h is None or g.check.all():
             return TiePoints.empty()
         c = ~g.check
         lon, lat = g.lon[c], g.lat[c]
         mx, my = rasterio.warp.transform(WGS84, self.grid.crs, lon, lat)
-        return TiePoints(lon, lat, g.heights_from(self.heights)[c], g.line[c], g.samp[c],
-                         np.asarray(mx), np.asarray(my), g.weights(self.gsd)[c])  # fmt: skip
+        return TiePoints(lon, lat, h[c], g.line[c], g.samp[c], np.asarray(mx), np.asarray(my),
+                         g.weights(self.gsd)[c])  # fmt: skip
 
 
 def _register_with(
@@ -830,8 +834,7 @@ def _register_with(
             tp = TiePoints.empty()
         else:
             tp = collect_tie_points(run.src, model, heights, run.ref, grid, job, params)
-        if scope is RpcScope.AOI:
-            tp = tp.subset(ar.contains(tp.map_x, tp.map_y))  # type: ignore[union-attr]
+        tp = _in_aoi(tp, ar, scope)
         regular = run.regular_blocks()
         # Check blocks: the image's, and for an AOI denser ones over it; scope aoi has
         # only those.
@@ -841,13 +844,20 @@ def _register_with(
         held = np.logical_or.reduce(
             [b.held_out(tp.map_x, tp.map_y, buffer_m=params.buffer_m) for b in block_sets]
         )
-        train = tp.subset(~held)
+        # The control points are never held out: the GCPs' check points are theirs.
+        train = tp.subset(~held).plus(_in_aoi(run.gcp_control(), ar, scope))
         if scope is RpcScope.AOI_FOCUS:
             w = ar.weights(train.map_x, train.map_y, params.aoi_falloff)  # type: ignore[union-attr]
             train = dataclasses.replace(train, score=train.score * w)
-        train = train.plus(run.gcp_control())  # never held out: the check points are theirs
         fitted = _fit(model, train, params.huber_px) if train.count else None
         return run.grade(fitted, train, int(held.sum()), block_sets, regular, ar, dense)
+
+
+def _in_aoi(tp: TiePoints, ar: AoiRaster | None, scope: RpcScope) -> TiePoints:
+    """``tp``, only those in the AOI for scope ``aoi``."""
+    if scope is RpcScope.AOI and ar is not None:
+        return tp.subset(ar.contains(tp.map_x, tp.map_y))
+    return tp
 
 
 def regrade(  # noqa: PLR0917 (the image and its fit)

@@ -468,7 +468,9 @@ def test_a_mission_with_gcps(roots: StorageRoots, share: Path, mode: str) -> Non
     """The operator's control points correct the RPC (alone, or with the automatic tie
     points); the check points measure it; each point's residual is reported."""
     q = MemoryOrchestrator()
-    gcps = {"path": _gcp_file(share, f"gcps_{mode}.csv", 10, bad=3), "mode": mode}
+    # With the automatic tie points the fit sets a mis-clicked control point aside.
+    bad = 2 if mode == "with_auto" else None
+    gcps = {"path": _gcp_file(share, f"gcps_{mode}.csv", 10, bad=bad), "mode": mode}
     job_id = _submit(q, roots, images=list(EO_ONLY), gcps=gcps)
     _run(q, MissionTasks(q, roots))
     out = roots.resolve("outputs:runs") / job_id
@@ -480,10 +482,10 @@ def test_a_mission_with_gcps(roots: StorageRoots, share: Path, mode: str) -> Non
     assert qa["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
     assert qa["bias"]["samp"][0] == pytest.approx(2.0, abs=0.05)
     g = qa["gcps"]
-    assert (g["control"], g["check"], g["outliers"]) == (5, 5, 1)
-    assert g["check_ce90_m"] < 0.1  # the check points agree, the mis-clicked one aside
-    assert [p["id"] for p in g["points"] if p["outlier"]] == ["g3"]
-    assert g["points"][3]["use"] == "check"
+    assert (g["control"], g["check"]) == (5, 5)
+    assert g["check_ce90_m"] < 0.1
+    assert [p["id"] for p in g["points"] if p["outlier"]] == ([] if bad is None else ["g2"])
+    assert g["points"][2]["use"] == "control"
     if mode == "only":
         assert qa["tie_points"] == 5  # the control points alone
     else:

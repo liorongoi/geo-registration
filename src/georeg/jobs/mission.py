@@ -126,7 +126,8 @@ class GcpInput(MissionModel):
 
     path: StoredPath
     #: "with_auto": the control points join the automatic tie points (the default);
-    #: "only": the fit has the control points alone.
+    #: "only": the fit has the control points alone, in the images that have some (the
+    #: others are matched automatically).
     mode: Literal["with_auto", "only"] = "with_auto"
 
 

@@ -24,7 +24,8 @@ source_name     Optional: which orthophoto or survey it came from.
 Control points join the fit with the automatic tie points, weighted by their accuracy and
 the operator's measuring precision (:data:`CLICK_PX`). Check points measure the corrected
 RPC; each point's residual is reported, and a point off by more than
-:data:`OUTLIER_SIGMAS` times its expected error is flagged.
+:data:`OUTLIER_SIGMAS` times its expected error is flagged for the operator (it still
+counts in the check's CE90).
 """
 
 from __future__ import annotations
@@ -88,11 +89,21 @@ class Gcps:
     def count(self) -> int:
         return len(self.ids)
 
-    def heights_from(self, heights: HeightService) -> F64:
-        """The points' heights, the DEM's where the file gives none."""
+    def heights_from(self, heights: HeightService, size: tuple[int, int]) -> F64:
+        """The points' heights, the DEM's where the file gives none; ValueError naming a
+        point measured outside the image (``size``: rows, columns) or where the DEM has no
+        height."""
+        rows, cols = size
+        inside = (self.line >= -0.5) & (self.line <= rows - 0.5)
+        inside &= (self.samp >= -0.5) & (self.samp <= cols - 0.5)
+        if not inside.all():
+            raise ValueError(f"GCP {self.ids[int(np.argmin(inside))]!r} is outside the image")
         h = self.height.copy()
         if (gap := ~np.isfinite(h)).any():
             h[gap] = heights.heights(self.lon[gap], self.lat[gap])
+        if not (ok := np.isfinite(h)).all():
+            raise ValueError(f"GCP {self.ids[int(np.argmin(ok))]!r} has no height and lies "
+                             "outside the DEM")  # fmt: skip
         return h
 
     def weights(self, gsd_m: float) -> F64:
@@ -178,6 +189,7 @@ def parse_gcps(rows: Iterable[Mapping[str, str]], images: Iterable[str]) -> dict
     the mission's image names. ValueError, naming the row, on anything it cannot use."""
     known = set(images)
     per: dict[str, list[list[object]]] = {}
+    seen: set[tuple[str, str]] = set()
     for n, row in enumerate(rows, start=2):  # row 1 is the header
         if n - 1 > MAX_ROWS:
             raise ValueError(f"a GCP file holds at most {MAX_ROWS} rows")
@@ -187,10 +199,10 @@ def parse_gcps(rows: Iterable[Mapping[str, str]], images: Iterable[str]) -> dict
             raise ValueError(f"{where}: id must be 1 to 64 characters")
         if image not in known:
             raise ValueError(f"{where}: no image {image[:64]!r} in the mission")
-        points = per.setdefault(image, [])
-        if any(p[0] == pid for p in points):
+        if (image, pid) in seen:
             raise ValueError(f"{where}: point {pid!r} is given twice for {image}")
-        points.append([pid, *_point(row, where)])
+        seen.add((image, pid))
+        per.setdefault(image, []).append([pid, *_point(row, where)])
     # Map coordinates to WGS 84, one transform per CRS.
     by_crs: dict[int, list[list[object]]] = {}
     for points in per.values():
@@ -223,7 +235,11 @@ def _columns(points: list[list[object]]) -> Gcps:
 def read_gcps(path: Path, images: Iterable[str]) -> dict[str, Gcps]:
     """:func:`parse_gcps` of the CSV file ``path`` (UTF-8, a header row first)."""
     with path.open(newline="", encoding="utf-8-sig") as f:
-        return parse_gcps(csv.DictReader(f), images)
+        reader = csv.DictReader(f)
+        try:
+            return parse_gcps(reader, images)
+        except csv.Error as exc:  # a NUL byte, an overlong field: the file is unusable
+            raise ValueError(f"GCP file, line {reader.line_num}: {exc}") from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,8 +251,8 @@ class GcpCheck:
     residuals_m: F64
     #: Each point's residual over its expected error is past :data:`OUTLIER_SIGMAS`.
     outlier: np.ndarray
-    #: CE90 and RMSE of the check points that are not outliers, metres; None with fewer
-    #: than :data:`MIN_CHECK_POINTS` of them.
+    #: CE90 and RMSE of the check points, metres (outliers included: a check point is
+    #: never dropped to flatter the result); None with fewer than :data:`MIN_CHECK_POINTS`.
     ce90_m: float | None
     rmse_m: float | None
     checks: int
@@ -255,8 +271,7 @@ def check_gcps(
     expected = np.hypot(gcps.sigma_m, CLICK_PX * gsd_m) * math.sqrt(2.0)  # radial, 1 sigma
     radial = np.hypot(res[:, 0], res[:, 1])
     outlier = ~(radial <= OUTLIER_SIGMAS * expected)
-    use = gcps.check & ~outlier
-    err = check_error(res[use, 1], res[use, 0])
+    err = check_error(res[gcps.check, 1], res[gcps.check, 0])
     enough = err.n >= MIN_CHECK_POINTS
     return GcpCheck(res, outlier, err.ce90 if enough else None, err.rmse if enough else None,
                     int(gcps.check.sum()))  # fmt: skip

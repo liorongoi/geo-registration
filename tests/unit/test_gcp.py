@@ -110,13 +110,32 @@ def test_a_point_off_by_far_more_than_its_accuracy_is_an_outlier() -> None:
     assert c.outlier.tolist() == [True] + [False] * 7
     assert c.residuals_m[0, 0] == pytest.approx(-15.0)
     assert c.ce90_m is not None
-    assert c.ce90_m < 1e-6  # the outlier is left out
+    assert c.ce90_m > 5.0  # flagged, but never dropped from the check
 
 
 def test_too_few_check_points_give_no_ce90() -> None:
     g = parse_gcps(_rows(_points(MIN_CHECK_POINTS, seed=3, check_every=99)), ["img"])["img"]
     c = check_gcps(g, MODEL, None, g.height, gsd_m=0.5)
     assert (c.checks, c.ce90_m, c.rmse_m) == (1, None, None)
+
+
+def test_points_off_the_image_or_the_dem_are_refused() -> None:
+    class NoHeights:
+        def heights(self, lon: object, lat: object) -> np.ndarray:
+            return np.array([np.nan])
+
+    g = parse_gcps(_rows("a,img,10,20,35,31,,,,,gnss,0.1,,"), ["img"])["img"]
+    with pytest.raises(ValueError, match="'a' is outside the image"):
+        g.heights_from(NoHeights(), (10, 100))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="'a' has no height"):
+        g.heights_from(NoHeights(), (100, 100))  # type: ignore[arg-type]
+
+
+def test_an_unreadable_file_is_an_input_error(tmp_path: Path) -> None:
+    path = tmp_path / "gcps.csv"
+    path.write_text(HEADER + "\na,img," + "1" * 200_000 + ",2,35,31,,,,,gnss,0.1,,\n")
+    with pytest.raises(ValueError, match="GCP file, line 1: field larger"):
+        read_gcps(path, ["img"])
 
 
 def test_weights_follow_accuracy_and_measuring() -> None:
