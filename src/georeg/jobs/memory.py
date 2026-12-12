@@ -30,7 +30,9 @@ from georeg.jobs.model import (
 )
 from georeg.jobs.orchestrator import JobStateError, LeaseLostError, UnknownJobError
 
-#: Defaults: jobs admitted at once (FR-JOB-005), lease length, tries per task.
+#: Defaults: jobs admitted at once (FR-JOB-005: "up to 10 concurrent jobs", which Lior
+#: confirmed on 12 Dec means at most 10 running, more waiting in order, none refused),
+#: lease length, tries per task.
 MAX_ADMITTED = 10
 LEASE_S = 60.0
 MAX_ATTEMPTS = 3
