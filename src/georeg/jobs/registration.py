@@ -39,6 +39,7 @@ import numpy as np
 
 import georeg
 from georeg.compute import ComputeDevice, select_device
+from georeg.gcp import Gcps, read_gcps
 from georeg.geometry.height import HeightService
 from georeg.geometry.ortho import Band
 from georeg.geometry.ortho_export import OrthoOutput, target_crs, write_ortho
@@ -161,6 +162,7 @@ class MissionTasks:
     def __init__(self, orchestrator: Orchestrator, roots: StorageRoots) -> None:
         self.orchestrator, self.roots = orchestrator, roots
         self._missions: OrderedDict[str, Mission] = OrderedDict()
+        self._gcps: OrderedDict[str, dict[str, Gcps]] = OrderedDict()
         self._lock = threading.Lock()
 
     def handlers(self) -> dict[str, Handler]:
@@ -184,6 +186,20 @@ class MissionTasks:
             while len(self._missions) > _CACHED_MISSIONS:
                 self._missions.popitem(last=False)
         return m
+
+    def gcps(self, m: Mission, job_id: str) -> dict[str, Gcps]:
+        """The mission's GCPs, by image (none when it has no GCP file); read once per job."""
+        if m.gcps is None:
+            return {}
+        with self._lock:
+            if (found := self._gcps.get(job_id)) is not None:
+                return found
+        found = read_gcps(self.roots.resolve(m.gcps.path), (i.name for i in m.images))
+        with self._lock:
+            self._gcps[job_id] = found
+            while len(self._gcps) > _CACHED_MISSIONS:
+                self._gcps.popitem(last=False)
+        return found
 
     def _folders(self, m: Mission, job_id: str, image: str) -> tuple[Path, Path]:
         """The image's output folder and work folder."""
@@ -222,8 +238,9 @@ class MissionTasks:
             ctx.report(0.1, "orthorectifying, matching, fitting and verifying")
             result = register(image, resolve(m.ortho), heights, model,
                               vendor_ce90_m=m.vendor_ce90(img), eros_c=img.eros_c,
-                              params=params, route=m.route, matcher=m.matcher,
-                              device=dev)  # fmt: skip
+                              params=params, route=m.route, matcher=m.matcher, device=dev,
+                              gcps=self.gcps(m, lease.job_id).get(img.name),
+                              gcp_only=m.gcps is not None and m.gcps.mode == "only")  # fmt: skip
         ctx.check()
         clear_member(work)  # an earlier try's part of the block
         if m.joint:
@@ -361,7 +378,8 @@ class MissionTasks:
                                  vendor_ce90_m=m.vendor_ce90(img), held=me.held,
                                  shift_only=me.shift_only, eros_c=img.eros_c,
                                  params=params, device=_device(ctx.resource),
-                                 route=own["route"], matcher=own["matcher"])  # fmt: skip
+                                 route=own["route"], matcher=own["matcher"],
+                                 gcps=self.gcps(m, lease.job_id).get(img.name))  # fmt: skip
         except ValueError as exc:
             log(f"{img.name}: the joint correction could not be checked ({exc}); {stands}")
             return

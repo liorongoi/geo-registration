@@ -445,6 +445,64 @@ def test_a_mission_with_no_orthophoto_is_a_joint_one(kw: dict[str, Any]) -> None
     assert m.inputs() == ["inputs:eo.tif", "inputs:side.tif", "height:dem.tif"]
 
 
+def _gcp_file(share: Path, name: str, n: int, *, bad: int | None = None) -> str:
+    """A GCP file for image eo: ``n`` surveyed points measured through the true model,
+    every other one a check point; point ``bad`` mis-clicked by 25 pixels."""
+    lon, lat, h = ground_points(MODEL, 4 * n, seed=11)
+    line, samp = (v.tolist() for v in MODEL.ground_to_image(lon, lat, h))
+    lon, lat, h = lon.tolist(), lat.tolist(), h.tolist()
+    inside = [i for i, (li, sa) in enumerate(zip(line, samp, strict=True))
+              if 50 < li < 950 and 50 < sa < 950][:n]  # fmt: skip
+    rows = ["id,image,line,sample,lon,lat,height,source,accuracy_m,use"]
+    for k, i in enumerate(inside):
+        dl = 25.0 if k == bad else 0.0
+        use = "check" if k % 2 else "control"
+        rows.append(f"g{k},eo,{line[i] + dl!r},{samp[i]!r},{lon[i]!r},{lat[i]!r},{h[i]!r},"
+                    f"gnss,0.05,{use}")  # fmt: skip
+    (share / "inputs" / name).write_text("\n".join(rows) + "\n")
+    return f"inputs:{name}"
+
+
+@pytest.mark.parametrize("mode", ["only", "with_auto"])
+def test_a_mission_with_gcps(roots: StorageRoots, share: Path, mode: str) -> None:
+    """The operator's control points correct the RPC (alone, or with the automatic tie
+    points); the check points measure it; each point's residual is reported."""
+    q = MemoryOrchestrator()
+    gcps = {"path": _gcp_file(share, f"gcps_{mode}.csv", 10, bad=3), "mode": mode}
+    job_id = _submit(q, roots, images=list(EO_ONLY), gcps=gcps)
+    _run(q, MissionTasks(q, roots))
+    out = roots.resolve("outputs:runs") / job_id
+    qa = json.loads((out / "eo" / "eo_qa.json").read_text())
+    # Five control points alone cover too few cells of the scene's grid for A or B.
+    assert (qa["grade"], qa["reasons"]) == (("C", ["coverage under minimum"]) if mode == "only"
+                                            else ("A", []))  # fmt: skip
+    assert qa["verified"]
+    assert qa["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
+    assert qa["bias"]["samp"][0] == pytest.approx(2.0, abs=0.05)
+    g = qa["gcps"]
+    assert (g["control"], g["check"], g["outliers"]) == (5, 5, 1)
+    assert g["check_ce90_m"] < 0.1  # the check points agree, the mis-clicked one aside
+    assert [p["id"] for p in g["points"] if p["outlier"]] == ["g3"]
+    assert g["points"][3]["use"] == "check"
+    if mode == "only":
+        assert qa["tie_points"] == 5  # the control points alone
+    else:
+        assert qa["tie_points"] > 100
+    _assert_corrected(out / "eo" / "eo.RPB", share)
+
+
+def test_gcps_are_checked_when_the_mission_runs(roots: StorageRoots, share: Path) -> None:
+    (share / "inputs" / "gcps_bad.csv").write_text(
+        "id,image,line,sample,lon,lat,source,accuracy_m\np,nowhere,1,2,35,31,gnss,0.1\n"
+    )
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, images=list(EO_ONLY), gcps={"path": "inputs:gcps_bad.csv"})
+    _run(q, MissionTasks(q, roots))
+    [image] = q.status(job_id).images
+    assert image.state is ImageState.FAILED
+    assert "no image 'nowhere' in the mission" in image.message
+
+
 def test_a_joint_correction_that_grades_worse_leaves_the_own_fit(
     roots: StorageRoots, monkeypatch: pytest.MonkeyPatch
 ) -> None:
