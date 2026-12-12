@@ -311,7 +311,8 @@ class PostgresOrchestrator:
             ]
             t.run(
                 "INSERT INTO {s}.tasks (id, job_id, image_idx, stage, idx, kind, resource, "
-                "whole_job, state, ready_seq) SELECT :j || '.' || (n - 1), :j, i, st, k, kind, r, wj, "
+                "whole_job, state, ready_seq) "
+                "SELECT :j || '.' || (n - 1), :j, i, st, k, kind, r, wj, "
                 "CASE WHEN st = 0 THEN 'ready' ELSE 'blocked' END, "
                 "CASE WHEN st = 0 THEN base.b + k ELSE 0 END "
                 "FROM unnest(CAST(:i AS int[]), CAST(:st AS int[]), CAST(:k AS int[]), "
