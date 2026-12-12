@@ -107,8 +107,10 @@ class JobSpec:
 
 @dataclass(frozen=True, slots=True)
 class Lease:
-    """A task handed to a worker: its id, which image and stage it belongs to, and the
-    time (seconds, the orchestrator's clock) by which the worker must report or renew."""
+    """A task handed to a worker: its id, which image and stage it belongs to, and which
+    try. The worker reports or renews within ``lease_s`` seconds of being given (or
+    renewing) it; ``expires_at`` is that moment on the orchestrator's own clock, which
+    need not be the worker's."""
 
     task_id: str
     job_id: str
@@ -120,6 +122,7 @@ class Lease:
     worker: str
     expires_at: float
     attempt: int
+    lease_s: float
 
 
 @dataclass(frozen=True, slots=True)

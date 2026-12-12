@@ -153,6 +153,7 @@ def test_progress_and_the_current_step(q: Orchestrator, clock: Clock) -> None:
     clock.now += LEASE_S - 1
     renewed = q.renew(lease, 0.5, "Matching tile 2 of 4 with SuperPoint")
     assert renewed.expires_at == clock.now + LEASE_S
+    assert renewed.lease_s == LEASE_S
     img = q.status(jid).images[0]
     assert img.progress == pytest.approx(0.5 / 4)
     assert img.message == "Matching tile 2 of 4 with SuperPoint"
@@ -434,7 +435,7 @@ def test_rerun_of_a_job_that_succeeded(q: Orchestrator) -> None:
     assert q.jobs() == []
 
 
-def test_delete(q: Orchestrator) -> None:
+def test_delete(q: Orchestrator, clock: Clock) -> None:
     jid = q.submit(job(image("a", ("match", GPU, 1))))
     lease = q.claim("g1", GPU)
     assert lease is not None
@@ -444,6 +445,8 @@ def test_delete(q: Orchestrator) -> None:
     with pytest.raises(LeaseLostError, match="deleted"):
         q.complete(lease)
     assert q.jobs() == []
+    clock.now += LEASE_S + 1
+    assert q.expire() == []  # the deleted job's lease is gone with it
     for call in (q.delete, q.pause, q.resume, q.stop, q.rerun):
         with pytest.raises(UnknownJobError):
             call(jid)

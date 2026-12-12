@@ -7,10 +7,12 @@ implementation held to the same contract tests.
 
 from __future__ import annotations
 
+import heapq
 import itertools
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -54,8 +56,10 @@ class _Image:
     stages: list[list[_Task]]  # the tasks of each stage
     stage: int = 0  # the stage running or next to run
     state: ImageState = ImageState.WAITING
-    paused: bool = False
     message: str = ""
+    #: The current stage's ready tasks, in order, and how many of its tasks are not done.
+    ready: deque[_Task] = field(default_factory=deque)
+    left: int = 0
 
     @property
     def tasks(self) -> list[_Task]:
@@ -94,7 +98,9 @@ class MemoryOrchestrator:
         self._clock, self._wall = clock, wall
         self._jobs: dict[str, _Job] = {}
         self._tasks: dict[str, tuple[_Job, _Image, _Task]] = {}
-        self._leased: set[str] = set()  # the ids of the leased tasks
+        #: (expires_at, task id, try) of every lease given or renewed; stale entries are
+        #: skipped when they come up, so a sweep looks only at leases that ran out.
+        self._expiry: list[tuple[float, str, int]] = []
         self._active: list[_Job] = []  # the jobs not done or stopped, in submission order
         self._order = itertools.count()
         self._lock = threading.Lock()
@@ -104,8 +110,10 @@ class MemoryOrchestrator:
     def submit(self, spec: JobSpec) -> str:
         with self._lock:
             job = _Job(uuid.uuid4().hex, spec, next(self._order), self._wall(), [])
+            ids = itertools.count()
             for ispec in spec.images:
-                image = _Image(ispec, [[_Task(uuid.uuid4().hex, s, i) for i in range(st.tasks)]
+                image = _Image(ispec, [[_Task(f"{job.id}.{next(ids)}", s, i)
+                                        for i in range(st.tasks)]
                                        for s, st in enumerate(ispec.stages)])  # fmt: skip
                 for task in image.tasks:
                     self._tasks[task.id] = (job, image, task)
@@ -117,12 +125,8 @@ class MemoryOrchestrator:
             self._admit()
             return job.id
 
-    def _queue(self) -> list[_Job]:
-        """The jobs not done or stopped, in submission order."""
-        return self._active
-
     def _admit(self) -> None:
-        for job in self._queue()[: self.max_admitted]:
+        for job in self._active[: self.max_admitted]:
             if job.state is JobState.QUEUED:
                 job.state = JobState.PAUSED if job.paused else JobState.RUNNING
                 job.events.append("admitted")
@@ -132,23 +136,19 @@ class MemoryOrchestrator:
     def claim(self, worker: str, resource: Resource) -> Lease | None:
         with self._lock:
             self._expire()
-            for job in self._queue()[: self.max_admitted]:
+            for job in self._active[: self.max_admitted]:
                 if job.state is not JobState.RUNNING:
                     continue
                 for image in job.images:
-                    if image.paused or image.state in IMAGE_ENDED:
+                    if image.state is ImageState.PAUSED or image.state in IMAGE_ENDED:
                         continue
-                    stage = image.spec.stages[image.stage]
-                    if stage.resource != resource:  # a plain "gpu" string matches too
-                        continue
-                    task = next((t for t in image.stages[image.stage]
-                                 if t.state is TaskState.READY), None)  # fmt: skip
-                    if task is not None:
+                    # != so that a plain "gpu" string matches too.
+                    if image.ready and image.spec.stages[image.stage].resource == resource:
+                        task = image.ready.popleft()
                         task.state, task.worker = TaskState.LEASED, worker
                         task.attempts += 1
                         task.progress = 0.0
-                        task.expires_at = self._clock() + self.lease_s
-                        self._leased.add(task.id)
+                        self._lease_until(task, self._clock() + self.lease_s)
                         image.state = ImageState.RUNNING
                         return self._lease(job, image, task)
             return None
@@ -156,7 +156,8 @@ class MemoryOrchestrator:
     def _lease(self, job: _Job, image: _Image, task: _Task) -> Lease:
         stage = image.spec.stages[task.stage]
         return Lease(task.id, job.id, image.spec.name, task.stage, stage.kind, task.index,
-                     stage.resource, task.worker, task.expires_at, task.attempts)  # fmt: skip
+                     stage.resource, task.worker, task.expires_at, task.attempts,
+                     self.lease_s)  # fmt: skip
 
     def _held(self, lease: Lease) -> tuple[_Job, _Image, _Task]:
         found = self._tasks.get(lease.task_id)
@@ -181,15 +182,15 @@ class MemoryOrchestrator:
                 task.progress = progress
             if message:
                 image.message = message
-            task.expires_at = self._clock() + self.lease_s
+            self._lease_until(task, self._clock() + self.lease_s)
             return self._lease(job, image, task)
 
     def complete(self, lease: Lease) -> None:
         with self._lock:
             job, image, task = self._held(lease)
             task.state, task.progress = TaskState.DONE, 1.0
-            self._leased.discard(task.id)
-            if all(t.state is TaskState.DONE for t in image.stages[task.stage]):
+            image.left -= 1
+            if image.left == 0:
                 if task.stage + 1 < len(image.spec.stages):
                     self._open_stage(image, task.stage + 1)
                 else:
@@ -202,7 +203,6 @@ class MemoryOrchestrator:
                 self._requeue(job, image, task, error)
             else:
                 task.state = TaskState.FAILED
-                self._leased.discard(task.id)
                 kind = image.spec.stages[task.stage].kind
                 self._end_image(job, image, ImageState.FAILED, f"{kind} failed: {error}")
 
@@ -210,13 +210,22 @@ class MemoryOrchestrator:
         with self._lock:
             return self._expire()
 
+    def _lease_until(self, task: _Task, until: float) -> None:
+        task.expires_at = until
+        heapq.heappush(self._expiry, (until, task.id, task.attempts))
+
     def _expire(self) -> list[str]:
         now, out = self._clock(), []
-        for task_id in sorted(self._leased):
-            if task_id not in self._leased:  # cancelled by a sibling's failure in this sweep
-                continue
-            job, image, task = self._tasks[task_id]
-            if task.expires_at < now:
+        while self._expiry and self._expiry[0][0] < now:
+            until, task_id, attempt = heapq.heappop(self._expiry)
+            found = self._tasks.get(task_id)
+            if found is None:
+                continue  # deleted
+            job, image, task = found
+            # Skip entries that a renewal, a report, a cancellation (a sibling's failure in
+            # this sweep included) or a later try replaced.
+            if (task.state is TaskState.LEASED and task.attempts == attempt
+                    and task.expires_at == until):  # fmt: skip
                 self._requeue(job, image, task, f"the lease of {task.worker} ran out")
                 out.append(task.id)
         return out
@@ -224,26 +233,28 @@ class MemoryOrchestrator:
     def _requeue(self, job: _Job, image: _Image, task: _Task, why: str) -> None:
         kind = image.spec.stages[task.stage].kind
         name = f"{image.spec.name}: {kind} task {task.index + 1}"
-        self._leased.discard(task.id)
         if task.attempts >= self.max_attempts:
             task.state = TaskState.FAILED
             self._end_image(job, image, ImageState.FAILED,
                             f"{kind} failed after {task.attempts} tries: {why}")  # fmt: skip
             return
         task.state, task.worker, task.progress = TaskState.READY, "", 0.0
+        image.ready.append(task)
         job.events.append(f"{name} queued again ({why})")
 
     def _open_stage(self, image: _Image, stage: int) -> None:
         image.stage, image.message = stage, ""  # the last stage's step no longer applies
-        for t in image.stages[stage]:
+        image.ready = deque(image.stages[stage])
+        image.left = len(image.ready)
+        for t in image.ready:
             t.state = TaskState.READY
 
     def _end_image(self, job: _Job, image: _Image, state: ImageState, why: str) -> None:
         image.state, image.message = state, why
+        image.ready.clear()
         for t in image.tasks:
             if t.state in (TaskState.BLOCKED, TaskState.READY, TaskState.LEASED):
                 t.state = TaskState.CANCELLED
-                self._leased.discard(t.id)
         if state is not ImageState.SUCCEEDED:
             job.events.append(f"{image.spec.name}: {why}")
         if job.state in _ACTIVE and all(i.state in IMAGE_ENDED for i in job.images):
@@ -284,7 +295,6 @@ class MemoryOrchestrator:
                 if image.state in IMAGE_ENDED:
                     raise JobStateError(f"image {name} is {image.state.value}: it cannot be "
                                         f"{verb}")  # fmt: skip
-                image.paused = paused
                 running = any(t.state in (TaskState.LEASED, TaskState.DONE) for t in image.tasks)
                 image.state = ImageState.PAUSED if paused else (
                     ImageState.RUNNING if running else ImageState.WAITING)  # fmt: skip
@@ -323,7 +333,7 @@ class MemoryOrchestrator:
             for image in job.images:
                 if image.state is ImageState.SUCCEEDED:
                     continue
-                image.state, image.paused, image.message = ImageState.WAITING, False, ""
+                image.state, image.message = ImageState.WAITING, ""
                 for t in image.tasks:
                     t.state, t.attempts, t.worker, t.progress = TaskState.BLOCKED, 0, "", 0.0
                 self._open_stage(image, 0)
@@ -346,7 +356,6 @@ class MemoryOrchestrator:
             for image in job.images:
                 for t in image.tasks:
                     del self._tasks[t.id]
-                    self._leased.discard(t.id)
             self._admit()
 
     def log(self, job_id: str, event: str) -> None:
@@ -361,13 +370,13 @@ class MemoryOrchestrator:
 
     def jobs(self) -> list[JobStatus]:
         with self._lock:
-            positions = {j.id: n for n, j in enumerate(self._queue())}
+            positions = {j.id: n for n, j in enumerate(self._active)}
             return [self._status(j, positions)
                     for j in sorted(self._jobs.values(), key=lambda j: j.order)]  # fmt: skip
 
     def _status(self, job: _Job, positions: dict[str, int] | None = None) -> JobStatus:
         if positions is None:
-            positions = {j.id: n for n, j in enumerate(self._queue())}
+            positions = {j.id: n for n, j in enumerate(self._active)}
         position = positions.get(job.id)
         return JobStatus(job.id, job.spec.owner, job.state, job.submitted_at, position,
                          tuple(_image_status(i) for i in job.images),
@@ -375,15 +384,15 @@ class MemoryOrchestrator:
 
 
 def _image_status(image: _Image) -> ImageStatus:
-    done = sum(t.state is TaskState.DONE for t in image.tasks)
-    running = sum(t.progress for t in image.tasks if t.state is TaskState.LEASED)
-    total = len(image.tasks)
+    tasks = image.tasks
+    done = sum(t.state is TaskState.DONE for t in tasks)
+    running = sum(t.progress for t in tasks if t.state is TaskState.LEASED)
+    total = len(tasks)
     stage, message = image.stage, image.message
     if image.state in IMAGE_ENDED:
         stage = len(image.spec.stages)
     elif not message:
         spec = image.spec.stages[stage]
-        left = sum(t.state is not TaskState.DONE for t in image.stages[stage])
-        message = f"{spec.kind}: {spec.tasks - left} of {spec.tasks} done"
+        message = f"{spec.kind}: {spec.tasks - image.left} of {spec.tasks} done"
     progress = 1.0 if image.state is ImageState.SUCCEEDED else (done + running) / total
     return ImageStatus(image.spec.name, image.state, stage, done, total, progress, message)
