@@ -4,6 +4,7 @@ small output helpers the command line and the job workers share."""
 from __future__ import annotations
 
 import math
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -95,7 +96,8 @@ def _sensor(result: RegisterResult) -> dict[str, Any]:
 
 def atomic_write[T](path: Path, write: Callable[[Path], T]) -> T:
     """Write through a temporary file, then rename: never a half-written output."""
-    tmp = path.with_name(path.name + ".tmp")
+    # A name of its own: a stale try of the same task may be writing the same file.
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:12]}.tmp")
     try:
         result = write(tmp)
     except BaseException:

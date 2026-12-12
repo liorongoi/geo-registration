@@ -33,6 +33,7 @@ NAME_PATTERN: Final = r"^[\w][\w .:@+-]{0,199}$"
 #: An image's name, also its output folder's: no characters Windows refuses in a file name
 #: (``:`` among them), and no space or dot at the end, which Windows drops.
 IMAGE_NAME_PATTERN: Final = r"^[\w](?:[\w .@+-]{0,198}[\w@+-])?$"
+_WINDOWS_RESERVED: Final = re.compile(r"(?i)con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]")
 #: The DEM tiles one mission may name.
 MAX_DEM_TILES: Final = 10_000
 
@@ -95,6 +96,9 @@ class Mission(_Model):
     @model_validator(mode="after")
     def _check(self) -> Self:
         for i in self.images:
+            if _WINDOWS_RESERVED.fullmatch(i.label.split(".")[0].rstrip()):
+                raise ValueError(f"{i.label}: a name Windows reserves for a device; give the "
+                                 "image another name")  # fmt: skip
             if not re.fullmatch(IMAGE_NAME_PATTERN, i.label):
                 raise ValueError(f"{i.path}: give the image a name (letters, digits, spaces "
                                  "and . @ + -, ending in a letter or digit)")  # fmt: skip
@@ -123,7 +127,8 @@ class Mission(_Model):
         where = Resource.CPU if self.route == "cpu" else Resource.GPU
         stages = (StageSpec(REGISTER, where), StageSpec(EXPORT, Resource.CPU))
         images = tuple(ImageSpec(i.label, stages) for i in self.images)
-        return JobSpec(self.owner, images, self.model_dump_json(exclude_defaults=True))
+        # Every field, defaults included: a worker of a later version reads the same mission.
+        return JobSpec(self.owner, images, self.model_dump_json())
 
     @classmethod
     def from_payload(cls, payload: str) -> Mission:

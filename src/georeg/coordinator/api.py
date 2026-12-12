@@ -15,7 +15,6 @@ open in a browser on that machine cannot drive it either, a request must name a 
 
 from __future__ import annotations
 
-import ipaddress
 import json
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -202,14 +201,10 @@ def create_app(orchestrator: Orchestrator, roots: StorageRoots | None = None) ->
 
 
 def check_local(host: str) -> None:
-    """Refuse any address but the machine's own (the API has no sign-in until Phase 3)."""
-    if host == "localhost":
-        return
-    try:
-        local = ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        local = False
-    if not local:
+    """Refuse any address but the machine's own (the API has no sign-in until Phase 3):
+    one of the host names a request may carry (:data:`LOCAL_HOSTS`), so that every request
+    to the address it listens on is accepted."""
+    if host not in LOCAL_HOSTS or host == "[::1]":
         raise ValueError(
             f"the job API has no sign-in until Phase 3, so it listens only on this machine "
             f"(127.0.0.1, ::1 or localhost), not on {host!r}"

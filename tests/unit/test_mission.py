@@ -169,6 +169,8 @@ def test_a_mission_becomes_a_job() -> None:
         ({"images": [{"path": "inputs:a.tif", "name": "a:b"}]}, "pattern"),
         ({"images": [{"path": "inputs:a#1.tif"}]}, "give the image a name"),
         ({"images": [{"path": "inputs:a.tif", "name": "a."}]}, "pattern"),
+        ({"images": [{"path": "inputs:scenes/CON.tif"}]}, "Windows reserves"),
+        ({"images": [{"path": "inputs:a.tif", "name": "lpt1.x"}]}, "Windows reserves"),
         ({"vendor_ce90_m": None}, "vendor_ce90_m"),
         ({"vendor_ce90_m": float("nan")}, "finite"),
         ({"target_ce90_m": 2}, "greater than or equal"),
@@ -312,7 +314,7 @@ def test_a_failed_grade_exports_no_rpc(roots: StorageRoots) -> None:
     qa = json.loads((folder / "eo_qa.json").read_text())
     assert qa["grade"] in {"D", "F"}
     assert qa["rpc_out"] is None
-    assert "rpc_error" not in qa
+    assert qa["rpc_error"] is None  # none is due
     assert [p.name for p in folder.iterdir()] == ["eo_qa.json"]
 
 
@@ -339,6 +341,23 @@ def test_a_job_without_a_mission_fails_for_good(roots: StorageRoots) -> None:
                                           payload="not json"))  # fmt: skip
     with pytest.raises(PermanentTaskError, match="no valid mission"):
         MissionTasks(q, roots).mission(job_id)
+
+
+def test_a_repeated_export_is_done(roots: StorageRoots) -> None:
+    """An export that wrote its outputs and cleaned up, then lost its lease before the queue
+    heard of it, is tried again: the second try finds the QA JSON and is done."""
+    q = MemoryOrchestrator()
+    job_id, _ = _submit(q, roots)
+    tasks = MissionTasks(q, roots)
+    while (lease := q.claim("w", Resource.CPU)) is not None and lease.kind == REGISTER:
+        tasks.register(TaskContext(lease))
+        q.complete(lease)
+    assert lease is not None
+    tasks.export(TaskContext(lease))
+    qa = roots.resolve("outputs:runs") / job_id / lease.image / f"{lease.image}_qa.json"
+    before = qa.read_text()
+    tasks.export(TaskContext(lease))  # the same task again
+    assert qa.read_text() == before
 
 
 def test_export_needs_the_register_report(roots: StorageRoots) -> None:

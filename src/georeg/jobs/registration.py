@@ -67,6 +67,20 @@ def native_rpc(image: Path, sidecar: Path | None) -> tuple[str, RpcFormat] | Non
     return None
 
 
+def _input_errors_final(handler: Handler) -> Handler:
+    """``handler``, with input errors (a value it cannot use, a root this machine lacks, an
+    image not in the mission) failing the image for good: another try gives the same."""
+
+    @functools.wraps(handler)
+    def run(ctx: TaskContext) -> None:
+        try:
+            handler(ctx)
+        except (ValueError, KeyError) as exc:
+            raise PermanentTaskError(f"{type(exc).__name__}: {exc}") from exc
+
+    return run
+
+
 def _write(model: RpcModel, image: Path, fmt: RpcFormat, out: Path) -> float:
     return write_rpc(model, out, image, fmt)
 
@@ -81,7 +95,8 @@ class MissionTasks:
         self._lock = threading.Lock()
 
     def handlers(self) -> dict[str, Handler]:
-        return {REGISTER: self.register, EXPORT: self.export}
+        return {REGISTER: _input_errors_final(self.register),
+                EXPORT: _input_errors_final(self.export)}  # fmt: skip
 
     # ----------------------------------------------------------------------- the mission
 
@@ -106,10 +121,7 @@ class MissionTasks:
         return job / image, job / _WORK / image
 
     def _path(self, stored: str) -> Path:
-        try:
-            return self.roots.resolve(stored)
-        except ValueError as exc:
-            raise PermanentTaskError(str(exc)) from exc
+        return self.roots.resolve(stored)
 
     # -------------------------------------------------------------------------- register
 
@@ -124,29 +136,30 @@ class MissionTasks:
         geoid = self._path(m.geoid) if m.geoid else None
         ortho = self._path(m.ortho)
         ctx.report(0.0, "reading the image, its RPC and the heights")
-        try:
-            model, band, heights = prepare(image, dem, geoid, rpc)
-            ctx.check()
-            ctx.report(0.1, "orthorectifying, matching, fitting and verifying")
-            target = m.target_ce90_m
-            params = RegisterParams(band=band, grade=GradeParams(target_m=target),
-                                    verify=VerifyParams(outlier_floor_m=target))  # fmt: skip
-            result = register(image, ortho, heights, model, vendor_ce90_m=m.vendor_ce90(img),
-                              eros_c=img.eros_c, params=params, route=m.route,
-                              matcher=m.matcher)  # fmt: skip
-        except ValueError as exc:  # bad input: another try gives the same
-            raise PermanentTaskError(f"{type(exc).__name__}: {exc}") from exc
+        model, band, heights = prepare(image, dem, geoid, rpc)
+        ctx.check()
+        ctx.report(0.1, "orthorectifying, matching, fitting and verifying")
+        target = m.target_ce90_m
+        params = RegisterParams(band=band, grade=GradeParams(target_m=target),
+                                verify=VerifyParams(outlier_floor_m=target))  # fmt: skip
+        result = register(image, ortho, heights, model, vendor_ce90_m=m.vendor_ce90(img),
+                          eros_c=img.eros_c, params=params, route=m.route,
+                          matcher=m.matcher)  # fmt: skip
         ctx.check()
         out = report(image, result, target)
-        out["rpc_fold_error_px"] = None
         work.mkdir(parents=True, exist_ok=True)
         corrected = work / "corrected_rpc.txt"
         corrected.unlink(missing_ok=True)  # an earlier try's
+        # Why a grade A to C gets no corrected RPC, if it does not (FR-OUT-010: D and F never).
+        out["rpc_error"] = None
         folded = corrected_rpc(model, result) if result.grade.grade < Grade.D else None
-        if folded is not None:
-            out["rpc_fold_error_px"] = finite(folded.max_error_px)
-            if folded.max_error_px <= MAX_FOLD_ERROR_PX:
-                atomic_write(corrected, lambda p: p.write_text(rpc_to_text(folded.model)))
+        if result.grade.grade < Grade.D and folded is None:
+            out["rpc_error"] = "no bias was fitted"
+        elif folded is not None and not folded.max_error_px <= MAX_FOLD_ERROR_PX:
+            out["rpc_error"] = f"fold is off by {folded.max_error_px:.3g} px"
+        elif folded is not None:
+            atomic_write(corrected, lambda p: p.write_text(rpc_to_text(folded.model)))
+        out["rpc_fold_error_px"] = None if folded is None else finite(folded.max_error_px)
         atomic_write(work / "report.json", lambda p: p.write_text(json.dumps(out)))
         ce90 = "no CE90" if out["ce90_m"] is None else f"CE90 {out['ce90_m']:.2f} m"
         how = f"{result.route} route, {result.matcher}"
@@ -159,18 +172,17 @@ class MissionTasks:
         m = self.mission(lease.job_id)
         img = m.image(lease.image)
         folder, work = self._folders(m, lease.job_id, lease.image)
+        qa = folder / f"{lease.image}_qa.json"
         try:
             out: dict[str, Any] = json.loads((work / "report.json").read_text())
         except FileNotFoundError as exc:
+            if qa.exists():  # an earlier try exported and cleaned up, then lost its lease
+                return
             raise PermanentTaskError("the register stage left no report") from exc
         folder.mkdir(parents=True, exist_ok=True)
         corrected = work / "corrected_rpc.txt"
         ctx.report(0.0, "writing the corrected RPC and the QA report")
         out["rpc_out"] = self._write_rpcs(img, corrected, folder) if corrected.exists() else None
-        if out["rpc_out"] is None and out["grade"] in {"A", "B", "C"}:
-            fold = out["rpc_fold_error_px"]
-            out["rpc_error"] = ("no bias was fitted" if fold is None
-                                else f"fold is off by {fold:.3g} px")  # fmt: skip
         out["job"] = {
             "job_id": lease.job_id,
             "owner": m.owner,
@@ -182,7 +194,6 @@ class MissionTasks:
             "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         ctx.check()
-        qa = folder / f"{lease.image}_qa.json"
         atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
         shutil.rmtree(work, ignore_errors=True)
         with contextlib.suppress(OSError):  # other images' work is still there
