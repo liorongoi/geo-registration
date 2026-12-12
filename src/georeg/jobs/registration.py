@@ -55,6 +55,7 @@ from georeg.pipeline import RegisterParams, footprint_heights, prepare, register
 from georeg.qa.grade import GradeParams
 from georeg.qa.report import atomic_write, report, writable_rpc
 from georeg.qa.verify import VerifyParams
+from georeg.settings import OrthoDefaults
 
 #: Missions kept parsed per worker (a worker runs one or two jobs at a time).
 _CACHED_MISSIONS: Final = 16
@@ -274,6 +275,7 @@ class MissionTasks:
                                     resolve(m.geoid) if m.geoid else None)  # fmt: skip
         out = folder / f"{img.name}_ortho.tif"
         nodata = spec.nodata if spec.outside == "nodata" else None  # else masked
+        layout = spec.format or OrthoDefaults().format  # set when submitted, by the settings
 
         def progress(done: float) -> None:
             ctx.check()
@@ -281,7 +283,7 @@ class MissionTasks:
 
         def write(path: Path) -> OrthoOutput:
             return write_ortho(image, model, heights, path, crs=spec.crs, pixel_m=spec.pixel_m,
-                               work=work, nodata=nodata, layout=spec.format or "COG",
+                               work=work, nodata=nodata, layout=layout,
                                progress=progress)  # fmt: skip
 
         try:
@@ -293,4 +295,4 @@ class MissionTasks:
                 "resolution": [g.transform.a, -g.transform.e], "size": [g.width, g.height],
                 "coverage": made.coverage, "resampling": "cubic",
                 "outside": "mask" if nodata is None else "nodata", "nodata": nodata,
-                "format": spec.format or "COG"}  # fmt: skip
+                "format": layout}  # fmt: skip

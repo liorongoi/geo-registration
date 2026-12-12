@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import numpy as np
 import pytest
@@ -14,10 +14,19 @@ from rasterio.transform import from_origin
 
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid
-from georeg.geometry.ortho_export import _block, _cast, _fits, ortho_grid, target_crs, write_ortho
+from georeg.geometry.ortho_export import (
+    _LAYOUTS,
+    _block,
+    _cast,
+    _fits,
+    ortho_grid,
+    target_crs,
+    write_ortho,
+)
 from georeg.geometry.rpc import InverseResult
 from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model
 from georeg.parsers.rpc import open_image
+from georeg.settings import OrthoFormat
 
 MODEL = scene_model(scene=SMALL_SCENE)
 FLAT = HeightService.from_dem(
@@ -59,10 +68,9 @@ def test_a_nodata_value_instead_of_a_mask(image: Path, tmp_path: Path) -> None:
         write_ortho(image, MODEL, FLAT, out, crs="EPSG:32636", work=tmp_path, nodata=-1)
 
 
-@pytest.mark.parametrize(("layout", "tiled", "overviews"),
-                         [("GeoTIFF", True, []), ("GeoTIFF-striped", False, [])])  # fmt: skip
+@pytest.mark.parametrize(("layout", "tiled"), [("GeoTIFF", True), ("GeoTIFF-striped", False)])
 def test_a_plain_geotiff_when_asked_for(
-    image: Path, tmp_path: Path, layout: str, tiled: bool, overviews: list[int]
+    image: Path, tmp_path: Path, layout: str, tiled: bool
 ) -> None:
     """Lior, 12 Dec: a COG unless a plain GeoTIFF is asked for; the same pixels either way."""
     cog, plain = tmp_path / "cog.tif", tmp_path / "plain.tif"
@@ -72,11 +80,15 @@ def test_a_plain_geotiff_when_asked_for(
     with rasterio.open(cog) as a, rasterio.open(plain) as b:
         assert "LAYOUT" not in b.tags(ns="IMAGE_STRUCTURE")
         assert b.profile["tiled"] is tiled
-        assert b.overviews(1) == overviews
+        assert b.overviews(1) == []
         assert (b.crs, b.transform) == (a.crs, a.transform)
         assert (b.read() == a.read()).all()
         assert (b.read_masks(1) == a.read_masks(1)).all()
         assert b.mask_flag_enums[0] == [MaskFlags.per_dataset]
+
+
+def test_every_format_in_the_settings_has_a_layout() -> None:
+    assert set(get_args(OrthoFormat)) == set(_LAYOUTS)
 
 
 def test_a_nodata_value_must_fit_the_pixels() -> None:

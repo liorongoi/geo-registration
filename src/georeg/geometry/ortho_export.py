@@ -1,6 +1,6 @@
 """An orthorectified copy of a whole image: every band, through the (corrected) RPC and
 the DEM, onto a north-up grid in the CRS the user chose (SRS FR-CRS-003), written as a
-Cloud-Optimized GeoTIFF.
+Cloud-Optimized GeoTIFF, or as a tiled or striped GeoTIFF when that layout is asked for.
 
 The grid covers the image's footprint on the DEM. Its pixel is the image's own ground
 sample distance at the scene centre unless the mission sets one, in metres on the ground;
@@ -154,8 +154,20 @@ _LAYOUTS: dict[str, dict[str, str]] = {
             "BLOCKSIZE": str(TILE), "RESAMPLING": "AVERAGE"},
     "GeoTIFF": {"driver": "GTiff", **_DEFLATE, "ZLEVEL": "1", "TILED": "YES",
                 "BLOCKXSIZE": str(TILE), "BLOCKYSIZE": str(TILE)},
-    "GeoTIFF-striped": {"driver": "GTiff", **_DEFLATE, "ZLEVEL": "1", "TILED": "NO"},
+    # Strips as tall as the tiles written first: each tile is read once, each strip is one
+    # large job for the compressor.
+    "GeoTIFF-striped": {"driver": "GTiff", **_DEFLATE, "ZLEVEL": "1", "TILED": "NO",
+                        "ROWSPERSTRIP": str(TILE)},
 }  # fmt: skip
+
+
+def _predictor(dtype: np.dtype) -> str:
+    """The TIFF predictor for ``dtype`` pixels: floating point (3) for float32 and float64
+    only, horizontal differencing (2) for integers, none (1) otherwise (GDAL refuses 3
+    for float16)."""
+    if dtype in (np.float32, np.float64):
+        return "3"
+    return "2" if dtype.kind in "iu" else "1"
 
 
 def write_ortho(
@@ -186,7 +198,7 @@ def write_ortho(
                 raise ValueError(f"no-data value {nodata:g} does not fit {dtype} pixels")
             options = _LAYOUTS[layout]
             if options["driver"] == "GTiff":  # the COG driver picks its predictor itself
-                options = {**options, "PREDICTOR": "3" if dtype.kind == "f" else "2"}
+                options = {**options, "PREDICTOR": _predictor(dtype)}
             profile = {"driver": "GTiff", "width": grid.width, "height": grid.height,
                        "count": src.count, "dtype": dtype, "crs": grid.crs,
                        "transform": grid.transform, "tiled": True, "blockxsize": TILE,

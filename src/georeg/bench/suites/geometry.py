@@ -6,6 +6,8 @@ these kernels sit on the hot path of every job. They run on the CPU in float64.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 import rasterio.shutil
 import rasterio.warp
@@ -17,6 +19,9 @@ from georeg.geometry.bias import AdjustedRpc, RpcBias, fit_bias
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import Band, Resampling, TargetGrid, orthorectify
 from georeg.geometry.synthetic import SMALL_SCENE, ground_points, open_rpc_image, scene_model
+
+if TYPE_CHECKING:
+    from georeg.settings import OrthoFormat
 
 
 def _size(ctx: BenchContext) -> int:
@@ -189,6 +194,18 @@ def ortho_coarse(ctx: BenchContext) -> Workload:
     "Orthorectified copy of a 4-band uint16 image, every band at full resolution, as a COG.",
 )
 def ortho_export(ctx: BenchContext) -> Workload:
+    return _ortho_export(ctx, "COG")
+
+
+@register(
+    "geometry.ortho_export_striped",
+    "The same orthorectified copy as a striped GeoTIFF with no overviews, for older tools.",
+)
+def ortho_export_striped(ctx: BenchContext) -> Workload:
+    return _ortho_export(ctx, "GeoTIFF-striped")
+
+
+def _ortho_export(ctx: BenchContext, layout: OrthoFormat) -> Workload:
     import tempfile  # noqa: PLC0415
     from pathlib import Path  # noqa: PLC0415
 
@@ -209,7 +226,8 @@ def ortho_export(ctx: BenchContext) -> Workload:
     out = folder / "ortho.tif"
 
     def run() -> object:
-        return write_ortho(image, model, heights, out, crs="EPSG:32636", work=folder)
+        return write_ortho(image, model, heights, out, crs="EPSG:32636", work=folder,
+                           layout=layout)  # fmt: skip
 
     return Workload(run, items=side * side * 4 / 1e6, unit="Mpx", close=tmp.cleanup,
-                    params={"image": side, "bands": 4})  # fmt: skip
+                    params={"image": side, "bands": 4, "layout": layout})  # fmt: skip
