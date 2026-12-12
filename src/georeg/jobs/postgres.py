@@ -1,0 +1,675 @@
+"""The persistent job queue: :class:`georeg.jobs.orchestrator.Orchestrator` on PostgreSQL.
+
+The queue and job state live in the database, so they survive a restart of the
+coordinator or of any node (FR-JOB-007): a new orchestrator on the same schema carries on
+where the last one stopped, and leases held by workers on lost nodes run out and are
+queued again. It keeps the same rules as the in-memory reference implementation and
+passes the same contract tests.
+
+Every change runs in one transaction under one advisory lock, so the rules (strict order,
+admission, stage order) hold with several coordinators or worker processes on one
+database. A claim is a few indexed statements (about a millisecond), far below a task's
+time. Lease times are on the database's clock, shared by every coordinator, unless a
+``clock`` is given (tests).
+
+The driver is pg8000 (BSD licence, pure Python), connected through ``connect``, one
+connection per thread.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import re
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any, Final
+
+import pg8000.native
+
+from georeg.jobs.memory import LEASE_S, MAX_ADMITTED, MAX_ATTEMPTS
+from georeg.jobs.model import (
+    IMAGE_ENDED,
+    ImageState,
+    ImageStatus,
+    JobSpec,
+    JobState,
+    JobStatus,
+    Lease,
+    Resource,
+    TaskState,
+)
+from georeg.jobs.orchestrator import JobStateError, LeaseLostError, UnknownJobError
+
+_SCHEMA_NAME: Final = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+_ACTIVE: Final = (JobState.QUEUED.value, JobState.RUNNING.value, JobState.PAUSED.value)
+_LOCK_AND_NOW: Final = (
+    "SELECT pg_advisory_xact_lock(hashtext(:k)), extract(epoch FROM clock_timestamp())"
+)
+_NOW: Final = "SELECT CAST(:k AS text), extract(epoch FROM clock_timestamp())"
+_ENDED: Final = tuple(s.value for s in IMAGE_ENDED)
+#: Ready order is ready_seq: a stage's tasks get nextval * 10^6 plus their index, so they go
+#: in index order, and a task queued again gets a later nextval * 10^6, at the back.
+
+_DDL: Final = """
+CREATE SCHEMA IF NOT EXISTS {s};
+CREATE SEQUENCE IF NOT EXISTS {s}.job_seq;
+CREATE SEQUENCE IF NOT EXISTS {s}.ready_seq;
+CREATE TABLE IF NOT EXISTS {s}.jobs (
+    id text PRIMARY KEY,
+    owner text NOT NULL,
+    seq bigint NOT NULL,
+    submitted_at double precision NOT NULL,
+    state text NOT NULL,
+    paused boolean NOT NULL DEFAULT false
+);
+CREATE INDEX IF NOT EXISTS jobs_active ON {s}.jobs (seq) WHERE state IN ('queued', 'running',
+    'paused');
+CREATE TABLE IF NOT EXISTS {s}.job_events (
+    job_id text NOT NULL REFERENCES {s}.jobs ON DELETE CASCADE,
+    n bigserial,
+    event text NOT NULL,
+    PRIMARY KEY (job_id, n)
+);
+CREATE TABLE IF NOT EXISTS {s}.images (
+    job_id text NOT NULL REFERENCES {s}.jobs ON DELETE CASCADE,
+    idx integer NOT NULL,
+    name text NOT NULL,
+    n_stages integer NOT NULL,
+    state text NOT NULL,
+    stage integer NOT NULL DEFAULT 0,
+    left_tasks integer NOT NULL DEFAULT 0,
+    message text NOT NULL DEFAULT '',
+    PRIMARY KEY (job_id, idx)
+);
+CREATE TABLE IF NOT EXISTS {s}.tasks (
+    id text PRIMARY KEY,
+    job_id text NOT NULL REFERENCES {s}.jobs ON DELETE CASCADE,
+    image_idx integer NOT NULL,
+    stage integer NOT NULL,
+    idx integer NOT NULL,
+    kind text NOT NULL,
+    resource text NOT NULL,
+    state text NOT NULL,
+    attempts integer NOT NULL DEFAULT 0,
+    worker text NOT NULL DEFAULT '',
+    expires_at double precision NOT NULL DEFAULT 0,
+    progress double precision NOT NULL DEFAULT 0,
+    ready_seq bigint NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS tasks_by_image ON {s}.tasks (job_id, image_idx, stage);
+CREATE INDEX IF NOT EXISTS tasks_ready ON {s}.tasks (job_id, image_idx, ready_seq)
+    WHERE state = 'ready';
+CREATE INDEX IF NOT EXISTS tasks_leased ON {s}.tasks (expires_at) WHERE state = 'leased';
+"""
+
+
+class PostgresOrchestrator:
+    """See :class:`georeg.jobs.orchestrator.Orchestrator` and the module notes.
+
+    ``connect`` opens a pg8000 connection (for example
+    ``lambda: pg8000.native.Connection(user, host=..., database=...)``); ``schema`` holds
+    the queue's tables, created if missing.
+    """
+
+    def __init__(
+        self,
+        connect: Callable[[], pg8000.native.Connection],
+        *,
+        schema: str = "georeg_jobs",
+        max_admitted: int = MAX_ADMITTED,
+        lease_s: float = LEASE_S,
+        max_attempts: int = MAX_ATTEMPTS,
+        clock: Callable[[], float] | None = None,
+        wall: Callable[[], float] = time.time,
+    ) -> None:
+        if max_admitted < 1 or lease_s <= 0 or max_attempts < 1:
+            raise ValueError("max_admitted, lease_s and max_attempts must be positive")
+        if not _SCHEMA_NAME.match(schema):
+            raise ValueError(f"schema must be a lower-case SQL name, got {schema!r}")
+        self.max_admitted, self.lease_s, self.max_attempts = max_admitted, lease_s, max_attempts
+        self._connect, self._s, self._clock, self._wall = connect, schema, clock, wall
+        self._local = threading.local()
+        self._opened: list[pg8000.native.Connection] = []
+        self._opened_lock = threading.Lock()
+        conn = self._conn()
+        conn.run("SELECT pg_advisory_lock(hashtext('georeg.jobs.schema'))")
+        try:
+            for statement in _DDL.format(s=schema).split(";"):
+                if statement.strip():
+                    conn.run(statement)
+        finally:
+            conn.run("SELECT pg_advisory_unlock(hashtext('georeg.jobs.schema'))")
+
+    # --------------------------------------------------------------------- the database
+
+    def _conn(self) -> pg8000.native.Connection:
+        conn: pg8000.native.Connection | None = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._connect()
+            self._local.conn = conn
+            with self._opened_lock:
+                self._opened.append(conn)
+        return conn
+
+    def close(self) -> None:
+        """Close every connection this orchestrator opened (one per thread that used it).
+        Call it once no thread uses the orchestrator any more."""
+        with self._opened_lock:
+            opened, self._opened = self._opened, []
+        for conn in opened:
+            conn.close()
+        self._local = threading.local()
+
+    @contextmanager
+    def _txn(self, *, write: bool = True) -> Iterator[_Txn]:
+        conn = self._conn()
+        conn.run("START TRANSACTION")
+        try:
+            # The lock and the database's time in one round trip.
+            sql = _LOCK_AND_NOW if write else _NOW
+            ((_, db_now),) = conn.run(sql, k=f"georeg.jobs.{self._s}")
+            now = self._clock() if self._clock is not None else float(db_now)
+            yield _Txn(conn, self._s, now)
+        except BaseException:
+            conn.run("ROLLBACK")
+            raise
+        conn.run("COMMIT")
+
+    # ------------------------------------------------------------------ submit and admit
+
+    def submit(self, spec: JobSpec) -> str:
+        with self._txn() as t:
+            job_id = uuid.uuid4().hex
+            seq = t.one("SELECT nextval('{s}.job_seq')")
+            t.run(
+                "INSERT INTO {s}.jobs (id, owner, seq, submitted_at, state) "
+                "VALUES (:id, :owner, :seq, :at, 'queued')",
+                id=job_id,
+                owner=spec.owner,
+                seq=seq,
+                at=self._wall(),
+            )
+            # One statement per table, from arrays: a 50-image job has thousands of tasks.
+            t.run(
+                "INSERT INTO {s}.images (job_id, idx, name, n_stages, state) "
+                "SELECT :j, idx - 1, name, n, 'waiting' "
+                "FROM unnest(CAST(:names AS text[]), CAST(:ns AS int[])) "
+                "WITH ORDINALITY AS u(name, n, idx)",
+                j=job_id,
+                names=[i.name for i in spec.images],
+                ns=[len(i.stages) for i in spec.images],
+            )
+            rows = [
+                (i, s, k, stage.kind, stage.resource.value)
+                for i, image in enumerate(spec.images)
+                for s, stage in enumerate(image.stages)
+                for k in range(stage.tasks)
+            ]
+            t.run(
+                "INSERT INTO {s}.tasks (id, job_id, image_idx, stage, idx, kind, resource, "
+                "state, ready_seq) SELECT :j || '.' || (n - 1), :j, i, st, k, kind, r, "
+                "CASE WHEN st = 0 THEN 'ready' ELSE 'blocked' END, "
+                "CASE WHEN st = 0 THEN base.b + k ELSE 0 END "
+                "FROM unnest(CAST(:i AS int[]), CAST(:st AS int[]), CAST(:k AS int[]), "
+                "CAST(:kind AS text[]), CAST(:r AS text[])) WITH ORDINALITY "
+                "AS u(i, st, k, kind, r, n), "
+                "(SELECT nextval('{s}.ready_seq') * 1000000 AS b) base",
+                j=job_id,
+                i=[r[0] for r in rows],
+                st=[r[1] for r in rows],
+                k=[r[2] for r in rows],
+                kind=[r[3] for r in rows],
+                r=[r[4] for r in rows],
+            )
+            # Each image starts on its first stage, its tasks ready (above).
+            t.run(
+                "UPDATE {s}.images i SET left_tasks = c.n FROM (SELECT image_idx, count(*) AS n "
+                "FROM {s}.tasks WHERE job_id = :j AND stage = 0 GROUP BY image_idx) c "
+                "WHERE i.job_id = :j AND i.idx = c.image_idx",
+                j=job_id,
+            )
+            t.event(job_id, f"submitted by {spec.owner} with {len(spec.images)} images")
+            self._admit(t)
+            return job_id
+
+    def _admit(self, t: _Txn) -> None:
+        rows = t.run(
+            "SELECT id, paused FROM {s}.jobs WHERE state IN ('queued', 'running', "
+            "'paused') ORDER BY seq LIMIT :n",
+            n=self.max_admitted,
+        )
+        for job_id, paused in rows:
+            state = JobState.PAUSED if paused else JobState.RUNNING
+            if t.run(
+                "UPDATE {s}.jobs SET state = :st WHERE id = :id AND state = 'queued' RETURNING id",
+                st=state.value,
+                id=job_id,
+            ):
+                t.event(job_id, "admitted")
+
+    # ------------------------------------------------------------------------- workers
+
+    def claim(self, worker: str, resource: Resource) -> Lease | None:
+        with self._txn() as t:
+            self._expire(t)
+            # The admitted jobs are the first max_admitted active ones, so a running job
+            # is always among them.
+            # Pick, lease and mark the image running in one round trip.
+            rows = t.run(
+                "WITH picked AS (SELECT tk.id FROM {s}.tasks tk "
+                "JOIN {s}.jobs j ON j.id = tk.job_id "
+                "JOIN {s}.images i ON i.job_id = tk.job_id AND i.idx = tk.image_idx "
+                "WHERE tk.state = 'ready' AND tk.resource = :r AND tk.stage = i.stage "
+                "AND j.state = 'running' AND i.state IN ('waiting', 'running') "
+                "ORDER BY j.seq, i.idx, tk.ready_seq LIMIT 1), "
+                "leased AS (UPDATE {s}.tasks tk SET state = 'leased', worker = :w, "
+                "attempts = attempts + 1, progress = 0, expires_at = :until FROM picked "
+                "WHERE tk.id = picked.id RETURNING tk.*), "
+                "image AS (UPDATE {s}.images i SET state = 'running' FROM leased "
+                "WHERE i.job_id = leased.job_id AND i.idx = leased.image_idx RETURNING i.name) "
+                "SELECT leased.id, leased.job_id, image.name, leased.stage, leased.kind, "
+                "leased.idx, leased.resource, leased.worker, leased.expires_at, "
+                "leased.attempts FROM leased, image",
+                r=Resource(resource).value,
+                w=worker,
+                until=t.now + self.lease_s,
+            )
+            return self._to_lease(rows[0]) if rows else None
+
+    def _to_lease(self, row: list[Any]) -> Lease:
+        task_id, job_id, name, stage, kind, idx, resource, worker, until, attempts = row
+        return Lease(
+            task_id,
+            job_id,
+            name,
+            stage,
+            kind,
+            idx,
+            Resource(resource),
+            worker,
+            until,
+            attempts,
+            self.lease_s,
+        )
+
+    def _held(self, t: _Txn, lease: Lease) -> tuple[str, int, int]:
+        """The held task's job, image index and stage."""
+        rows = t.run(
+            "SELECT job_id, image_idx, stage, state, worker, attempts, expires_at "
+            "FROM {s}.tasks WHERE id = :id FOR UPDATE",
+            id=lease.task_id,
+        )
+        if not rows:
+            raise LeaseLostError(f"task {lease.task_id} no longer exists (its job was deleted)")
+        job_id, image, stage, state, worker, attempts, until = rows[0]
+        if state != TaskState.LEASED.value or worker != lease.worker or attempts != lease.attempt:
+            raise LeaseLostError(
+                f"task {lease.task_id} is no longer leased to {lease.worker} "
+                f"for try {lease.attempt} (it is {state})"
+            )
+        if until < t.now:
+            raise _ExpiredError(lease)
+        return job_id, image, stage
+
+    @contextmanager
+    def _holding(self, lease: Lease) -> Iterator[tuple[_Txn, str, int, int]]:
+        """A transaction with ``lease``'s task held. A lease found run out is queued again
+        (committed) before :class:`LeaseLostError` is raised."""
+        try:
+            with self._txn() as t:
+                yield (t, *self._held(t, lease))
+        except _ExpiredError:
+            with self._txn() as t:
+                self._expire(t)
+            raise LeaseLostError(
+                f"task {lease.task_id}: the lease of {lease.worker} ran out"
+            ) from None
+
+    def renew(self, lease: Lease, progress: float | None = None, message: str = "") -> Lease:
+        if progress is not None and not 0.0 <= progress <= 1.0:
+            raise ValueError(f"progress is 0 to 1, got {progress}")
+        with self._holding(lease) as (t, job_id, image, _):
+            until = t.now + self.lease_s
+            t.run(
+                "UPDATE {s}.tasks SET expires_at = :until, "
+                "progress = COALESCE(CAST(:p AS double precision), progress) WHERE id = :id",
+                until=until,
+                p=progress,
+                id=lease.task_id,
+            )
+            if message:
+                t.run(
+                    "UPDATE {s}.images SET message = :m WHERE job_id = :j AND idx = :i",
+                    m=message,
+                    j=job_id,
+                    i=image,
+                )
+            return dataclasses.replace(lease, expires_at=until)
+
+    def complete(self, lease: Lease) -> None:
+        with self._holding(lease) as (t, job_id, image, stage):
+            left, n_stages = t.run(
+                "WITH done AS (UPDATE {s}.tasks SET state = 'done', progress = 1 WHERE id = :id) "
+                "UPDATE {s}.images SET left_tasks = left_tasks - 1 "
+                "WHERE job_id = :j AND idx = :i RETURNING left_tasks, n_stages",
+                id=lease.task_id,
+                j=job_id,
+                i=image,
+            )[0]
+            if left == 0:
+                if stage + 1 < n_stages:
+                    _open_stage(t, job_id, image, stage + 1)
+                else:
+                    self._end_image(t, job_id, image, ImageState.SUCCEEDED, "succeeded")
+
+    def fail(self, lease: Lease, error: str, *, retry: bool = True) -> None:
+        with self._holding(lease) as (t, job_id, image, _):
+            if retry and lease.attempt < self.max_attempts:
+                self._requeue(t, lease.task_id, error)
+            else:
+                t.run("UPDATE {s}.tasks SET state = 'failed' WHERE id = :id", id=lease.task_id)
+                self._end_image(
+                    t, job_id, image, ImageState.FAILED, f"{lease.kind} failed: {error}"
+                )
+
+    def expire(self) -> list[str]:
+        with self._txn() as t:
+            return self._expire(t)
+
+    def _expire(self, t: _Txn) -> list[str]:
+        out = []
+        rows = t.run(
+            "SELECT id, worker FROM {s}.tasks WHERE state = 'leased' "
+            "AND expires_at < :now ORDER BY expires_at, id",
+            now=t.now,
+        )
+        for task_id, worker in rows:
+            # A sibling's failure earlier in this sweep may have cancelled it.
+            if t.one("SELECT state FROM {s}.tasks WHERE id = :id", id=task_id) == "leased":
+                self._requeue(t, task_id, f"the lease of {worker} ran out")
+                out.append(task_id)
+        return out
+
+    def _requeue(self, t: _Txn, task_id: str, why: str) -> None:
+        ((job_id, image, name, kind, idx, attempts),) = t.run(
+            "SELECT tk.job_id, tk.image_idx, i.name, tk.kind, tk.idx, tk.attempts "
+            "FROM {s}.tasks tk JOIN {s}.images i ON i.job_id = tk.job_id "
+            "AND i.idx = tk.image_idx WHERE tk.id = :id",
+            id=task_id,
+        )
+        if attempts >= self.max_attempts:
+            t.run("UPDATE {s}.tasks SET state = 'failed' WHERE id = :id", id=task_id)
+            self._end_image(
+                t, job_id, image, ImageState.FAILED, f"{kind} failed after {attempts} tries: {why}"
+            )
+            return
+        t.run(
+            "UPDATE {s}.tasks SET state = 'ready', worker = '', progress = 0, "
+            "ready_seq = nextval('{s}.ready_seq') * 1000000 WHERE id = :id",
+            id=task_id,
+        )
+        t.event(job_id, f"{name}: {kind} task {idx + 1} queued again ({why})")
+
+    def _end_image(self, t: _Txn, job_id: str, image: int, state: ImageState, why: str) -> None:
+        name = t.one(
+            "UPDATE {s}.images SET state = :st, message = :m WHERE job_id = :j "
+            "AND idx = :i RETURNING name",
+            st=state.value,
+            m=why,
+            j=job_id,
+            i=image,
+        )
+        t.run(
+            "UPDATE {s}.tasks SET state = 'cancelled' WHERE job_id = :j AND image_idx = :i "
+            "AND state IN ('blocked', 'ready', 'leased')",
+            j=job_id,
+            i=image,
+        )
+        if state is not ImageState.SUCCEEDED:
+            t.event(job_id, f"{name}: {why}")
+        open_images = t.one(
+            "SELECT count(*) FROM {s}.images WHERE job_id = :j "
+            "AND state NOT IN ('stopped', 'succeeded', 'failed')",
+            j=job_id,
+        )
+        if open_images == 0 and t.run(
+            "UPDATE {s}.jobs SET state = 'done' WHERE id = :j AND state IN ('queued', "
+            "'running', 'paused') RETURNING id",
+            j=job_id,
+        ):
+            t.event(job_id, "done")
+            self._admit(t)
+
+    # ------------------------------------------------------------------------- control
+
+    @staticmethod
+    def _job(t: _Txn, job_id: str) -> str:
+        """The job's state."""
+        rows = t.run("SELECT state FROM {s}.jobs WHERE id = :id FOR UPDATE", id=job_id)
+        if not rows:
+            raise UnknownJobError(f"no job {job_id}")
+        return str(rows[0][0])
+
+    @staticmethod
+    def _image(t: _Txn, job_id: str, name: str) -> tuple[int, str]:
+        rows = t.run(
+            "SELECT idx, state FROM {s}.images WHERE job_id = :j AND name = :n", j=job_id, n=name
+        )
+        if not rows:
+            raise UnknownJobError(f"job {job_id} has no image {name}")
+        return rows[0][0], rows[0][1]
+
+    def pause(self, job_id: str, image: str | None = None) -> None:
+        self._set_paused(job_id, image, paused=True)
+
+    def resume(self, job_id: str, image: str | None = None) -> None:
+        self._set_paused(job_id, image, paused=False)
+
+    def _set_paused(self, job_id: str, name: str | None, *, paused: bool) -> None:
+        verb = "paused" if paused else "resumed"
+        with self._txn() as t:
+            state = self._job(t, job_id)
+            if state not in _ACTIVE:
+                raise JobStateError(f"job {job_id} is {state}: it cannot be {verb}")
+            if name is not None:
+                idx, image_state = self._image(t, job_id, name)
+                if image_state in _ENDED:
+                    raise JobStateError(f"image {name} is {image_state}: it cannot be {verb}")
+                running = t.one(
+                    "SELECT count(*) FROM {s}.tasks WHERE job_id = :j AND "
+                    "image_idx = :i AND state IN ('leased', 'done')",
+                    j=job_id,
+                    i=idx,
+                )
+                new = (
+                    ImageState.PAUSED
+                    if paused
+                    else (ImageState.RUNNING if running else ImageState.WAITING)
+                )
+                t.run(
+                    "UPDATE {s}.images SET state = :st WHERE job_id = :j AND idx = :i",
+                    st=new.value,
+                    j=job_id,
+                    i=idx,
+                )
+                t.event(job_id, f"{name}: {verb}")
+                return
+            t.run(
+                "UPDATE {s}.jobs SET paused = :p, state = CASE WHEN state = 'queued' "
+                "THEN 'queued' WHEN :p THEN 'paused' ELSE 'running' END WHERE id = :id",
+                p=paused,
+                id=job_id,
+            )
+            t.event(job_id, verb)
+
+    def stop(self, job_id: str, image: str | None = None) -> None:
+        with self._txn() as t:
+            state = self._job(t, job_id)
+            if state not in _ACTIVE:
+                raise JobStateError(f"job {job_id} is {state}: it cannot be stopped")
+            if image is not None:
+                idx, image_state = self._image(t, job_id, image)
+                if image_state in _ENDED:
+                    raise JobStateError(f"image {image} is {image_state}: it cannot be stopped")
+                self._end_image(t, job_id, idx, ImageState.STOPPED, "stopped")
+                return
+            t.run("UPDATE {s}.jobs SET state = 'stopped' WHERE id = :id", id=job_id)
+            for (idx,) in t.run(
+                "SELECT idx FROM {s}.images WHERE job_id = :j AND state NOT IN "
+                "('stopped', 'succeeded', 'failed') ORDER BY idx",
+                j=job_id,
+            ):
+                self._end_image(t, job_id, idx, ImageState.STOPPED, "stopped")
+            t.event(job_id, "stopped")
+            self._admit(t)
+
+    def rerun(self, job_id: str) -> None:
+        with self._txn() as t:
+            state = self._job(t, job_id)
+            if state in _ACTIVE:
+                raise JobStateError(f"job {job_id} is {state}: stop it first")
+            redo = [
+                i
+                for (i,) in t.run(
+                    "SELECT idx FROM {s}.images WHERE job_id = :j AND "
+                    "state <> 'succeeded' ORDER BY idx",
+                    j=job_id,
+                )
+            ]
+            for idx in redo:
+                t.run(
+                    "UPDATE {s}.images SET state = 'waiting', message = '' WHERE job_id = :j "
+                    "AND idx = :i",
+                    j=job_id,
+                    i=idx,
+                )
+                t.run(
+                    "UPDATE {s}.tasks SET state = 'blocked', attempts = 0, worker = '', "
+                    "progress = 0 WHERE job_id = :j AND image_idx = :i",
+                    j=job_id,
+                    i=idx,
+                )
+                _open_stage(t, job_id, idx, 0)
+            t.run(
+                "UPDATE {s}.jobs SET state = :st, paused = false, "
+                "seq = nextval('{s}.job_seq') WHERE id = :id",
+                st="queued" if redo else "done",
+                id=job_id,
+            )
+            t.event(job_id, "queued again (re-run)")
+            if not redo:  # every image had succeeded
+                t.event(job_id, "done")
+            self._admit(t)
+
+    def delete(self, job_id: str) -> None:
+        with self._txn() as t:
+            if not t.run("DELETE FROM {s}.jobs WHERE id = :id RETURNING id", id=job_id):
+                raise UnknownJobError(f"no job {job_id}")
+            self._admit(t)
+
+    def log(self, job_id: str, event: str) -> None:
+        with self._txn() as t:
+            self._job(t, job_id)
+            t.event(job_id, event)
+
+    # -------------------------------------------------------------------------- status
+
+    def status(self, job_id: str) -> JobStatus:
+        with self._txn(write=False) as t:
+            rows = t.run(
+                "SELECT id, owner, state, submitted_at, seq FROM {s}.jobs WHERE id = :id", id=job_id
+            )
+            if not rows:
+                raise UnknownJobError(f"no job {job_id}")
+            return _status(t, rows[0])
+
+    def jobs(self) -> list[JobStatus]:
+        with self._txn(write=False) as t:
+            rows = t.run("SELECT id, owner, state, submitted_at, seq FROM {s}.jobs ORDER BY seq")
+            return [_status(t, row) for row in rows]
+
+
+class _ExpiredError(Exception):
+    """The held task's lease ran out (internal: becomes LeaseLostError)."""
+
+
+class _Txn:
+    """One transaction: ``{s}`` in SQL is the schema; ``now`` its time."""
+
+    def __init__(self, conn: pg8000.native.Connection, schema: str, now: float) -> None:
+        self.conn, self.s, self.now = conn, schema, now
+
+    def run(self, sql: str, **params: Any) -> list[list[Any]]:
+        rows: list[list[Any]] | None = self.conn.run(sql.replace("{s}", self.s), **params)
+        return rows or []
+
+    def one(self, sql: str, **params: Any) -> Any:
+        return self.run(sql, **params)[0][0]
+
+    def event(self, job_id: str, text: str) -> None:
+        self.run("INSERT INTO {s}.job_events (job_id, event) VALUES (:j, :e)", j=job_id, e=text)
+
+
+def _open_stage(t: _Txn, job_id: str, image: int, stage: int) -> None:
+    n = t.one(
+        "WITH base AS (SELECT nextval('{s}.ready_seq') * 1000000 AS b), "
+        "opened AS (UPDATE {s}.tasks SET state = 'ready', ready_seq = base.b + idx "
+        "FROM base WHERE job_id = :j AND image_idx = :i AND stage = :st RETURNING 1) "
+        "SELECT count(*) FROM opened",
+        j=job_id,
+        i=image,
+        st=stage,
+    )
+    t.run(
+        "UPDATE {s}.images SET stage = :st, left_tasks = :n, message = '' "
+        "WHERE job_id = :j AND idx = :i",
+        st=stage,
+        n=n,
+        j=job_id,
+        i=image,
+    )
+
+
+def _status(t: _Txn, row: list[Any]) -> JobStatus:
+    job_id, owner, state, submitted_at, seq = row
+    position = None
+    if state in _ACTIVE:
+        position = int(
+            t.one(
+                "SELECT count(*) FROM {s}.jobs WHERE state IN ('queued', "
+                "'running', 'paused') AND seq < :seq",
+                seq=seq,
+            )
+        )
+    images = []
+    for idx, name, n_stages, image_state, at_stage, left, last_message in t.run(
+        "SELECT idx, name, n_stages, state, stage, left_tasks, message FROM {s}.images "
+        "WHERE job_id = :j ORDER BY idx",
+        j=job_id,
+    ):
+        tasks = t.run(
+            "SELECT stage, state, progress, kind FROM {s}.tasks WHERE job_id = :j "
+            "AND image_idx = :i",
+            j=job_id,
+            i=idx,
+        )
+        done = sum(s == "done" for _, s, _, _ in tasks)
+        running = sum(p for _, s, p, _ in tasks if s == "leased")
+        stage, message = at_stage, last_message
+        if image_state in _ENDED:
+            stage = n_stages
+        elif not message:
+            in_stage = [k for st, _, _, k in tasks if st == stage]
+            message = f"{in_stage[0]}: {len(in_stage) - left} of {len(in_stage)} done"
+        progress = 1.0 if image_state == "succeeded" else (done + running) / len(tasks)
+        images.append(
+            ImageStatus(name, ImageState(image_state), stage, done, len(tasks), progress, message)
+        )
+    events = tuple(
+        e
+        for (e,) in t.run("SELECT event FROM {s}.job_events WHERE job_id = :j ORDER BY n", j=job_id)
+    )
+    return JobStatus(job_id, owner, JobState(state), submitted_at, position, tuple(images), events)
