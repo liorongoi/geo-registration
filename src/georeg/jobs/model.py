@@ -84,8 +84,12 @@ IMAGE_ENDED: frozenset[ImageState] = frozenset(
 )
 
 
+#: An image's step while its next stage waits for the job's other images.
+WAITING_FOR_JOB = "waiting for the job's other images"
+
+
 class TaskState(StrEnum):
-    BLOCKED = "blocked"  # an earlier stage of its image is not done
+    BLOCKED = "blocked"  # an earlier stage of its image (or, whole_job, of the job) is not done
     READY = "ready"
     LEASED = "leased"  # handed to a worker, which must report before its lease runs out
     DONE = "done"
@@ -95,11 +99,17 @@ class TaskState(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class StageSpec:
-    """One stage of an image: ``tasks`` parallel tasks of ``kind`` on ``resource``."""
+    """One stage of an image: ``tasks`` parallel tasks of ``kind`` on ``resource``.
+
+    A ``whole_job`` stage of an image opens only once every image of the job has finished
+    the stages before it or ended: for work across images, such as the joint adjustment of
+    a block, which needs every image's matches. The job's images should then share their
+    stages up to it (stages are compared by their place in each image's list)."""
 
     kind: str
     resource: Resource
     tasks: int = 1
+    whole_job: bool = False
 
     def __post_init__(self) -> None:
         if not self.kind:
@@ -126,6 +136,8 @@ class ImageSpec:
             raise ValueError(f"image {self.name}: no stages")
         if len(self.stages) > MAX_STAGES:
             raise ValueError(f"image {self.name}: at most {MAX_STAGES} stages")
+        if self.stages[0].whole_job:
+            raise ValueError(f"image {self.name}: the first stage cannot wait for the job")
 
 
 @dataclass(frozen=True, slots=True)

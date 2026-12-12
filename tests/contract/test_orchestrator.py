@@ -187,6 +187,70 @@ def test_progress_and_the_current_step(q: Orchestrator, clock: Clock) -> None:
     assert q.status(jid).images[0].progress == pytest.approx(1 / 4)
 
 
+# -------------------------------------------------------------------- whole-job stages
+
+
+#: An image whose "solve" stage waits for every image of the job to finish matching.
+def joint(name: str, tiles: int = 1) -> ImageSpec:
+    return ImageSpec(name, (StageSpec("match", GPU, tiles), StageSpec("solve", CPU, whole_job=True),
+                            StageSpec("export", CPU)))  # fmt: skip
+
+
+def test_a_whole_job_stage_waits_for_every_image(q: Orchestrator) -> None:
+    jid = q.submit(job(joint("a"), joint("b", tiles=2)))
+    assert run(q, "g1", GPU) == "match"  # a's
+    assert q.claim("c1", CPU) is None  # a's solve waits for b
+    a = q.status(jid).images[0]
+    assert (a.state, a.stage, a.message) == (ImageState.RUNNING, 1, "waiting for the job's "
+                                             "other images")  # fmt: skip
+    assert run(q, "g1", GPU) == "match"
+    assert q.claim("c1", CPU) is None  # b has one more tile
+    assert run(q, "g1", GPU) == "match"
+    solves = [take(q, f"c{i}", CPU) for i in range(2)]
+    assert sorted((ls.image, ls.kind) for ls in solves) == [("a", "solve"), ("b", "solve")]
+    assert q.status(jid).images[0].message == "solve: 0 of 1 done"
+    for ls in solves:
+        q.complete(ls)
+    assert run(q, "c1", CPU) == "export"
+    assert run(q, "c1", CPU) == "export"
+    assert q.status(jid).state is JobState.DONE
+
+
+@pytest.mark.parametrize("end", ["fail", "stop"])
+def test_an_image_that_ends_releases_the_others(q: Orchestrator, end: str) -> None:
+    jid = q.submit(job(joint("a"), joint("b")))
+    first = take(q, "g1", GPU)
+    other = take(q, "g2", GPU)
+    q.complete(first)
+    assert q.claim("c1", CPU) is None
+    if end == "fail":
+        q.fail(other, "no texture", retry=False)
+    else:
+        q.stop(jid, other.image)
+    solve = take(q, "c1", CPU)
+    assert (solve.image, solve.kind) == (first.image, "solve")
+
+
+def test_a_whole_job_stage_after_a_rerun(q: Orchestrator) -> None:
+    jid = q.submit(job(joint("a"), joint("b")))
+    a = take(q, "g1", GPU)
+    q.fail(take(q, "g2", GPU), "boom", retry=False)
+    q.complete(a)
+    q.complete(take(q, "c1", CPU))  # a's solve, b having failed
+    q.complete(take(q, "c1", CPU))  # a's export
+    assert q.status(jid).state is JobState.DONE
+    q.rerun(jid)  # b again; a succeeded and stays done
+    assert run(q, "g1", GPU) == "match"
+    assert run(q, "c1", CPU) == "solve"  # nothing to wait for: a has ended
+    assert run(q, "c1", CPU) == "export"
+    assert [i.state for i in q.status(jid).images] == [ImageState.SUCCEEDED] * 2
+
+
+def test_the_first_stage_cannot_wait_for_the_job() -> None:
+    with pytest.raises(ValueError, match="first stage"):
+        ImageSpec("a", (StageSpec("solve", CPU, whole_job=True),))
+
+
 # --------------------------------------------------------------------- order (FR-JOB-005)
 
 
@@ -559,6 +623,9 @@ OPS = st.lists(
 )
 
 
+_ENDED = frozenset({ImageState.SUCCEEDED, ImageState.FAILED, ImageState.STOPPED})
+
+
 def _step(
     q: Orchestrator, clock: Clock, held: dict[str, Lease], *, op: str, n: int, jid: str
 ) -> None:
@@ -569,6 +636,9 @@ def _step(
             old = held.get(lease.task_id)
             assert old is None or old.expires_at < clock.now  # never leased twice at once
             held[lease.task_id] = lease
+            if lease.kind == "solve":  # a whole-job stage: no open image is behind it
+                images = q.status(lease.job_id).images
+                assert all(i.stage >= lease.stage for i in images if i.state not in _ENDED)
     elif op in ("complete", "fail") and held:
         lease = held.pop(sorted(held)[n % len(held)])
         if op == "complete":
@@ -591,7 +661,8 @@ def test_invariants_under_any_sequence(make: Factory, ops: list[tuple[str, int]]
     ended = {ImageState.SUCCEEDED, ImageState.FAILED, ImageState.STOPPED}
     clock = Clock()
     q = make(max_admitted=2, lease_s=LEASE_S, max_attempts=2, clock=clock)
-    ids = [q.submit(job(scene("a"), scene("b"))) for _ in range(3)]
+    ids = [q.submit(job(scene("a"), scene("b"))) for _ in range(2)]
+    ids.append(q.submit(job(joint("a"), joint("b", tiles=2), joint("c"))))
     held: dict[str, Lease] = {}
     for op, n in ops:
         with contextlib.suppress(LeaseLostError, JobStateError):
