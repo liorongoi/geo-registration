@@ -3,7 +3,8 @@
 ``georeg register IMAGE ORTHO --dem TILE [TILE ...] --vendor-ce90 M`` runs one image
 through the whole chain (orthorectify, match, fit the RPC bias, verify, grade) and writes
 a JSON report. With ``--rpc-out`` it also writes the corrected RPC, in the format its file
-name says (``_RPC.TXT`` or ``.rpc`` text, ``.RPB``, or a GeoTIFF or NITF copy of the image;
+name says (``_RPC.TXT`` or ``.rpc`` text, ``.RPB``, a GeoTIFF or NITF copy of the image, or
+a copy of its DIMAP ``RPC_*.XML``;
 see :mod:`georeg.parsers.rpc_write`), for grades A to C only (removing any older file
 there otherwise). The exit status is 0 for grades A to C, 2 for D and F, and 1 on errors,
 including a corrected RPC that was asked for but could not be written.
@@ -153,7 +154,7 @@ def cmd_register(args: argparse.Namespace) -> int:
     if args.crop_out and args.rpc_scope != RpcScope.AOI:
         raise ValueError("--crop-out goes with --rpc-scope aoi")
     fmt = format_for(args.rpc_out) if args.rpc_out else None
-    if fmt in (RpcFormat.GEOTIFF, RpcFormat.NITF):
+    if fmt in (RpcFormat.GEOTIFF, RpcFormat.NITF, RpcFormat.DIMAP):
         if args.rpc_scope == RpcScope.AOI:
             raise ValueError("scope aoi: the image carrying the RPC is the crop (--crop-out); "
                              "give --rpc-out a .txt, .rpc or .rpb name")  # fmt: skip
@@ -275,7 +276,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         metavar="PATH",
         help="write the corrected RPC, as its name says: _RPC.TXT or .rpc text, .RPB, or a "
-        "copy of a GeoTIFF (.tif) or NITF (.ntf) image; grades A to C only. Scope aoi: "
+        "copy of a GeoTIFF (.tif) or NITF (.ntf) image or of its DIMAP RPC_*.XML (.xml); "
+        "grades A to C only. Scope aoi: "
         "the RPC of the cropped image (see --crop-out), not of the input image",
     )
     sp.add_argument(

@@ -21,6 +21,7 @@ from georeg.geometry.rpc import COEFFS, N_TERMS, SCALARS
 from georeg.geometry.rpc import max_image_difference as max_error_px
 from georeg.geometry.synthetic import SMALL_SCENE, scene_model
 from georeg.parsers.rpc import RpcFormatError, read_rpc, rpc_to_gdal_metadata, rpc_to_text
+from georeg.parsers.rpc_dimap import MAX_DIRECT_ERROR_PX, fit_direct
 from georeg.parsers.rpc_write import (
     MAX_NITF_ERROR_PX,
     TRE_LENGTH,
@@ -116,31 +117,50 @@ def _maxar_xml(folder: Path) -> Path:
     return _image(folder / "16OCT01-P1BS.TIF")
 
 
-def _dimap_rpc(profile: str, origin: int) -> Callable[[Path], Path]:
-    """Pléiades (pixel (1, 1) at the corner) or Pléiades Neo (0, 0) ``RPC_*.XML``."""
+DIMAP_NAME = "PHR1B_P_202001011030000_SEN_1-1"
 
+
+def dimap_xml(model: RpcModel, profile: str, origin: int) -> str:
+    """A Pléiades (pixel (1, 1) at the corner) or Pléiades Neo ((0, 0)) ``RPC_*.XML``,
+    with both models, a comment and an attribute holding ``>``."""
+    md = rpc_to_gdal_metadata(model)
+    neo = profile == "PNEO_SENSOR"
+    inverse_tag, direct_tag = (("GroundtoImage_Values", "ImagetoGround_Values") if neo
+                               else ("Inverse_Model", "Direct_Model"))  # fmt: skip
+    inverse = "".join(
+        f"<{k}_{i}>{v}</{k}_{i}>"
+        for k in ("SAMP_NUM_COEFF", "SAMP_DEN_COEFF", "LINE_NUM_COEFF", "LINE_DEN_COEFF")
+        for i, v in enumerate(md[k].split(), start=1)
+    )
+    names = ("LON", "LAT") if neo else ("SAMP", "LINE")
+    coeffs, _ = fit_direct(model)
+    direct = "".join(
+        f"<{name}_COEFF_{i + 1}>{coeffs[i, col]!r}</{name}_COEFF_{i + 1}>"
+        for col, name in enumerate((f"{names[0]}_NUM", f"{names[0]}_DEN", f"{names[1]}_NUM",
+                                    f"{names[1]}_DEN"))
+        for i in range(20)
+    )  # fmt: skip
+    validity = "".join(
+        f"<{k}>{float(md[k]) + (origin if k in ('LINE_OFF', 'SAMP_OFF') else 0)!r}</{k}>"
+        for k in ("LONG_SCALE", "LONG_OFF", "LAT_SCALE", "LAT_OFF", "HEIGHT_SCALE",
+                  "HEIGHT_OFF", "SAMP_SCALE", "SAMP_OFF", "LINE_SCALE", "LINE_OFF")
+    )  # fmt: skip
+    return (
+        '<?xml version="1.0"?>\n<Dimap_Document><!-- supplier note -->'
+        '<Metadata_Identification><METADATA_FORMAT version="2.0" note="a>b">DIMAP'
+        f"</METADATA_FORMAT><METADATA_PROFILE>{profile}</METADATA_PROFILE>"
+        "</Metadata_Identification><Rational_Function_Model><Global_RFM>"
+        f"<{direct_tag}>{direct}<ERR_BIAS_X>0.5</ERR_BIAS_X></{direct_tag}>"
+        f"<{inverse_tag}>{inverse}<ERR_BIAS_ROW>1.5</ERR_BIAS_ROW></{inverse_tag}>"
+        f"<RFM_Validity>{validity}</RFM_Validity></Global_RFM></Rational_Function_Model>"
+        "</Dimap_Document>\n"
+    )
+
+
+def _dimap_rpc(profile: str, origin: int) -> Callable[[Path], Path]:
     def make(folder: Path) -> Path:
-        md = rpc_to_gdal_metadata(MODEL)
-        name = "PHR1B_P_202001011030000_SEN_1-1"
-        inverse = "".join(
-            f"<{k}_{i}>{v}</{k}_{i}>"
-            for k in ("SAMP_NUM_COEFF", "SAMP_DEN_COEFF", "LINE_NUM_COEFF", "LINE_DEN_COEFF")
-            for i, v in enumerate(md[k].split(), start=1)
-        )
-        validity = "".join(
-            f"<{k}>{float(md[k]) + (origin if k in ('LINE_OFF', 'SAMP_OFF') else 0)!r}</{k}>"
-            for k in ("LONG_SCALE", "LONG_OFF", "LAT_SCALE", "LAT_OFF", "HEIGHT_SCALE",
-                      "HEIGHT_OFF", "SAMP_SCALE", "SAMP_OFF", "LINE_SCALE", "LINE_OFF")
-        )  # fmt: skip
-        (folder / f"RPC_{name}.XML").write_text(
-            '<?xml version="1.0"?>\n<Dimap_Document><Metadata_Identification>'
-            '<METADATA_FORMAT version="2.0">DIMAP</METADATA_FORMAT>'
-            f"<METADATA_PROFILE>{profile}</METADATA_PROFILE></Metadata_Identification>"
-            f"<Rational_Function_Model><Global_RFM><Inverse_Model>{inverse}</Inverse_Model>"
-            f"<RFM_Validity>{validity}</RFM_Validity></Global_RFM></Rational_Function_Model>"
-            "</Dimap_Document>\n"
-        )
-        return _image(folder / f"IMG_{name}_R1C1.TIF")
+        (folder / f"RPC_{DIMAP_NAME}.XML").write_text(dimap_xml(MODEL, profile, origin))
+        return _image(folder / f"IMG_{DIMAP_NAME}_R1C1.TIF")
 
     return make
 
@@ -432,3 +452,94 @@ def test_zero_coefficient() -> None:
     from georeg.parsers import rpc_write  # noqa: PLC0415
 
     assert rpc_write._coeff(0.0) == "+0.000000E+0"
+
+
+@pytest.mark.parametrize(("profile", "origin"), [("PHR_SENSOR", 1), ("PNEO_SENSOR", 0)])
+def test_dimap_copy_carries_both_models(tmp_path: Path, profile: str, origin: int) -> None:
+    import xml.etree.ElementTree as ET  # noqa: PLC0415 (our own test file)
+
+    src = _dimap_rpc(profile, origin)(tmp_path)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    out = out_dir / f"RPC_{DIMAP_NAME}.XML"
+    error = write_rpc(CORRECTED, out, src)
+    assert 0.0 < error < MAX_DIRECT_ERROR_PX
+    text = out.read_text()
+    assert "<!-- supplier note -->" in text
+    assert 'note="a>b"' in text
+    assert "<ERR_BIAS_ROW>1.5</ERR_BIAS_ROW>" in text
+    # GDAL reads the new ground-to-image model, in its own pixel convention.
+    _image(out_dir / src.name)
+    assert max_error_px(CORRECTED, read_rpc(out_dir / src.name)) < 1e-6
+    # The image-to-ground model is the one fitted to the new model.
+    root = ET.fromstring(text)  # noqa: S314 (our own test file)
+    direct = root.find(".//ImagetoGround_Values" if origin == 0 else ".//Direct_Model")
+    assert direct is not None
+    names = ("LON_NUM", "LON_DEN", "LAT_NUM", "LAT_DEN") if origin == 0 else (
+        "SAMP_NUM", "SAMP_DEN", "LINE_NUM", "LINE_DEN")  # fmt: skip
+    got = np.array([[float(direct.findtext(f"{n}_COEFF_{i}") or "nan") for n in names]
+                    for i in range(1, 21)])  # fmt: skip
+    np.testing.assert_array_equal(got, fit_direct(CORRECTED)[0])
+
+
+def test_dimap_errors(tmp_path: Path) -> None:
+    src = _dimap_rpc("PHR_SENSOR", 1)(tmp_path)
+    rpc = tmp_path / f"RPC_{DIMAP_NAME}.XML"
+    good = rpc.read_text()
+    out = tmp_path / "out.xml"
+    for broken, message in (
+        (good.replace("<Dimap_Document>", '<!DOCTYPE d [<!ENTITY x "y">]><Dimap_Document>', 1),
+         "DOCTYPE"),
+        (good.replace("<LINE_SCALE>", "<LINE_SCALE_X>").replace("</LINE_SCALE>",
+                                                               "</LINE_SCALE_X>"), "LINE_SCALE"),
+        (good.replace("Inverse_Model", "Other_Model"), "no ground-to-image"),
+        # In the image-to-ground model, which comes first (GDAL reads only the other).
+        (good.replace("<SAMP_NUM_COEFF_3>", "<SAMP_NUM_X>", 1).replace(
+            "</SAMP_NUM_COEFF_3>", "</SAMP_NUM_X>", 1), "no Direct_Model/SAMP_NUM_COEFF_3"),
+        (good[:-30], "not XML"),
+    ):  # fmt: skip
+        rpc.write_text(broken)
+        with pytest.raises(RpcFormatError, match=message):
+            write_rpc(CORRECTED, out, src)
+    rpc.unlink()
+    with pytest.raises(RpcFormatError, match="0 DIMAP"):
+        check_image_copy(RpcFormat.DIMAP, _image(tmp_path / "plain.tif"))
+
+
+def test_dimap_without_an_image_to_ground_model(tmp_path: Path) -> None:
+    src = _dimap_rpc("PHR_SENSOR", 1)(tmp_path)
+    rpc = tmp_path / f"RPC_{DIMAP_NAME}.XML"
+    text = rpc.read_text()
+    a, b = text.index("<Direct_Model>"), text.index("</Direct_Model>") + len("</Direct_Model>")
+    rpc.write_text(text[:a] + text[b:])
+    assert write_rpc(CORRECTED, tmp_path / "out.xml", src) == 0.0
+
+
+def test_dimap_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from georeg.parsers import rpc_dimap  # noqa: PLC0415
+
+    src = _dimap_rpc("PHR_SENSOR", 1)(tmp_path)
+    rpc = tmp_path / f"RPC_{DIMAP_NAME}.XML"
+    good = rpc.read_text()
+    out = tmp_path / "out.xml"
+    # A second image-to-ground block (GDAL reads only the other model, so it opens).
+    rpc.write_text(good.replace("</Global_RFM>", "<Direct_Model><SAMP_NUM_COEFF_1>1"
+                                "</SAMP_NUM_COEFF_1></Direct_Model></Global_RFM>"))  # fmt: skip
+    with pytest.raises(RpcFormatError, match="2 Direct_Model/SAMP_NUM_COEFF_1 values"):
+        write_rpc(CORRECTED, out, src)
+    rpc.write_text(good)
+    monkeypatch.setattr(rpc_dimap, "MAX_DIRECT_ERROR_PX", 0.0)
+    with pytest.raises(RpcFormatError, match="image-to-ground model is off"):
+        write_rpc(CORRECTED, out, src)
+    monkeypatch.setattr(rpc_dimap, "MAX_XML_BYTES", 100)
+    with pytest.raises(RpcFormatError, match="over 100 bytes"):
+        write_rpc(CORRECTED, out, src)
+
+
+def test_direct_fit_needs_the_ground(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Nowhere:
+        lon, lat = np.full(3, np.nan), np.full(3, np.nan)
+
+    monkeypatch.setattr(RpcModel, "image_to_ground", lambda *_, **__: Nowhere())
+    with pytest.raises(RpcFormatError, match="does not reach the ground"):
+        fit_direct(MODEL)

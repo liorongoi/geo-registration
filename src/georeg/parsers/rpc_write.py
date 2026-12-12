@@ -9,7 +9,9 @@ used, chosen by the output file's name (:func:`format_for`):
 * ``*.rpc``: ``KEY: value`` text under the name KOMPSAT and EROS use,
 * ``*.tif`` / ``*.tiff``: a copy of a GeoTIFF input with the RPC in its RPC tag,
 * ``*.ntf`` / ``*.nitf``: a copy of a NITF input with its RPC00B (or RPC00A) TRE replaced
-  in place, every other byte unchanged.
+  in place, every other byte unchanged,
+* ``*.xml`` (``RPC_*.XML``): a copy of the Pléiades, Pléiades Neo or SPOT DIMAP RPC file
+  found with the image, its values replaced (see :mod:`georeg.parsers.rpc_dimap`).
 
 Text, ``.RPB`` and GeoTIFF keep full precision. A NITF TRE has fixed-width fields: whole
 pixels for the image offsets, 4 decimals of a degree for the ground offsets and 7
@@ -37,6 +39,7 @@ from rasterio.errors import NotGeoreferencedWarning
 
 from georeg.geometry.rpc import N_TERMS, RpcModel, max_image_difference
 from georeg.parsers.rpc import RpcFormatError, rpc_to_gdal_metadata, rpc_to_text
+from georeg.parsers.rpc_dimap import dimap_rpc_file, write_dimap
 
 #: Largest error, in pixels, that rounding a model into a NITF RPC00B TRE may add. Seven
 #: significant digits leave about 1e-2 px on a 20,000-line image (a supplier's own TRE
@@ -49,6 +52,7 @@ class RpcFormat(StrEnum):
     RPB = "rpb"
     GEOTIFF = "geotiff"
     NITF = "nitf"
+    DIMAP = "dimap"
 
 
 _BY_SUFFIX: Final = {
@@ -59,6 +63,7 @@ _BY_SUFFIX: Final = {
     ".tiff": RpcFormat.GEOTIFF,
     ".ntf": RpcFormat.NITF,
     ".nitf": RpcFormat.NITF,
+    ".xml": RpcFormat.DIMAP,
 }
 
 
@@ -325,8 +330,13 @@ def check_image_copy(fmt: RpcFormat, image: Path) -> None:
     GeoTIFF copy, a NITF with one RPC TRE for a NITF copy. Checks the headers only."""
     if fmt is RpcFormat.NITF:
         _nitf_tre(image)
+    elif fmt is RpcFormat.DIMAP:
+        dimap_rpc_file(image)
     elif fmt is RpcFormat.GEOTIFF:
-        with rasterio.open(image) as src:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", NotGeoreferencedWarning)  # raw imagery
+            src = rasterio.open(image)
+        with src:
             if src.driver != "GTiff":
                 raise RpcFormatError(f"{image.name}: not a GeoTIFF, so no GeoTIFF RPC tag to write")
 
@@ -348,6 +358,8 @@ def write_rpc(model: RpcModel, out: Path, image: Path, fmt: RpcFormat | None = N
     fmt = format_for(out) if fmt is None else fmt
     if fmt is RpcFormat.NITF:
         return _write_nitf(model, image, out)
+    if fmt is RpcFormat.DIMAP:
+        return write_dimap(model, image, out)
     if fmt is RpcFormat.GEOTIFF:
         _write_geotiff(model, image, out)
     else:
