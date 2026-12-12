@@ -1,0 +1,482 @@
+"""Missions: storage roots, the mission spec, and workers running it end to end."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import shutil
+import threading
+import warnings
+from pathlib import Path, PureWindowsPath
+from typing import Any
+
+import numpy as np
+import pytest
+import rasterio
+import rasterio.warp
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+from rasterio.crs import CRS
+from rasterio.errors import NotGeoreferencedWarning
+from rasterio.transform import from_origin
+
+from georeg import cli
+from georeg.coordinator.api import create_app
+from georeg.geometry.height import Grid, HeightService
+from georeg.geometry.ortho import TargetGrid, orthorectify
+from georeg.geometry.synthetic import (
+    SMALL_SCENE,
+    ground_points,
+    open_rpc_image,
+    scene_model,
+    texture,
+)
+from georeg.jobs import (
+    ImageState,
+    JobState,
+    MemoryOrchestrator,
+    Orchestrator,
+    PermanentTaskError,
+    Resource,
+    TaskContext,
+    Worker,
+)
+from georeg.jobs.mission import EXPORT, REGISTER, Mission
+from georeg.jobs.registration import MissionTasks, native_rpc
+from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
+from georeg.parsers.rpc import open_image, read_rpc, rpc_to_text
+from georeg.parsers.rpc_write import RpcFormat, rpc_to_rpb
+from georeg.pipeline import RegisterParams
+
+# ------------------------------------------------------------------------ storage roots
+
+
+def test_stored_paths_have_one_form() -> None:
+    assert split("inputs:a/b/c.tif") == ("inputs", "a/b/c.tif")
+    assert normalize("inputs:a\\b\\c.tif") == "inputs:a/b/c.tif"  # typed on Windows
+    assert normalize("in_2-x:שלום/תמונה.tif") == "in_2-x:שלום/תמונה.tif"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "a/b.tif",  # no root
+        "Inputs:a.tif",  # root names are lower case
+        "inputs:",
+        "inputs:../etc/passwd",
+        "inputs:a/../../b",
+        "inputs:a//b",
+        "inputs:./a",
+        "inputs:/etc/passwd",
+        "inputs:\\\\server\\share\\a",
+        "inputs:C:\\a.tif",
+        "inputs:c:a.tif",
+        "inputs:a\nb",
+        "inputs:" + "a" * 5000,
+    ],
+)
+def test_stored_paths_cannot_leave_their_root(bad: str) -> None:
+    with pytest.raises(StorageError):
+        normalize(bad)
+
+
+def test_roots_resolve_and_store(tmp_path: Path) -> None:
+    roots = StorageRoots({"inputs": tmp_path / "in", "deep": tmp_path / "in" / "deep"})
+    assert roots.resolve("inputs:a/b.tif") == tmp_path / "in" / "a" / "b.tif"
+    assert roots.store(tmp_path / "in" / "a" / "b.tif") == "inputs:a/b.tif"
+    assert roots.store(tmp_path / "in" / "deep" / "x.tif") == "deep:x.tif"  # the closest
+    assert roots.names == ("inputs", "deep")
+    with pytest.raises(StorageError, match=r"no storage root 'outputs'.*deep, inputs"):
+        roots.resolve("outputs:a.tif")
+    with pytest.raises(StorageError, match="under no storage root"):
+        roots.store(tmp_path / "elsewhere.tif")
+    with pytest.raises(StorageError, match="under no storage root"):
+        roots.store(tmp_path / "in")  # a root itself is no file under it
+
+
+def test_stored_paths_resolve_after_the_roots_are_remapped(tmp_path: Path) -> None:
+    """The Phase 6 migration tool moves a site's data and remaps the roots: every stored
+    path resolves to the same file in its new place (plan, Phase 2)."""
+    old = StorageRoots({"inputs": tmp_path / "old" / "share", "outputs": tmp_path / "old_out"})
+    files = ["a.tif", "scenes/2026/b.NTF", "שלום/c.tif", "deep/er/d e.tif"]
+    stored = []
+    for rel in files:
+        path = old.resolve(f"inputs:{rel}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rel)
+        stored.append(old.store(path))
+    shutil.move(tmp_path / "old" / "share", tmp_path / "moved")
+    new = StorageRoots({"inputs": tmp_path / "moved", "outputs": tmp_path / "out"})
+    assert [new.resolve(s).read_text() for s in stored] == files
+    # A Windows node maps the same names to its own folders.
+    win = PureWindowsPath("\\\\server\\share")
+    assert win.joinpath(*Path(split(stored[1])[1]).parts) == PureWindowsPath(
+        "\\\\server\\share\\scenes\\2026\\b.NTF"
+    )
+
+
+def test_roots_are_checked(tmp_path: Path) -> None:
+    with pytest.raises(StorageError, match="root name"):
+        StorageRoots({"In": tmp_path})
+    with pytest.raises(StorageError, match="absolute"):
+        StorageRoots({"inputs": "relative/folder"})
+    assert StorageRoots.parse([f"inputs={tmp_path}"]).resolve("inputs:x") == tmp_path / "x"
+    with pytest.raises(StorageError, match="name=folder"):
+        StorageRoots.parse(["inputs"])
+    with pytest.raises(StorageError, match="twice"):
+        StorageRoots.parse([f"a={tmp_path}", f"a={tmp_path}"])
+
+
+# ---------------------------------------------------------------------------- missions
+
+
+def _mission(**kw: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "owner": "ana",
+        "images": [{"path": "inputs:eo.tif"}],
+        "ortho": "refs:ortho.tif",
+        "dem": ["height:dem.tif"],
+        "output": "outputs:runs",
+        "vendor_ce90_m": 10,
+    }
+    return base | kw
+
+
+def test_a_mission_becomes_a_job() -> None:
+    m = Mission.model_validate(_mission(
+        images=[{"path": "inputs:a/eo1.tif"}, {"path": "inputs:b/eo1.tif", "name": "eo1-b"},
+                {"path": "inputs:eo2.ntf", "vendor_ce90_m": 5, "eros_c": True}]))  # fmt: skip
+    spec = m.job_spec()
+    assert spec.owner == "ana"
+    assert [i.name for i in spec.images] == ["eo1", "eo1-b", "eo2"]
+    stages = [(s.kind, s.resource) for s in spec.images[0].stages]
+    assert stages == [(REGISTER, Resource.GPU), (EXPORT, Resource.CPU)]
+    assert Mission.from_payload(spec.payload) == m
+    assert m.vendor_ce90(m.image("eo1")) == 10.0
+    assert m.vendor_ce90(m.image("eo2")) == 5.0
+    assert m.target_ce90_m == 3.0
+    with pytest.raises(KeyError, match="no image x"):
+        m.image("x")
+    cpu = Mission.model_validate(_mission(route="cpu")).job_spec()
+    assert cpu.images[0].stages[0].resource is Resource.CPU
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ({"images": []}, "at least 1"),
+        ({"images": [{"path": "inputs:a/x.tif"}, {"path": "inputs:b/X.tif"}]}, "unique"),
+        ({"images": [{"path": "inputs:a.tif", "name": "a:b"}]}, "pattern"),
+        ({"images": [{"path": "inputs:a#1.tif"}]}, "give the image a name"),
+        ({"images": [{"path": "inputs:a.tif", "name": "a."}]}, "pattern"),
+        ({"vendor_ce90_m": None}, "vendor_ce90_m"),
+        ({"vendor_ce90_m": float("nan")}, "finite"),
+        ({"target_ce90_m": 2}, "greater than or equal"),
+        ({"target_ce90_m": 11}, "less than or equal"),
+        ({"ortho": "refs:../x.tif"}, "'..' parts"),
+        ({"dem": []}, "at least 1"),
+        ({"route": "tpu"}, "route"),
+        ({"matcher": "Robust Matcher"}, "pattern"),
+        ({"extra": 1}, "Extra inputs"),
+        ({"owner": "a\nb"}, "pattern"),
+    ],
+)
+def test_missions_are_checked(change: dict[str, Any], error: str) -> None:
+    with pytest.raises(ValidationError, match=error):
+        Mission.model_validate(_mission(**change))
+
+
+# --------------------------------------------------------------- running a mission
+
+MODEL = scene_model(scene=SMALL_SCENE)
+#: The vendor RPC is off by +3 lines and -2 samples (as in test_pipeline).
+BIASED = dataclasses.replace(MODEL, line_off=MODEL.line_off + 3.0, samp_off=MODEL.samp_off - 2.0)
+DEM_T = from_origin(35.20, 31.78, 0.0005, 0.0005)
+_lon = DEM_T.c + (np.arange(40) + 0.5) * DEM_T.a
+_lat = DEM_T.f + (np.arange(40) + 0.5) * DEM_T.e
+DEM = 400.0 + 10000.0 * (_lon[np.newaxis, :] - 35.21) + 5000.0 * (_lat[:, np.newaxis] - 31.77)
+PARAMS = RegisterParams(tile_px=512, block_px=128, block_spacing_px=400, buffer_m=20.0)
+
+
+@pytest.fixture(scope="module")
+def share(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A storage share: ``inputs/`` (the image with the biased RPC embedded, and a copy
+    with it in an ``.RPB`` sidecar), ``refs/ortho.tif`` made with the true RPC,
+    ``height/dem.tif``."""
+    root = tmp_path_factory.mktemp("share")
+    for d in ("inputs", "refs", "height", "outputs"):
+        (root / d).mkdir()
+    data = (1000.0 + 400.0 * texture((1000, 1000), seed=5)).astype(np.float32)
+    open_rpc_image(root / "true.tif", MODEL, data[np.newaxis]).close()
+    open_rpc_image(root / "inputs" / "eo.tif", BIASED, data[np.newaxis]).close()
+    with (
+        warnings.catch_warnings(action="ignore", category=NotGeoreferencedWarning),
+        rasterio.open(root / "inputs" / "side.tif", "w", driver="GTiff", width=1000,
+                      height=1000, count=1, dtype="float32") as dst,
+    ):  # fmt: skip
+        dst.write(data, 1)
+    (root / "inputs" / "side.RPB").write_text(rpc_to_rpb(BIASED))
+    x, y = rasterio.warp.transform(CRS.from_epsg(4326), CRS.from_epsg(32636), [35.21], [31.77])
+    grid = TargetGrid(CRS.from_epsg(32636), from_origin(x[0] - 600, y[0] + 600, 1.0, 1.0),
+                      1200, 1200)  # fmt: skip
+    heights = HeightService.from_dem(Grid(DEM.astype(np.float32), DEM_T), None)
+    with open_image(root / "true.tif") as src:
+        ortho = orthorectify(src, MODEL, heights, grid)
+    with rasterio.open(root / "refs" / "ortho.tif", "w", driver="GTiff", width=1200,
+                       height=1200, count=1, dtype="float32", crs=grid.crs,
+                       transform=grid.transform, nodata=np.nan) as dst:  # fmt: skip
+        dst.write(ortho.values, 1)
+    with rasterio.open(root / "height" / "dem.tif", "w", driver="GTiff", width=40, height=40,
+                       count=1, dtype="float32", crs="EPSG:4326",
+                       transform=DEM_T) as dst:  # fmt: skip
+        dst.write(DEM.astype(np.float32), 1)
+    return root
+
+
+@pytest.fixture
+def roots(share: Path, tmp_path: Path) -> StorageRoots:
+    """The share's roots, with a fresh output folder for each test."""
+    names = ("inputs", "refs", "height")
+    return StorageRoots({n: share / n for n in names} | {"outputs": tmp_path / "out"})
+
+
+@pytest.fixture(autouse=True)
+def _test_layout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The workers use the test scene's tile and block layout."""
+    monkeypatch.setattr("georeg.jobs.registration.RegisterParams",
+                        lambda **kw: dataclasses.replace(PARAMS, **kw))  # fmt: skip
+
+
+def _run(q: Orchestrator, tasks: MissionTasks) -> None:
+    """Run every ready task with one worker of each kind until none is left."""
+    workers = [Worker(q, f"w-{r}", r, tasks.handlers()) for r in Resource]
+    while any(w.run_once() for w in workers):
+        pass
+    for w in workers:
+        w.close()
+
+
+def _submit(q: Orchestrator, roots: StorageRoots, **kw: Any) -> tuple[str, Mission]:
+    (roots.folder("outputs")).mkdir(exist_ok=True)
+    images = [{"path": "inputs:eo.tif"}, {"path": "inputs:side.tif", "name": "side"}]
+    m = Mission.model_validate(_mission(images=images, route="cpu", matcher="sift") | kw)
+    return q.submit(m.job_spec()), m
+
+
+def _assert_corrected(path: Path, share: Path) -> None:
+    """The written ``.RPB`` projects like the true model: the bias is in it. (Read by GDAL,
+    as the sidecar of a copy of the image.)"""
+    image = path.with_suffix(".tif")
+    shutil.copyfile(share / "inputs" / "side.tif", image)
+    model = read_rpc(image)
+    image.unlink()
+    lon, lat, h = ground_points(MODEL, 200)
+    got, want = model.ground_to_image(lon, lat, h), MODEL.ground_to_image(lon, lat, h)
+    assert np.hypot(got[0] - want[0], got[1] - want[1]).max() < 0.1
+
+
+def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path) -> None:
+    q = MemoryOrchestrator()
+    job_id, _ = _submit(q, roots)
+    _run(q, MissionTasks(q, roots))
+    status = q.status(job_id)
+    assert status.state is JobState.DONE
+    assert [i.state for i in status.images] == [ImageState.SUCCEEDED] * 2
+    out = roots.resolve("outputs:runs") / job_id
+    assert sorted(p.name for p in out.iterdir()) == ["eo", "side"]  # the work folder is gone
+    # Embedded RPC: the standard .RPB carries the corrected RPC.
+    qa = json.loads((out / "eo" / "eo_qa.json").read_text())
+    assert (qa["grade"], qa["verified"], qa["matcher"]) == ("A", True, "sift")
+    assert qa["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
+    assert qa["rpc_out"]["native"] is None
+    assert qa["rpc_out"]["rpb"]["path"] == f"outputs:runs/{job_id}/eo/eo.RPB"
+    assert qa["job"]["image"] == "inputs:eo.tif"
+    assert qa["job"]["owner"] == "ana"
+    assert qa["job"]["engine"].startswith("georeg ")
+    _assert_corrected(out / "eo" / "eo.RPB", share)
+    # An .RPB sidecar: written once, under the supplier's name, as both.
+    side = json.loads((out / "side" / "side_qa.json").read_text())
+    assert side["rpc_out"]["native"] == side["rpc_out"]["rpb"]
+    assert side["rpc_out"]["native"]["format"] == "rpb"
+    assert sorted(p.name for p in (out / "side").iterdir()) == ["side.RPB", "side_qa.json"]
+    _assert_corrected(out / "side" / "side.RPB", share)
+    assert any("eo: graded A, CE90" in e and "(cpu route, sift)" in e for e in status.events)
+
+
+def test_a_failed_grade_exports_no_rpc(roots: StorageRoots) -> None:
+    """FR-OUT-010: an image graded D or F gets its QA JSON and no corrected RPC."""
+    q = MemoryOrchestrator()
+    job_id, _ = _submit(q, roots, vendor_ce90_m=0.001)  # every correction is "too large"
+    _run(q, MissionTasks(q, roots))
+    folder = roots.resolve("outputs:runs") / job_id / "eo"
+    qa = json.loads((folder / "eo_qa.json").read_text())
+    assert qa["grade"] in {"D", "F"}
+    assert qa["rpc_out"] is None
+    assert "rpc_error" not in qa
+    assert [p.name for p in folder.iterdir()] == ["eo_qa.json"]
+
+
+def test_input_errors_fail_the_image_for_good(roots: StorageRoots, share: Path) -> None:
+    q = MemoryOrchestrator()
+    (share / "inputs" / "norpc.tif").write_bytes((share / "inputs" / "side.tif").read_bytes())
+    m = Mission.model_validate(_mission(images=[
+        {"path": "inputs:norpc.tif"},  # no RPC anywhere
+        {"path": "elsewhere:eo.tif", "name": "away"},  # no such root here
+        {"path": "inputs:eo.tif"},  # an unknown matcher
+    ], matcher="no-such-matcher"))  # fmt: skip
+    job_id = q.submit(m.job_spec())
+    _run(q, MissionTasks(q, roots))
+    images = {i.name: i for i in q.status(job_id).images}
+    assert {i.state for i in images.values()} == {ImageState.FAILED}
+    for name, error in (("norpc", "no RPC found"), ("away", "no storage root 'elsewhere'"),
+                        ("eo", "no-such-matcher")):  # fmt: skip
+        assert error in images[name].message, images[name].message
+
+
+def test_a_job_without_a_mission_fails_for_good(roots: StorageRoots) -> None:
+    q = MemoryOrchestrator()
+    job_id = q.submit(dataclasses.replace(Mission.model_validate(_mission()).job_spec(),
+                                          payload="not json"))  # fmt: skip
+    with pytest.raises(PermanentTaskError, match="no valid mission"):
+        MissionTasks(q, roots).mission(job_id)
+
+
+def test_export_needs_the_register_report(roots: StorageRoots) -> None:
+    q = MemoryOrchestrator()
+    _submit(q, roots)
+    lease = q.claim("w", Resource.CPU)  # nothing: register runs first, on the CPU route
+    assert lease is not None
+    assert lease.kind == REGISTER
+    export = dataclasses.replace(lease, kind=EXPORT, stage=1)
+    with pytest.raises(PermanentTaskError, match="left no report"):
+        MissionTasks(q, roots).export(TaskContext(export))
+
+
+def test_missions_are_cached_per_worker(roots: StorageRoots) -> None:
+    q = MemoryOrchestrator()
+    calls = 0
+    payload = q.payload
+
+    def counted(job_id: str) -> str:
+        nonlocal calls
+        calls += 1
+        return payload(job_id)
+
+    q.payload = counted  # type: ignore[method-assign]
+    tasks = MissionTasks(q, roots)
+    ids = [_submit(q, roots)[0] for _ in range(20)]
+    for job_id in ids:
+        tasks.mission(job_id)
+    tasks.mission(ids[-1])
+    assert calls == 20
+    tasks.mission(ids[0])  # dropped from the cache: read again
+    assert calls == 21
+
+
+def test_the_suppliers_rpc_file(share: Path, tmp_path: Path) -> None:
+    inputs = share / "inputs"
+    assert native_rpc(inputs / "eo.tif", None) is None  # embedded
+    assert native_rpc(inputs / "side.tif", None) == ("side.RPB", RpcFormat.RPB)
+    assert native_rpc(inputs / "eo.tif", tmp_path / "x_RPC.TXT") == ("x_RPC.TXT",
+                                                                      RpcFormat.TEXT)  # fmt: skip
+    for name, fmt in (("t_rpc.txt", RpcFormat.TEXT), ("RPC_t.XML", RpcFormat.DIMAP)):
+        image = tmp_path / ("t.tif" if fmt is RpcFormat.TEXT else "IMG_t.tif")
+        shutil.copyfile(inputs / "side.tif", image)
+        (tmp_path / name).write_text(rpc_to_text(BIASED))
+        found = native_rpc(image, None)
+        if found is not None:  # GDAL associates the DIMAP file only in a DIMAP product
+            assert found == (name, fmt)
+
+
+# ------------------------------------------------------------------ through the API
+
+
+def test_a_mission_through_the_api(roots: StorageRoots, share: Path) -> None:
+    roots.folder("outputs").mkdir()
+    q = MemoryOrchestrator()
+    client = TestClient(create_app(q, roots), base_url="http://127.0.0.1:8000")
+    body = _mission(images=[{"path": "inputs:eo.tif"}], route="cpu", matcher="sift")
+    r = client.post("/missions", json=body)
+    assert r.status_code == 201, r.text
+    job_id = r.json()["job_id"]
+    stop = threading.Event()
+    tasks = MissionTasks(q, roots)
+    threads = [threading.Thread(target=Worker(q, f"w-{r}", r, tasks.handlers(),
+                                              poll_s=0.02).run, args=(stop,))
+               for r in Resource]  # fmt: skip
+    for t in threads:
+        t.start()
+    try:
+        for _ in range(3000):
+            if client.get(f"/jobs/{job_id}").json()["state"] == "done":
+                break
+            stop.wait(0.01)
+    finally:
+        stop.set()
+        for t in threads:
+            t.join()
+    job = client.get(f"/jobs/{job_id}").json()
+    assert job["state"] == "done"
+    assert job["images"][0]["state"] == "succeeded"
+    _assert_corrected(roots.resolve("outputs:runs") / job_id / "eo" / "eo.RPB", share)
+
+
+def test_the_api_refuses_a_mission_with_missing_files(roots: StorageRoots) -> None:
+    client = TestClient(create_app(MemoryOrchestrator(), roots),
+                        base_url="http://127.0.0.1:8000")  # fmt: skip
+    body = _mission(images=[{"path": "inputs:eo.tif"}, {"path": "inputs:gone.tif"},
+                            {"path": "nowhere:x.tif"}], ortho="refs:gone.tif")  # fmt: skip
+    r = client.post("/missions", json=body)
+    assert r.status_code == 422
+    detail = r.json()["detail"]
+    assert "inputs:gone.tif: no such file" in detail
+    assert "refs:gone.tif: no such file" in detail
+    assert any("no storage root 'nowhere'" in d for d in detail)
+    assert "output root outputs: no such folder" in detail  # not made yet
+    assert client.post("/missions", json=_mission(owner="")).status_code == 422
+    no_roots = TestClient(create_app(MemoryOrchestrator()), base_url="http://127.0.0.1:8000")
+    r = no_roots.post("/missions", json=_mission())
+    assert r.status_code == 422
+    assert any("roots: none" in d for d in r.json()["detail"])
+
+
+def test_the_api_refuses_a_mission_over_the_job_limits(
+    roots: StorageRoots, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    roots.folder("outputs").mkdir()
+    monkeypatch.setattr("georeg.jobs.model.MAX_PAYLOAD_BYTES", 10)
+    client = TestClient(create_app(MemoryOrchestrator(), roots),
+                        base_url="http://127.0.0.1:8000")  # fmt: skip
+    r = client.post("/missions", json=_mission(images=[{"path": "inputs:eo.tif"}]))
+    assert r.status_code == 422
+    assert "payload" in r.json()["detail"]
+
+
+# ------------------------------------------------------------------ the command line
+
+
+def test_worker_and_serve_options(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    parser = cli.build_parser()
+    args = parser.parse_args(["worker", "--dsn", "u@h:1/d", "--root", f"inputs={tmp_path}"])
+    assert (args.resource, args.root) == (["gpu", "cpu"], [f"inputs={tmp_path}"])
+    args = parser.parse_args(["serve", "--workers", "cpu,cpu"])
+    assert args.workers == ["cpu", "cpu"]
+    with pytest.raises(SystemExit):
+        parser.parse_args(["serve", "--workers", "tpu"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["worker"])  # needs the shared queue
+    assert cli.main(["worker", "--dsn", "u@h:1/d", "--root", "bad"]) == 1
+
+
+def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake_serve(q: Orchestrator, host: str, port: int, roots: StorageRoots) -> None:
+        seen["roots"] = roots
+        seen["threads"] = [t.name for t in threading.enumerate() if "/" in t.name]
+
+    monkeypatch.setattr("georeg.coordinator.api.serve", fake_serve)
+    monkeypatch.setattr("socket.gethostname", lambda: "node1")
+    assert cli.main(["serve", "--root", f"inputs={tmp_path}", "--workers", "gpu,cpu"]) == 0
+    assert seen["roots"].names == ("inputs",)
+    assert sorted(seen["threads"]) == ["node1/cpu", "node1/gpu"]

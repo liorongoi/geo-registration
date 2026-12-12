@@ -31,6 +31,7 @@ from georeg.jobs import (
     UnknownJobError,
     Worker,
 )
+from georeg.jobs.model import MAX_PAYLOAD_BYTES
 from georeg.jobs.postgres import PostgresOrchestrator
 
 GPU, CPU = Resource.GPU, Resource.CPU
@@ -130,6 +131,8 @@ def test_specs_are_checked() -> None:
         JobSpec("ana", ())
     with pytest.raises(ValueError, match="unique"):
         job(scene("a"), scene("a"))
+    with pytest.raises(ValueError, match="payload"):
+        JobSpec("ana", (scene("a"),), "x" * (MAX_PAYLOAD_BYTES + 1))
 
 
 def test_settings_are_checked(make: Factory) -> None:
@@ -472,6 +475,16 @@ def test_delete(q: Orchestrator, clock: Clock) -> None:
             call(jid)
     with pytest.raises(UnknownJobError):
         q.log(jid, "x")
+
+
+def test_the_payload_comes_back_unread(q: Orchestrator) -> None:
+    text = '{"mission": "dead sea", "note": "\u05e9\u05dc\u05d5\u05dd \'quoted\'"}'
+    jid = q.submit(dataclasses.replace(job(scene("a")), payload=text))
+    plain = q.submit(job(scene("b")))
+    assert (q.payload(jid), q.payload(plain)) == (text, "")
+    q.delete(jid)
+    with pytest.raises(UnknownJobError, match=f"no job {jid}"):
+        q.payload(jid)
 
 
 def test_the_event_log(q: Orchestrator) -> None:

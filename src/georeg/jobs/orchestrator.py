@@ -110,6 +110,10 @@ class Orchestrator(Protocol):
         """Add a line to the job's event log (FR-PRG-004)."""
         ...
 
+    def payload(self, job_id: str) -> str:
+        """The payload the job was submitted with (see :class:`JobSpec`)."""
+        ...
+
     def status(self, job_id: str) -> JobStatus: ...
 
     def jobs(self) -> list[JobStatus]:

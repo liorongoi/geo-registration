@@ -367,6 +367,10 @@ class MemoryOrchestrator:
 
     # -------------------------------------------------------------------------- status
 
+    def payload(self, job_id: str) -> str:
+        with self._lock:
+            return self._job(job_id).spec.payload
+
     def status(self, job_id: str) -> JobStatus:
         with self._lock:
             return self._status(self._job(job_id))

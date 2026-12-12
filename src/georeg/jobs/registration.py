@@ -1,0 +1,212 @@
+"""The task handlers that run a mission's images (:mod:`georeg.jobs.mission`).
+
+``register`` runs the Phase 1 chain on one image (:func:`georeg.pipeline.register`) and
+keeps its report and, for grades A to C, the corrected RPC in the job's work folder,
+``<output>/<job id>/.work/<image>/``. ``export`` then writes the image's outputs to
+``<output>/<job id>/<image>/`` (FR-OUT-004, FR-OUT-010):
+
+* for grades A to C, the corrected RPC twice: in the supplier's format and file name when
+  it came in a sidecar (``.RPB``, ``_RPC.TXT``, DIMAP ``RPC_*.XML``), and as a standard
+  ``<image>.RPB``; an RPC embedded in a GeoTIFF or NITF is written as the ``.RPB`` only;
+* for every grade, the QA JSON ``<image>_qa.json``: the run's report, the files written and
+  the job's provenance.
+
+Every file is written through a temporary file and renamed, so a stopped or failed task
+never leaves a half-written output. Input errors (a missing root, an unreadable RPC, an
+unknown matcher) fail the image for good; anything else is tried again.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import json
+import re
+import shutil
+import threading
+import time
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any, Final
+
+import georeg
+from georeg.geometry.rpc import RpcModel
+from georeg.jobs.mission import EXPORT, REGISTER, Mission, MissionImage
+from georeg.jobs.orchestrator import Orchestrator
+from georeg.jobs.storage import StorageRoots
+from georeg.jobs.worker import Handler, PermanentTaskError, TaskContext
+from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc_text, rpc_to_text
+from georeg.parsers.rpc_write import RpcFormat, format_for, write_rpc
+from georeg.pipeline import RegisterParams, corrected_rpc, prepare, register
+from georeg.qa.grade import Grade, GradeParams
+from georeg.qa.report import MAX_FOLD_ERROR_PX, atomic_write, finite, report
+from georeg.qa.verify import VerifyParams
+
+#: Missions kept parsed per worker (a worker runs one or two jobs at a time).
+_CACHED_MISSIONS: Final = 16
+_RPC_XML: Final = re.compile(r"^RPC_.*\.XML$", re.IGNORECASE)
+_WORK: Final = ".work"
+
+
+def native_rpc(image: Path, sidecar: Path | None) -> tuple[str, RpcFormat] | None:
+    """The file name and format the supplier delivered ``image``'s RPC in, when it is a
+    file of its own (``sidecar`` if given, else one GDAL read with the image); None when
+    the RPC is embedded in the image."""
+    if sidecar is not None:
+        return sidecar.name, format_for(sidecar)
+    with open_image(image) as src:
+        files = [Path(f) for f in src.files[1:]]
+    for f in files:
+        name = f.name.lower()
+        if name.endswith(".rpb"):
+            return f.name, RpcFormat.RPB
+        if name.endswith(("_rpc.txt", ".rpc")):
+            return f.name, RpcFormat.TEXT
+        if _RPC_XML.match(f.name):
+            return f.name, RpcFormat.DIMAP
+    return None
+
+
+def _write(model: RpcModel, image: Path, fmt: RpcFormat, out: Path) -> float:
+    return write_rpc(model, out, image, fmt)
+
+
+class MissionTasks:
+    """The ``register`` and ``export`` handlers for missions on ``orchestrator``, with the
+    files under ``roots`` (this machine's storage roots)."""
+
+    def __init__(self, orchestrator: Orchestrator, roots: StorageRoots) -> None:
+        self.orchestrator, self.roots = orchestrator, roots
+        self._missions: OrderedDict[str, Mission] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def handlers(self) -> dict[str, Handler]:
+        return {REGISTER: self.register, EXPORT: self.export}
+
+    # ----------------------------------------------------------------------- the mission
+
+    def mission(self, job_id: str) -> Mission:
+        with self._lock:
+            if (m := self._missions.get(job_id)) is not None:
+                self._missions.move_to_end(job_id)
+                return m
+        try:
+            m = Mission.from_payload(self.orchestrator.payload(job_id))
+        except ValueError as exc:
+            raise PermanentTaskError(f"the job carries no valid mission: {exc}") from exc
+        with self._lock:
+            self._missions[job_id] = m
+            while len(self._missions) > _CACHED_MISSIONS:
+                self._missions.popitem(last=False)
+        return m
+
+    def _folders(self, m: Mission, job_id: str, image: str) -> tuple[Path, Path]:
+        """The image's output folder and work folder."""
+        job = self.roots.resolve(m.output) / job_id
+        return job / image, job / _WORK / image
+
+    def _path(self, stored: str) -> Path:
+        try:
+            return self.roots.resolve(stored)
+        except ValueError as exc:
+            raise PermanentTaskError(str(exc)) from exc
+
+    # -------------------------------------------------------------------------- register
+
+    def register(self, ctx: TaskContext) -> None:
+        lease = ctx.lease
+        m = self.mission(lease.job_id)
+        img = m.image(lease.image)
+        _, work = self._folders(m, lease.job_id, lease.image)
+        image = self._path(img.path)
+        rpc = self._path(img.rpc) if img.rpc else None
+        dem = [self._path(d) for d in m.dem]
+        geoid = self._path(m.geoid) if m.geoid else None
+        ortho = self._path(m.ortho)
+        ctx.report(0.0, "reading the image, its RPC and the heights")
+        try:
+            model, band, heights = prepare(image, dem, geoid, rpc)
+            ctx.check()
+            ctx.report(0.1, "orthorectifying, matching, fitting and verifying")
+            target = m.target_ce90_m
+            params = RegisterParams(band=band, grade=GradeParams(target_m=target),
+                                    verify=VerifyParams(outlier_floor_m=target))  # fmt: skip
+            result = register(image, ortho, heights, model, vendor_ce90_m=m.vendor_ce90(img),
+                              eros_c=img.eros_c, params=params, route=m.route,
+                              matcher=m.matcher)  # fmt: skip
+        except ValueError as exc:  # bad input: another try gives the same
+            raise PermanentTaskError(f"{type(exc).__name__}: {exc}") from exc
+        ctx.check()
+        out = report(image, result, target)
+        out["rpc_fold_error_px"] = None
+        work.mkdir(parents=True, exist_ok=True)
+        corrected = work / "corrected_rpc.txt"
+        corrected.unlink(missing_ok=True)  # an earlier try's
+        folded = corrected_rpc(model, result) if result.grade.grade < Grade.D else None
+        if folded is not None:
+            out["rpc_fold_error_px"] = finite(folded.max_error_px)
+            if folded.max_error_px <= MAX_FOLD_ERROR_PX:
+                atomic_write(corrected, lambda p: p.write_text(rpc_to_text(folded.model)))
+        atomic_write(work / "report.json", lambda p: p.write_text(json.dumps(out)))
+        ce90 = "no CE90" if out["ce90_m"] is None else f"CE90 {out['ce90_m']:.2f} m"
+        how = f"{result.route} route, {result.matcher}"
+        self.orchestrator.log(lease.job_id, f"{lease.image}: graded {out['grade']}, {ce90} ({how})")
+
+    # ---------------------------------------------------------------------------- export
+
+    def export(self, ctx: TaskContext) -> None:
+        lease = ctx.lease
+        m = self.mission(lease.job_id)
+        img = m.image(lease.image)
+        folder, work = self._folders(m, lease.job_id, lease.image)
+        try:
+            out: dict[str, Any] = json.loads((work / "report.json").read_text())
+        except FileNotFoundError as exc:
+            raise PermanentTaskError("the register stage left no report") from exc
+        folder.mkdir(parents=True, exist_ok=True)
+        corrected = work / "corrected_rpc.txt"
+        ctx.report(0.0, "writing the corrected RPC and the QA report")
+        out["rpc_out"] = self._write_rpcs(img, corrected, folder) if corrected.exists() else None
+        if out["rpc_out"] is None and out["grade"] in {"A", "B", "C"}:
+            fold = out["rpc_fold_error_px"]
+            out["rpc_error"] = ("no bias was fitted" if fold is None
+                                else f"fold is off by {fold:.3g} px")  # fmt: skip
+        out["job"] = {
+            "job_id": lease.job_id,
+            "owner": m.owner,
+            "image": img.path,
+            "ortho": m.ortho,
+            "dem": list(m.dem),
+            "geoid": m.geoid,
+            "engine": f"georeg {georeg.__version__}",
+            "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        ctx.check()
+        qa = folder / f"{lease.image}_qa.json"
+        atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
+        shutil.rmtree(work, ignore_errors=True)
+        with contextlib.suppress(OSError):  # other images' work is still there
+            work.parent.rmdir()
+
+    def _write_rpcs(self, img: MissionImage, corrected: Path, folder: Path) -> dict[str, Any]:
+        """Write the corrected RPC in the supplier's format and as ``<image>.RPB``; the
+        QA JSON's ``rpc_out`` entry, with each file's stored path."""
+        model = read_rpc_text(corrected)
+        image = self._path(img.path)
+        sidecar = self._path(img.rpc) if img.rpc else None
+        native = native_rpc(image, sidecar)
+        rpb = f"{img.label}.RPB"
+        targets = [] if native is None else [("native", *native)]
+        if native is None or native[0].casefold() != rpb.casefold():
+            targets.append(("rpb", rpb, RpcFormat.RPB))
+        written: dict[str, Any] = {"native": None}  # None: embedded, the .RPB carries it
+        for role, name, fmt in targets:
+            out = folder / name
+            try:
+                error = atomic_write(out, functools.partial(_write, model, image, fmt))
+            except RpcFormatError as exc:
+                raise PermanentTaskError(str(exc)) from exc
+            written[role] = {"path": self.roots.store(out), "format": str(fmt),
+                             "format_error_px": error}  # fmt: skip
+        written.setdefault("rpb", written["native"])  # the supplier's file is an .RPB
+        return written
