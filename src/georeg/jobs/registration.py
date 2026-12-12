@@ -50,8 +50,8 @@ from georeg.parsers.rpc import (
     rpc_to_text,
 )
 from georeg.parsers.rpc_dimap import RPC_XML_NAME
-from georeg.parsers.rpc_write import RpcFormat, format_for, write_rpc
-from georeg.pipeline import RegisterParams, prepare, register
+from georeg.parsers.rpc_write import IMAGE_COPY, RpcFormat, check_image_copy, format_for, write_rpc
+from georeg.pipeline import RegisterParams, footprint_heights, prepare, register
 from georeg.qa.grade import GradeParams
 from georeg.qa.report import atomic_write, report, writable_rpc
 from georeg.qa.verify import VerifyParams
@@ -95,10 +95,6 @@ def _input_errors_final(handler: Handler) -> Handler:
             raise PermanentTaskError(f"{type(exc).__name__}: {exc}") from exc
 
     return run
-
-
-#: Image formats whose embedded RPC an image copy can carry.
-_IMAGE_COPIES: Final = (RpcFormat.GEOTIFF, RpcFormat.NITF)
 
 
 def _write(model: RpcModel, image: Path, fmt: RpcFormat, out: Path) -> float:
@@ -231,28 +227,32 @@ class MissionTasks:
         targets = [] if native is None else [("native", *native)]
         if native is None or native[0].casefold() != rpb.casefold():
             targets.append(("rpb", rpb, RpcFormat.RPB))
-        # An RPC inside a GeoTIFF or NITF: also a copy of the image carrying the corrected
-        # one (Lior, 12 Dec), as the supplier delivered it. Other images get none.
-        if native is None and (fmt := format_for(image)) in _IMAGE_COPIES:
-            targets.append(("image", f"{img.name}{image.suffix}", fmt))
-        # None: the RPC was embedded (the .RPB carries it), or no image copy was made.
-        written: dict[str, Any] = {"native": None, "image": None}
+        written: dict[str, Any] = {"native": None}  # None: embedded, the .RPB carries it
         for role, name, fmt in targets:
             out = folder / name
-            if role == "image":
-                ctx.check()
-                ctx.report(0.05, "copying the image with the corrected RPC inside")
             try:
-                error = atomic_write(out, functools.partial(_write, model, image, fmt))
+                written[role] = self._written(out, model, image, fmt)
             except RpcFormatError as exc:
-                if role == "image":  # the RPC files stand without it
-                    written["image"] = {"error": str(exc)}
-                    continue
                 raise PermanentTaskError(str(exc)) from exc
-            written[role] = {"path": self.roots.store(out), "format": str(fmt),
-                             "format_error_px": error}  # fmt: skip
         written.setdefault("rpb", written["native"])  # the supplier's file is an .RPB
+        # An RPC inside a GeoTIFF or NITF: also a copy of the image carrying the corrected
+        # one (Lior, 12 Dec), as the supplier delivered it; the RPC files stand without it.
+        written["image"] = None
+        if native is None and (fmt := format_for(image)) in IMAGE_COPY:
+            ctx.check()
+            ctx.report(0.05, "copying the image with the corrected RPC inside")
+            try:
+                check_image_copy(fmt, image)  # the headers, before a large copy
+                out = folder / f"{img.name}{image.suffix}"
+                written["image"] = self._written(out, model, image, fmt)
+            except RpcFormatError as exc:
+                written["image"] = {"error": str(exc)}
         return written
+
+    def _written(self, out: Path, model: RpcModel, image: Path, fmt: RpcFormat) -> dict[str, Any]:
+        """Write ``model`` to ``out`` as ``fmt``; its entry in the QA JSON."""
+        error = atomic_write(out, functools.partial(_write, model, image, fmt))
+        return {"path": self.roots.store(out), "format": str(fmt), "format_error_px": error}
 
     def _write_ortho(
         self,
@@ -269,10 +269,9 @@ class MissionTasks:
         QA JSON's ``ortho_out`` entry."""
         resolve = self.roots.resolve
         image = resolve(img.path)
-        rpc = resolve(img.rpc) if img.rpc else None
         ctx.report(0.1, "reading the heights for the orthophoto")
-        _, _, heights = prepare(image, [resolve(d) for d in m.dem],
-                                resolve(m.geoid) if m.geoid else None, rpc)  # fmt: skip
+        heights = footprint_heights(image, model, [resolve(d) for d in m.dem],
+                                    resolve(m.geoid) if m.geoid else None)  # fmt: skip
         out = folder / f"{img.name}_ortho.tif"
 
         def progress(done: float) -> None:

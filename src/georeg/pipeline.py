@@ -510,10 +510,20 @@ def prepare(
     ``dem`` (with ``geoid``, if the DEM's heights are above it). The band is chosen (or
     refused) before the DEM is read."""
     model = read_rpc_text(rpc) if rpc else read_rpc(image)
-    with open_image(image) as src:
+    with open_image(image) as src:  # opened once: it may be on a network share
         band = image_band(src.count, read_metadata(src), bands)
         bounds = footprint_bounds(src, model)
     return model, band, HeightService.from_files(dem, geoid, bounds)
+
+
+def footprint_heights(
+    image: Path, model: RpcModel, dem: Sequence[Path], geoid: Path | None = None
+) -> HeightService:
+    """The heights over ``image``'s footprint (seen through ``model``) from the DEM tiles
+    ``dem``, with ``geoid`` if the DEM's heights are above it."""
+    with open_image(image) as src:
+        bounds = footprint_bounds(src, model)
+    return HeightService.from_files(dem, geoid, bounds)
 
 
 def register(

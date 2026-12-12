@@ -17,7 +17,6 @@ no-data marker.
 from __future__ import annotations
 
 import math
-import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,16 +27,18 @@ import rasterio.shutil
 import rasterio.warp
 from rasterio.crs import CRS
 from rasterio.errors import CRSError
+from rasterio.io import DatasetReader, DatasetWriter
 from rasterio.transform import Affine
 from rasterio.windows import Window
 
 from georeg.geometry.height import M_PER_DEG, HeightService
 from georeg.geometry.ortho import WGS84, Resampling, TargetGrid, ground_coordinates, resample
 from georeg.geometry.rpc import RpcModel, gsd_m
+from georeg.parsers.rpc import open_image, quiet_georef
 
-#: Output blocks, in pixels: a multiple of the COG tile.
-BLOCK = 1024
+#: The COG tile, and the output block computed at once (a multiple of the tile), in pixels.
 TILE = 512
+BLOCK = 2 * TILE
 #: Points per image edge used to trace the footprint.
 _EDGE_POINTS = 33
 
@@ -68,8 +69,9 @@ def _footprint(
     """Longitude and latitude of points along the image's edges, on the DEM."""
     h, w = size[0] - 1.0, size[1] - 1.0
     t = np.linspace(0.0, 1.0, _EDGE_POINTS)
-    line = np.concatenate([0 * t, t * h, h + 0 * t, (1 - t) * h])
-    samp = np.concatenate([t * w, w + 0 * t, (1 - t) * w, 0 * t])
+    zero, top, right = np.zeros_like(t), np.full_like(t, h), np.full_like(t, w)
+    line = np.concatenate([zero, t * h, top, (1 - t) * h])
+    samp = np.concatenate([t * w, right, (1 - t) * w, zero])
     z = np.full(line.shape, model.height_off)
     for _ in range(4):  # the ray meets the terrain: a few passes settle the height
         g = model.image_to_ground(line, samp, z)
@@ -119,14 +121,14 @@ def ortho_grid(
     return TargetGrid(crs, Affine(rx, 0.0, x0, 0.0, -ry, y1), width, height), pixel_m
 
 
-def _cast(values: np.ndarray, dtype: np.dtype) -> np.ndarray:
-    """Resampled float values as ``dtype``, rounded and kept in its range (cubic
-    resampling overshoots at edges)."""
+def _cast(values: np.ndarray, dtype: np.dtype, out: np.ndarray) -> None:
+    """Resampled float ``values`` into ``out`` (of ``dtype``), rounded and kept in its range
+    (cubic resampling overshoots at edges); NaN becomes 0, under the mask."""
+    np.nan_to_num(values, copy=False, nan=0.0)
     if np.issubdtype(dtype, np.integer):
         info = np.iinfo(dtype)
-        values = np.clip(np.rint(values), info.min, info.max)
-    out: np.ndarray = np.nan_to_num(values, nan=0.0).astype(dtype, copy=False)
-    return out
+        np.clip(np.rint(values, out=values), info.min, info.max, out=values)
+    out[...] = values
 
 
 def write_ortho(
@@ -145,74 +147,62 @@ def write_ortho(
     target = target_crs(crs)
     tmp = work / f"{out.stem}.ortho.tif"
     try:
-        return _write(image, model, heights, out, tmp, target, pixel_m, progress)
+        with open_image(image) as src:
+            size = (src.height, src.width)
+            grid, pixel_m = ortho_grid(model, heights, size, target, pixel_m)
+            dtype = np.dtype(src.dtypes[0])
+            profile = {"driver": "GTiff", "width": grid.width, "height": grid.height,
+                       "count": src.count, "dtype": dtype, "crs": grid.crs,
+                       "transform": grid.transform, "tiled": True, "blockxsize": TILE,
+                       "blockysize": TILE, "compress": "ZSTD", "zstd_level": 1,
+                       "bigtiff": "IF_SAFER", "num_threads": "ALL_CPUS"}  # fmt: skip
+            blocks = [Window(c, r, min(BLOCK, grid.width - c), min(BLOCK, grid.height - r))
+                      for r in range(0, grid.height, BLOCK)
+                      for c in range(0, grid.width, BLOCK)]  # fmt: skip
+            covered = 0
+            with (
+                rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True),
+                rasterio.open(tmp, "w", **profile) as dst,
+            ):
+                for i, win in enumerate(blocks):
+                    covered += _block(src, model, heights, grid.window(win), dst, win)
+                    if progress is not None:
+                        progress((i + 1) / len(blocks))
+        # DEFLATE, which every GIS reads, at level 1: much faster to write than the default
+        # 6, for a file a little larger; compressed on every core.
+        with quiet_georef():
+            rasterio.shutil.copy(tmp, out, driver="COG", COMPRESS="DEFLATE", LEVEL="1",
+                                 PREDICTOR="YES", BLOCKSIZE=str(TILE), RESAMPLING="AVERAGE",
+                                 BIGTIFF="IF_SAFER", NUM_THREADS="ALL_CPUS")  # fmt: skip
     finally:
         tmp.unlink(missing_ok=True)  # the size of the orthophoto, or more
-
-
-def _write(  # noqa: PLR0917 (the private body of write_ortho)
-    image: Path,
-    model: RpcModel,
-    heights: HeightService,
-    out: Path,
-    tmp: Path,
-    target: CRS,
-    pixel_m: float | None,
-    progress: Callable[[float], None] | None,
-) -> OrthoOutput:
-    with rasterio.open(image) as src:
-        grid, pixel_m = ortho_grid(model, heights, (src.height, src.width), target, pixel_m)
-        dtype = np.dtype(src.dtypes[0])
-        profile = {"driver": "GTiff", "width": grid.width, "height": grid.height,
-                   "count": src.count, "dtype": dtype, "crs": grid.crs,
-                   "transform": grid.transform, "tiled": True, "blockxsize": TILE,
-                   "blockysize": TILE, "compress": "ZSTD", "zstd_level": 1,
-                   "bigtiff": "IF_SAFER", "num_threads": "ALL_CPUS"}  # fmt: skip
-        blocks = [Window(c, r, min(BLOCK, grid.width - c), min(BLOCK, grid.height - r))
-                  for r in range(0, grid.height, BLOCK)
-                  for c in range(0, grid.width, BLOCK)]  # fmt: skip
-        covered = 0
-        with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True), rasterio.open(tmp, "w", **profile) as dst:
-            for i, win in enumerate(blocks):
-                covered += _block(src, model=model, heights=heights, grid=grid, win=win,
-                                  dst=dst, dtype=dtype)  # fmt: skip
-                if progress is not None:
-                    progress((i + 1) / len(blocks))
-    # DEFLATE, which every GIS reads, at level 1: much faster to write than the default 6,
-    # for a file a little larger; compressed on every core.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", rasterio.errors.NotGeoreferencedWarning)
-        rasterio.shutil.copy(tmp, out, driver="COG", COMPRESS="DEFLATE", LEVEL="1", PREDICTOR="YES",
-                             BLOCKSIZE=str(TILE), RESAMPLING="AVERAGE",
-                             BIGTIFF="IF_SAFER", NUM_THREADS="ALL_CPUS")  # fmt: skip
     return OrthoOutput(grid, pixel_m, covered / (grid.width * grid.height))
 
 
-def _block(
-    src: rasterio.io.DatasetReader,
-    *,
+def _block(  # noqa: PLR0917 (a private step of write_ortho)
+    src: DatasetReader,
     model: RpcModel,
     heights: HeightService,
-    grid: TargetGrid,
+    part: TargetGrid,
+    dst: DatasetWriter,
     win: Window,
-    dst: rasterio.io.DatasetWriter,
-    dtype: np.dtype,
 ) -> int:
-    """Write one block of the orthophoto; the number of its pixels the image covers."""
-    part = grid.window(win)
+    """Write the block ``part`` (at ``win``) of the orthophoto; the number of its pixels
+    the image covers. A block the image misses is not written: it reads as masked."""
     lon, lat = ground_coordinates(part)
     line, samp = model.ground_to_image(lon, lat, heights.heights(lon, lat))
     inside = (line > -1) & (line < src.height) & (samp > -1) & (samp < src.width)
-    mask = np.zeros(line.shape, dtype=bool)
-    if inside.any():
-        line[~inside] = np.nan  # outside: not read, not resampled
-        data = np.empty((src.count, *line.shape), dtype=dtype)
-        mask[:] = True
-        for b in range(src.count):
-            values, valid = resample(src, line, samp, band=b + 1, method=Resampling.CUBIC)
-            mask &= valid
-            data[b] = _cast(values, dtype)
-        data[:, ~mask] = 0
-        dst.write(data, window=win)
-    dst.write_mask(np.where(mask, 255, 0).astype(np.uint8), window=win)
+    if not inside.any():
+        return 0
+    line[~inside] = np.nan  # outside: not read, not resampled
+    dtype = np.dtype(src.dtypes[0])
+    data = np.empty((src.count, *line.shape), dtype=dtype)
+    mask = inside
+    for b in range(src.count):
+        values, valid = resample(src, line, samp, band=b + 1, method=Resampling.CUBIC)
+        mask &= valid
+        _cast(values, dtype, data[b])
+    data[:, ~mask] = 0
+    dst.write(data, window=win)
+    dst.write_mask(mask.view(np.uint8) * np.uint8(255), window=win)
     return int(mask.sum())

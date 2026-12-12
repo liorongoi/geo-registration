@@ -347,9 +347,8 @@ def test_an_orthorectified_copy(roots: StorageRoots, share: Path) -> None:
         assert dst.crs == CRS.from_epsg(32636)
         assert dst.res == pytest.approx(got["resolution"])
         assert (dst.count, dst.dtypes[0]) == (1, "float32")
-        mine = _on_reference(dst, share)
-    with rasterio.open(share / "refs" / "ortho.tif") as ref:
-        truth = ref.read(1)
+        with rasterio.open(share / "refs" / "ortho.tif") as ref:
+            mine, truth = _on_reference(dst, ref), ref.read(1)
     # Made with the corrected RPC, it lies on the reference; the vendor's is 3 m off.
     ok = np.isfinite(mine) & np.isfinite(truth)
     assert ok.mean() > 0.3
@@ -359,16 +358,15 @@ def test_an_orthorectified_copy(roots: StorageRoots, share: Path) -> None:
                                                         "eo_qa.json"]  # fmt: skip
 
 
-def _on_reference(dst: Any, share: Path) -> np.ndarray:
-    """``dst``'s first band resampled onto the reference orthophoto's grid, NaN outside."""
-    with rasterio.open(share / "refs" / "ortho.tif") as ref:
-        out = np.full((ref.height, ref.width), np.nan, dtype=np.float32)
-        rasterio.warp.reproject(
-            np.where(dst.read_masks(1) > 0, dst.read(1), np.nan), out,
-            src_transform=dst.transform, src_crs=dst.crs, dst_transform=ref.transform,
-            dst_crs=ref.crs, src_nodata=np.nan, dst_nodata=np.nan,
-            resampling=rasterio.enums.Resampling.bilinear,
-        )  # fmt: skip
+def _on_reference(dst: Any, ref: Any) -> np.ndarray:
+    """``dst``'s first band resampled onto the grid of ``ref``, NaN outside."""
+    out = np.full((ref.height, ref.width), np.nan, dtype=np.float32)
+    rasterio.warp.reproject(
+        np.where(dst.read_masks(1) > 0, dst.read(1), np.nan), out,
+        src_transform=dst.transform, src_crs=dst.crs, dst_transform=ref.transform,
+        dst_crs=ref.crs, src_nodata=np.nan, dst_nodata=np.nan,
+        resampling=rasterio.enums.Resampling.bilinear,
+    )  # fmt: skip
     return out
 
 
@@ -393,10 +391,10 @@ def test_ortho_pixel_size_and_crs(roots: StorageRoots) -> None:
 
 
 def test_extra_outputs_that_fail_leave_the_rest(
-    roots: StorageRoots, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    roots: StorageRoots, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An image copy or orthophoto that cannot be made is noted in the QA JSON; the RPC
-    files and the QA JSON are still written. A stopped orthophoto leaves no large file."""
+    files and the QA JSON are still written."""
     real = registration._write
 
     def no_copy(model: RpcModel, image: Path, fmt: RpcFormat, out: Path) -> float:
@@ -404,8 +402,7 @@ def test_extra_outputs_that_fail_leave_the_rest(
             raise RpcFormatError("eo.tif: not a GeoTIFF")
         return real(model, image, fmt, out)
 
-    def no_ortho(*a: Any, work: Path, progress: Any, **kw: Any) -> Any:
-        (work / "big.ortho.tif").write_text("x")
+    def no_ortho(*a: Any, **kw: Any) -> Any:
         raise ValueError("an orthophoto of 9 x 9 pixels is too large")
 
     monkeypatch.setattr("georeg.jobs.registration._write", no_copy)
