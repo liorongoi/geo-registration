@@ -89,3 +89,58 @@ def test_settings_are_checked(pg_schema: tuple[Connect, str]) -> None:
     for bad in ("Jobs", "1jobs", "jobs; DROP TABLE x", ""):
         with pytest.raises(ValueError, match="schema"):
             PostgresOrchestrator(connect, schema=bad)
+
+
+class Flaky:
+    """A connection that fails the next statement starting with one of ``fail``."""
+
+    def __init__(self, conn: pg8000.native.Connection) -> None:
+        self.conn, self.fail, self.closed = conn, set[str](), False
+
+    def run(self, sql: str, **params: object) -> object:
+        for prefix in list(self.fail):
+            if sql.startswith(prefix):
+                self.fail.discard(prefix)
+                raise pg8000.native.InterfaceError("network error")
+        return self.conn.run(sql, **params)
+
+    def close(self) -> None:
+        self.closed = True
+        self.conn.close()
+
+
+def test_a_broken_connection_is_replaced(pg_schema: tuple[Connect, str]) -> None:
+    connect, prefix = pg_schema
+    made: list[Flaky] = []
+
+    def flaky() -> pg8000.native.Connection:
+        made.append(Flaky(connect()))
+        return made[-1]  # type: ignore[return-value]
+
+    q = PostgresOrchestrator(flaky, schema=prefix)
+    jid = q.submit(spec())
+    # The database went away at the start, in the middle (the rollback fails too) and at
+    # the commit of a transaction: each time the error is the original one, and the next
+    # call works on a new connection.
+    for fail in ({"START"}, {"SELECT", "ROLLBACK"}, {"COMMIT"}):
+        made[-1].fail = set(fail)
+        before = len(made)
+        with pytest.raises(pg8000.native.InterfaceError, match="network error"):
+            q.status(jid) if "COMMIT" not in fail else q.log(jid, "x")
+        assert made[before - 1].closed
+        assert q.status(jid).state is JobState.RUNNING
+        assert len(made) == before + 1
+    q.close()
+
+
+def test_connections_of_ended_threads_are_closed(pg_schema: tuple[Connect, str]) -> None:
+    connect, prefix = pg_schema
+    q = PostgresOrchestrator(connect, schema=prefix)
+    jid = q.submit(spec())
+    for _ in range(5):  # short-lived threads, as a thread-per-request server has
+        t = threading.Thread(target=q.status, args=(jid,))
+        t.start()
+        t.join()
+    open_now = q._opened  # what the test is about
+    assert len(open_now) <= 2  # this thread's and the last thread's
+    q.close()

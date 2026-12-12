@@ -24,7 +24,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Any, Final
 
 import pg8000.native
@@ -43,11 +43,13 @@ from georeg.jobs.model import (
 )
 from georeg.jobs.orchestrator import JobStateError, LeaseLostError, UnknownJobError
 
-_SCHEMA_NAME: Final = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+#: Lower-case SQL names; PostgreSQL keeps names starting pg_ for itself.
+_SCHEMA_NAME: Final = re.compile(r"(?!pg_)[a-z_][a-z0-9_]{0,62}")
 _ACTIVE: Final = (JobState.QUEUED.value, JobState.RUNNING.value, JobState.PAUSED.value)
 _LOCK_AND_NOW: Final = (
     "SELECT pg_advisory_xact_lock(hashtext(:k)), extract(epoch FROM clock_timestamp())"
 )
+_READ: Final = "START TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
 _NOW: Final = "SELECT CAST(:k AS text), extract(epoch FROM clock_timestamp())"
 _ENDED: Final = tuple(s.value for s in IMAGE_ENDED)
 #: Ready order is ready_seq: a stage's tasks get nextval * 10^6 plus their index, so they go
@@ -127,17 +129,19 @@ class PostgresOrchestrator:
     ) -> None:
         if max_admitted < 1 or lease_s <= 0 or max_attempts < 1:
             raise ValueError("max_admitted, lease_s and max_attempts must be positive")
-        if not _SCHEMA_NAME.match(schema):
+        if not _SCHEMA_NAME.fullmatch(schema):
             raise ValueError(f"schema must be a lower-case SQL name, got {schema!r}")
         self.max_admitted, self.lease_s, self.max_attempts = max_admitted, lease_s, max_attempts
         self._connect, self._s, self._clock, self._wall = connect, schema, clock, wall
+        self._quoted = f'"{schema}"'  # quoted, so that names such as "user" work too
         self._local = threading.local()
-        self._opened: list[pg8000.native.Connection] = []
+        #: Each connection with the thread it belongs to.
+        self._opened: list[tuple[threading.Thread, pg8000.native.Connection]] = []
         self._opened_lock = threading.Lock()
         conn = self._conn()
         conn.run("SELECT pg_advisory_lock(hashtext('georeg.jobs.schema'))")
         try:
-            for statement in _DDL.format(s=schema).split(";"):
+            for statement in _DDL.format(s=self._quoted).split(";"):
                 if statement.strip():
                     conn.run(statement)
         finally:
@@ -151,32 +155,60 @@ class PostgresOrchestrator:
             conn = self._connect()
             self._local.conn = conn
             with self._opened_lock:
-                self._opened.append(conn)
+                # Close the connections of threads that have ended, so that short-lived
+                # threads do not use up the database's connections.
+                kept = []
+                for owner, other in self._opened:
+                    if owner.is_alive():
+                        kept.append((owner, other))
+                    else:
+                        _close_quietly(other)
+                self._opened = [*kept, (threading.current_thread(), conn)]
         return conn
+
+    def _discard(self, conn: pg8000.native.Connection) -> None:
+        """Drop this thread's connection (broken), so that its next call opens a new one."""
+        self._local.conn = None
+        with self._opened_lock:
+            self._opened = [(o, c) for o, c in self._opened if c is not conn]
+        _close_quietly(conn)
 
     def close(self) -> None:
         """Close every connection this orchestrator opened (one per thread that used it).
         Call it once no thread uses the orchestrator any more."""
         with self._opened_lock:
             opened, self._opened = self._opened, []
-        for conn in opened:
+        for _, conn in opened:
             conn.close()
         self._local = threading.local()
 
     @contextmanager
     def _txn(self, *, write: bool = True) -> Iterator[_Txn]:
         conn = self._conn()
-        conn.run("START TRANSACTION")
+        # Reads see one snapshot, so a status never mixes states from before and after
+        # another coordinator's change; changes are serialised by the lock instead.
+        try:
+            conn.run("START TRANSACTION" if write else _READ)
+        except Exception:
+            self._discard(conn)  # a broken connection (the database restarted, say)
+            raise
         try:
             # The lock and the database's time in one round trip.
             sql = _LOCK_AND_NOW if write else _NOW
             ((_, db_now),) = conn.run(sql, k=f"georeg.jobs.{self._s}")
             now = self._clock() if self._clock is not None else float(db_now)
-            yield _Txn(conn, self._s, now)
+            yield _Txn(conn, self._quoted, now)
         except BaseException:
-            conn.run("ROLLBACK")
+            try:
+                conn.run("ROLLBACK")
+            except Exception:
+                self._discard(conn)  # keep the original error, not the rollback's
             raise
-        conn.run("COMMIT")
+        try:
+            conn.run("COMMIT")
+        except Exception:
+            self._discard(conn)
+            raise
 
     # ------------------------------------------------------------------ submit and admit
 
@@ -592,6 +624,11 @@ class PostgresOrchestrator:
             return [_status(t, row) for row in rows]
 
 
+def _close_quietly(conn: pg8000.native.Connection) -> None:
+    with suppress(Exception):  # a broken connection is closed as far as it goes
+        conn.close()
+
+
 class _ExpiredError(Exception):
     """The held task's lease ran out (internal: becomes LeaseLostError)."""
 
@@ -645,28 +682,26 @@ def _status(t: _Txn, row: list[Any]) -> JobStatus:
             )
         )
     images = []
-    for idx, name, n_stages, image_state, at_stage, left, last_message in t.run(
-        "SELECT idx, name, n_stages, state, stage, left_tasks, message FROM {s}.images "
-        "WHERE job_id = :j ORDER BY idx",
+    # Every image's task counts in one statement: a job has thousands of tasks.
+    for image_row in t.run(
+        "SELECT i.name, i.n_stages, i.state, i.stage, i.left_tasks, i.message, count(*), "
+        "count(*) FILTER (WHERE tk.state = 'done'), "
+        "COALESCE(sum(tk.progress) FILTER (WHERE tk.state = 'leased'), 0), "
+        "count(*) FILTER (WHERE tk.stage = i.stage), min(tk.kind) FILTER (WHERE tk.stage = "
+        "i.stage) FROM {s}.images i JOIN {s}.tasks tk ON tk.job_id = i.job_id "
+        "AND tk.image_idx = i.idx WHERE i.job_id = :j GROUP BY i.job_id, i.idx ORDER BY i.idx",
         j=job_id,
     ):
-        tasks = t.run(
-            "SELECT stage, state, progress, kind FROM {s}.tasks WHERE job_id = :j "
-            "AND image_idx = :i",
-            j=job_id,
-            i=idx,
-        )
-        done = sum(s == "done" for _, s, _, _ in tasks)
-        running = sum(p for _, s, p, _ in tasks if s == "leased")
+        name, n_stages, image_state, at_stage, left, last_message = image_row[:6]
+        total, done, running, in_stage, kind = image_row[6:]
         stage, message = at_stage, last_message
         if image_state in _ENDED:
             stage = n_stages
         elif not message:
-            in_stage = [k for st, _, _, k in tasks if st == stage]
-            message = f"{in_stage[0]}: {len(in_stage) - left} of {len(in_stage)} done"
-        progress = 1.0 if image_state == "succeeded" else (done + running) / len(tasks)
+            message = f"{kind}: {in_stage - left} of {in_stage} done"
+        progress = 1.0 if image_state == "succeeded" else (done + running) / total
         images.append(
-            ImageStatus(name, ImageState(image_state), stage, done, len(tasks), progress, message)
+            ImageStatus(name, ImageState(image_state), stage, done, total, progress, message)
         )
     events = tuple(
         e

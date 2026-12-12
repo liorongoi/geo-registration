@@ -57,15 +57,25 @@ def pg_connect() -> Iterator[Connect | None]:
         yield None
         return
     with tempfile.TemporaryDirectory(prefix="georeg-pg-") as tmp:
-        data, port = Path(tmp) / "data", _free_port()
-        options = f"-p {port} -c listen_addresses=127.0.0.1 -c fsync=off"
-        if os.name != "nt":
-            options += f" -k {tmp}"  # its Unix socket in the temporary folder, not /var/run
+        data = Path(tmp) / "data"
         try:
             subprocess.run([bin_dir / "initdb", "-D", data, "-A", "trust", "-U", "georeg"],
                            check=True, capture_output=True)  # fmt: skip
-            subprocess.run([bin_dir / "pg_ctl", "-D", data, "-l", Path(tmp) / "log", "-w",
-                            "-o", options, "start"], check=True, capture_output=True)  # fmt: skip
+            # The free port can be taken before the server binds it (another pytest-xdist
+            # worker starting its own cluster): then try another.
+            for tries_left in reversed(range(3)):
+                port = _free_port()
+                options = f"-p {port} -c listen_addresses=127.0.0.1 -c fsync=off"
+                if os.name != "nt":
+                    options += f" -k {tmp}"  # its Unix socket in the temporary folder
+                try:
+                    subprocess.run([bin_dir / "pg_ctl", "-D", data, "-l", Path(tmp) / "log",
+                                    "-w", "-o", options, "start"],
+                                   check=True, capture_output=True)  # fmt: skip
+                    break
+                except subprocess.CalledProcessError:
+                    if not tries_left:
+                        raise
         except (OSError, subprocess.CalledProcessError):
             if os.environ.get("GEOREG_REQUIRE_PG"):
                 raise
