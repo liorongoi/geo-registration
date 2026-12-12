@@ -21,7 +21,10 @@ from __future__ import annotations
 
 import re
 import warnings
-import xml.parsers.expat
+
+# Expat with DOCTYPEs refused by a handler (as defusedxml does), whatever the encoding:
+# no entity can be declared, so none is expanded or fetched.
+import xml.parsers.expat  # nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
 from pathlib import Path
 from typing import Final
 
@@ -67,9 +70,8 @@ def dimap_rpc_file(image: Path) -> Path:
 def _leaf_spans(data: bytes) -> dict[str, list[tuple[int, int]]]:
     """Byte spans of the text of each element without child elements, by path
     (``a/b/c``). Documents with a DOCTYPE (and so entities) are refused."""
-    if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
-        raise RpcFormatError("DIMAP RPC file has a DOCTYPE; refused")
     parser = xml.parsers.expat.ParserCreate()
+    parser.SetParamEntityParsing(xml.parsers.expat.XML_PARAM_ENTITY_PARSING_NEVER)
     stack: list[tuple[str, int, bool]] = []  # name, text start, has children
     spans: dict[str, list[tuple[int, int]]] = {}
 
@@ -86,6 +88,10 @@ def _leaf_spans(data: bytes) -> dict[str, list[tuple[int, int]]]:
             path = "/".join([*(s[0] for s in stack), name])
             spans.setdefault(path, []).append((text_at, at))
 
+    def doctype(*_: object) -> None:
+        raise RpcFormatError("DIMAP RPC file has a DOCTYPE; refused")
+
+    parser.StartDoctypeDeclHandler = doctype
     parser.StartElementHandler = start
     parser.EndElementHandler = end
     try:
@@ -107,6 +113,13 @@ def _tag_end(data: bytes, at: int) -> int:
         elif c == b">":
             return i + 1
     return len(data)  # not reached: expat has checked every tag is closed
+
+
+def _number(text: bytes) -> float | None:
+    try:
+        return float(text)
+    except ValueError:
+        return None
 
 
 def _one(spans: dict[str, list[tuple[int, int]]], suffix: str) -> tuple[int, int] | None:
@@ -202,7 +215,8 @@ def write_dimap(model: RpcModel, image: Path, out: Path) -> float:
                 put(f"{direct}/{name}_COEFF_{i + 1}", float(coeffs[i, col]))
     parts, pos = [], 0
     for (a, b), value in sorted(values.items()):
-        parts += [data[pos:a], repr(value).encode("ascii")]
+        old = data[a:b]
+        parts += [data[pos:a], old if _number(old) == value else repr(value).encode("ascii")]
         pos = b
     out.write_bytes(b"".join([*parts, data[pos:]]))
     return error

@@ -482,6 +482,18 @@ def test_dimap_copy_carries_both_models(tmp_path: Path, profile: str, origin: in
     np.testing.assert_array_equal(got, fit_direct(CORRECTED)[0])
 
 
+def test_dimap_keeps_the_text_of_unchanged_values(tmp_path: Path) -> None:
+    # The model GDAL read, written back: only the refitted image-to-ground model changes.
+    src = _dimap_rpc("PHR_SENSOR", 1)(tmp_path)
+    rpc = tmp_path / f"RPC_{DIMAP_NAME}.XML"
+    out = tmp_path / "out.xml"
+    write_rpc(read_rpc(src), out, src)
+    before, after = rpc.read_text(), out.read_text()
+    cut = before.index("<Inverse_Model>")
+    assert after[: after.index("<Inverse_Model>")] != before[:cut]  # Direct_Model refitted
+    assert after[after.index("<Inverse_Model>") :] == before[cut:]
+
+
 def test_dimap_errors(tmp_path: Path) -> None:
     src = _dimap_rpc("PHR_SENSOR", 1)(tmp_path)
     rpc = tmp_path / f"RPC_{DIMAP_NAME}.XML"
@@ -504,6 +516,14 @@ def test_dimap_errors(tmp_path: Path) -> None:
     rpc.unlink()
     with pytest.raises(RpcFormatError, match="0 DIMAP"):
         check_image_copy(RpcFormat.DIMAP, _image(tmp_path / "plain.tif"))
+
+
+def test_dimap_doctype_refused_in_any_encoding() -> None:
+    from georeg.parsers.rpc_dimap import _leaf_spans  # noqa: PLC0415
+
+    doc = '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE d [<!ENTITY x "y">]><d>&x;</d>'
+    with pytest.raises(RpcFormatError, match="DOCTYPE"):
+        _leaf_spans(doc.encode("utf-16"))
 
 
 def test_dimap_without_an_image_to_ground_model(tmp_path: Path) -> None:
