@@ -57,7 +57,15 @@ from georeg.jobs.joint import (
     member,
     solve_once,
 )
-from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission, MissionImage, OrthoExport
+from georeg.jobs.mission import (
+    ADJUST,
+    EXPORT,
+    PROVISIONAL,
+    REGISTER,
+    Mission,
+    MissionImage,
+    OrthoExport,
+)
 from georeg.jobs.model import MAX_OPTIONS, Ask, Lease, Resource
 from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
@@ -219,6 +227,7 @@ class MissionTasks:
 
     def handlers(self) -> dict[str, Handler]:
         return {REGISTER: _input_errors_final(self.register),
+                PROVISIONAL: _input_errors_final(self.provisional),
                 ADJUST: _input_errors_final(self.adjust),
                 EXPORT: _input_errors_final(self.export)}  # fmt: skip
 
@@ -517,7 +526,17 @@ class MissionTasks:
 
     # ---------------------------------------------------------------------------- export
 
+    def provisional(self, ctx: TaskContext) -> None:
+        """A joint mission's image, exported from its own fit as soon as that is graded:
+        the corrected RPC files (graded A to C) and the QA JSON, marked provisional. Not
+        the image copy, the area's clip or the orthophoto, which only the final export
+        writes; the work folder stays for the adjustment."""
+        self._export(ctx, final=False)
+
     def export(self, ctx: TaskContext) -> None:
+        self._export(ctx, final=True)
+
+    def _export(self, ctx: TaskContext, *, final: bool) -> None:
         lease = ctx.lease
         m = self.mission(lease.job_id)
         unit = m.unit(lease.image)
@@ -533,6 +552,7 @@ class MissionTasks:
         folder.mkdir(parents=True, exist_ok=True)
         corrected = work / "corrected_rpc.txt"
         ctx.report(0.0, "writing the corrected RPC and the QA report")
+        out["provisional"] = not final
         out["rpc_out"] = out["ortho_out"] = None
         if corrected.exists():  # graded A to C (D and F are not exported: FR-OUT-010)
             model = read_rpc_text(corrected)
@@ -542,15 +562,17 @@ class MissionTasks:
                 # An area of the whole image (aoi-focus): the RPC files only, not a copy of
                 # the whole image for every area.
                 out["rpc_out"] = self._write_rpcs(ctx, img, lease.image, model, folder,
-                                                  copy_image=m.aoi is None)  # fmt: skip
-            else:  # scope aoi: the RPC is the area's clip's (pixel (0, 0) at its corner)
+                                                  copy_image=final and m.aoi is None)  # fmt: skip
+            elif final:  # scope aoi: the RPC is the area's clip's (pixel (0, 0) at its corner)
                 out["rpc_out"] = self._write_clip(ctx, source, lease.image, model, folder,
                                                   crop)  # fmt: skip
                 source = self.roots.resolve(out["rpc_out"]["clip"]["path"])
-            if (spec := m.ortho_export) is not None:
+            if final and (spec := m.ortho_export) is not None:
                 out["ortho_out"] = self._write_ortho(ctx, m, source, lease.image, spec=spec,
                                                      model=model, folder=folder,
                                                      work=work)  # fmt: skip
+        elif final:
+            self._drop_provisional(qa)
         out["job"] = {
             "job_id": lease.job_id,
             "owner": m.owner,
@@ -571,7 +593,10 @@ class MissionTasks:
         self.audit.record(worker_actor(lease.worker), "image.exported",
                           subject={"job_id": lease.job_id, "image": lease.image},
                           detail={"grade": out.get("grade"), "rpc": out["rpc_out"] is not None,
-                                  "ortho": out["ortho_out"] is not None})  # fmt: skip
+                                  "ortho": out["ortho_out"] is not None,
+                                  "provisional": not final})  # fmt: skip
+        if not final:
+            return
         shutil.rmtree(work, ignore_errors=True)
         ties = self._ties(m, lease.job_id, img.name)
         if ties is not None and all(  # the image's last area is out
@@ -581,6 +606,20 @@ class MissionTasks:
             shutil.rmtree(ties.parent, ignore_errors=True)
         with contextlib.suppress(OSError):  # other images' work is still there
             work.parent.rmdir()
+
+    def _drop_provisional(self, qa: Path) -> None:
+        """Remove the RPC files a provisional export wrote, when the final one has none
+        (no corrected RPC is delivered beside a QA JSON that grants none)."""
+        try:
+            earlier = json.loads(qa.read_text())
+        except (OSError, ValueError):
+            return
+        if not earlier.get("provisional") or not earlier.get("rpc_out"):
+            return
+        for entry in earlier["rpc_out"].values():
+            if isinstance(entry, dict) and "path" in entry:
+                with contextlib.suppress(OSError, ValueError):
+                    self.roots.resolve(entry["path"]).unlink(missing_ok=True)
 
     def _write_rpcs(
         self,

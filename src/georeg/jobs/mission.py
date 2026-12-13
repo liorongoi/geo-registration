@@ -3,17 +3,21 @@
 A mission names its images, the orthophoto, the DEM tiles (and geoid), the accuracy target
 and the output folder, every file as a stored path under a named storage root
 (:mod:`georeg.jobs.storage`). :meth:`Mission.job_spec` turns it into the queue's job: each
-image runs two or three stages,
+image runs two or four stages,
 
 1. ``register`` (one task): orthorectify, match, fit the RPC bias, verify and grade
    (:func:`georeg.pipeline.register`): on a GPU worker when one is on line and on a CPU
    worker otherwise; only on a GPU or only on a CPU when the mission names that route;
    in a joint mission, also match the image with about half the others that overlap it
    (each pair once);
-2. ``adjust``, joint missions only (one task, CPU), once every image has registered or
+2. ``provisional``, joint missions only (one task, CPU), as soon as the image's own fit
+   is graded: its corrected RPC files and QA JSON from that fit, marked provisional, so
+   a user has them before the whole block is solved (Lior, 13 Dec); the final export
+   replaces them;
+3. ``adjust``, joint missions only (one task, CPU), once every image has registered or
    failed: the joint adjustment of the images (:mod:`georeg.jobs.joint`), whose
    correction of the image is then checked and graded as its own fit was;
-3. ``export`` (one task, CPU; in a joint mission once every image has adjusted, as it
+4. ``export`` (one task, CPU; in a joint mission once every image has adjusted, as it
    clears the work folder the adjustment reads): write the corrected RPC and the QA JSON to
    the output folder (:mod:`georeg.jobs.registration`); when the RPC came inside the
    image, also a copy of the image carrying the corrected one; and when the mission asks
@@ -48,6 +52,7 @@ _WINDOWS_RESERVED: Final = re.compile(r"(?i)con|prn|aux|nul|com[0-9¹²³]|lpt[0
 MAX_DEM_TILES: Final = 10_000
 
 REGISTER: Final = "register"
+PROVISIONAL: Final = "provisional"
 ADJUST: Final = "adjust"
 EXPORT: Final = "export"
 
@@ -316,7 +321,9 @@ class Mission(MissionModel):
         if self.joint:
             # Export, which clears the image's work folder, waits too: every image's adjust
             # task reads every image's part of the block.
-            stages = (StageSpec(REGISTER, where),
+            # Each image is exported provisionally as soon as its own fit is graded (Lior,
+            # 13 Dec), and again once the block is solved.
+            stages = (StageSpec(REGISTER, where), StageSpec(PROVISIONAL, Resource.CPU),
                       StageSpec(ADJUST, Resource.CPU, whole_job=True),
                       StageSpec(EXPORT, Resource.CPU, whole_job=True))  # fmt: skip
         else:

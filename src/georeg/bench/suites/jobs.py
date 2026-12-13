@@ -195,3 +195,60 @@ def gcp_read(ctx: BenchContext) -> Workload:
 
     return Workload(run, items=images * per / 1e3, unit="kpoints",
                     params={"images": images, "points_per_image": per})  # fmt: skip
+
+
+@register(
+    "jobs.export_provisional",
+    "A joint mission's provisional exports: 50 images' corrected RPC files (.RPB) and QA "
+    "JSON written from their own fits, as each image is graded.",
+)
+def export_provisional(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+
+    from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model  # noqa: PLC0415
+    from georeg.jobs.mission import Mission  # noqa: PLC0415
+    from georeg.jobs.model import Lease  # noqa: PLC0415
+    from georeg.jobs.registration import MissionTasks  # noqa: PLC0415
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+    from georeg.parsers.rpc import rpc_to_text  # noqa: PLC0415
+
+    n = 5 if ctx.quick else 50
+    tmp = tempfile.TemporaryDirectory()
+    root = Path(tmp.name)
+    for d in ("inputs", "outputs"):
+        (root / d).mkdir()
+    model = scene_model(scene=SMALL_SCENE)
+    names = [f"i{k}" for k in range(n)]
+    for name in names:  # small images: the RPC files and the report are what is written
+        open_rpc_image(root / "inputs" / f"{name}.tif", model,
+                       np.zeros((1, 64, 64), np.uint16)).close()  # fmt: skip
+    roots = StorageRoots({d: root / d for d in ("inputs", "outputs")})
+    mission = Mission.model_validate({
+        "owner": "bench", "images": [{"path": f"inputs:{n}.tif"} for n in names],
+        "ortho": "inputs:ortho.tif", "dem": ["inputs:dem.tif"], "output": "outputs:runs",
+        "vendor_ce90_m": 10, "adjustment": "joint"})  # fmt: skip
+    q = MemoryOrchestrator()
+    job_id = q.submit(mission.job_spec())
+    tasks = MissionTasks(q, roots)
+    report = '{"grade": "A", "ce90_m": 1.2, "warnings": []}'
+    corrected = rpc_to_text(model)
+    for name in names:
+        work = root / "outputs" / "runs" / job_id / ".work" / name
+        work.mkdir(parents=True)
+        (work / "report.json").write_text(report)
+        (work / "corrected_rpc.txt").write_text(corrected)
+    contexts = [SimpleNamespace(lease=Lease(f"t{k}", job_id, name, 1, "provisional", 0,
+                                            Resource.CPU, "w", 0.0, 1, 60.0),
+                                report=lambda *_: None, check=lambda: None)
+                for k, name in enumerate(names)]  # fmt: skip
+
+    def run() -> object:
+        for c in contexts:
+            tasks.provisional(c)  # type: ignore[arg-type]
+        return n
+
+    return Workload(run, items=n, unit="images", close=tmp.cleanup, params={"images": n})

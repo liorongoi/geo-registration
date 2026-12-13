@@ -47,7 +47,7 @@ from georeg.jobs import (
     registration,
 )
 from georeg.jobs import mission as mission_mod
-from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission
+from georeg.jobs.mission import ADJUST, EXPORT, PROVISIONAL, REGISTER, Mission
 from georeg.jobs.registration import MissionTasks, _device, bands_question, native_rpc
 from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
 from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc, rpc_to_text
@@ -168,7 +168,8 @@ def test_a_mission_becomes_a_job() -> None:
     assert [i.name for i in spec.images] == ["eo1", "eo1-b", "eo2"]
     stages = [(s.kind, s.resource, s.whole_job) for s in spec.images[0].stages]
     # Several images: adjusted together by default (SRS FR-ENG-003).
-    assert stages == [(REGISTER, Resource.GPU_PREFERRED, False), (ADJUST, Resource.CPU, True),
+    assert stages == [(REGISTER, Resource.GPU_PREFERRED, False),
+                      (PROVISIONAL, Resource.CPU, False), (ADJUST, Resource.CPU, True),
                       (EXPORT, Resource.CPU, True)]  # fmt: skip
     assert m.joint
     assert Mission.model_validate_json(spec.payload) == m
@@ -327,7 +328,7 @@ def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path, tmp_path: P
     assert graded["eo"]["grade"] == "A"
     assert graded["eo"]["matcher"] == "sift"
     exported = {e.subject["image"]: e.detail for e in audit.entries(action="image.exported")}
-    assert exported["eo"] == {"grade": "A", "rpc": True, "ortho": False}
+    assert exported["eo"] == {"grade": "A", "rpc": True, "ortho": False, "provisional": False}
     assert {e.subject["job_id"] for e in audit.entries()} == {job_id}
     assert [i.state for i in status.images] == [ImageState.SUCCEEDED] * 2
     out = roots.resolve("outputs:runs") / job_id
@@ -382,6 +383,52 @@ def test_a_joint_mission(roots: StorageRoots, share: Path) -> None:
         assert qa["bias"]["samp"][0] == pytest.approx(2.0, abs=0.05)
     _assert_corrected(out / "side" / "side.RPB", share)
     assert any("eo: graded A (joint)" in e for e in status.events)
+
+
+def test_a_joint_missions_images_are_exported_before_the_block_is_solved(
+    roots: StorageRoots, share: Path
+) -> None:
+    """Each image's own fit is exported, marked provisional, as soon as it is graded
+    (Lior, 13 Dec); the final export replaces it once the block is solved."""
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, adjustment="joint")
+    out = roots.resolve("outputs:runs") / job_id
+    worker = Worker(q, "w-cpu", Resource.CPU, MissionTasks(q, roots).handlers())
+    seen: dict[str, bool] = {}
+    while worker.run_once():
+        for name in ("eo", "side"):
+            qa = out / name / f"{name}_qa.json"
+            if name not in seen and qa.exists():
+                first = json.loads(qa.read_text())
+                seen[name] = first["provisional"]
+                assert first["adjustment"]["mode"] == "image"
+                assert (out / name / f"{name}.RPB").exists()
+                assert not (out / name / f"{name}.tif").exists()  # the copy: final only
+    worker.close()
+    assert seen == {"eo": True, "side": True}
+    for name in ("eo", "side"):
+        final = json.loads((out / name / f"{name}_qa.json").read_text())
+        assert (final["provisional"], final["adjustment"]["mode"]) == (False, "joint")
+    assert (out / "eo" / "eo.tif").exists()
+    _assert_corrected(out / "side" / "side.RPB", share)
+
+
+def test_a_final_export_without_an_rpc_removes_the_provisional_ones(
+    roots: StorageRoots, tmp_path: Path
+) -> None:
+    roots.folder("outputs").mkdir(exist_ok=True)
+    rpb = roots.folder("outputs") / "x.RPB"
+    rpb.write_text("old")
+    qa = tmp_path / "x_qa.json"
+    entry = {"path": roots.store(rpb), "format": "RPB", "format_error_px": 0.0}
+    qa.write_text(json.dumps({"provisional": True, "rpc_out": {"rpb": entry, "native": None}}))
+    tasks = MissionTasks(MemoryOrchestrator(), roots)
+    tasks._drop_provisional(qa)
+    assert not rpb.exists()
+    rpb.write_text("final")
+    qa.write_text(json.dumps({"provisional": False, "rpc_out": {"rpb": entry}}))
+    tasks._drop_provisional(qa)  # a final export's files are never removed
+    assert rpb.exists()
 
 
 def test_a_mission_with_no_orthophoto(roots: StorageRoots) -> None:
