@@ -6,6 +6,7 @@ import json
 import math
 import os
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,7 +22,7 @@ from rasterio.transform import from_origin
 
 from georeg import cli, pipeline
 from georeg.aoi import Aoi, RpcScope
-from georeg.compute import DeviceKind, select_device
+from georeg.compute import ComputeDevice, DeviceKind, select_device
 from georeg.geometry.bias import RpcBias
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
@@ -784,6 +785,23 @@ def _graded(g: Grade, ce90: float, route: str, matcher: str) -> RegisterResult:
                           None, 1.0, route, matcher)  # fmt: skip
 
 
+def _no_steep_fallback(
+    scene: tuple[Path, Path], gpu: ComputeDevice, steep: RegisterParams
+) -> Iterator[RegisterResult]:
+    """Results where the steep fallback does not apply: on a CPU, a scene under the share,
+    with it off, or a route or matcher asked for."""
+    off = dataclasses.replace(PARAMS, steep_fallback_share=None)
+    for device, params, route, matcher in (
+        (select_device("cpu"), steep, None, None),
+        (gpu, PARAMS, None, None),
+        (gpu, off, None, None),
+        (gpu, steep, "cpu", None),
+        (gpu, steep, None, "cfog"),
+    ):
+        yield register(*scene, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=params,
+                       device=device, route=route, matcher=matcher)  # fmt: skip
+
+
 @pytest.mark.parametrize(
     ("roma_grade", "kept"),
     [(Grade.A, "roma"), (Grade.C, "cfog"), (None, "cfog")],  # None: RoMa fails
@@ -816,17 +834,7 @@ def test_steep_scenes_try_roma_after_a_poor_grade(
     (note,) = r.warnings
     assert note.startswith("0% of the DEM is steep and matcher cfog graded B")
     assert ("roma failed (RuntimeError: boom)" in note) == (roma_grade is None)
-    # Not on a CPU, a scene under the share, with it off, or a route or matcher asked for.
-    off = dataclasses.replace(PARAMS, steep_fallback_share=None)
-    for device, params, route, matcher in (
-        (select_device("cpu"), steep, None, None),
-        (gpu, PARAMS, None, None),
-        (gpu, off, None, None),
-        (gpu, steep, "cpu", None),
-        (gpu, steep, None, "cfog"),
-    ):
-        other = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=params,
-                         device=device, route=route, matcher=matcher)  # fmt: skip
+    for other in _no_steep_fallback(scene, gpu, steep):
         assert (other.matcher, other.warnings) == ("cfog", ())
 
 
@@ -847,8 +855,11 @@ def test_a_steep_scene_says_when_roma_cannot_run(
     steep = dataclasses.replace(PARAMS, steep_fallback_share=0.0)
     r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=steep, device=gpu)
     assert r.matcher == "cfog"
-    assert r.warnings == ("0% of the DEM is steep and matcher cfog graded B; roma was not run: "
-                          "it needs the RoMa weights",)  # fmt: skip
+    assert r.warnings == ("0% of the DEM is steep and matcher cfog graded B; roma was not run "
+                          "(it needs the RoMa weights)",)  # fmt: skip
+    # Nothing to say where RoMa would not have run anyway.
+    for other in _no_steep_fallback(scene, gpu, steep):
+        assert other.warnings == ()
 
 
 def test_roma_follows_a_failed_fallback_on_steep_scenes(

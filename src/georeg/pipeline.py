@@ -699,7 +699,7 @@ def register(
         if (lacks := MATCHERS[Route.GPU][ROMA].missing()) is None:
             result = _also_run(result, run, choose_route(dev, Route.GPU.value, ROMA), why, notes)
         else:  # said, not skipped silently: the operator may want the better matcher
-            notes.append(f"{why}; {ROMA} was not run: it needs {lacks}")
+            notes.append(f"{why}; {ROMA} was not run (it needs {lacks})")
     return dataclasses.replace(result, warnings=(*result.warnings, *notes)) if notes else result
 
 
