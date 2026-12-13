@@ -219,3 +219,17 @@ def test_the_offset_in_a_close_up_is_measured_east_and_north() -> None:
     assert off is not None
     assert off == pytest.approx((3.0, -2.0), abs=0.3)
     assert pdf._offset(image, np.zeros_like(ortho), 0.5) is None  # no orthophoto there
+
+
+def test_a_sharp_image_is_softened_to_the_orthophoto_and_still_measures() -> None:
+    rng = np.random.default_rng(3)
+    sharp = np.full((240, 240, 4), 255, np.uint8)
+    sharp[..., :3] = rng.integers(0, 255, (240, 240, 1))
+    sharp = pdf._blurred(sharp, 1.0)
+    soft = pdf._blurred(sharp, 4.0)
+    assert pdf._soft_as(sharp, sharp) == 0.0
+    assert pdf._soft_as(sharp, soft) >= 2.0
+    image = np.roll(sharp, (-4, -2), axis=(0, 1))  # 4 pixels north, 2 west
+    off = pdf._offset(image, soft, 0.25)
+    assert off is not None
+    assert off == pytest.approx((-0.5, 1.0), abs=0.25)

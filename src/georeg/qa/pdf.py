@@ -267,25 +267,96 @@ def _matched(ortho: np.ndarray, image: np.ndarray) -> np.ndarray:
     return out
 
 
-#: The least phase-correlation peak that counts as a measured offset in a close-up.
-MIN_PEAK: Final = 0.03
+def _grey(rgba: np.ndarray) -> np.ndarray:
+    grey: np.ndarray = cv2.cvtColor(np.ascontiguousarray(rgba[..., :3]),
+                                    cv2.COLOR_RGB2GRAY).astype(np.float32)  # fmt: skip
+    return grey
+
+
+def _sharpness(rgba: np.ndarray) -> float:
+    """How sharp the picture is where it has data: its mean Laplacian against its spread."""
+    has = rgba[..., 3] > 0
+    if not has.any():
+        return 0.0
+    grey = _grey(rgba)
+    return float(np.abs(cv2.Laplacian(grey, cv2.CV_32F))[has].mean() / (grey[has].std() + 1))
+
+
+def _blurred(rgba: np.ndarray, sigma: float) -> np.ndarray:
+    """``rgba`` with a Gaussian blur of ``sigma`` pixels (none for 0)."""
+    if sigma <= 0:
+        return rgba
+    out = rgba.copy()
+    out[..., :3] = cv2.GaussianBlur(np.ascontiguousarray(rgba[..., :3]), (0, 0), sigma)
+    return out
+
+
+#: The blurs tried to bring an image down to its orthophoto's sharpness, pixels.
+_SIGMAS: Final = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0)
+
+
+def _soft_as(image: np.ndarray, ortho: np.ndarray) -> float:
+    """The least blur that makes ``image`` no sharper than ``ortho``: drawn at the image's
+    resolution against a coarser orthophoto, every square border would otherwise jump in
+    sharpness whatever the alignment."""
+    target = _sharpness(ortho)
+    return next((sg for sg in _SIGMAS if _sharpness(_blurred(image, sg)) <= target),
+                _SIGMAS[-1])  # fmt: skip
+
+
+#: The ground resolution and the smoothing, metres, at which a close-up's offset is
+#: measured: both pictures near the orthophoto's own (about 2 m for a web basemap), so a
+#: sharp image against a soft orthophoto still correlates.
+_MEASURE_M: Final = 1.0
+_SMOOTH_M: Final = 1.5
+#: The farthest offset looked for, metres, and the least normalised correlation that
+#: counts as found.
+_SEARCH_M: Final = 25.0
+_MIN_NCC: Final = 0.25
 
 
 def _offset(image: np.ndarray, ortho: np.ndarray, gp: float) -> tuple[float, float] | None:
     """Where ``image`` sits against ``ortho`` (east and north, metres; ``gp`` metres a
-    pixel), by phase correlation of the two drawings: a check, independent of the run,
-    that a close-up shows what the QA says. None where it cannot tell."""
+    pixel), by normalised cross-correlation of the two drawings resampled and smoothed
+    alike: the image's middle searched for in the orthophoto. A check, independent of the
+    run, that a close-up shows what the QA says. None where it cannot tell."""
     both = (image[..., 3] > 0) & (ortho[..., 3] > 0)
     if both.mean() < 0.5:
         return None
-    grey = [cv2.cvtColor(np.ascontiguousarray(p[..., :3]), cv2.COLOR_RGB2GRAY).astype(np.float32)
-            for p in (ortho, image)]  # fmt: skip
-    for g in grey:
-        g[~both] = g[both].mean()
-        g[:] -= g.mean()
-    window = cv2.createHanningWindow(grey[0].shape[::-1], cv2.CV_32F)
-    (dx, dy), peak = cv2.phaseCorrelate(grey[0], grey[1], window)
-    return (dx * gp, -dy * gp) if peak >= MIN_PEAK else None
+    scale = min(1.0, gp / _MEASURE_M)
+    size = (max(8, round(both.shape[1] * scale)), max(8, round(both.shape[0] * scale)))
+    m_px = gp * both.shape[1] / size[0]
+    reach = round(_SEARCH_M / m_px)
+    if min(size) <= 2 * reach + 8:
+        return None
+    mask = cv2.resize(both.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0
+    ortho_g, image_g = (_smoothed(p, size, _SMOOTH_M / m_px, mask) for p in (ortho, image))
+    found = cv2.matchTemplate(ortho_g, image_g[reach:-reach, reach:-reach],
+                              cv2.TM_CCOEFF_NORMED)  # fmt: skip
+    _, peak, _, (x, y) = cv2.minMaxLoc(found)
+    if not peak >= _MIN_NCC:
+        return None
+    fx, fy = x + _vertex(found[y, x - 1 : x + 2]), y + _vertex(found[y - 1 : y + 2, x])
+    # the image's (reach, reach) shows the orthophoto's (fx, fy): the image sits that far
+    # the other way
+    return ((reach - fx) * m_px, (fy - reach) * m_px)
+
+
+def _smoothed(rgba: np.ndarray, size: tuple[int, int], sigma: float,
+              mask: np.ndarray) -> np.ndarray:  # fmt: skip
+    g = cv2.GaussianBlur(cv2.resize(_grey(rgba), size, interpolation=cv2.INTER_AREA),
+                         (0, 0), sigma)  # fmt: skip
+    g[~mask] = g[mask].mean()
+    return g
+
+
+def _vertex(three: np.ndarray) -> float:
+    """The sub-pixel offset of a peak from its two neighbours (none at an edge)."""
+    if len(three) != 3:
+        return 0.0
+    a, b, c = (float(t) for t in three)
+    d = a - 2 * b + c
+    return 0.5 * (a - c) / d if d < 0 else 0.0
 
 
 def _faded(rgba: np.ndarray) -> np.ndarray:
@@ -1156,8 +1227,9 @@ def _close_ups(s: _Scene) -> list[Flowable]:
                   "supplier's RPC (before) and the corrected RPC (after) in alternating "
                   "squares with the orthophoto. An offset shows as roads and edges that break "
                   "at the square borders; after the correction they run straight on. Only "
-                  "places with detail in both are shown, and the orthophoto takes the image's "
-                  "tones so that only an offset shows. The yellow arrow "
+                  "places with detail in both are shown; the image is softened to the "
+                  "orthophoto's sharpness and the orthophoto takes the image's tones, so that "
+                  "only an offset shows at the borders. The yellow arrow "
                   "is the supplier's error there, which way and how far it put the image; "
                   "the green one is the error left at the nearest check point. Each is "
                   "drawn longer than life, by one factor for the page, in the keys.", _BODY),
@@ -1178,8 +1250,18 @@ def _close_ups(s: _Scene) -> list[Flowable]:
     for k, ((lon, lat), move, b) in enumerate(zip(spots, moves, checks, strict=True), 1):
         v, ortho, drawn = s.drawn[lon, lat]
         board = v.checker(squares, lat)
-        ortho = _matched(ortho, drawn)
+        # the image as soft as the orthophoto and in its tones: only an offset shows
         later = None if s.after is None else v.draw(s.after)
+        measured = []  # on the pictures as drawn: _offset smooths both alike
+        for when, picture in (("before", drawn), ("after", later)):
+            if picture is not None:
+                off = _offset(picture, ortho, v.ground_px())
+                measured.append(f"{when} {math.hypot(*off):.1f} m {_towards(*off)}"
+                                if off is not None else f"{when} not measurable")  # fmt: skip
+        soft = _soft_as(drawn, ortho)
+        drawn = _blurred(drawn, soft)
+        later = None if later is None else _blurred(later, soft)
+        ortho = _matched(ortho, drawn)
         gp = v.ground_px()
         notes = [f"{abs(lat):.5f}°{'N' if lat >= 0 else 'S'} "
                  f"{abs(lon):.5f}°{'E' if lon >= 0 else 'W'}"]  # fmt: skip
@@ -1199,12 +1281,6 @@ def _close_ups(s: _Scene) -> list[Flowable]:
             _arrows(v, np.array([[b["lon"], b["lat"]]]),
                     np.array([[b["east_m"], b["north_m"]]]), _GREEN, after,
                     share=0.15, name="error left ", longest=max(lefts))  # fmt: skip
-        measured = []
-        for when, picture in (("before", drawn), ("after", later)):
-            if picture is not None:
-                off = _offset(picture, ortho, gp)
-                measured.append(f"{when} {math.hypot(*off):.1f} m {_towards(*off)}"
-                                if off is not None else f"{when} not measurable")  # fmt: skip
         notes.append("offset measured in the pictures: " + ", ".join(measured))
         pictures = [_Picture(_over(drawn, ortho, board), 84 * mm, before,
                              f"{k} · Before: the supplier's RPC")]  # fmt: skip
