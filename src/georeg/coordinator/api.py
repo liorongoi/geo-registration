@@ -22,10 +22,10 @@ import json
 import os
 import time
 from collections import defaultdict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Any, Final, Literal
+from typing import Annotated, Any, Concatenate, Final, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
@@ -40,6 +40,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from georeg.aoi_library import Aoi, AoiLibrary, MemoryAoiLibrary
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
+from georeg.coordinator import chips, gcp_files
 from georeg.coordinator.browse import list_folder
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
 from georeg.coordinator.web import mount_web
@@ -126,6 +127,19 @@ class AoiIn(_Model):
 
 
 AoiId = PathParam(pattern=r"^[0-9a-f]{32}$")
+
+
+class GcpFileIn(_Model):
+    rows: Annotated[list[gcp_files.GcpRow], Field(max_length=gcp_files.MAX_EDITOR_ROWS)]
+    by: ChangedBy = "local"
+
+
+StoredQuery = Annotated[str, Query(description="a file, as root:path", max_length=MAX_STORED)]
+Coord = Annotated[float, Query(ge=-1e7, le=1e7, allow_inf_nan=False)]
+Lon = Annotated[float, Query(ge=-180, le=180, allow_inf_nan=False)]
+Lat = Annotated[float, Query(ge=-90, le=90, allow_inf_nan=False)]
+ChipSize = Annotated[int, Query(ge=chips.MIN_SIZE, le=chips.MAX_SIZE)]
+ChipZoom = Annotated[float, Query(ge=chips.MIN_ZOOM, le=chips.MAX_ZOOM, allow_inf_nan=False)]
 
 
 class JobIn(_Model):
@@ -480,6 +494,53 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         return _json({k: {"ring": v} if isinstance(v, list) else {"error": v}
                       for k, v in found.items()})  # fmt: skip
 
+    # The point editor (FR-REV-002, FR-REV-003): views of an image and of the orthophoto
+    # around a point, where an image sees a ground point, and the mission's GCP file.
+
+    @app.get("/chips/image")
+    def image_chip(path: StoredQuery, line: Coord, sample: Coord, size: ChipSize = 256,
+                   zoom: ChipZoom = 1.0) -> Response:  # fmt: skip
+        chip = _read_file(roots, path, chips.image_chip, line, sample, size, zoom)
+        line0, sample0, z = chip.origin or (0.0, 0.0, zoom)
+        return Response(chip.png, media_type="image/png",
+                        headers={"X-Chip-Origin": f"{line0!r},{sample0!r},{z!r}"})  # fmt: skip
+
+    @app.get("/chips/ortho")
+    def ortho_chip(path: StoredQuery, lon: Lon, lat: Lat, size: ChipSize = 256,
+                   zoom: ChipZoom = 1.0) -> Response:  # fmt: skip
+        chip = _read_file(roots, path, chips.ortho_chip, lon, lat, size, zoom)
+        corners = ";".join(f"{x!r},{y!r}" for x, y in chip.corners or ())
+        return Response(chip.png, media_type="image/png", headers={"X-Chip-Corners": corners})
+
+    @app.get("/locate")
+    def locate(path: StoredQuery, lon: Lon, lat: Lat) -> dict[str, float]:
+        line, sample = _read_file(roots, path, chips.locate, lon, lat)
+        return {"line": line, "sample": sample}
+
+    @app.get("/gcp-file")
+    def gcp_file(path: StoredQuery) -> Response:
+        return _json(_read_file(roots, path, gcp_files.load))
+
+    @app.put("/gcp-file", status_code=status.HTTP_204_NO_CONTENT)
+    def gcp_file_save(path: StoredQuery, body: GcpFileIn) -> None:
+        try:
+            target = roots.resolve(path)
+            gcp_files.save(target, body.rows)
+        except (StorageError, ValueError) as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        except OSError as exc:  # its message names this machine's folders
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                f"{path} cannot be written") from exc  # fmt: skip
+        log.record(body.by, "gcp.file", subject={"path": path},
+                   detail={"points": len(body.rows),
+                           "off": sum(r.use == "off" for r in body.rows)})  # fmt: skip
+
+    @app.get("/qa")
+    def qa_report(path: StoredQuery) -> Response:
+        """An image's QA JSON from a run (``<image>_qa.json``): its grade and its GCPs'
+        residuals and outlier flags, for the point editor."""
+        return _json(_read_file(roots, path, _qa_summary))
+
     # The AOI library (FR-AOI-013): areas of interest saved for anyone to pick again.
 
     @app.get("/aois")
@@ -614,6 +675,36 @@ def _proposals(
     return _json([{"id": p.kept.id, **p.kept.point.model_dump(mode="json"), "line": p.line,
                    "sample": p.sample, "height_used": p.height, "own_height": p.own_height}
                   for p in found]), len(found)  # fmt: skip
+
+
+def _read_file[**P, T](roots: StorageRoots, stored: str, read: Callable[Concatenate[Path, P], T],
+                       *args: P.args, **kwargs: P.kwargs) -> T:  # fmt: skip
+    """``read`` the file ``stored`` (root:path); its errors as 422s that name the file and
+    never this machine's folders."""
+    path = _file(roots, stored)
+    name = stored.rsplit("/", 1)[-1]
+    try:
+        return read(path, *args, **kwargs)
+    except ValueError as exc:  # messages name files, not folders
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    except (RasterioError, OSError, UnicodeDecodeError) as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            f"{name} cannot be read") from exc  # fmt: skip
+
+
+#: The largest QA JSON the point editor opens.
+MAX_QA_BYTES: Final = 5_000_000
+
+
+def _qa_summary(path: Path) -> dict[str, object]:
+    if not path.name.endswith("_qa.json"):
+        raise ValueError("a run's QA file is named <image>_qa.json")
+    if path.stat().st_size > MAX_QA_BYTES:
+        raise ValueError(f"{path.name} is too large")
+    qa = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(qa, dict):
+        raise ValueError(f"{path.name} is not a QA report")
+    return {k: qa.get(k) for k in ("image", "grade", "reasons", "review", "gcps")}
 
 
 def _box(text: str) -> Box:

@@ -302,3 +302,40 @@ def list_aois(ctx: BenchContext) -> Workload:
         return calls
 
     return Workload(run, items=calls, unit="requests", close=client.close, params={"aois": n})
+
+
+@register(
+    "coordinator.image_chip",
+    "GET /chips/image: a 256 px view of a 4,000 px image at zoom 2, through the HTTP app.",
+)
+def image_chip(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+    from fastapi.testclient import TestClient  # noqa: PLC0415 (server-side only)
+
+    from georeg.coordinator.api import create_app  # noqa: PLC0415
+    from georeg.geometry.synthetic import open_rpc_image, scene_model  # noqa: PLC0415
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+
+    side = 1000 if ctx.quick else 4000
+    calls = 5 if ctx.quick else 40
+    tmp = tempfile.TemporaryDirectory()
+    pixels = np.random.default_rng(7).integers(0, 2048, (1, side, side), dtype=np.uint16)
+    open_rpc_image(Path(tmp.name) / "scene.tif", scene_model(), pixels).close()
+    roots = StorageRoots({"inputs": tmp.name})
+    client = TestClient(create_app(MemoryOrchestrator(), roots), base_url="http://127.0.0.1:8000")
+    spots = np.random.default_rng(8).uniform(300, side - 300, (calls, 2))
+
+    def run() -> object:
+        for line, sample in spots:
+            at = {"path": "inputs:scene.tif", "line": line, "sample": sample, "zoom": 2}
+            client.get("/chips/image", params=at).raise_for_status()
+        return calls
+
+    def done() -> None:
+        client.close()
+        tmp.cleanup()
+
+    return Workload(run, items=calls, unit="requests", close=done, params={"side": side})
