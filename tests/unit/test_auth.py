@@ -1,0 +1,232 @@
+"""Sign-in (georeg.coordinator.auth, .ldap and the API's Access): sessions, the local
+administrator, and what a signed-in user may see and do (NFR-SEC-001/002)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import ClassVar
+
+import pytest
+from fastapi.testclient import TestClient
+
+from georeg.coordinator import api
+from georeg.coordinator.auth import (
+    COOKIE,
+    IDLE_S,
+    LOCAL_ADMIN,
+    MAX_S,
+    LocalAdmin,
+    Sessions,
+    SignIn,
+    User,
+    set_admin_password,
+)
+from georeg.coordinator.ldap import LdapDirectory, LdapSettings
+from georeg.jobs.memory import MemoryOrchestrator
+from georeg.jobs.model import Ask, Resource
+
+ADMIN_PASSWORD = "correct horse battery"
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class Directory:
+    """A stand-in for AD: dana and noa are users, root is an administrator."""
+
+    PASSWORDS: ClassVar[dict[str, str]] = {"dana": "dana-pw", "noa": "noa-pw", "root": "root-pw"}
+
+    def authenticate(self, name: str, password: str) -> User | None:
+        if self.PASSWORDS.get(name) != password:
+            return None
+        return User(name, name.title(), admin=name == "root")
+
+
+def test_sessions_end_when_idle_or_too_old() -> None:
+    clock = Clock()
+    sessions = Sessions(clock)
+    token = sessions.open(User("dana", "Dana"))
+    assert sessions.user(token) == User("dana", "Dana")
+    clock.now += IDLE_S - 1
+    assert sessions.user(token) is not None  # used: idle time starts again
+    clock.now += IDLE_S + 1
+    assert sessions.user(token) is None
+    token = sessions.open(User("dana", "Dana"))
+    for _ in range(MAX_S // (IDLE_S // 2) + 1):
+        clock.now += IDLE_S // 2
+        sessions.user(token)
+    assert sessions.user(token) is None  # never idle, but over the longest a session lasts
+    assert sessions.user("made-up") is None
+    assert sessions.user(None) is None
+    other = sessions.open(User("noa", "Noa"))
+    sessions.close(other)
+    assert sessions.user(other) is None
+
+
+def test_the_local_administrator(tmp_path: Path) -> None:
+    path = tmp_path / "admin.hash"
+    assert LocalAdmin(path).authenticate(LOCAL_ADMIN, ADMIN_PASSWORD) is None  # no file yet
+    with pytest.raises(ValueError, match="12"):
+        set_admin_password(path, "short")
+    set_admin_password(path, ADMIN_PASSWORD)
+    assert path.stat().st_mode & 0o077 == 0  # this account's only
+    assert ADMIN_PASSWORD not in path.read_text()
+    admin = LocalAdmin(path)
+    assert admin.authenticate(LOCAL_ADMIN, ADMIN_PASSWORD) == User(
+        LOCAL_ADMIN, "Local administrator", admin=True
+    )
+    assert admin.authenticate(LOCAL_ADMIN, ADMIN_PASSWORD + "x") is None
+    assert admin.authenticate("dana", ADMIN_PASSWORD) is None
+    # The local name never reaches the directory, whatever it says.
+    sign_in = SignIn(Directory(), admin)
+    assert sign_in(LOCAL_ADMIN, "dana-pw") is None
+    assert sign_in("dana", "") is None
+    assert sign_in("dana", "x" * 300) is None
+
+
+def test_ad_settings_and_what_is_never_sent(tmp_path: Path) -> None:
+    conf = {"url": "ldaps://dc.example.test", "domain": "example.test",
+            "base_dn": "DC=example,DC=test", "users_group": "CN=users,DC=example,DC=test",
+            "admins_group": "CN=admins,DC=example,DC=test"}  # fmt: skip
+    path = tmp_path / "ad.json"
+    path.write_text(json.dumps(conf))
+    directory = LdapDirectory(LdapSettings.read(path))
+    # Refused before any connection: no server answers at this address.
+    assert directory.authenticate("dana", "") is None  # an anonymous bind
+    assert directory.authenticate("dana)(cn=*", "pw") is None
+    assert directory.authenticate("", "pw") is None
+    path.write_text(json.dumps({**conf, "url": "ldap://dc.example.test"}))
+    with pytest.raises(ValueError, match="ldaps"):
+        LdapSettings.read(path)
+    path.write_text("{}")
+    with pytest.raises(ValueError, match=r"ad\.json"):
+        LdapSettings.read(path)
+
+
+@pytest.fixture
+def served(tmp_path: Path) -> tuple[TestClient, MemoryOrchestrator, Path]:
+    path = tmp_path / "admin.hash"
+    set_admin_password(path, ADMIN_PASSWORD)
+    orchestrator = MemoryOrchestrator()
+    access = api.Access(SignIn(Directory(), LocalAdmin(path)), Sessions(),
+                        hosts=("georeg.example.test",), secure=False)  # fmt: skip
+    app = api.create_app(orchestrator, access=access)
+    return TestClient(app, base_url="http://georeg.example.test"), orchestrator, tmp_path
+
+
+def _job(owner: str = "anyone") -> dict[str, object]:
+    return {"owner": owner, "images": [{"name": "a", "stages": [
+        {"kind": "register", "resource": "cpu"}]}]}  # fmt: skip
+
+
+def _sign_in(client: TestClient, name: str, password: str) -> None:
+    client.cookies.clear()
+    r = client.post("/login", json={"name": name, "password": password})
+    assert r.status_code == 200, r.text
+
+
+def test_signed_in_users_see_their_own_jobs_and_others_anonymous(served: tuple) -> None:
+    client, orchestrator, _ = served
+    assert client.get("/me").json() == {"sign_in": True, "user": None}
+    assert client.get("/jobs").status_code == 401
+    assert client.post("/jobs", json=_job()).status_code == 401
+    assert client.get("/health").status_code == 200
+    r = client.post("/login", json={"name": "dana", "password": "wrong"})
+    assert r.status_code == 401
+    assert COOKIE not in r.cookies
+
+    _sign_in(client, "dana", "dana-pw")
+    assert client.get("/me").json()["user"] == {"name": "dana", "display": "Dana",
+                                                "admin": False}  # fmt: skip
+    danas = client.post("/jobs", json=_job("someone-else")).json()["job_id"]
+    assert orchestrator.status(danas).owner == "dana"  # the session's user, not the body's
+
+    _sign_in(client, "noa", "noa-pw")
+    noas = client.post("/jobs", json=_job()).json()["job_id"]
+    rows = client.get("/jobs").json()
+    mine = [r for r in rows if r["job_id"] == noas]
+    other = [r for r in rows if r.get("anonymous")]
+    assert [r["owner"] for r in mine] == ["noa"]
+    assert [(r["owner"], r["events"]) for r in other] == [(None, [])]
+    assert danas not in json.dumps(rows)  # not even dana's job id
+    assert [i["name"] for i in other[0]["images"]] == ["1"]
+    # Dana's job is not there for noa: not shown, stopped, deleted, reviewed or reported.
+    assert client.get(f"/jobs/{danas}").status_code == 404
+    assert client.post(f"/jobs/{danas}/stop").status_code == 404
+    assert client.delete(f"/jobs/{danas}").status_code == 404
+    assert client.get(f"/jobs/{danas}/review", params={"unit": "a"}).status_code == 404
+    assert client.get(f"/jobs/{danas}/report", params={"unit": "a"}).status_code == 404
+    assert client.post(f"/jobs/{noas}/stop").status_code == 204
+    # Settings and the audit log are for administrators.
+    assert client.get("/audit").status_code == 403
+    assert client.put("/settings", json={"settings": {}}).status_code == 403
+
+    _sign_in(client, "root", "root-pw")
+    rows = client.get("/jobs").json()
+    assert {r["owner"] for r in rows} == {"dana", "noa"}
+    assert client.post(f"/jobs/{danas}/pause").status_code == 204
+    log = client.get("/audit", params={"limit": 50}).json()
+    actors = {(e["actor"], e["action"]) for e in log}
+    assert ("dana", "job.submit") in actors
+    assert ("noa", "job.stop") in actors
+    assert ("root", "job.pause") in actors
+    assert ("dana", "auth.signin") in actors
+    assert all("pw" not in json.dumps(e) for e in log)  # no password, ever
+
+    client.post("/logout")
+    assert client.get("/jobs").status_code == 401
+
+
+def test_the_local_administrator_signs_in_through_the_api(served: tuple) -> None:
+    client, _, _ = served
+    _sign_in(client, LOCAL_ADMIN, ADMIN_PASSWORD)
+    assert client.get("/me").json()["user"]["admin"] is True
+    assert client.get("/audit").status_code == 200
+
+
+def test_a_page_from_another_site_is_refused(served: tuple) -> None:
+    client, _, _ = served
+    r = client.post("/login", json={"name": "dana", "password": "dana-pw"},
+                    headers={"origin": "https://elsewhere.test"})  # fmt: skip
+    assert r.status_code == 403
+    r = client.post("/login", json={"name": "dana", "password": "dana-pw"},
+                    headers={"origin": "https://georeg.example.test"})  # fmt: skip
+    assert r.status_code == 200
+    assert client.get("/jobs", headers={"host": "evil.test"}).status_code == 400
+
+
+def test_without_sign_in_nothing_changes() -> None:
+    client = TestClient(api.create_app(MemoryOrchestrator()), base_url="http://127.0.0.1:8000")
+    assert client.get("/me").json() == {"sign_in": False, "user": None}
+    assert client.post("/login", json={"name": "a", "password": "b"}).status_code == 404
+    job_id = client.post("/jobs", json=_job("lior")).json()["job_id"]
+    assert client.get(f"/jobs/{job_id}").json()["owner"] == "lior"
+
+
+def test_signed_in_users_see_and_answer_only_their_own_questions(served: tuple) -> None:
+    client, orchestrator, _ = served
+    _sign_in(client, "dana", "dana-pw")
+    jid = client.post("/jobs", json=_job()).json()["job_id"]
+    lease = orchestrator.claim("w", Resource.CPU)
+    assert lease is not None
+    qid = orchestrator.ask(lease, Ask("bands", "Which bands?", ("3,2,1", "1,2,3"), "3,2,1", "{}"))
+    url = f"/jobs/{jid}/questions/{qid}"
+
+    _sign_in(client, "noa", "noa-pw")
+    assert client.get("/questions", params={"owner": "dana"}).json() == []  # not hers
+    assert client.post(url, json={"answer": "3,2,1"}).status_code == 404
+
+    _sign_in(client, "dana", "dana-pw")
+    assert [q["id"] for q in client.get("/questions").json()] == [qid]
+    assert client.post(url, json={"answer": "3,2,1", "by": "noa"}).status_code == 204
+    (done,) = client.get("/questions", params={"include_closed": True}).json()
+    assert done["answered_by"] == "dana"  # the session's user, not the body's
+
+    _sign_in(client, "root", "root-pw")  # an administrator sees everyone's
+    assert len(client.get("/questions", params={"include_closed": True}).json()) == 1

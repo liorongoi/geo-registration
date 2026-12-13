@@ -26,6 +26,8 @@ DENIED = re.compile(r"(?<!l)gpl|affero|non-?commercial|cc-by-nc|sspl|commons cla
 REVIEWED: dict[str, str] = {
     "cuda-toolkit": "NVIDIA metapackage with no code; pulls NVIDIA runtime wheels (EULA "
     "allows redistribution of the CUDA runtime libraries)",
+    "ldap3": "LGPL-3.0, used unmodified as a separate package for the AD sign-in; allowed "
+    "by Lior on 13 Dec 2026 (pure Python, so it runs on OpenShift and Windows alike)",
 }
 
 

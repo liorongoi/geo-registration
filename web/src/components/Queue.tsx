@@ -127,13 +127,17 @@ const Job = memo(function Job({ job, first, onError, onReview }: JobProps) {
   const failed = job.images.filter((i) => i.state === "failed").length;
   const last = job.events[job.events.length - 1];
   const short = job.job_id.slice(0, 8);
+  const other = job.anonymous === true; // another user's: its place and progress only
   return (
-    <li className={`job ${job.state}`} aria-label={`${job.owner} ${short}`}>
+    <li
+      className={`job ${job.state}${other ? " other" : ""}`}
+      aria-label={other ? t("queue.other") : `${job.owner ?? ""} ${short}`}
+    >
       <div className="head">
-        <strong>{job.owner}</strong>
-        <span className="id">{short}</span>
+        <strong>{other ? t("queue.other") : job.owner}</strong>
+        {!other && <span className="id">{short}</span>}
         <span className={`chip ${job.state}`}>{t(`state.${job.state}` as Key)}</span>
-        <Controls job={job} onError={onError} />
+        {!other && <Controls job={job} onError={onError} />}
         <b className="pct">{percent(job.progress)}</b>
       </div>
       <div
@@ -156,6 +160,37 @@ const Job = memo(function Job({ job, first, onError, onReview }: JobProps) {
         )}
         <Times job={job} first={first} />
       </div>
+      {other ? null : (
+        <JobDetails
+          job={job}
+          last={last}
+          showImages={showImages}
+          setOpen={setOpen}
+          onError={onError}
+          onReview={onReview}
+        />
+      )}
+    </li>
+  );
+});
+
+function JobDetails({
+  job,
+  last,
+  showImages,
+  setOpen,
+  onError,
+  onReview,
+}: {
+  job: JobStatus;
+  last: string | undefined;
+  showImages: boolean;
+  setOpen: (open: boolean) => void;
+  onError: (m: string | null) => void;
+  onReview: (jobId: string, unit: string) => void;
+}) {
+  return (
+    <>
       {last && job.state !== "done" && (
         <p className="last" title={last}>
           {last}
@@ -216,9 +251,9 @@ const Job = memo(function Job({ job, first, onError, onReview }: JobProps) {
           ))}
         </ul>
       )}
-    </li>
+    </>
   );
-});
+}
 
 interface QueueProps {
   jobs: JobStatus[];

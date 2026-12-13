@@ -25,6 +25,7 @@ checks every image's outputs (:mod:`georeg.gate`); the exit status is 0 when it 
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import math
 import os
@@ -33,7 +34,7 @@ import sys
 import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rasterio.errors import RasterioError
 
@@ -47,6 +48,10 @@ from georeg.jobs.storage import StorageRoots
 from georeg.parsers.metadata import parse_band
 from georeg.parsers.rpc import RpcFormatError, open_image
 from georeg.parsers.rpc_write import IMAGE_COPY, check_image_copy, format_for, write_rpc
+
+if TYPE_CHECKING:
+    from georeg.coordinator.api import Access
+
 from georeg.pipeline import (
     RegisterParams,
     RegisterResult,
@@ -261,6 +266,51 @@ def _queue_args(sp: argparse.ArgumentParser, *, dsn_help: str, dsn_required: boo
                     help="a storage root missions name files under (repeat for each)")  # fmt: skip
 
 
+def _access(args: argparse.Namespace) -> Access | None:
+    """Sign-in from ``--ad-config`` and ``--admin-password-file`` (NFR-SEC-001); None
+    without either."""
+    from georeg.coordinator.api import Access  # noqa: PLC0415
+    from georeg.coordinator.auth import LocalAdmin, Sessions, SignIn  # noqa: PLC0415
+    from georeg.coordinator.ldap import LdapDirectory, LdapSettings  # noqa: PLC0415
+
+    if args.ad_config is None and args.admin_password_file is None:
+        return None
+    directory = None if args.ad_config is None else LdapDirectory(LdapSettings.read(args.ad_config))
+    return Access(SignIn(directory, LocalAdmin(args.admin_password_file)), Sessions(),
+                  hosts=tuple(args.public_host or ()))  # fmt: skip
+
+
+def _sign_in_args(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument("--ad-config", type=Path, metavar="JSON",
+                    help="sign-in against AD over LDAPS: url, domain, base_dn, users_group, "
+                         "admins_group, optional ca_file (georeg.coordinator.ldap)")  # fmt: skip
+    sp.add_argument("--admin-password-file", type=Path, metavar="PATH",
+                    help="sign-in for the local administrator georeg-admin, from the hash "
+                         "`georeg admin-password` wrote")  # fmt: skip
+    sp.add_argument("--public-host", action="append", metavar="NAME",
+                    help="a host name users reach the app by (the site's NGINX); "
+                         "repeatable")  # fmt: skip
+
+
+def _admin_password_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    sp = sub.add_parser("admin-password",
+                        help="set the local administrator's password (kept as a hash)")  # fmt: skip
+    sp.add_argument("file", type=Path, help="where to keep the hash")
+    sp.set_defaults(fn=cmd_admin_password)
+
+
+def cmd_admin_password(args: argparse.Namespace) -> int:
+    from georeg.coordinator.auth import set_admin_password  # noqa: PLC0415
+
+    first = getpass.getpass("New password for georeg-admin (12 or more characters): ")
+    if getpass.getpass("Again: ") != first:
+        print("error: the two differ", file=sys.stderr)
+        return 2
+    set_admin_password(args.file, first)
+    print(f"kept in {args.file} (scrypt hash, readable by this account only)")
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     from georeg.aoi_library import (  # noqa: PLC0415
         AoiLibrary,
@@ -277,7 +327,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from georeg.jobs import MemoryOrchestrator  # noqa: PLC0415
     from georeg.settings import MemorySettings, PostgresSettings, SettingsStore  # noqa: PLC0415
 
-    check_local(args.host)  # before connecting to anything
+    access = _access(args)  # before connecting to anything
+    if access is None:
+        check_local(args.host)
     roots = StorageRoots.parse(args.root)
     orchestrator: Orchestrator
     settings: SettingsStore
@@ -306,7 +358,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         stop, _ = _start_workers(orchestrator, roots, resources, socket.gethostname(), audit)
     try:
         serve(orchestrator, args.host, args.port, roots, settings=settings, library=library,
-              audit=audit, basemaps=not args.no_basemap, aois=aois)  # fmt: skip
+              audit=audit, basemaps=not args.no_basemap, aois=aois,
+              access=access)  # fmt: skip
     finally:
         if stop is not None:
             stop.set()  # the threads are daemons: a running task ends with the process
@@ -440,7 +493,9 @@ def build_parser() -> argparse.ArgumentParser:
         dsn_help="the PostgreSQL queue (password from PGPASSWORD); default: in memory",
     )
     sp.add_argument("--host", default="127.0.0.1",
-                    help="this machine's own address only, until sign-in (Phase 3)")  # fmt: skip
+                    help="the address to listen on: this machine's own only, unless sign-in "
+                         "is on")  # fmt: skip
+    _sign_in_args(sp)
     sp.add_argument("--port", type=int, default=8000)
     sp.add_argument(
         "--workers",
@@ -458,6 +513,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="a full audit file is renamed _1, _2... and a new one begun; none "
                          "is deleted (default: 10 MB)")  # fmt: skip
     sp.set_defaults(fn=cmd_serve)
+
+    _admin_password_parser(sub)
 
     sp = sub.add_parser("worker", help="run missions' tasks from the PostgreSQL queue")
     _queue_args(sp, dsn_required=True, dsn_help="the PostgreSQL queue (password from PGPASSWORD)")
