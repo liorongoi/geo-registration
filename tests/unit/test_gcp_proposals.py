@@ -1,0 +1,130 @@
+"""Library points proposed in a new image, and the GCP file written for the operator."""
+
+from __future__ import annotations
+
+import csv
+import io
+from pathlib import Path
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from georeg.coordinator import api
+from georeg.gcp import parse_gcps
+from georeg.gcp_library import Kept, LibraryPoint, MemoryGcpLibrary
+from georeg.gcp_proposals import footprint_box, image_proposals, proposals_csv, propose
+from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model
+from georeg.jobs.memory import MemoryOrchestrator
+from georeg.jobs.storage import StorageRoots
+
+MODEL = scene_model(scene=SMALL_SCENE)
+SIZE = (1000, 1000)
+H = MODEL.height_off + 120.0
+
+
+def _ground(line: float, samp: float, height: float) -> tuple[float, float]:
+    g = MODEL.image_to_ground([line], [samp], [height])
+    return float(g.lon[0]), float(g.lat[0])
+
+
+def _point(
+    name: str, line: float, samp: float, height: float | None = H, **kw: object
+) -> LibraryPoint:
+    lon, lat = _ground(line, samp, MODEL.height_off if height is None else height)
+    base: dict[str, object] = {"name": name, "lon": lon, "lat": lat, "height": height,
+                               "source": "gnss", "accuracy_m": 0.05}  # fmt: skip
+    return LibraryPoint.model_validate(base | kw)
+
+
+def _kept(*points: LibraryPoint) -> list[Kept]:
+    return [Kept(f"{i:032x}", p, 0.0, "lior") for i, p in enumerate(points)]
+
+
+@pytest.fixture
+def scene(tmp_path: Path) -> Path:
+    path = tmp_path / "scene.tif"
+    open_rpc_image(path, MODEL, np.zeros((1, *SIZE), np.uint8)).close()
+    return path
+
+
+def test_points_in_the_image_are_proposed_where_its_rpc_puts_them() -> None:
+    kept = _kept(_point("a", 100.0, 200.0), _point("off", 100.0, 1400.0),
+                 _point("b", 900.5, 10.25, height=None))  # fmt: skip
+    found = propose(kept, MODEL, SIZE)
+    assert [p.kept.point.name for p in found] == ["a", "b"]
+    assert [v for p in found for v in (p.line, p.sample)] == pytest.approx(
+        [100.0, 200.0, 900.5, 10.25], abs=1e-6
+    )
+    assert [(p.height, p.own_height) for p in found] == [(H, True), (MODEL.height_off, False)]
+    assert propose([], MODEL, SIZE) == []
+
+
+@settings(max_examples=30, deadline=None)
+@given(st.floats(-0.49, 999.49), st.floats(-0.49, 999.49), st.floats(-400.0, 400.0))
+def test_any_point_seen_in_the_image_is_proposed(line: float, samp: float, dh: float) -> None:
+    point = _point("p", line, samp, MODEL.height_off + dh)
+    w, s, e, n = footprint_box(MODEL, SIZE)
+    assert w <= point.lon <= e
+    assert s <= point.lat <= n
+    [p] = propose(_kept(point), MODEL, SIZE)
+    assert (p.line, p.sample) == pytest.approx((line, samp), abs=1e-5)
+
+
+def test_the_library_is_searched_in_the_images_footprint(scene: Path) -> None:
+    library = MemoryGcpLibrary()
+    library.add("crau", [_point("a", 10.0, 20.0), _point("b", 500.0, 500.0)], "lior")
+    library.add("crau", [_point("far", 10.0, 20.0).model_copy(update={"lon": 0.0})], "lior")
+    library.add("other", [_point("c", 30.0, 40.0)], "lior")
+    assert [p.kept.point.name for p in image_proposals(library, "crau", scene)] == ["a", "b"]
+
+
+def test_the_gcp_file_reads_back_as_the_proposals() -> None:
+    kept = _kept(_point("a", 100.0, 200.0, source="orthophoto", accuracy_m=1.5,
+                        source_name="ortho 2024"),
+                 _point("dup", 300.0, 300.0), _point("dup", 400.0, 400.0),
+                 _point("=cmd", 500.0, 500.0, height=None))  # fmt: skip
+    text = proposals_csv(propose(kept, MODEL, SIZE), "img 1")
+    rows = list(csv.DictReader(io.StringIO(text)))
+    assert [r["id"] for r in rows] == ["a", f"dup {kept[1].id}", f"dup {kept[2].id}", "'=cmd"]
+    assert rows[3]["height"] == ""
+    assert rows[0]["source_name"] == "ortho 2024"
+    gcps = parse_gcps(rows, ["img 1"])["img 1"]
+    assert gcps.line == pytest.approx([100.0, 300.0, 400.0, 500.0], abs=0.01)
+    assert gcps.samp == pytest.approx([200.0, 300.0, 400.0, 500.0], abs=0.01)
+    assert gcps.has_control
+    assert not gcps.check.any()
+    assert np.isnan(gcps.height[3])
+    assert gcps.sigma_m[0] == 1.5
+
+
+def test_proposals_through_the_api(scene: Path) -> None:
+    library = MemoryGcpLibrary()
+    [pid] = library.add("crau", [_point("a", 10.0, 20.0)], "lior")
+    roots = StorageRoots({"inputs": scene.parent})
+    client = TestClient(api.create_app(MemoryOrchestrator(), roots, library=library),
+                        base_url="http://127.0.0.1:8000")  # fmt: skip
+    r = client.get("/gcp-library/crau/proposals", params={"image": "inputs:scene.tif"})
+    assert r.status_code == 200
+    [p] = r.json()
+    assert (p["id"], p["name"], p["own_height"]) == (pid, "a", True)
+    assert (p["line"], p["sample"]) == pytest.approx((10.0, 20.0), abs=1e-6)
+    r = client.get("/gcp-library/crau/proposals", params={"image": "inputs:scene.tif",
+                                                          "csv": "scene"})  # fmt: skip
+    assert r.headers["content-type"].startswith("text/csv")
+    assert r.text.splitlines()[1].startswith("a,scene,10.00,20.00,")
+    (scene.parent / "notes.txt").write_text("not an image")
+    for image, code in (("inputs:missing.tif", 404), ("nowhere:scene.tif", 422),
+                        ("inputs:../x.tif", 422), ("inputs:notes.txt", 422)):  # fmt: skip
+        assert (
+            client.get("/gcp-library/crau/proposals", params={"image": image}).status_code == code
+        )
+    bad_name = {"image": "inputs:scene.tif", "csv": "=x"}
+    assert client.get("/gcp-library/crau/proposals", params=bad_name).status_code == 422
+
+
+def test_an_image_whose_corners_do_not_project_is_refused() -> None:
+    with pytest.raises(ValueError, match="do not project"):
+        footprint_box(MODEL, (100_000, 100_000))

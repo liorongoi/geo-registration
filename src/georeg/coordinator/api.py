@@ -28,6 +28,7 @@ from fastapi import Path as PathParam
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import Field
+from rasterio.errors import RasterioError
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -39,7 +40,8 @@ from georeg.gcp_library import (
     LibraryPoint,
     MemoryGcpLibrary,
 )
-from georeg.jobs.mission import NAME_PATTERN, Mission, MissionModel
+from georeg.gcp_proposals import image_proposals, proposals_csv
+from georeg.jobs.mission import IMAGE_NAME_PATTERN, NAME_PATTERN, Mission, MissionModel
 from georeg.jobs.model import (
     MAX_IMAGES,
     MAX_STAGES,
@@ -50,7 +52,7 @@ from georeg.jobs.model import (
     StageSpec,
 )
 from georeg.jobs.orchestrator import JobStateError, Orchestrator, UnknownJobError
-from georeg.jobs.storage import StorageRoots, split
+from georeg.jobs.storage import MAX_STORED, StorageError, StorageRoots, split
 from georeg.settings import ChangedBy, MemorySettings, Settings, SettingsStore
 
 #: Host names a request may carry (TrustedHostMiddleware compares them without the port).
@@ -285,12 +287,48 @@ def create_app(
         except ValueError as exc:  # the area is full
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
 
+    @app.get("/gcp-library/{area}/proposals")
+    def gcp_proposals(
+        area: Annotated[str, AreaPath],
+        image: Annotated[str, Query(description="the image, as root:path", max_length=MAX_STORED)],
+        csv_as: Annotated[
+            str | None,
+            Query(
+                alias="csv",
+                pattern=IMAGE_NAME_PATTERN,
+                description="a GCP file for the mission's image of this name",
+            ),
+        ] = None,
+    ) -> Response:
+        return _proposals(gcps, roots, area, image, csv_as)
+
     @app.delete("/gcp-library/{area}/{point_id}", status_code=status.HTTP_204_NO_CONTENT)
     def gcp_remove(area: Annotated[str, AreaPath], point_id: Annotated[str, PointId]) -> None:
         if not gcps.remove(area, point_id):
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"no point {point_id} in {area}")
 
     return app
+
+
+def _proposals(
+    library: GcpLibrary, roots: StorageRoots, area: str, image: str, csv_as: str | None
+) -> Response:
+    """The library points ``image`` (root:path) sees: JSON, or a GCP file for ``csv_as``."""
+    try:
+        path = roots.resolve(image)
+    except StorageError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    if not path.is_file():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no file {image}")
+    try:
+        found = image_proposals(library, area, path)
+    except (ValueError, RasterioError) as exc:  # no usable RPC, or not an image
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"{image}: {exc}") from exc
+    if csv_as is not None:
+        return Response(proposals_csv(found, csv_as), media_type="text/csv")
+    return _json([{"id": p.kept.id, **p.kept.point.model_dump(mode="json"), "line": p.line,
+                   "sample": p.sample, "height_used": p.height, "own_height": p.own_height}
+                  for p in found])  # fmt: skip
 
 
 def _box(text: str) -> Box:
