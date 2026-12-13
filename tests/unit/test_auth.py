@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import ClassVar
 
@@ -79,7 +80,8 @@ def test_the_local_administrator(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="12"):
         set_admin_password(path, "short")
     set_admin_password(path, ADMIN_PASSWORD)
-    assert path.stat().st_mode & 0o077 == 0  # this account's only
+    if os.name == "posix":  # Windows has no such mode bits: its folder's ACL rules
+        assert path.stat().st_mode & 0o077 == 0  # this account's only
     assert ADMIN_PASSWORD not in path.read_text()
     admin = LocalAdmin(path)
     assert admin.authenticate(LOCAL_ADMIN, ADMIN_PASSWORD) == User(
