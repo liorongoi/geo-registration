@@ -967,8 +967,9 @@ def test_serve_finds_the_machines_workers(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, gpu: bool, expected: list[str]
 ) -> None:
     seen: list[str] = []
+    before = set(threading.enumerate())  # a worker an earlier test started may still be ending
     monkeypatch.setattr("georeg.coordinator.api.serve", lambda *a, **kw: seen.extend(
-        t.name for t in threading.enumerate() if "/" in t.name))  # fmt: skip
+        t.name for t in set(threading.enumerate()) - before if "/" in t.name))  # fmt: skip
     monkeypatch.setattr("socket.gethostname", lambda: "node1")
     monkeypatch.setattr("georeg.compute.select_device",
                         type("D", (), {"is_gpu": gpu}))  # fmt: skip
