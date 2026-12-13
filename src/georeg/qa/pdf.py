@@ -339,7 +339,7 @@ class _Picture(Flowable):
                 c.setStrokeColor(col)
                 c.setLineWidth(width)
                 c.rect(min(a, d), min(b, e), abs(d - a), abs(e - b), stroke=1, fill=0)
-            _label(c, min(a, d) + 2, max(b, e) - 9, text)
+            _label(c, min(a, d) + 3, max(b, e) - 12, text, size=9)
         for x, y, colour in m.dots:
             c.setFillColor(colour)
             c.circle(*self._pt(x, y), 1.4, stroke=0, fill=1)
@@ -885,7 +885,8 @@ def _summary(qa: dict[str, Any], unit: str, grade: str, moved: Moved | None) -> 
          "no corrected RPC" if moved is None else f"at the centre; up to {moved[3]:.2f} m at a "
                                                   "corner"),
         ("Tie points kept", _num(ties.get("kept", qa.get("tie_points"))),
-         f"of {ties['count']} found" if "count" in ties else ""),
+         f"of {ties['count']} fitted; {_num(qa.get('held_out'))} more held out"
+         if "count" in ties else ""),
         ("Check points kept", _num(ver.get("check_blocks")),
          f"{ver.get('rejected_blocks', 0)} rejected" if ver else "not checked"),
     ]), Spacer(1, 4)]  # fmt: skip
@@ -1167,12 +1168,14 @@ def _ties(s: _Scene) -> list[Flowable]:
     if not isinstance(t, dict) or not t.get("count"):
         return []
     count = int(t["count"])
+    held = int(s.qa.get("held_out") or 0)
     kept = int(t.get("kept", count))
     gsd = s.qa.get("gsd_m")
     rows: list[tuple[str, object]] = [
-        ("Found", f"{count}"),
-        ("Kept by the fit", f"{kept} ({100 * kept / count:.0f}%); {count - kept} given no "
-                            "weight as outlying"),
+        ("Found", f"{count + held}: {count} fitted, {held} held out to check the fit"
+                  if held else f"{count}"),
+        ("Kept by the fit", f"{kept} of the {count} fitted ({100 * kept / count:.0f}%); "
+                            f"{count - kept} given no weight as outlying"),
     ]  # fmt: skip
     if "cells" in t:
         rows += [("Spread", f"in {t['cells']} of the image's {t['cells_total']} cells (a 4 by "
@@ -1197,8 +1200,13 @@ def _ties(s: _Scene) -> list[Flowable]:
                                "the top; pink: none)", _SMALL),
                      Spacer(1, 2), _cells(grid)])  # fmt: skip
     if isinstance(h := res.get("histogram"), dict) and h.get("counts"):
-        side.append(_Bars(h["counts"], h["edges_m"], 85 * mm, 42 * mm,
-                          "Residuals of the kept tie points, metres"))  # fmt: skip
+        bars: list[Flowable] = [_Bars(h["counts"], h["edges_m"], 85 * mm, 42 * mm,
+                                      "Residuals of the kept tie points, metres")]  # fmt: skip
+        if isinstance(top := res.get("max"), (int, float)) and top > h["edges_m"][-1]:
+            bars.append(Paragraph(f"The last bar also holds the few beyond "
+                                  f"{h['edges_m'][-1]:.2f} m, up to the largest, {top:.2f} m.",
+                                  _NOTE))  # fmt: skip
+        side.append(bars)
     if side:
         story += [Spacer(1, 8), _row(side, [80 * mm, 90 * mm][: len(side)])]
     if sample := s.qa.get("tie_sample") or []:
@@ -1261,7 +1269,7 @@ def _quality(qa: dict[str, Any], grade: str, moved: Moved | None) -> list[Flowab
     return story
 
 
-def _audit_and_log(qa: dict[str, Any], events: Sequence[str]) -> list[Flowable]:
+def _audit_and_log(qa: dict[str, Any], events: Sequence[str], made: str) -> list[Flowable]:
     audit = qa.get("audit") or {}
     story: list[Flowable] = [Paragraph("Audit", _H2), _table([
         ("Audit log head", audit.get("head") or "not kept for this run"),
@@ -1269,7 +1277,9 @@ def _audit_and_log(qa: dict[str, Any], events: Sequence[str]) -> list[Flowable]:
     ]), Paragraph("Processing log", _H2)]  # fmt: skip
     if len(events) > LOG_LINES:
         story.append(Paragraph(f"The last {LOG_LINES} of {len(events)} entries.", _SMALL))
-    story += [Paragraph(_esc(line), _SMALL) for line in list(events)[-LOG_LINES:] or ["none"]]
+    story += [Paragraph(_esc(line), _SMALL) for line in list(events)[-LOG_LINES:]]
+    # the report is made before the job ends: say where its log stops
+    story.append(Paragraph(f"<i>this report written, {made}</i>", _SMALL))
     return story
 
 
@@ -1302,8 +1312,8 @@ def build(qa: dict[str, Any], f: Inputs, *, unit: str | None = None, area: Seque
                        ("error pictures", _errors), ("tie-point pages", _ties)):  # fmt: skip
         if part := _drawn(what, functools.partial(make, s)):
             story += [PageBreak(), *part]
-    story += [PageBreak(), *_quality(qa, grade, moved), *_audit_and_log(qa, events)]
     made = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+    story += [PageBreak(), *_quality(qa, grade, moved), *_audit_and_log(qa, events, made)]
 
     def footer(canvas: Canvas, doc: BaseDocTemplate) -> None:
         canvas.saveState()
