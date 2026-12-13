@@ -73,6 +73,7 @@ class ImageState(StrEnum):
     WAITING = "waiting"
     RUNNING = "running"
     PAUSED = "paused"
+    ASKING = "needs-input"  # a task asked the user a question (FR-ASK-001) and waits for it
     STOPPED = "stopped"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
@@ -171,6 +172,85 @@ class JobSpec:
         """The job's first processing-log entry."""
         n = len(self.images)
         return f"submitted by {self.owner} with {n} image{'' if n == 1 else 's'}"
+
+
+#: Bounds on a question, so that one cannot flood the queue or the inbox.
+MAX_QUESTION_TEXT = 2000
+MAX_OPTIONS = 20
+MAX_OPTION = 300
+MAX_EVIDENCE_BYTES = 64 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class Ask:
+    """A question a task cannot go on without (FR-ASK-001: never choose silently).
+
+    ``key`` names what the answer settles for its image (for example ``"bands"``), so the
+    task reads the answer back when it runs again; ``options`` are the choices (none, or
+    ``free``: any text as well, the options being the usual ones), ``suggestion`` the
+    app's own pick, and ``evidence`` what the user needs to decide, as text or JSON the UI
+    shows with the card (FR-ASK-003). The task checks a free answer itself, and asks again
+    if it cannot use it."""
+
+    key: str
+    text: str
+    options: tuple[str, ...] = ()
+    suggestion: str = ""
+    evidence: str = ""
+    free: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.key or len(self.key) > MAX_OPTION:
+            raise ValueError(f"a question needs a key of 1 to {MAX_OPTION} characters")
+        if not self.text or len(self.text) > MAX_QUESTION_TEXT:
+            raise ValueError(f"a question needs a text of 1 to {MAX_QUESTION_TEXT} characters")
+        object.__setattr__(self, "options", tuple(self.options))
+        if len(self.options) > MAX_OPTIONS:
+            raise ValueError(f"a question has at most {MAX_OPTIONS} options")
+        if any(not o or len(o) > MAX_OPTION for o in self.options):
+            raise ValueError(f"each option has 1 to {MAX_OPTION} characters")
+        if len(set(self.options)) < len(self.options):
+            raise ValueError("a question's options must differ")
+        if (
+            self.suggestion
+            and self.options
+            and not self.free
+            and (self.suggestion not in self.options)
+        ):
+            raise ValueError("the suggestion must be one of the options")
+        if len(self.suggestion) > MAX_OPTION:
+            raise ValueError(f"a suggestion has at most {MAX_OPTION} characters")
+        if len(self.evidence.encode()) > MAX_EVIDENCE_BYTES:
+            raise ValueError(f"a question's evidence may hold at most {MAX_EVIDENCE_BYTES} bytes")
+
+    def check_answer(self, answer: str) -> None:
+        """Raise ``ValueError`` unless ``answer`` is one of the options (or, with none or
+        ``free``, a text of 1 to MAX_OPTION characters)."""
+        if self.options and not self.free and answer not in self.options:
+            raise ValueError(f"the answer must be one of: {', '.join(self.options)}")
+        if not answer or len(answer) > MAX_OPTION:
+            raise ValueError(f"an answer has 1 to {MAX_OPTION} characters")
+
+
+class QuestionState(StrEnum):
+    OPEN = "open"
+    ANSWERED = "answered"
+    WITHDRAWN = "withdrawn"  # its image ended (stopped, failed) or was re-run before an answer
+
+
+@dataclass(frozen=True, slots=True)
+class Question:
+    """An :class:`Ask` put to a job's owner (FR-ASK-004), and its answer once given."""
+
+    id: str
+    job_id: str
+    owner: str
+    image: str
+    ask: Ask
+    asked_at: float  # wall time
+    state: QuestionState
+    answer: str = ""
+    answered_by: str = ""
 
 
 @dataclass(frozen=True, slots=True)

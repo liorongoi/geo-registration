@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 if TYPE_CHECKING:  # the report needs no engine at run time
+    from numpy.typing import NDArray
+
     from georeg.geometry.bias import FoldedRpc
     from georeg.geometry.rpc import RpcModel
     from georeg.pipeline import AoiResult, RegisterResult
@@ -210,6 +212,22 @@ def _sensor(result: RegisterResult) -> dict[str, Any]:
         "gsd_m": finite(m.gsd_m),
         "bands": None if m.bands is None else list(m.bands),
     }
+
+
+def save_columns(path: Path, columns: dict[str, Any]) -> None:
+    """Arrays by name in one .npz file (write it with :func:`atomic_write`)."""
+    import numpy as np  # noqa: PLC0415 (the report needs no NumPy at import)
+
+    with path.open("wb") as f:  # np.savez would add .npz to the temporary name
+        np.savez(f, **columns)
+
+
+def load_columns(path: Path) -> dict[str, NDArray[Any]]:
+    """The arrays of :func:`save_columns`, with no pickled objects."""
+    import numpy as np  # noqa: PLC0415 (the report needs no NumPy at import)
+
+    with np.load(path, allow_pickle=False) as z:
+        return {k: z[k] for k in z.files}
 
 
 def atomic_write[T](path: Path, write: Callable[[Path], T]) -> T:

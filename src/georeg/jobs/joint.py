@@ -31,7 +31,7 @@ from georeg.pairs import PairTies, block_ties
 from georeg.parsers.rpc import read_rpc_text, rpc_to_text
 from georeg.pipeline import TiePoints
 from georeg.qa.metrics import CE90_PER_SIGMA, LE90_PER_SIGMA
-from georeg.qa.report import atomic_write
+from georeg.qa.report import atomic_write, load_columns, save_columns
 
 #: The image's own report, kept by ``register``: the block takes only images graded A to C.
 OWN_REPORT: Final = "own_report.json"
@@ -39,9 +39,11 @@ _VENDOR: Final = "vendor_rpc.txt"
 _CONTROL: Final = "control.npz"
 _META: Final = "joint.json"
 _PAIR: Final = "pair_{}.npz"
+#: A pair the image left to its partner, whose band order was not yet known.
+_LEFT: Final = "left_to_{}"
 _GOOD: Final = frozenset("ABC")
 #: Changed whenever what the block cache holds changes.
-_CACHE_FORMAT: Final = b"block cache 2\0"
+_CACHE_FORMAT: Final = b"block cache 3\0"
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,7 +81,7 @@ def keep_member(
     work.mkdir(parents=True, exist_ok=True)
     atomic_write(work / _VENDOR, lambda p: p.write_text(rpc_to_text(model)))
     columns = {f.name: getattr(control, f.name) for f in fields(TiePoints)}
-    atomic_write(work / _CONTROL, lambda p: _save(p, columns))
+    atomic_write(work / _CONTROL, lambda p: save_columns(p, columns))
     meta = {
         "held": held,
         "shift_only": shift_only,
@@ -94,24 +96,26 @@ def clear_member(work: Path) -> None:
     """Remove the image's part of the block (an earlier try's), and its own report."""
     for name in (OWN_REPORT, _META, _CONTROL, _VENDOR):
         (work / name).unlink(missing_ok=True)
-    for old in work.glob(_PAIR.format("*")):
-        old.unlink()
+    for pattern in (_PAIR, _LEFT):
+        for old in work.glob(pattern.format("*")):
+            old.unlink()
+
+
+def leave_pair(work: Path, other: str) -> None:
+    """Leave the pair of the image and ``other`` for ``other`` to match: it is waiting
+    for the user to say which of its bands to match."""
+    (work / _LEFT.format(other)).touch()
+
+
+def left_to(work: Path, other: str) -> bool:
+    """Whether the image of ``work`` left its pair with ``other`` for ``other`` to match."""
+    return (work / _LEFT.format(other)).exists()
 
 
 def keep_pair(work: Path, other: str, ties: PairTies) -> None:
     """Keep the tie points between the image and ``other``."""
     columns = {f.name: getattr(ties, f.name) for f in fields(PairTies)}
-    atomic_write(work / _PAIR.format(other), lambda p: _save(p, columns))
-
-
-def _save(path: Path, columns: dict[str, Any]) -> None:
-    with path.open("wb") as f:  # np.savez would add .npz to the temporary name
-        np.savez(f, **columns)
-
-
-def _load(path: Path) -> dict[str, np.ndarray]:
-    with np.load(path, allow_pickle=False) as z:
-        return {k: z[k] for k in z.files}
+    atomic_write(work / _PAIR.format(other), lambda p: save_columns(p, columns))
 
 
 def member(name: str, work: Path) -> Member | None:
@@ -123,9 +127,9 @@ def member(name: str, work: Path) -> Member | None:
     meta = json.loads((work / _META).read_text())
     if not meta["relative"] and json.loads((work / OWN_REPORT).read_text())["grade"] not in _GOOD:
         return None
-    control = TiePoints(**_load(work / _CONTROL))
+    control = TiePoints(**load_columns(work / _CONTROL))
     prefix, suffix = _PAIR.split("{}")
-    pairs = {p.name[len(prefix) : -len(suffix)]: PairTies(**_load(p))
+    pairs = {p.name[len(prefix) : -len(suffix)]: PairTies(**load_columns(p))
              for p in work.glob(_PAIR.format("*"))}  # fmt: skip
     return Member(name, read_rpc_text(work / _VENDOR), control, int(meta["held"]),
                   bool(meta["shift_only"]), float(meta["prior_px"]),
@@ -205,7 +209,7 @@ def solve_once(work_of: dict[str, Path], cache: Path, *, huber_px: float) -> Joi
     if meta.exists() and arrays.exists():
         kept = json.loads(meta.read_text())
         if kept["key"] == key:
-            return _read_result(kept, _load(arrays))
+            return _read_result(kept, load_columns(arrays))
     result = solve(members(work_of), huber_px=huber_px)
     if result is not None:
         cache.mkdir(parents=True, exist_ok=True)
@@ -215,7 +219,9 @@ def solve_once(work_of: dict[str, Path], cache: Path, *, huber_px: float) -> Joi
                    "control_weights": f.control_weights, "tie_weights": f.tie_weights,
                    "rmse_px": f.rmse_px, "tie_image": result.tie_image,
                    "tie_line": result.tie_line, "tie_samp": result.tie_samp}  # fmt: skip
-        atomic_write(arrays, lambda p: _save(p, columns))  # before the key that vouches for it
+        atomic_write(
+            arrays, lambda p: save_columns(p, columns)
+        )  # before the key that vouches for it
         doc = {"key": key, "names": result.names, "counts": result.counts,
                "tie_points": result.tie_points, "iterations": f.iterations,
                "last_step_px": f.last_step_px, "converged": f.converged}  # fmt: skip

@@ -3,6 +3,7 @@ deployment implements, its in-memory reference implementation, and the worker lo
 
 from georeg.jobs.memory import MemoryOrchestrator
 from georeg.jobs.model import (
+    Ask,
     ImageSpec,
     ImageState,
     ImageStatus,
@@ -10,6 +11,8 @@ from georeg.jobs.model import (
     JobState,
     JobStatus,
     Lease,
+    Question,
+    QuestionState,
     Resource,
     StageSpec,
 )
@@ -20,9 +23,16 @@ from georeg.jobs.orchestrator import (
     Orchestrator,
     UnknownJobError,
 )
-from georeg.jobs.worker import PermanentTaskError, TaskCancelledError, TaskContext, Worker
+from georeg.jobs.worker import (
+    NeedsAnswerError,
+    PermanentTaskError,
+    TaskCancelledError,
+    TaskContext,
+    Worker,
+)
 
 __all__ = [
+    "Ask",
     "ImageSpec",
     "ImageState",
     "ImageStatus",
@@ -34,8 +44,11 @@ __all__ = [
     "Lease",
     "LeaseLostError",
     "MemoryOrchestrator",
+    "NeedsAnswerError",
     "Orchestrator",
     "PermanentTaskError",
+    "Question",
+    "QuestionState",
     "Resource",
     "StageSpec",
     "TaskCancelledError",

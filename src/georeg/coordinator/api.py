@@ -63,11 +63,13 @@ from georeg.jobs.mission import (
 )
 from georeg.jobs.model import (
     MAX_IMAGES,
+    MAX_OPTION,
     MAX_STAGES,
     ImageSpec,
     JobSpec,
     JobState,
     JobStatus,
+    Question,
     Resource,
     StageSpec,
 )
@@ -116,7 +118,9 @@ class SettingsIn(_Model):
 AreaPath = PathParam(pattern=AREA_PATTERN)
 
 
-PointId = PathParam(pattern=r"^[0-9a-f]{32}$")
+#: The id of a library point, a saved AOI or a question: 32 hex digits.
+HexId = PathParam(pattern=r"^[0-9a-f]{32}$")
+PointId = AoiId = QuestionId = HexId
 
 
 class PointsIn(_Model):
@@ -129,7 +133,9 @@ class AoiIn(_Model):
     by: ChangedBy = "local"
 
 
-AoiId = PathParam(pattern=r"^[0-9a-f]{32}$")
+class AnswerIn(_Model):
+    answer: Annotated[str, Field(min_length=1, max_length=MAX_OPTION)]
+    by: ChangedBy = "local"
 
 
 class GcpFileIn(_Model):
@@ -159,6 +165,15 @@ class JobIn(_Model):
         return JobSpec(self.owner, tuple(
             ImageSpec(i.name, tuple(StageSpec(s.kind, s.resource, s.tasks) for s in i.stages))
             for i in self.images))  # fmt: skip
+
+
+def _question(q: Question) -> dict[str, Any]:
+    a = q.ask
+    return {"id": q.id, "job_id": q.job_id, "owner": q.owner, "image": q.image,
+            "key": a.key, "text": a.text, "options": list(a.options),
+            "suggestion": a.suggestion, "evidence": a.evidence, "free": a.free,
+            "asked_at": q.asked_at,
+            "state": q.state, "answer": q.answer, "answered_by": q.answered_by}  # fmt: skip
 
 
 def _status(s: JobStatus) -> dict[str, Any]:
@@ -442,6 +457,31 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         else:
             getattr(orchestrator, action)(job_id, image)
         log.record(ANYONE, f"job.{action}", subject={"job_id": job_id, "image": image})
+
+    # Ask, don't guess (FR-ASK-001 to 005): the "needs your input" inbox and its answers.
+    # Each user sees the questions of their own jobs (FR-ASK-004): until sign-in (Phase 3)
+    # the owner and who answers are taken from the request, as a job's owner is, and
+    # anyone on this machine may answer; sign-in will tie both to the signed-in user.
+
+    @app.get("/questions")
+    def questions(
+        owner: Annotated[str | None, Query(pattern=_NAME)] = None,
+        job_id: Annotated[str | None, Query(max_length=64)] = None,
+        include_closed: bool = False,
+    ) -> Response:
+        """Open questions, oldest first; with ``include_closed``, answered and withdrawn
+        ones too."""
+        found = orchestrator.questions(job_id, open_only=not include_closed)
+        return _json([_question(q) for q in found if owner is None or q.owner == owner])
+
+    @app.post("/jobs/{job_id}/questions/{question_id}", status_code=status.HTTP_204_NO_CONTENT)
+    def answer(job_id: str, question_id: Annotated[str, QuestionId], body: AnswerIn) -> None:
+        try:
+            orchestrator.answer(job_id, question_id, body.answer, body.by)
+        except ValueError as exc:  # not one of the options
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        log.record(body.by, "job.answer", subject={"job_id": job_id},
+                   detail={"question": question_id})  # fmt: skip
 
     @app.delete("/jobs/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
     def delete(job_id: str) -> None:

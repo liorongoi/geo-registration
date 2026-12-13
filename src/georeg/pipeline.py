@@ -18,9 +18,12 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import itertools
 import math
+import os
 import warnings
+import zipfile
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
@@ -77,6 +80,7 @@ from georeg.qa.metrics import (
     coverage,
     residual_pattern,
 )
+from georeg.qa.report import atomic_write, load_columns, save_columns
 from georeg.qa.verify import (
     CheckBlocks,
     Family,
@@ -661,6 +665,7 @@ def register(
     aoi: Aoi | None = None,
     gcps: Gcps | None = None,
     gcp_only: bool = False,
+    ties: Path | None = None,
 ) -> RegisterResult:
     """Register ``image`` (with RPC ``model``) against the orthophoto ``ortho``.
 
@@ -674,6 +679,9 @@ def register(
     the best result); see ``georeg.matching.route``.
     ``aoi`` is the job's area of interest, used as ``params.scope`` says (see
     :mod:`georeg.aoi`); the grade then rests on the check inside it.
+    ``ties``: a folder that keeps the image's tie points per matcher, so another area of
+    the same image (scope aoi-focus matches the whole image for each) reads them instead
+    of matching again. Keep one per image, orthophoto, heights and parameters.
     Paths may be strings, for GDAL virtual paths such as ``/vsimem/`` (a ``Path`` would
     turn their slashes into backslashes on Windows).
     """
@@ -687,7 +695,7 @@ def register(
     run = functools.partial(_register_with, image=image, ortho=ortho, heights=heights,
                             model=model, vendor_ce90_m=vendor_ce90_m, eros_c=eros_c,
                             params=params, dev=dev, aoi=aoi, le90=le90, gcps=gcps,
-                            gcp_only=gcp_only)  # fmt: skip
+                            gcp_only=gcp_only, ties=ties)  # fmt: skip
     job = choose_route(dev, route, matcher)
     result = run(job)
     if gcp_only:  # no matching: another matcher would fit the same points
@@ -703,11 +711,13 @@ def register(
         and result.grade.grade >= Grade.B
         and dev.is_gpu
         and not job.requested
-        and MATCHERS[Route.GPU][ROMA].missing() is None
     ):
         why = f"{steep:.0%} of the DEM is steep and matcher {result.matcher} graded "
         why += result.grade.grade.name
-        result = _also_run(result, run, choose_route(dev, Route.GPU.value, ROMA), why, notes)
+        if (lacks := MATCHERS[Route.GPU][ROMA].missing()) is None:
+            result = _also_run(result, run, choose_route(dev, Route.GPU.value, ROMA), why, notes)
+        else:  # said, not skipped silently: the operator may want the better matcher
+            notes.append(f"{why}; {ROMA} was not run (it needs {lacks})")
     return dataclasses.replace(result, warnings=(*result.warnings, *notes)) if notes else result
 
 
@@ -889,6 +899,7 @@ def _register_with(
     le90: float,
     gcps: Gcps | None = None,
     gcp_only: bool = False,
+    ties: Path | None = None,
 ) -> RegisterResult:
     """:func:`register` with one matcher route."""
     scope = params.scope
@@ -902,7 +913,14 @@ def _register_with(
         if gcp_only:
             tp = TiePoints.empty()
         else:
-            tp = collect_tie_points(run.src, model, heights, run.ref, grid, job, params)
+            # Scope aoi matches only around its area, so its tie points are its own.
+            def collect() -> TiePoints:
+                return collect_tie_points(run.src, model, heights, run.ref, grid, job, params)
+
+            if ties is None or scope is RpcScope.AOI:
+                tp = collect()
+            else:
+                tp = _kept_ties(ties, job, _ties_key(ortho, model, heights, params), collect)
         tp = _in_aoi(tp, ar, scope)
         regular = run.regular_blocks()
         # Check blocks: the image's, and for an AOI denser ones over it; scope aoi has
@@ -931,6 +949,42 @@ def _register_with(
                       "model exactly, so the fit cannot show a mis-click; check points or "
                       "the orthophoto check are its only test",)  # fmt: skip
         return dataclasses.replace(result, gcp_only=True, warnings=notes)
+
+
+#: The kept tie points' file format; another version's is matched again.
+_TIES_FORMAT: Final = 1
+
+
+def _ties_key(ortho: str | Path, model: RpcModel, heights: HeightService, p: RegisterParams) -> str:
+    """What kept tie points were matched from, for a caller that reuses a folder by
+    mistake: the orthophoto file (path, size, time), the RPC, the heights' grid and the
+    parameters. (The job layer keeps one folder per image of a job.)"""
+    g = heights.grid
+    h = hashlib.sha256(
+        repr((_TIES_FORMAT, str(ortho), model, p, g.values.shape, g.transform)).encode()
+    )
+    with contextlib.suppress(OSError):  # a GDAL virtual path has no stat
+        st = os.stat(ortho)
+        h.update(f"{st.st_size} {st.st_mtime_ns}".encode())
+    return h.hexdigest()
+
+
+def _kept_ties(
+    folder: Path, job: JobRoute, key: str, collect: Callable[[], TiePoints]
+) -> TiePoints:
+    """The tie points kept in ``folder`` for this route, matcher and ``key``; else
+    ``collect()``, kept there. Two areas of an image that run at once both match and the
+    last write stays: the same points either way."""
+    path = folder / f"ties-{job.route.value}-{job.matcher}.npz"
+    with contextlib.suppress(OSError, KeyError, ValueError, zipfile.BadZipFile):
+        z = load_columns(path)  # missing, damaged, another version's or other inputs': match
+        if str(z.pop("key")) == key:
+            return TiePoints(**z)
+    tp = collect()
+    folder.mkdir(parents=True, exist_ok=True)
+    columns = {"key": np.array(key)} | {f.name: getattr(tp, f.name) for f in fields(TiePoints)}
+    atomic_write(path, lambda p: save_columns(p, columns))
+    return tp
 
 
 def _in_aoi(tp: TiePoints, ar: AoiRaster | None, scope: RpcScope) -> TiePoints:

@@ -190,28 +190,44 @@ def ortho_coarse(ctx: BenchContext) -> Workload:
                     params={"image": side, "grid": 450})  # fmt: skip
 
 
-@register(
-    "geometry.block_adjust",
-    "Joint bias adjustment of a 50-image strip: 300 control points per image, 200 tie "
-    "points per overlap (SRS NFR-PER-002: 50 images in one solve).",
-)
-def block_adjust(ctx: BenchContext) -> Workload:
+def _block_workload(ctx: BenchContext, controlled: bool) -> Workload:
+    """The 50-image strip, with control on every image or with tie points only."""
     from georeg.geometry.block import BlockImage, adjust_block  # noqa: PLC0415
     from georeg.geometry.synthetic import block_observations, synthetic_block  # noqa: PLC0415
 
     n = 6 if ctx.quick else 50
     block = synthetic_block(n, seed=5)
     per_image, per_pair = 300, 200
-    control, ties, _ = block_observations(block, list(range(n)), per_image=per_image,
-                                          per_pair=per_pair, seed=6)  # fmt: skip
+    on = list(range(n)) if controlled else []
+    control, ties, _ = block_observations(block, on, per_image=per_image, per_pair=per_pair,
+                                          seed=6)  # fmt: skip
     images = [BlockImage(m, prior_px=10.0) for m in block.vendor]
+    given = control if controlled else None
 
     def run() -> object:
-        return adjust_block(images, control, ties)
+        return adjust_block(images, given, ties)
 
-    params: dict[str, object] = {"images": n, "control_per_image": per_image,
+    params: dict[str, object] = {"images": n, "control_per_image": per_image if on else 0,
                                  "ties_per_pair": per_pair}  # fmt: skip
     return Workload(run, items=n, unit="images", params=params)
+
+
+@register(
+    "geometry.block_adjust",
+    "Joint bias adjustment of a 50-image strip: 300 control points per image, 200 tie "
+    "points per overlap (SRS NFR-PER-002: 50 images in one solve).",
+)
+def block_adjust(ctx: BenchContext) -> Workload:
+    return _block_workload(ctx, controlled=True)
+
+
+@register(
+    "geometry.block_adjust_relative",
+    "The same 50-image strip with no orthophoto: tie points only, held at the vendor's "
+    "mean position (the datum).",
+)
+def block_adjust_relative(ctx: BenchContext) -> Workload:
+    return _block_workload(ctx, controlled=False)
 
 
 @register(

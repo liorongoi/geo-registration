@@ -177,7 +177,11 @@ def grade(m: GradeInputs, p: GradeParams = GradeParams()) -> GradeResult:
 
     found: list[tuple[Grade, str]] = []
     if m.correction_m > p.max_correction_factor * m.vendor_ce90_m:
-        found.append((Grade.D, "correction implausible"))
+        # A relative result only aligns the images with each other: a large move is C.
+        if m.relative:
+            found.append((Grade.C, f"large correction ({m.correction_m:.0f} m)"))
+        else:
+            found.append((Grade.D, "correction implausible"))
     if ce90 > p.b_factor * p.target_m:
         found.append(
             (Grade.D, "check points fail" if verified else "estimated CE90 over 2 x target")

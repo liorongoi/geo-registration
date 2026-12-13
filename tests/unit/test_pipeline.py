@@ -6,8 +6,10 @@ import json
 import math
 import os
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -21,7 +23,7 @@ from rasterio.transform import from_origin
 
 from georeg import cli, pipeline
 from georeg.aoi import Aoi, RpcScope
-from georeg.compute import DeviceKind, select_device
+from georeg.compute import ComputeDevice, DeviceKind, select_device
 from georeg.geometry.bias import RpcBias
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
@@ -165,6 +167,49 @@ def test_overlapped_tiles_give_the_same_tie_points(
     assert over.tie_points == plain.tie_points
     assert over.bias == plain.bias
     assert over.grade.ce90_m == plain.grade.ce90_m
+
+
+def test_kept_tie_points_are_read_back_not_matched_again(
+    scene: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    img, ref = scene
+    p = dataclasses.replace(AOI_PARAMS, scope=RpcScope.AOI_FOCUS)
+    calls: list[int] = []
+    collect = pipeline.collect_tie_points
+    monkeypatch.setattr(pipeline, "collect_tie_points",
+                        lambda *a: calls.append(1) or collect(*a))  # fmt: skip
+    kw: dict[str, Any] = {"vendor_ce90_m": 10.0, "params": p, "route": "cpu", "aoi": AOI}
+    first = register(img, ref, HEIGHTS, BIASED, ties=tmp_path, **kw)
+    again = register(img, ref, HEIGHTS, BIASED, ties=tmp_path, **kw)
+    assert len(calls) == 1
+    assert [f.name for f in tmp_path.iterdir()] == ["ties-cpu-cfog.npz"]
+    assert again.tie_points == first.tie_points
+    assert again.bias == first.bias
+    # Scope aoi matches only around its area: never kept, never read.
+    aoi_only = dataclasses.replace(AOI_PARAMS, scope=RpcScope.AOI)
+    register(img, ref, HEIGHTS, BIASED, ties=tmp_path, **(kw | {"params": aoi_only}))
+    assert len(calls) == 2
+
+
+def _ties(n: int) -> pipeline.TiePoints:
+    return pipeline.TiePoints(*(np.arange(n, dtype=np.float64) for _ in range(8)))
+
+
+def test_kept_tie_points_are_matched_again_when_unusable(tmp_path: Path) -> None:
+    job = cast(JobRoute, SimpleNamespace(route=Route.CPU, matcher="cfog"))
+    calls: list[int] = []
+
+    def collect() -> pipeline.TiePoints:
+        calls.append(1)
+        return _ties(3)
+
+    pipeline._kept_ties(tmp_path, job, "a", collect)
+    pipeline._kept_ties(tmp_path, job, "b", collect)  # matched from other inputs
+    (tmp_path / "ties-cpu-cfog.npz").write_bytes(b"not a zip")  # damaged
+    assert pipeline._kept_ties(tmp_path, job, "b", collect).count == 3
+    assert len(calls) == 3
+    assert pipeline._kept_ties(tmp_path, job, "b", collect).count == 3  # read back now
+    assert len(calls) == 3
 
 
 #: Read at collection, before the autouse fixture hides it (see tests/conftest.py).
@@ -784,6 +829,23 @@ def _graded(g: Grade, ce90: float, route: str, matcher: str) -> RegisterResult:
                           None, 1.0, route, matcher)  # fmt: skip
 
 
+def _no_steep_fallback(
+    scene: tuple[Path, Path], gpu: ComputeDevice, steep: RegisterParams
+) -> Iterator[RegisterResult]:
+    """Results where the steep fallback does not apply: on a CPU, a scene under the share,
+    with it off, or a route or matcher asked for."""
+    off = dataclasses.replace(PARAMS, steep_fallback_share=None)
+    for device, params, route, matcher in (
+        (select_device("cpu"), steep, None, None),
+        (gpu, PARAMS, None, None),
+        (gpu, off, None, None),
+        (gpu, steep, "cpu", None),
+        (gpu, steep, None, "cfog"),
+    ):
+        yield register(*scene, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=params,
+                       device=device, route=route, matcher=matcher)  # fmt: skip
+
+
 @pytest.mark.parametrize(
     ("roma_grade", "kept"),
     [(Grade.A, "roma"), (Grade.C, "cfog"), (None, "cfog")],  # None: RoMa fails
@@ -816,18 +878,32 @@ def test_steep_scenes_try_roma_after_a_poor_grade(
     (note,) = r.warnings
     assert note.startswith("0% of the DEM is steep and matcher cfog graded B")
     assert ("roma failed (RuntimeError: boom)" in note) == (roma_grade is None)
-    # Not on a CPU, a scene under the share, with it off, or a route or matcher asked for.
-    off = dataclasses.replace(PARAMS, steep_fallback_share=None)
-    for device, params, route, matcher in (
-        (select_device("cpu"), steep, None, None),
-        (gpu, PARAMS, None, None),
-        (gpu, off, None, None),
-        (gpu, steep, "cpu", None),
-        (gpu, steep, None, "cfog"),
-    ):
-        other = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=params,
-                         device=device, route=route, matcher=matcher)  # fmt: skip
+    for other in _no_steep_fallback(scene, gpu, steep):
         assert (other.matcher, other.warnings) == ("cfog", ())
+
+
+def test_a_steep_scene_says_when_roma_cannot_run(
+    scene: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No RoMa weights on the machine: the result says the fallback was not run, and why."""
+    from georeg import pipeline  # noqa: PLC0415
+    from georeg.matching import route as route_mod  # noqa: PLC0415
+
+    monkeypatch.setattr(pipeline, "_register_with",
+                        lambda job, **_: _graded(Grade.B, 2.9, "cpu", job.matcher))  # fmt: skip
+    roma = route_mod.RouteMatcher("learned", lambda _: lambda *_: no_matches(), automatic=False,
+                                  missing=lambda: "the RoMa weights")  # fmt: skip
+    monkeypatch.setitem(route_mod.MATCHERS[Route.GPU], "roma", roma)
+    gpu = dataclasses.replace(select_device("cpu"), kind=DeviceKind.MPS)
+    img, ref = scene
+    steep = dataclasses.replace(PARAMS, steep_fallback_share=0.0)
+    r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=steep, device=gpu)
+    assert r.matcher == "cfog"
+    assert r.warnings == ("0% of the DEM is steep and matcher cfog graded B; roma was not run "
+                          "(it needs the RoMa weights)",)  # fmt: skip
+    # Nothing to say where RoMa would not have run anyway.
+    for other in _no_steep_fallback(scene, gpu, steep):
+        assert other.warnings == ()
 
 
 def test_roma_follows_a_failed_fallback_on_steep_scenes(
