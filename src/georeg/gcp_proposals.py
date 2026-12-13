@@ -18,6 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
+from georeg.gcp import ID_LENGTH
 from georeg.gcp_library import Box, GcpLibrary, Kept
 from georeg.geometry.rpc import RpcModel
 from georeg.parsers.rpc import open_image, read_rpc
@@ -42,7 +43,7 @@ class Proposal:
 
 def propose(kept: Sequence[Kept], model: RpcModel, size: tuple[int, int]) -> list[Proposal]:
     """The points of ``kept`` that ``model`` puts inside an image of ``size`` (rows,
-    columns), in the order given."""
+    columns), at a height in the RPC's range, in the order given."""
     if not kept:
         return []
     lon = np.array([k.point.lon for k in kept])
@@ -52,7 +53,10 @@ def propose(kept: Sequence[Kept], model: RpcModel, size: tuple[int, int]) -> lis
                   for k in kept])  # fmt: skip
     line, samp = model.ground_to_image(lon, lat, h)
     rows, cols = size
-    inside = np.isfinite(line) & np.isfinite(samp)
+    # Outside its height range the RPC is not valid, and the footprint searched is not wide
+    # enough for such a point: a mountain top over an image of the plain below.
+    inside = np.abs(h - model.height_off) <= model.height_scale
+    inside &= np.isfinite(line) & np.isfinite(samp)
     inside &= (line >= -0.5) & (line <= rows - 0.5) & (samp >= -0.5) & (samp <= cols - 0.5)
     return [Proposal(kept[i], float(line[i]), float(samp[i]), float(h[i]), bool(own[i]))
             for i in np.flatnonzero(inside).tolist()]  # fmt: skip
@@ -60,17 +64,20 @@ def propose(kept: Sequence[Kept], model: RpcModel, size: tuple[int, int]) -> lis
 
 def footprint_box(model: RpcModel, size: tuple[int, int]) -> Box:
     """The (W, S, E, N) box the image can see over its RPC's height range: the corners and
-    the centre at the lowest and highest height. ValueError if they do not project."""
-    rows, cols = size[0] - 1.0, size[1] - 1.0
+    the centre at the lowest and highest height. ValueError if they do not project, or the
+    box crosses the antimeridian."""
+    top, left = -0.5, -0.5  # the outer edges of the edge pixels: all that propose keeps
+    bottom, right = size[0] - 0.5, size[1] - 0.5
     heights = (model.height_off - model.height_scale, model.height_off + model.height_scale)
-    line = np.tile([0.0, 0.0, rows, rows, rows / 2], 2)
-    samp = np.tile([0.0, cols, 0.0, cols, cols / 2], 2)
+    line = np.tile([top, top, bottom, bottom, (top + bottom) / 2], 2)
+    samp = np.tile([left, right, left, right, (left + right) / 2], 2)
     g = model.image_to_ground(line, samp, np.repeat(heights, 5))
     if not g.converged.all():
         raise ValueError("the image corners do not project to the ground")
-    w, e = max(float(g.lon.min()), -180.0), min(float(g.lon.max()), 180.0)
-    s, n = max(float(g.lat.min()), -90.0), min(float(g.lat.max()), 90.0)
-    return w, s, e, n
+    w, e = float(g.lon.min()), float(g.lon.max())
+    if w < -180.0 or e > 180.0:
+        raise ValueError("images across the antimeridian are not handled yet")
+    return w, max(float(g.lat.min()), -90.0), e, min(float(g.lat.max()), 90.0)
 
 
 def image_proposals(library: GcpLibrary, area: str, image: Path) -> list[Proposal]:
@@ -87,16 +94,20 @@ def image_proposals(library: GcpLibrary, area: str, image: Path) -> list[Proposa
 def proposals_csv(proposals: Sequence[Proposal], image: str) -> str:
     """A GCP file (georeg.gcp) of ``proposals`` in ``image`` (a mission's image name, which
     IMAGE_NAME_PATTERN keeps from starting as a formula),
-    every point a control point at its proposed place, to be corrected by the operator."""
+    every point a control point at its proposed place, to be corrected by the operator.
+    A name that a spreadsheet would run as a formula is written, and so read back, with a
+    leading quote."""
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\n")
     writer.writerow(CSV_COLUMNS)
-    names = Counter(p.kept.point.name for p in proposals)
+    names = Counter(p.kept.point.name.strip() for p in proposals)
     for p in proposals:
         pt = p.kept.point
-        # A point's id is its name; names an area holds twice take the library's id too.
-        pid = pt.name if names[pt.name] == 1 else f"{pt.name} {p.kept.id}"
-        writer.writerow([_safe(pid), image, f"{p.line:.2f}", f"{p.sample:.2f}",
+        # A point's id is its name (as read back: stripped, at most ID_LENGTH characters);
+        # names an area holds twice take the library's id too (room left for _safe's quote).
+        name = pt.name.strip()
+        pid = name if names[name] == 1 else f"{name[: ID_LENGTH - len(p.kept.id) - 2]} {p.kept.id}"
+        writer.writerow([_safe(pid)[:ID_LENGTH], image, f"{p.line:.2f}", f"{p.sample:.2f}",
                          repr(pt.lon), repr(pt.lat),
                          "" if pt.height is None else repr(pt.height), pt.source.value,
                          repr(pt.accuracy_m), "control", _safe(pt.source_name)])  # fmt: skip

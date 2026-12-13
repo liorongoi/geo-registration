@@ -322,8 +322,11 @@ def _proposals(
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"no file {image}")
     try:
         found = image_proposals(library, area, path)
-    except (ValueError, RasterioError) as exc:  # no usable RPC, or not an image
+    except ValueError as exc:  # no usable RPC (the message names the file, not its folder)
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"{image}: {exc}") from exc
+    except (RasterioError, OSError) as exc:  # their messages carry this machine's folders
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            f"{image} cannot be read as an image") from exc  # fmt: skip
     if csv_as is not None:
         return Response(proposals_csv(found, csv_as), media_type="text/csv")
     return _json([{"id": p.kept.id, **p.kept.point.model_dump(mode="json"), "line": p.line,

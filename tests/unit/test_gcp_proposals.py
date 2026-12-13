@@ -63,14 +63,25 @@ def test_points_in_the_image_are_proposed_where_its_rpc_puts_them() -> None:
 
 
 @settings(max_examples=30, deadline=None)
-@given(st.floats(-0.49, 999.49), st.floats(-0.49, 999.49), st.floats(-400.0, 400.0))
+@given(st.floats(-0.5, 999.5), st.floats(-0.5, 999.5), st.floats(-500.0, 500.0))
 def test_any_point_seen_in_the_image_is_proposed(line: float, samp: float, dh: float) -> None:
     point = _point("p", line, samp, MODEL.height_off + dh)
-    w, s, e, n = footprint_box(MODEL, SIZE)
-    assert w <= point.lon <= e
-    assert s <= point.lat <= n
-    [p] = propose(_kept(point), MODEL, SIZE)
-    assert (p.line, p.sample) == pytest.approx((line, samp), abs=1e-5)
+    w, s, e, n = footprint_box(MODEL, SIZE)  # the box covers the whole of the edge pixels
+    assert w - 1e-9 <= point.lon <= e + 1e-9
+    assert s - 1e-9 <= point.lat <= n + 1e-9
+    found = propose(_kept(point), MODEL, SIZE)
+    if max(abs(line - 499.5), abs(samp - 499.5)) < 499.999:  # clear of rounding at the edge
+        [p] = found
+        assert (p.line, p.sample) == pytest.approx((line, samp), abs=1e-5)
+
+
+def test_points_outside_the_rpcs_heights_or_across_the_antimeridian_are_left_out() -> None:
+    top = MODEL.height_off + MODEL.height_scale
+    kept = _kept(_point("in", 500.0, 500.0, top), _point("above", 500.0, 500.0, top + 1.0))
+    assert [p.kept.point.name for p in propose(kept, MODEL, SIZE)] == ["in"]
+    fiji = scene_model(scene=SMALL_SCENE | {"lon_off": 179.999})
+    with pytest.raises(ValueError, match="antimeridian"):
+        footprint_box(fiji, SIZE)
 
 
 def test_the_library_is_searched_in_the_images_footprint(scene: Path) -> None:
@@ -84,11 +95,12 @@ def test_the_library_is_searched_in_the_images_footprint(scene: Path) -> None:
 def test_the_gcp_file_reads_back_as_the_proposals() -> None:
     kept = _kept(_point("a", 100.0, 200.0, source="orthophoto", accuracy_m=1.5,
                         source_name="ortho 2024"),
-                 _point("dup", 300.0, 300.0), _point("dup", 400.0, 400.0),
+                 _point("dup", 300.0, 300.0), _point("dup ", 400.0, 400.0),
                  _point("=cmd", 500.0, 500.0, height=None))  # fmt: skip
     text = proposals_csv(propose(kept, MODEL, SIZE), "img 1")
     rows = list(csv.DictReader(io.StringIO(text)))
-    assert [r["id"] for r in rows] == ["a", f"dup {kept[1].id}", f"dup {kept[2].id}", "'=cmd"]
+    assert [r["id"] for r in rows] == ["a", f"dup {kept[1].id}", f"dup {kept[2].id}",
+                                       "'=cmd"]  # fmt: skip
     assert rows[3]["height"] == ""
     assert rows[0]["source_name"] == "ortho 2024"
     gcps = parse_gcps(rows, ["img 1"])["img 1"]
@@ -116,6 +128,8 @@ def test_proposals_through_the_api(scene: Path) -> None:
     assert r.headers["content-type"].startswith("text/csv")
     assert r.text.splitlines()[1].startswith("a,scene,10.00,20.00,")
     (scene.parent / "notes.txt").write_text("not an image")
+    r = client.get("/gcp-library/crau/proposals", params={"image": "inputs:notes.txt"})
+    assert str(scene.parent) not in r.text  # no folder of this machine in the reply
     for image, code in (("inputs:missing.tif", 404), ("nowhere:scene.tif", 422),
                         ("inputs:../x.tif", 422), ("inputs:notes.txt", 422)):  # fmt: skip
         assert (
@@ -128,3 +142,11 @@ def test_proposals_through_the_api(scene: Path) -> None:
 def test_an_image_whose_corners_do_not_project_is_refused() -> None:
     with pytest.raises(ValueError, match="do not project"):
         footprint_box(MODEL, (100_000, 100_000))
+
+
+def test_long_names_held_twice_still_read_back() -> None:
+    long = "=" + "n" * 63
+    kept = _kept(_point(long, 10.0, 10.0), _point(long, 20.0, 20.0), _point(long[1:], 30.0, 30.0))
+    rows = list(csv.DictReader(io.StringIO(proposals_csv(propose(kept, MODEL, SIZE), "i"))))
+    assert all(len(r["id"]) <= 64 for r in rows)
+    assert parse_gcps(rows, ["i"])["i"].count == 3
