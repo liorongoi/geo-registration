@@ -1,7 +1,7 @@
 // The map (SRS NFR-UI-002, FR-CRS-001): a basemap the user can switch or turn off, the
 // outlines of the picked images and the orthophoto, and the ground point under the cursor.
 import "ol/ol.css";
-import Feature from "ol/Feature";
+import Feature, { type FeatureLike } from "ol/Feature";
 import OlMap from "ol/Map";
 import View from "ol/View";
 import { defaults as defaultControls, ScaleLine } from "ol/control";
@@ -59,17 +59,36 @@ const AOI_PICKED = [
   }),
 ];
 
-function aoiOffered(name: string): Style {
-  return new Style({
-    stroke: new Stroke({ color: "rgba(255, 255, 255, 0.9)", width: 1.5, lineDash: [4, 4] }),
-    fill: new Fill({ color: "rgba(255, 255, 255, 0.06)" }),
-    text: new Text({
-      text: name,
-      font: "600 12px 'Geist Variable', system-ui, sans-serif",
-      fill: new Fill({ color: "#ffffff" }),
-      stroke: new Stroke({ color: "rgba(0, 0, 0, 0.7)", width: 3 }),
-    }),
-  });
+// A saved AOI on the map: dashed orange and named; under the pointer, solid; picked, filled.
+const AOI_LABEL = { fill: new Fill({ color: "#ffffff" }), stroke: HALO };
+const aoiStyles = new Map<string, Style[]>();
+function aoiStyle(f: FeatureLike): Style[] {
+  if (f.get("picked")) return AOI_PICKED;
+  const hover = !!f.get("hover");
+  const key = `${hover ? 1 : 0}${f.get("name") as string}`;
+  let style = aoiStyles.get(key);
+  if (!style) {
+    style = [
+      new Style({ stroke: HALO }),
+      new Style({
+        stroke: new Stroke({
+          color: "#ff4f00",
+          width: hover ? 2.5 : 1.75,
+          lineDash: hover ? undefined : [6, 5],
+        }),
+        fill: new Fill({ color: hover ? "rgba(255, 79, 0, 0.18)" : "rgba(255, 79, 0, 0.05)" }),
+        text: new Text({
+          text: f.get("name") as string,
+          font: "600 12px 'Geist Variable', system-ui, sans-serif",
+          overflow: true, // named even when small on the screen
+          offsetY: -14,
+          ...AOI_LABEL,
+        }),
+      }),
+    ];
+    aoiStyles.set(key, style);
+  }
+  return style;
 }
 
 const toMap = (polygons: Polygons) =>
@@ -96,10 +115,11 @@ interface Props {
   onPickAoi: (id: string) => void;
   onSketch: (polygons: Polygons) => void;
   onCancelDraw: () => void;
+  showAll: number; // each change moves the view to every saved AOI
 }
 
 export function MapView(props: Props) {
-  const { images, ortho, aois, aoiId, sketch, drawing } = props;
+  const { images, ortho, aois, aoiId, sketch, drawing, showAll } = props;
   // The latest callbacks, for the map's own listeners, which are made once.
   const calls = useRef(props);
   useEffect(() => {
@@ -130,7 +150,7 @@ export function MapView(props: Props) {
       layers: [
         tiles.current,
         new VectorLayer({ source: outlines.current, zIndex: 1, declutter: true }),
-        new VectorLayer({ source: areas.current, zIndex: 2 }),
+        new VectorLayer({ source: areas.current, zIndex: 2, style: aoiStyle }),
         new VectorLayer({ source: sketched.current, zIndex: 3, style: AOI_PICKED }),
       ],
       view: new View({ center: fromLonLat([35, 31.5]), zoom: 6, maxZoom: 21 }),
@@ -138,9 +158,22 @@ export function MapView(props: Props) {
         new ScaleLine(),
       ]),
     });
+    let hovered: FeatureLike | undefined;
     m.on("pointermove", (e) => {
       const [lon, lat] = toLonLat(e.coordinate);
       setCursor([lon ?? 0, lat ?? 0]);
+      // A saved AOI under the pointer lights up and takes a click (FR-AOI-014).
+      const over = draw.current
+        ? undefined
+        : m.forEachFeatureAtPixel(e.pixel, (f) => (f.get("aoi") ? f : undefined), {
+            layerFilter: (l) => l.getSource() === areas.current,
+          });
+      if (over !== hovered) {
+        if (hovered instanceof Feature) hovered.set("hover", false);
+        if (over instanceof Feature) over.set("hover", true);
+        hovered = over;
+        m.getTargetElement()?.style.setProperty("cursor", over ? "pointer" : "");
+      }
     });
     m.getViewport()?.addEventListener("pointerleave", () => setCursor(null));
     m.on("singleclick", (e) => {
@@ -246,7 +279,6 @@ export function MapView(props: Props) {
       aois.map((a) => {
         const f = new Feature(toMap(a.polygons));
         f.setProperties({ aoi: a.id, name: a.name });
-        f.setStyle(aoiOffered(a.name));
         return [a.id, f] as const;
       }),
     );
@@ -257,10 +289,14 @@ export function MapView(props: Props) {
   useEffect(() => {
     const f = aoiId ? byId.current.get(aoiId) : undefined;
     if (!f) return;
-    f.setStyle(AOI_PICKED);
+    f.set("picked", true);
     fitTo(map.current, f.getGeometry()?.getExtent());
-    return () => f.setStyle(aoiOffered(f.get("name") as string));
+    return () => f.set("picked", false);
   }, [aois, aoiId]); // aois: the features are new after each list change
+
+  useEffect(() => {
+    if (showAll) fitTo(map.current, areas.current.getExtent(), 15);
+  }, [showAll]);
 
   // The AOI being drawn or imported, editable by its corners. A corner moved on the map is
   // already there: only a sketch from elsewhere (drawn, imported) is rebuilt and fitted.

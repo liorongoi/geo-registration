@@ -40,6 +40,8 @@
   "area.discard": "Discard",
   "area.size": "{km2} km² · {w} × {h} km",
   "area.sourceCrs": "imported from {crs}",
+  "area.showAll": "Show all {n} on the map",
+  "area.clickToPick": "then click one to pick it",
   "area.outside": "it lies outside the picked images",
   "area.delete": "Delete this AOI from the library",
   "area.confirmDelete": "Delete the AOI {name} from the library for everyone?",

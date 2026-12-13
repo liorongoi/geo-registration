@@ -275,6 +275,12 @@ h3 {
   color: var(--muted);
   font-style: italic;
   flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chosen .btn.quiet {
+  padding-inline: 6px;
 }
 .note {
   font-size: 12.5px;

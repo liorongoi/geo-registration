@@ -22,6 +22,7 @@ export function App() {
   const [aois, setAois] = useState<SavedAoi[]>([]);
   const [sketch, setSketch] = useState<Polygons | null>(null);
   const [drawing, setDrawing] = useState(false);
+  const [showAll, setShowAll] = useState(0);
   const [imageBoxes, setImageBoxes] = useState<Box[]>([]);
   const reloadAois = useCallback(() => aoiApi.list().then(setAois, () => setAois(NO_AOIS)), []);
   useEffect(() => {
@@ -73,6 +74,7 @@ export function App() {
                 onPick={pick}
                 onSketch={takeSketch}
                 onDraw={setDrawing}
+                onShowAll={() => setShowAll((n) => n + 1)}
                 onChanged={(id) => {
                   void reloadAois();
                   pick(id);
@@ -105,6 +107,7 @@ export function App() {
             onPickAoi={pick}
             onSketch={takeSketch}
             onCancelDraw={() => setDrawing(false)}
+            showAll={showAll}
           />
         </section>
         <section className="pane" aria-label={t("queue.title")}>

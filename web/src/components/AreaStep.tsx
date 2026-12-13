@@ -17,6 +17,7 @@ interface Props {
   onPick: (id: string | undefined) => void;
   onSketch: (s: Polygons | null) => void;
   onDraw: (on: boolean) => void;
+  onShowAll: () => void; // move the map to every saved AOI, to pick one there
   onChanged: (id: string | undefined) => void; // saved (its id) or deleted: reload, pick
 }
 
@@ -133,6 +134,14 @@ export function AreaStep(p: Props) {
                 </span>
               )}
               {hidden > 0 && <span className="hint">{t("area.otherAois", { n: hidden })}</span>}
+              {aois.length > 0 && (
+                <span className="hint row">
+                  <button type="button" className="btn small" onClick={p.onShowAll}>
+                    {t("area.showAll", { n: aois.length })}
+                  </button>
+                  {t("area.clickToPick")}
+                </span>
+              )}
             </div>
           )}
           {p.sketch ? (
