@@ -1,0 +1,337 @@
+// The coordinator's API (src/georeg/coordinator/api.py), as the screens use it.
+
+export type JobState = "queued" | "running" | "paused" | "stopped" | "done";
+export type ImageState = "waiting" | "running" | "paused" | "stopped" | "succeeded" | "failed";
+
+export interface ImageStatus {
+  name: string;
+  state: ImageState;
+  stage: number;
+  tasks_done: number;
+  tasks_total: number;
+  progress: number;
+  message: string;
+}
+
+export interface JobStatus {
+  job_id: string;
+  owner: string;
+  state: JobState;
+  submitted_at: number; // seconds since the epoch
+  position: number | null;
+  progress: number;
+  images: ImageStatus[];
+  events: string[];
+}
+
+export type FileKind = "raw" | "image" | "rpc" | "dem" | "gcp" | "other";
+
+export interface Entry {
+  name: string;
+  path: string; // stored: root:a/b
+  size: number;
+}
+
+export interface Listing {
+  root: string;
+  path: string;
+  folders: Entry[];
+  files: Entry[];
+  kinds: Record<string, FileKind>;
+  cut: boolean;
+}
+
+export interface MissionBody {
+  owner: string;
+  images: { path: string }[];
+  ortho: string | null;
+  dem: string[];
+  geoid?: string;
+  output: string;
+  target_ce90_m: number;
+  vendor_ce90_m: number;
+  adjustment?: "image" | "joint";
+  ortho_export?: { crs: string };
+  gcps?: { path: string; mode?: "with_auto" | "only" };
+  aoi?: {
+    areas: { name: string; geometry: { type: "MultiPolygon"; coordinates: Polygons } }[];
+    scope: "aoi" | "aoi-focus";
+  };
+}
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly details: string[],
+  ) {
+    super(details.join("; "));
+  }
+}
+
+/** FastAPI's "detail": a message, a list of messages, or a list of field errors. */
+function details(body: unknown): string[] {
+  const d = (body as { detail?: unknown } | null)?.detail;
+  if (typeof d === "string") return [d];
+  if (Array.isArray(d)) {
+    return d.map((x) => {
+      if (typeof x === "string") return x;
+      const e = x as { loc?: unknown[]; msg?: string };
+      const where = (e.loc ?? []).filter((p) => p !== "body").join(" › ");
+      return where ? `${where}: ${e.msg ?? ""}` : (e.msg ?? "");
+    });
+  }
+  return [];
+}
+
+/** A refused request as an ApiError, with the server's reasons when it gave them. */
+async function failure(r: Response): Promise<ApiError> {
+  let body: unknown = null;
+  try {
+    body = await r.json();
+  } catch {
+    // not JSON: the status says enough
+  }
+  const found = details(body);
+  return new ApiError(r.status, found.length ? found : [`${r.status} ${r.statusText}`]);
+}
+
+async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  const r = await fetch(path, {
+    ...init,
+    headers: { "content-type": "application/json", ...init?.headers },
+  });
+  if (!r.ok) throw await failure(r);
+  return (r.status === 204 ? undefined : await r.json()) as T;
+}
+
+export const api = {
+  roots: () => call<{ roots: string[] }>("/storage").then((r) => r.roots),
+  folder: (root: string, path = "") =>
+    call<Listing>(`/storage/${encodeURIComponent(root)}?path=${encodeURIComponent(path)}`),
+  submit: (m: MissionBody) =>
+    call<{ job_id: string }>("/missions", { method: "POST", body: JSON.stringify(m) }),
+  control: (jobId: string, action: "pause" | "resume" | "stop" | "rerun", image?: string) =>
+    call<undefined>(
+      `/jobs/${encodeURIComponent(jobId)}/${action}` +
+        (image ? `?image=${encodeURIComponent(image)}` : ""),
+      { method: "POST" },
+    ),
+  remove: (jobId: string) =>
+    call<undefined>(`/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE" }),
+};
+
+export interface Basemap {
+  id: string;
+  name: string;
+  url: string;
+  attribution: string;
+}
+
+export type Footprint = { ring: [number, number][] } | { error: string };
+
+// The server takes 200 paths a request (MAX_FOOTPRINTS), and a URL stays well under the
+// 16 KiB a request line may hold: a mission of up to 10 000 images goes in several.
+const FOOTPRINTS_PER_CALL = 200;
+const QUERY_CHARS = 8000;
+
+function footprintQueries(paths: string[]): string[] {
+  const out: string[] = [];
+  let parts: string[] = [];
+  let chars = 0;
+  for (const p of paths) {
+    const part = `path=${encodeURIComponent(p)}`;
+    if (
+      parts.length &&
+      (parts.length >= FOOTPRINTS_PER_CALL || chars + part.length > QUERY_CHARS)
+    ) {
+      out.push(parts.join("&"));
+      parts = [];
+      chars = 0;
+    }
+    parts.push(part);
+    chars += part.length + 1;
+  }
+  if (parts.length) out.push(parts.join("&"));
+  return out;
+}
+
+export const mapApi = {
+  config: () => call<{ basemaps: Basemap[] }>("/web-config"),
+  footprints: async (paths: string[]) => {
+    const found = await Promise.all(
+      footprintQueries(paths).map((q) => call<Record<string, Footprint>>(`/footprints?${q}`)),
+    );
+    return Object.assign({}, ...found) as Record<string, Footprint>;
+  },
+};
+
+/** (west, south, east, north), WGS 84 degrees. */
+export type Box = [number, number, number, number];
+
+/** MultiPolygon coordinates in WGS 84: polygons of an outer ring and its holes. */
+export type Polygons = [number, number][][][];
+
+export interface SavedAoi {
+  id: string;
+  name: string;
+  description: string;
+  polygons: Polygons;
+  source_crs: string;
+  box: Box;
+  created_at: number;
+  created_by: string;
+}
+
+/** The text of an error, for the screen. */
+export const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+export const aoiApi = {
+  list: () => call<SavedAoi[]>("/aois"),
+  save: (name: string, polygons: Polygons, by: string, sourceCrs = "EPSG:4326") =>
+    call<{ id: string }>("/aois", {
+      method: "POST",
+      body: JSON.stringify({ aoi: { name, polygons, source_crs: sourceCrs }, by }),
+    }),
+  remove: (id: string) => call<undefined>(`/aois/${encodeURIComponent(id)}`, { method: "DELETE" }),
+};
+
+// The point editor (FR-REV-002, FR-REV-003).
+
+/** One point in one image, as the mission's GCP file holds it (georeg.gcp). */
+export interface GcpRow {
+  id: string;
+  image: string; // the mission's image name: the file name without its suffix
+  line: number;
+  sample: number;
+  lon: number;
+  lat: number;
+  height: number | null; // above the ellipsoid; null: from the DEM
+  source: "orthophoto" | "gnss";
+  accuracy_m: number;
+  use: "control" | "check" | "off";
+  source_name: string;
+}
+
+/** A view around a point: its picture, and where its pixels are. */
+export interface Chip {
+  url: string; // an object URL; revoke it when replaced
+  origin?: [number, number, number]; // image: line0, sample0, file pixels per screen pixel
+  corners?: [number, number][]; // orthophoto: (lon, lat), clockwise from the top left
+}
+
+/** A run's QA file, as far as the point editor reads it. */
+export interface QaSummary {
+  image: string;
+  grade: string;
+  reasons: string[];
+  gcps: {
+    check_ce90_m: number | null;
+    outliers: number;
+    points: {
+      id: string;
+      use: string;
+      outlier: boolean;
+      residual_m: { line: number | null; sample: number | null };
+    }[];
+  } | null;
+}
+
+/** A library point proposed in an image: where its RPC puts it. */
+export interface Proposed {
+  id: string;
+  name: string;
+  lon: number;
+  lat: number;
+  height: number | null;
+  source: "orthophoto" | "gnss";
+  accuracy_m: number;
+  source_name: string;
+  line: number;
+  sample: number;
+}
+
+const q = (params: Record<string, string | number>) =>
+  new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])).toString();
+
+async function chip(path: string, header: string): Promise<{ url: string; header: string }> {
+  const r = await fetch(path);
+  if (!r.ok) throw await failure(r);
+  return { url: URL.createObjectURL(await r.blob()), header: r.headers.get(header) ?? "" };
+}
+
+export const pointApi = {
+  imageChip: async (
+    path: string,
+    line: number,
+    sample: number,
+    size: number,
+    zoom: number,
+  ): Promise<Chip> => {
+    const c = await chip(`/chips/image?${q({ path, line, sample, size, zoom })}`, "X-Chip-Origin");
+    return { url: c.url, origin: c.header.split(",").map(Number) as [number, number, number] };
+  },
+  orthoChip: async (
+    path: string,
+    lon: number,
+    lat: number,
+    size: number,
+    zoom: number,
+  ): Promise<Chip> => {
+    const c = await chip(`/chips/ortho?${q({ path, lon, lat, size, zoom })}`, "X-Chip-Corners");
+    const corners = c.header.split(";").map((p) => p.split(",").map(Number) as [number, number]);
+    return { url: c.url, corners };
+  },
+  locate: (path: string, lon: number, lat: number) =>
+    call<{ line: number; sample: number }>(`/locate?${q({ path, lon, lat })}`),
+  load: (path: string) => call<Record<keyof GcpRow, string>[]>(`/gcp-file?${q({ path })}`),
+  save: (path: string, rows: GcpRow[], by: string) =>
+    call<undefined>(`/gcp-file?${q({ path })}`, {
+      method: "PUT",
+      body: JSON.stringify({ rows, by }),
+    }),
+  qa: (path: string) => call<QaSummary>(`/qa?${q({ path })}`),
+  areas: () => call<Record<string, number>>("/gcp-library"),
+  propose: (area: string, image: string, dem: string[]) =>
+    call<Proposed[]>(
+      `/gcp-library/${encodeURIComponent(area)}/proposals?${q({ image })}` +
+        dem.map((d) => `&dem=${encodeURIComponent(d)}`).join(""),
+    ),
+};
+
+/** What the review of a finished image shows (georeg.coordinator.review). */
+export interface Review {
+  unit: string; // the image, or <image>@<area>
+  qa: string; // its QA JSON, stored
+  grade: string | null;
+  ce90_m: number | null; // the graded CE90, metres
+  before: { image: string; rpc: string | null }; // rpc: the supplier's sidecar, if given apart
+  after: { image: string; rpc: string } | null; // null: graded D or F, nothing exported
+  ortho: string | null;
+  dem: string[];
+  geoid: string | null;
+  area: string | null;
+}
+
+/** A web-map tile URL template ({z}/{x}/{y}) for an image through an RPC over the DEM. */
+export function imageTiles(
+  image: string,
+  rpc: string | null,
+  r: Pick<Review, "dem" | "geoid">,
+  whole?: string,
+) {
+  const p = new URLSearchParams({ image });
+  if (rpc) p.set("rpc", rpc);
+  for (const d of r.dem) p.append("dem", d);
+  if (r.geoid) p.set("geoid", r.geoid);
+  if (whole && whole !== image) p.set("whole", whole);
+  return `/tiles/image/{z}/{x}/{y}.png?${p.toString()}`;
+}
+
+/** A web-map tile URL template for a georeferenced file: the orthophoto. */
+export const geoTiles = (path: string) =>
+  `/tiles/geo/{z}/{x}/{y}.png?${new URLSearchParams({ path }).toString()}`;
+
+export const reviewApi = {
+  get: (jobId: string, unit: string) =>
+    call<Review>(`/jobs/${encodeURIComponent(jobId)}/review?${new URLSearchParams({ unit })}`),
+};

@@ -1,0 +1,215 @@
+// The one screen (SRS NFR-UI-002): the mission on the left, the map in the middle, the
+// queue with live progress on the right; nothing important behind a menu or a tab.
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { aoiApi, type Box, type Polygons, type SavedAoi } from "./api";
+import { AreaStep } from "./components/AreaStep";
+import { MapView } from "./components/MapView";
+import { MissionForm } from "./components/MissionForm";
+import { PointEditor, type Spot } from "./components/PointEditor";
+import { PointsStep } from "./components/PointsStep";
+import type { EditPoint } from "./points";
+import { Queue } from "./components/Queue";
+import { ReviewView } from "./components/ReviewView";
+import { t } from "./i18n";
+import { emptyDraft, type Draft } from "./mission";
+import { applyTheme, savedTheme, THEMES, type Theme } from "./theme";
+import { useJobs } from "./useJobs";
+
+const OWNER_KEY = "georeg.owner";
+const NO_AOIS: SavedAoi[] = [];
+
+export function App() {
+  const { jobs, first, feed } = useJobs();
+  const [draft, setDraft] = useState<Draft>(() =>
+    emptyDraft(localStorage.getItem(OWNER_KEY) ?? ""),
+  );
+  useEffect(() => localStorage.setItem(OWNER_KEY, draft.owner), [draft.owner]);
+  const [aois, setAois] = useState<SavedAoi[]>([]);
+  const [sketch, setSketch] = useState<Polygons | null>(null);
+  const [drawing, setDrawing] = useState(false);
+  const [showAll, setShowAll] = useState(0);
+  const [theme, setTheme] = useState<Theme>(savedTheme);
+  const [editing, setEditing] = useState(false); // the point editor is open
+  const [points, setPoints] = useState<EditPoint[]>([]);
+  const [selected, setSelected] = useState<string | undefined>(undefined);
+  const [spot, setSpot] = useState<Spot | null>(null);
+  const [reviewing, setReviewing] = useState<{ jobId: string; unit: string } | null>(null);
+  const openReview = useCallback(
+    (jobId: string, unit: string) => setReviewing({ jobId, unit }),
+    [],
+  );
+  const marks = useMemo(
+    () =>
+      editing
+        ? points
+            .filter((p) => p.onGround)
+            .map((p) => ({
+              key: p.key,
+              lon: p.lon,
+              lat: p.lat,
+              label: p.id,
+              on: p.key === selected,
+            }))
+        : [],
+    [editing, points, selected],
+  );
+  const [imageBoxes, setImageBoxes] = useState<Box[]>([]);
+  const reloadAois = useCallback(() => aoiApi.list().then(setAois, () => setAois(NO_AOIS)), []);
+  useEffect(() => {
+    void reloadAois();
+  }, [reloadAois]);
+  const pick = (aoiId: string | undefined) => setDraft((d) => ({ ...d, aoiId }));
+  const takeSketch = (s: Polygons | null) => {
+    setSketch(s);
+    setDrawing(false);
+  };
+  // Off the AOI extent the map shows no AOI and draws nothing; drawing also stops.
+  const aoiMode = draft.extent === "aoi";
+
+  return (
+    <div className="app">
+      <header className="top">
+        <h1>{t("app.title")}</h1>
+        <p>{t("app.subtitle")}</p>
+        <div className="seg theme" role="radiogroup" aria-label={t("theme.label")}>
+          {THEMES.map((v) => (
+            <label key={v}>
+              <input
+                type="radio"
+                name="theme"
+                checked={theme === v}
+                onChange={() => {
+                  setTheme(v);
+                  applyTheme(v);
+                }}
+              />
+              <span>{t(`theme.${v}`)}</span>
+            </label>
+          ))}
+        </div>
+        <div className="owner">
+          <label htmlFor="owner">{t("owner.label")}</label>
+          <input
+            id="owner"
+            value={draft.owner}
+            autoComplete="name"
+            placeholder={t("owner.hint")}
+            onChange={(e) => setDraft((d) => ({ ...d, owner: e.target.value }))}
+          />
+        </div>
+      </header>
+      <main className="work">
+        <section className="pane" aria-labelledby="mission-title">
+          <header>
+            <h2 id="mission-title">{t("mission.title")}</h2>
+          </header>
+          <MissionForm
+            aoi={aois.find((a) => a.id === draft.aoiId)}
+            area={
+              <AreaStep
+                extent={draft.extent}
+                scope={draft.aoiScope}
+                aoiId={draft.aoiId}
+                aois={aois}
+                imageBoxes={imageBoxes}
+                owner={draft.owner}
+                sketch={sketch}
+                drawing={drawing}
+                onExtent={(extent) => {
+                  setDraft((d) => ({ ...d, extent }));
+                  if (extent !== "aoi") setDrawing(false);
+                }}
+                onScope={(aoiScope) => setDraft((d) => ({ ...d, aoiScope }))}
+                onPick={pick}
+                onSketch={takeSketch}
+                onDraw={setDrawing}
+                onShowAll={() => setShowAll((n) => n + 1)}
+                onChanged={(id) => {
+                  void reloadAois();
+                  pick(id);
+                }}
+              />
+            }
+            points={
+              <PointsStep
+                gcps={draft.gcps}
+                count={points.length}
+                onMode={(mode) =>
+                  setDraft((d) => (d.gcps ? { ...d, gcps: { ...d.gcps, mode } } : d))
+                }
+                onOpen={() => setEditing(true)}
+                onRemove={() => {
+                  setDraft((d) => ({ ...d, gcps: undefined }));
+                  setPoints([]);
+                }}
+              />
+            }
+            draft={draft}
+            setDraft={setDraft}
+            onSubmitted={() => {
+              setPoints([]); // the draft's GCP file goes with the mission sent
+              setSelected(undefined);
+              setDraft((d) => ({
+                ...emptyDraft(d.owner),
+                dem: d.dem,
+                geoid: d.geoid,
+                output: d.output,
+                target: d.target,
+                vendorCe90: d.vendorCe90,
+              }));
+            }}
+          />
+        </section>
+        <section className={`pane map${editing ? " editing" : ""}`} aria-label={t("map.title")}>
+          <MapView
+            images={draft.images}
+            ortho={draft.ortho}
+            aois={aoiMode ? aois : NO_AOIS}
+            aoiId={draft.aoiId}
+            sketch={aoiMode ? sketch : null}
+            drawing={aoiMode && drawing}
+            onImageBoxes={setImageBoxes}
+            onPickAoi={pick}
+            onSketch={takeSketch}
+            onCancelDraw={() => setDrawing(false)}
+            showAll={showAll}
+            marks={marks}
+            onSpot={
+              editing ? (lon, lat) => setSpot((s) => ({ lon, lat, n: (s?.n ?? 0) + 1 })) : undefined
+            }
+          />
+          {reviewing && (
+            <ReviewView
+              key={`${reviewing.jobId}|${reviewing.unit}`}
+              jobId={reviewing.jobId}
+              unit={reviewing.unit}
+              onClose={() => setReviewing(null)}
+            />
+          )}
+          {editing && (
+            <PointEditor
+              images={draft.images}
+              ortho={draft.ortho}
+              dem={draft.dem}
+              output={draft.output}
+              owner={draft.owner}
+              file={draft.gcps?.path}
+              points={points}
+              setPoints={setPoints}
+              selected={selected}
+              onSelect={setSelected}
+              spot={spot}
+              onSaved={(path) =>
+                setDraft((d) => ({ ...d, gcps: { path, mode: d.gcps?.mode ?? "with_auto" } }))
+              }
+              onClose={() => setEditing(false)}
+            />
+          )}
+        </section>
+        <section className="pane" aria-label={t("queue.title")}>
+          <Queue jobs={jobs} first={first} feed={feed} onReview={openReview} />
+        </section>
+      </main>
+    </div>
+  );
+}

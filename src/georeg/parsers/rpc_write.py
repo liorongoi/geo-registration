@@ -27,6 +27,7 @@ moves the image by up to half a pixel.
 from __future__ import annotations
 
 import math
+import re
 import shutil
 import uuid
 from enum import StrEnum
@@ -39,9 +40,13 @@ import rasterio.shutil
 
 from georeg.geometry.rpc import N_TERMS, RpcModel, max_image_difference
 from georeg.parsers.rpc import (
+    MAX_TEXT_BYTES,
     RpcFormatError,
     open_image,
+    parse_rpc_text,
     quiet_georef,
+    read_sidecar,
+    rpc_from_gdal_metadata,
     rpc_to_gdal_metadata,
     rpc_to_text,
 )
@@ -108,6 +113,26 @@ def rpc_to_rpb(model: RpcModel) -> str:
         else:
             lines.append(f"\t{name} = {md[key]};")
     return "\n".join([*lines, "END_GROUP = IMAGE", "END;"]) + "\n"
+
+
+#: ``name = value;``: a value in parentheses may span lines, any other ends on its line (so
+#: ``BEGIN_GROUP = IMAGE``, which has no ``;``, does not swallow the line after it).
+_RPB_VALUE = re.compile(r"^\s*(\w+)\s*=\s*(\([^)]*\)|[^;\n]*);", re.MULTILINE)
+
+
+def parse_rpb(text: str) -> RpcModel:
+    """A Maxar ``.RPB`` file's model, as :func:`rpc_to_rpb` writes it and GDAL reads it."""
+    if len(text) > MAX_TEXT_BYTES:
+        raise RpcFormatError(f"RPC text is {len(text)} characters, over {MAX_TEXT_BYTES}")
+    found = {m.group(1): m.group(2) for m in _RPB_VALUE.finditer(text)}
+    md = {key: found[name].strip().strip("()").replace(",", " ")
+          for key, name in _RPB_NAMES if name in found}  # fmt: skip
+    return rpc_from_gdal_metadata(md)
+
+
+def read_rpc_file(path: Path) -> RpcModel:
+    """The model in an RPC sidecar: an ``.RPB``, or ``_RPC.TXT``-style text."""
+    return read_sidecar(path, parse_rpb if path.suffix.lower() == ".rpb" else parse_rpc_text)
 
 
 # --------------------------------------------------------------------------- RPC00B

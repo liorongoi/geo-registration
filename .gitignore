@@ -42,3 +42,7 @@ bench-results/
 .DS_Store
 .idea/
 .vscode/
+
+# Web app: dependencies, and the build the coordinator serves (made by `npm run build`)
+web/node_modules/
+src/georeg/coordinator/static/

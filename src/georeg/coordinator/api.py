@@ -15,27 +15,36 @@ open in a browser on that machine cannot drive it either, a request must name a 
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import json
 import os
 import time
 from collections import defaultdict
+from collections.abc import AsyncIterator, Callable
+from functools import partial
 from pathlib import Path
-from typing import Annotated, Any, Final, Literal
+from typing import Annotated, Any, Concatenate, Final, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi import Path as PathParam
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import Field
 from rasterio.errors import RasterioError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from georeg.aoi_library import Aoi, AoiLibrary, MemoryAoiLibrary
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
+from georeg.coordinator import chips, gcp_files, review
+from georeg.coordinator.browse import list_folder
+from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
+from georeg.coordinator.web import mount_web
+from georeg.gcp import Use
 from georeg.gcp_library import (
     AREA_PATTERN,
     MAX_ADD,
@@ -71,6 +80,12 @@ _NAME = NAME_PATTERN
 _Model = MissionModel
 #: Who a request comes from until sign-in (Phase 3), when it names no one.
 ANYONE: Final = "local"
+#: How often the live job list (``/jobs/stream``) reads the queue, in seconds; how long one
+#: stream lasts before the browser opens another (EventSource reconnects by itself); and
+#: how long a quiet stream waits before a comment that keeps proxies from closing it.
+STREAM_POLL_S = 1.0
+STREAM_S = 300.0
+STREAM_KEEPALIVE_S = 15.0
 #: A folder holding this many of a mission's files is listed instead of looked up file by file.
 _LIST_FROM = 8
 
@@ -105,6 +120,33 @@ PointId = PathParam(pattern=r"^[0-9a-f]{32}$")
 class PointsIn(_Model):
     points: Annotated[list[LibraryPoint], Field(min_length=1, max_length=MAX_ADD)]
     by: ChangedBy = "local"
+
+
+class AoiIn(_Model):
+    aoi: Aoi
+    by: ChangedBy = "local"
+
+
+AoiId = PathParam(pattern=r"^[0-9a-f]{32}$")
+
+
+class GcpFileIn(_Model):
+    rows: Annotated[list[gcp_files.GcpRow], Field(max_length=gcp_files.MAX_EDITOR_ROWS)]
+    by: ChangedBy = "local"
+
+
+StoredQuery = Annotated[str, Query(description="a file, as root:path", max_length=MAX_STORED)]
+OptionalStored = Annotated[str | None, Query(max_length=MAX_STORED)]
+DemQuery = Annotated[list[str], Query(max_length=MAX_DEM_TILES)]
+TileZ = Annotated[int, PathParam(ge=0, le=review.MAX_ZOOM)]
+TileXY = Annotated[int, PathParam(ge=0)]
+#: Tiles are drawn from files a re-run may write again: a browser keeps them a short while.
+_TILE_HEADERS: Final = {"cache-control": "private, max-age=300"}
+Coord = Annotated[float, Query(ge=-1e7, le=1e7, allow_inf_nan=False)]
+Lon = Annotated[float, Query(ge=-180, le=180, allow_inf_nan=False)]
+Lat = Annotated[float, Query(ge=-90, le=90, allow_inf_nan=False)]
+ChipSize = Annotated[int, Query(ge=chips.MIN_SIZE, le=chips.MAX_SIZE)]
+ChipZoom = Annotated[float, Query(ge=chips.MIN_ZOOM, le=chips.MAX_ZOOM, allow_inf_nan=False)]
 
 
 class JobIn(_Model):
@@ -145,10 +187,78 @@ class _LocalOrigin:
         await self.app(scope, receive, send)
 
 
-def _json(value: object) -> Response:
+def _dumps(value: object) -> str:
     # Serialized here rather than by FastAPI's encoder, which walks every value again
     # (coordinator.list_jobs: 57 to 64 requests/s on a full queue of 500 images).
-    return Response(json.dumps(value, separators=(",", ":")), media_type="application/json")
+    return json.dumps(value, separators=(",", ":"))
+
+
+def _json(value: object) -> Response:
+    return Response(_dumps(value), media_type="application/json")
+
+
+class _JobFeed:
+    """The job list, read from the queue once for every open screen (FR-PRG-002: pushed,
+    not polled by each page). While at least one stream listens, one task reads the queue
+    every :data:`STREAM_POLL_S` and wakes the streams when the list has changed; with none
+    listening, nothing reads it. Lives on the server's event loop."""
+
+    def __init__(self, orchestrator: Orchestrator) -> None:
+        self.orchestrator = orchestrator
+        self.event, self.body, self.version = "jobs", "[]", 0
+        self.frame = ""  # the last list as one server-sent event, shared by the streams
+        self.listeners = 0
+        self._changed: asyncio.Condition | None = None
+        self._task: asyncio.Task[None] | None = None
+
+    def _read(self) -> tuple[str, str]:
+        try:
+            return "jobs", _dumps([_status(s) for s in self.orchestrator.jobs()])
+        except Exception as exc:  # the screens say so, and the feed keeps trying
+            return "unavailable", _dumps({"detail": f"the queue cannot be read: "
+                                                    f"{type(exc).__name__}"})  # fmt: skip
+
+    async def _poll(self, changed: asyncio.Condition) -> None:
+        while self.listeners:
+            event, body = await run_in_threadpool(self._read)
+            if (event, body) != (self.event, self.body) or not self.version:
+                async with changed:
+                    self.event, self.body = event, body
+                    self.frame = f"event: {event}\ndata: {body}\n\n"
+                    self.version += 1
+                    changed.notify_all()
+            await asyncio.sleep(STREAM_POLL_S)
+        self._task = None
+
+    def _newer(self, seen: int) -> bool:
+        return self.version > seen
+
+    async def stream(self, request: Request) -> AsyncIterator[str]:
+        """Server-sent events: the list now, then each change, until the stream's time
+        is up or the page goes."""
+        if self._changed is None:
+            self._changed = asyncio.Condition()
+        changed = self._changed
+        self.listeners += 1
+        if self._task is None or self._task.done():  # nobody listened, or it ended: old
+            self.version = 0
+            self._task = asyncio.create_task(self._poll(changed))
+        seen, ends = 0, time.monotonic() + STREAM_S
+        try:
+            yield "retry: 2000\n\n"
+            while time.monotonic() < ends and not await request.is_disconnected():
+                async with changed:
+                    with contextlib.suppress(TimeoutError):
+                        wait = min(STREAM_KEEPALIVE_S, max(ends - time.monotonic(), 0))
+                        await asyncio.wait_for(changed.wait_for(partial(self._newer, seen)), wait)
+                    frame, now = self.frame, self.version
+                if now > seen:
+                    seen = now
+                    yield frame
+                else:
+                    yield ": still here\n\n"
+        finally:
+            self.listeners -= 1
 
 
 def missing_files(mission: Mission, roots: StorageRoots) -> list[str]:
@@ -219,7 +329,10 @@ class _AuditRefusals:
         try:
             await self.app(scope, receive, note)
         finally:
-            if code >= 400:  # written off the event loop: the database may be slow
+            # A web-app file that is missing (an old chunk after an update, a browser's
+            # guess) or not built is no refusal of the API's.
+            page = str(scope.get("path", "")).startswith("/app/") and code in (404, 503)
+            if code >= 400 and not page:  # written off the event loop: the DB may be slow
                 outcome: Outcome = "refused" if code < 500 else "failed"
                 await run_in_threadpool(
                     self.log.record, ANYONE, f"request.{outcome}", outcome,
@@ -236,15 +349,19 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     *,
     library: GcpLibrary | None = None,
     audit: AuditLog | None = None,
+    basemaps: bool = True,
+    aois: AoiLibrary | None = None,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
     ``library`` keeps the GCPs of each area; ``audit`` records every change made through
-    the API and every request it refuses."""
+    the API and every request it refuses; ``basemaps`` lets the map use online basemaps;
+    ``aois`` keeps the saved AOIs."""
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()
     log: AuditLog = audit or MemoryAuditLog()
+    areas: AoiLibrary = aois or MemoryAoiLibrary()
     app = FastAPI(title="georeg coordinator", version="1", docs_url=None, redoc_url=None)
     app.add_middleware(_LocalOrigin)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(LOCAL_HOSTS))
@@ -296,6 +413,15 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     def jobs() -> Response:
         return _json([_status(s) for s in orchestrator.jobs()])
 
+    feed = _JobFeed(orchestrator)
+
+    @app.get("/jobs/stream")
+    async def jobs_stream(request: Request) -> StreamingResponse:
+        """The job list as server-sent events: now, then on every change."""
+        return StreamingResponse(feed.stream(request), media_type="text/event-stream",
+                                 headers={"cache-control": "no-store",
+                                          "x-accel-buffering": "no"})  # fmt: skip
+
     @app.get("/jobs/{job_id}")
     def job(job_id: str) -> Response:
         return _json(_status(orchestrator.status(job_id)))
@@ -340,6 +466,159 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     def settings_history(limit: Annotated[int, Query(ge=1, le=1000)] = 100) -> Response:
         return _json([{"at": c.at, "by": c.by, "settings": c.settings.model_dump()}
                       for c in store.history(limit)])  # fmt: skip
+
+    # The folder browser of the submission screen: the storage roots and their folders.
+
+    @app.get("/storage")
+    def storage_roots() -> dict[str, list[str]]:
+        return {"roots": list(roots.names)}
+
+    @app.get("/storage/{root}")
+    def storage_folder(
+        root: str, path: Annotated[str, Query(max_length=MAX_STORED)] = ""
+    ) -> Response:
+        try:
+            return _json(list_folder(roots, root, path))
+        except StorageError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        except OSError as exc:  # missing, or unreadable: the message would name the folder
+            raise HTTPException(status.HTTP_404_NOT_FOUND,
+                                f"no folder {root}:{path}") from exc  # fmt: skip
+
+    @app.get("/footprints")
+    def file_footprints(
+        path: Annotated[list[str], Query(max_length=MAX_FOOTPRINTS)],
+    ) -> Response:
+        """Where each file (root:path) lies, for the map: its outline in WGS 84, or why it
+        has none."""
+        files: dict[str, Path] = {}
+        for stored in path:
+            try:
+                files[stored] = roots.resolve(stored)
+            except StorageError as exc:
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        found = footprints(files)
+        return _json({k: {"ring": v} if isinstance(v, list) else {"error": v}
+                      for k, v in found.items()})  # fmt: skip
+
+    # The point editor (FR-REV-002, FR-REV-003): views of an image and of the orthophoto
+    # around a point, where an image sees a ground point, and the mission's GCP file.
+
+    @app.get("/chips/image")
+    def image_chip(path: StoredQuery, line: Coord, sample: Coord, size: ChipSize = 256,
+                   zoom: ChipZoom = 1.0) -> Response:  # fmt: skip
+        chip = _read_file(roots, path, chips.image_chip, line, sample, size, zoom)
+        line0, sample0, z = chip.origin or (0.0, 0.0, zoom)
+        return Response(chip.png, media_type="image/png",
+                        headers={"X-Chip-Origin": f"{line0!r},{sample0!r},{z!r}"})  # fmt: skip
+
+    @app.get("/chips/ortho")
+    def ortho_chip(path: StoredQuery, lon: Lon, lat: Lat, size: ChipSize = 256,
+                   zoom: ChipZoom = 1.0) -> Response:  # fmt: skip
+        chip = _read_file(roots, path, chips.ortho_chip, lon, lat, size, zoom)
+        corners = ";".join(f"{x!r},{y!r}" for x, y in chip.corners or ())
+        return Response(chip.png, media_type="image/png", headers={"X-Chip-Corners": corners})
+
+    @app.get("/locate")
+    def locate(path: StoredQuery, lon: Lon, lat: Lat) -> dict[str, float]:
+        line, sample = _read_file(roots, path, chips.locate, lon, lat)
+        return {"line": line, "sample": sample}
+
+    @app.get("/gcp-file")
+    def gcp_file(path: StoredQuery) -> Response:
+        return _json(_read_file(roots, path, gcp_files.load))
+
+    @app.put("/gcp-file", status_code=status.HTTP_204_NO_CONTENT)
+    def gcp_file_save(path: StoredQuery, body: GcpFileIn) -> None:
+        try:
+            target = roots.resolve(path)
+            gcp_files.save(target, body.rows)
+        except (StorageError, ValueError) as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        except OSError as exc:  # its message names this machine's folders
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                f"{path} cannot be written") from exc  # fmt: skip
+        log.record(body.by, "gcp.file", subject={"path": path},
+                   detail={"points": len(body.rows),
+                           "off": sum(r.use is Use.OFF for r in body.rows)})  # fmt: skip
+
+    @app.get("/qa")
+    def qa_report(path: StoredQuery) -> Response:
+        """An image's QA JSON from a run (``<image>_qa.json``): its grade and its GCPs'
+        residuals and outlier flags, for the point editor."""
+        return _json(_read_file(roots, path, _qa_summary))
+
+    # The before/after review (FR-REV-002): a finished image through the supplier's RPC
+    # and through the corrected one, over the orthophoto, as web-map tiles.
+
+    @app.get("/jobs/{job_id}/review")
+    def job_review(job_id: str, unit: Annotated[str, Query(max_length=300)]) -> Response:
+        """What the review of one image (or ``<image>@<area>``) of the job shows."""
+        try:
+            mission = Mission.model_validate_json(orchestrator.payload(job_id))
+        except ValueError as exc:  # a job submitted as tasks, not as a mission
+            why = "the job is not a mission: it has nothing to review"
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, why) from exc
+        try:
+            image = mission.unit(unit).image
+        except KeyError:
+            raise HTTPException(status.HTTP_404_NOT_FOUND,
+                                f"the job has no image {unit}") from None  # fmt: skip
+        try:
+            output = roots.resolve(mission.output)
+            return _json(review.review(output, job_id, unit, roots.store, rpc=image.rpc))
+        except (StorageError, ValueError, UnicodeDecodeError) as exc:
+            # A StorageError's message can name this machine's folders.
+            readable = isinstance(exc, ValueError) and not isinstance(exc, StorageError)
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                f"{unit}: {exc}" if readable
+                                else f"{unit}'s results cannot be read") from exc  # fmt: skip
+        except OSError as exc:  # its message names this machine's folders
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                f"{unit}'s results cannot be read") from exc  # fmt: skip
+
+    @app.get("/tiles/image/{z}/{x}/{y}.png")
+    def image_tile(z: TileZ, x: TileXY, y: TileXY, *, image: StoredQuery, dem: DemQuery,
+                   rpc: OptionalStored = None, geoid: OptionalStored = None,
+                   whole: OptionalStored = None) -> Response:  # fmt: skip
+        """A tile of ``image`` orthorectified through ``rpc`` (its own RPC if not given) over
+        the DEM; ``whole``, the image a clip was cut from, sets its stretch."""
+        if not dem:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "give the DEM tiles")
+        files = {"rpc": rpc, "geoid": geoid, "whole": whole}
+        found = {k: _file(roots, v) if v else None for k, v in files.items()}
+        tiles = [_file(roots, d) for d in dem]
+        png = _read_file(roots, image, review.image_tile, z, x, y, rpc=found["rpc"], dem=tiles,
+                         geoid=found["geoid"], whole=found["whole"])  # fmt: skip
+        return _tile(png)
+
+    @app.get("/tiles/geo/{z}/{x}/{y}.png")
+    def geo_tile(z: TileZ, x: TileXY, y: TileXY, path: StoredQuery) -> Response:
+        """A tile of a georeferenced file: the orthophoto."""
+        return _tile(_read_file(roots, path, review.geo_tile, z, x, y))
+
+    # The AOI library (FR-AOI-013): areas of interest saved for anyone to pick again.
+
+    @app.get("/aois")
+    def aoi_list() -> Response:
+        text = ",".join(k.json_text for k in areas.aois())
+        return Response(f"[{text}]", media_type="application/json")
+
+    @app.post("/aois", status_code=status.HTTP_201_CREATED)
+    def aoi_add(body: AoiIn) -> dict[str, str]:
+        try:
+            aoi_id = areas.add(body.aoi, body.by)
+        except ValueError as exc:  # the library is full
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        log.record(body.by, "aoi.add", subject={"aoi_id": aoi_id},
+                   detail={"name": body.aoi.name, "polygons": len(body.aoi.polygons)})  # fmt: skip
+        return {"id": aoi_id}
+
+    @app.delete("/aois/{aoi_id}", status_code=status.HTTP_204_NO_CONTENT)
+    def aoi_remove(aoi_id: Annotated[str, AoiId]) -> None:
+        if not areas.remove(aoi_id):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"no AOI {aoi_id}")
+        log.record(ANYONE, "aoi.remove", subject={"aoi_id": aoi_id})
 
     # The GCP library: each area's points, kept for later images (Lior, 12 Dec).
 
@@ -414,7 +693,14 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                            "anchors": check.anchors})  # fmt: skip
         return dataclasses.asdict(check)
 
+    mount_web(app, basemaps=basemaps)
     return app
+
+
+def _tile(png: bytes | None) -> Response:
+    """A tile; a clear one where the file has nothing to show (a map takes an empty answer
+    as a failed tile and keeps drawing the coarser one under it)."""
+    return Response(png or review.EMPTY_TILE, media_type="image/png", headers=_TILE_HEADERS)
 
 
 def _file(roots: StorageRoots, stored: str) -> Path:
@@ -454,6 +740,26 @@ def _proposals(
                   for p in found]), len(found)  # fmt: skip
 
 
+def _read_file[**P, T](roots: StorageRoots, stored: str, read: Callable[Concatenate[Path, P], T],
+                       *args: P.args, **kwargs: P.kwargs) -> T:  # fmt: skip
+    """``read`` the file ``stored`` (root:path); its errors as 422s that name the file and
+    never this machine's folders."""
+    path = _file(roots, stored)
+    name = stored.rsplit("/", 1)[-1]
+    try:
+        return read(path, *args, **kwargs)
+    except ValueError as exc:  # messages name files, not folders
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    except (RasterioError, OSError, UnicodeDecodeError) as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            f"{name} cannot be read") from exc  # fmt: skip
+
+
+def _qa_summary(path: Path) -> dict[str, object]:
+    qa = review.load_qa(path)
+    return {k: qa.get(k) for k in ("image", "grade", "reasons", "review", "gcps")}
+
+
 def _box(text: str) -> Box:
     """``west,south,east,north`` in degrees."""
     try:
@@ -486,10 +792,13 @@ def serve(
     settings: SettingsStore | None = None,
     library: GcpLibrary | None = None,
     audit: AuditLog | None = None,
+    basemaps: bool = True,
+    aois: AoiLibrary | None = None,
 ) -> None:
     """Run the API until interrupted."""
     check_local(host)
     import uvicorn  # noqa: PLC0415 (only the server needs it)
 
-    app = create_app(orchestrator, roots, settings, library=library, audit=audit)
+    app = create_app(orchestrator, roots, settings, library=library, audit=audit,
+                     basemaps=basemaps, aois=aois)  # fmt: skip
     uvicorn.run(app, host=host, port=port, log_level="info")

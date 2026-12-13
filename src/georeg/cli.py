@@ -250,6 +250,11 @@ def _queue_args(sp: argparse.ArgumentParser, *, dsn_help: str, dsn_required: boo
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    from georeg.aoi_library import (  # noqa: PLC0415
+        AoiLibrary,
+        MemoryAoiLibrary,
+        PostgresAoiLibrary,
+    )
     from georeg.audit import FileAuditLog, MemoryAuditLog, PostgresAuditLog  # noqa: PLC0415
     from georeg.coordinator.api import check_local, serve  # noqa: PLC0415 (server only)
     from georeg.gcp_library import (  # noqa: PLC0415
@@ -266,16 +271,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
     settings: SettingsStore
     library: GcpLibrary
     audit: AuditLog
+    aois: AoiLibrary
     if args.dsn:
         orchestrator = _queue(args)
         settings = _pg_store(args, PostgresSettings, "settings")  # kept with the queue
         library = _pg_store(args, PostgresGcpLibrary, "GCP library")
+        aois = _pg_store(args, PostgresAoiLibrary, "AOI library")
         audit = _pg_store(args, PostgresAuditLog, "audit log")
     else:
-        print("warning: no --dsn: the queue, the settings and the GCP library are in memory "
+        print("warning: no --dsn: the queue, the settings and the libraries are in memory "
               "and a restart empties them", file=sys.stderr)  # fmt: skip
         orchestrator, settings = MemoryOrchestrator(), MemorySettings()
-        library = MemoryGcpLibrary()
+        library, aois = MemoryGcpLibrary(), MemoryAoiLibrary()
         audit = (
             FileAuditLog(args.audit_file, max_bytes=int(args.audit_file_mb * 1e6))
             if args.audit_file
@@ -287,7 +294,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         stop, _ = _start_workers(orchestrator, roots, resources, socket.gethostname(), audit)
     try:
         serve(orchestrator, args.host, args.port, roots, settings=settings, library=library,
-              audit=audit)  # fmt: skip
+              audit=audit, basemaps=not args.no_basemap, aois=aois)  # fmt: skip
     finally:
         if stop is not None:
             stop.set()  # the threads are daemons: a running task ends with the process
@@ -430,6 +437,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="also run workers in this process: gpu, cpu, gpu,cpu, or auto for what "
         "this machine has",
     )
+    sp.add_argument("--no-basemap", action="store_true",
+                    help="the map uses no online basemap (an air-gapped site)")  # fmt: skip
     sp.add_argument("--audit-file", type=Path, metavar="PATH",
                     help="without --dsn: keep the audit log in this JSON-lines file "
                          "(default: in memory)")  # fmt: skip

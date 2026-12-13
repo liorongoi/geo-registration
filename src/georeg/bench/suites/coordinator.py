@@ -120,10 +120,10 @@ def submit_mission(ctx: BenchContext) -> Workload:
 
 
 def _gets(
-    library: GcpLibrary,
+    library: GcpLibrary | None,
     roots: StorageRoots | None,
     requests: list[tuple[str, dict[str, str]]],
-    points: int,
+    params: dict[str, object],
     close: object = None,
 ) -> Workload:
     """A workload that sends ``requests`` (path, query) to the HTTP app over ``library``."""
@@ -135,8 +135,8 @@ def _gets(
                         base_url="http://127.0.0.1:8000")  # fmt: skip
 
     def run() -> object:
-        for path, params in requests:
-            client.get(path, params=params).raise_for_status()
+        for path, query in requests:
+            client.get(path, params=query).raise_for_status()
         return len(requests)
 
     def done() -> None:
@@ -144,8 +144,7 @@ def _gets(
         if callable(close):
             close()
 
-    return Workload(run, items=len(requests), unit="requests", close=done,
-                    params={"points": points})  # fmt: skip
+    return Workload(run, items=len(requests), unit="requests", close=done, params=params)
 
 
 def _gcp_box(library: GcpLibrary, ctx: BenchContext, close: object = None) -> Workload:
@@ -162,7 +161,7 @@ def _gcp_box(library: GcpLibrary, ctx: BenchContext, close: object = None) -> Wo
     span = side * 1e-3 / 10
     boxes = [(35.0 + (c % 9) * span, 31.0) for c in range(calls)]
     return _gets(library, None, [("/gcp-library/bench", {"box": f"{w},{s},{w + span},{s + span}"})
-                                 for w, s in boxes], points, close)  # fmt: skip
+                                 for w, s in boxes], {"points": points}, close)  # fmt: skip
 
 
 @register(
@@ -233,6 +232,230 @@ def gcp_proposals(ctx: BenchContext) -> Workload:
         library,
         StorageRoots({"bench": folder}),
         [request] * calls,
-        points,
+        {"points": points},
         lambda: shutil.rmtree(folder, ignore_errors=True),
     )
+
+
+@register(
+    "coordinator.list_folder",
+    "GET /storage/{root} on a folder of 2,000 files (an image delivery), through the HTTP app.",
+)
+def list_folder(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    from fastapi.testclient import TestClient  # noqa: PLC0415 (server-side only)
+
+    from georeg.coordinator.api import create_app  # noqa: PLC0415
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+
+    files = 200 if ctx.quick else 2000
+    calls = 5 if ctx.quick else 50
+    tmp = tempfile.TemporaryDirectory()
+    folder = Path(tmp.name) / "delivery"
+    folder.mkdir()
+    for i in range(files):
+        (folder / f"IMG_{i:05d}{('.tif', '_RPC.TXT', '.XML', '.dt1')[i % 4]}").touch()
+    roots = StorageRoots({"inputs": tmp.name})
+    client = TestClient(create_app(MemoryOrchestrator(), roots), base_url="http://127.0.0.1:8000")
+
+    def run() -> object:
+        for _ in range(calls):
+            client.get("/storage/inputs", params={"path": "delivery"}).raise_for_status()
+        return calls
+
+    def done() -> None:
+        client.close()
+        tmp.cleanup()
+
+    return Workload(run, items=calls, unit="requests", close=done, params={"files": files})
+
+
+@register(
+    "coordinator.list_aois",
+    "GET /aois on a library of 200 AOIs of 500 corners each, through the HTTP app.",
+)
+def list_aois(ctx: BenchContext) -> Workload:
+    import math  # noqa: PLC0415
+
+    from fastapi.testclient import TestClient  # noqa: PLC0415 (server-side only)
+
+    from georeg.aoi_library import Aoi, MemoryAoiLibrary  # noqa: PLC0415
+    from georeg.coordinator.api import create_app  # noqa: PLC0415
+
+    n = 20 if ctx.quick else 200
+    calls = 5 if ctx.quick else 50
+    library = MemoryAoiLibrary()
+    for k in range(n):
+        ring = [(35 + k * 0.01 + 0.004 * math.cos(a / 80), 31.7 + 0.004 * math.sin(a / 80))
+                for a in range(500)]  # fmt: skip
+        library.add(Aoi(name=f"area {k}", polygons=[[[*ring, ring[0]]]]), "bench")
+    client = TestClient(
+        create_app(MemoryOrchestrator(), aois=library), base_url="http://127.0.0.1:8000"
+    )
+
+    def run() -> object:
+        for _ in range(calls):
+            client.get("/aois").raise_for_status()
+        return calls
+
+    return Workload(run, items=calls, unit="requests", close=client.close, params={"aois": n})
+
+
+@register(
+    "coordinator.image_chip",
+    "GET /chips/image: a 256 px view of a 4,000 px image at zoom 2, through the HTTP app.",
+)
+def image_chip(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+
+    from georeg.geometry.synthetic import open_rpc_image, scene_model  # noqa: PLC0415
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+
+    side = 1000 if ctx.quick else 4000
+    calls = 5 if ctx.quick else 40
+    tmp = tempfile.TemporaryDirectory()
+    pixels = np.random.default_rng(7).integers(0, 2048, (1, side, side), dtype=np.uint16)
+    open_rpc_image(Path(tmp.name) / "scene.tif", scene_model(), pixels).close()
+    spots = np.random.default_rng(8).uniform(300, side - 300, (calls, 2))
+    requests = [("/chips/image", {"path": "inputs:scene.tif", "line": str(line),
+                                  "sample": str(sample), "zoom": "2"})
+                for line, sample in spots]  # fmt: skip
+    return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"side": side}, tmp.cleanup)
+
+
+@register(
+    "coordinator.ortho_chip",
+    "GET /chips/ortho: a 256 px view of a 4,000 px RGB orthophoto, through the HTTP app.",
+)
+def ortho_chip(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+    import rasterio  # noqa: PLC0415
+    import rasterio.warp  # noqa: PLC0415
+    from rasterio.transform import from_origin  # noqa: PLC0415
+
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+
+    side = 1000 if ctx.quick else 4000
+    calls = 5 if ctx.quick else 40
+    tmp = tempfile.TemporaryDirectory()
+    pixels = np.random.default_rng(7).integers(0, 255, (3, side, side), dtype=np.uint8)
+    with rasterio.open(Path(tmp.name) / "ortho.tif", "w", driver="GTiff", width=side,
+                       height=side, count=3, dtype="uint8", crs="EPSG:32636",
+                       transform=from_origin(700000.0, 3520000.0, 0.5, 0.5)) as dst:  # fmt: skip
+        dst.write(pixels)
+    east, north = np.random.default_rng(8).uniform(150, side * 0.5 - 150, (2, calls))
+    lons, lats = rasterio.warp.transform(
+        "EPSG:32636", "EPSG:4326", list(700000.0 + east), list(3520000.0 - north)
+    )
+    requests = [("/chips/ortho", {"path": "inputs:ortho.tif", "lon": str(lon), "lat": str(lat)})
+                for lon, lat in zip(lons, lats, strict=True)]  # fmt: skip
+    return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"side": side}, tmp.cleanup)
+
+
+@register(
+    "coordinator.locate",
+    "GET /locate: where an image's RPC puts a ground point, through the HTTP app.",
+)
+def locate(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+
+    from georeg.geometry.synthetic import open_rpc_image, scene_model  # noqa: PLC0415
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+
+    calls = 5 if ctx.quick else 100
+    model = scene_model()
+    tmp = tempfile.TemporaryDirectory()
+    open_rpc_image(Path(tmp.name) / "scene.tif", model, np.zeros((1, 64, 64), np.uint8)).close()
+    lines, samples = np.random.default_rng(8).uniform(0, 1000, (2, calls))
+    ground = model.image_to_ground(lines, samples, model.height_off)
+    spots = zip(ground.lon.tolist(), ground.lat.tolist(), strict=True)
+    requests = [("/locate", {"path": "inputs:scene.tif", "lon": str(lon), "lat": str(lat)})
+                for lon, lat in spots]  # fmt: skip
+    return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"calls": calls}, tmp.cleanup)
+
+
+def _tiles_around(kind: str, lon: float, lat: float, z: int, *, calls: int,
+                  query: dict[str, str]) -> list[tuple[str, dict[str, str]]]:  # fmt: skip
+    """``calls`` requests for the four zoom-``z`` tiles at (lon, lat), in turn."""
+    import math  # noqa: PLC0415
+
+    n = 1 << z
+    x0 = int((lon + 180) / 360 * n)
+    y0 = int((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * n)
+    return [(f"/tiles/{kind}/{z}/{x0 + k % 2}/{y0 + k // 2 % 2}.png", query)
+            for k in range(calls)]  # fmt: skip
+
+
+@register(
+    "coordinator.image_tile",
+    "GET /tiles/image: a 256 px map tile of an image orthorectified through its RPC over "
+    "a DEM (the before/after review), through the HTTP app.",
+)
+def image_tile(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+    import rasterio  # noqa: PLC0415
+
+    from georeg.geometry.synthetic import (  # noqa: PLC0415
+        SMALL_SCENE,
+        flat_heights,
+        open_rpc_image,
+        scene_model,
+    )
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+
+    calls = 4 if ctx.quick else 32
+    model = scene_model(scene=SMALL_SCENE)
+    tmp = tempfile.TemporaryDirectory()
+    pixels = np.random.default_rng(7).integers(0, 2048, (1, 1000, 1000), dtype=np.uint16)
+    open_rpc_image(Path(tmp.name) / "scene.tif", model, pixels).close()
+    dem = flat_heights(model).grid
+    rows, cols = dem.values.shape
+    with rasterio.open(Path(tmp.name) / "dem.tif", "w", driver="GTiff", width=cols,
+                       height=rows, count=1, dtype="float32", crs="EPSG:4326",
+                       transform=dem.transform) as dst:  # fmt: skip
+        dst.write(dem.values, 1)
+    query = {"image": "inputs:scene.tif", "dem": "inputs:dem.tif"}
+    requests = _tiles_around("image", model.lon_off, model.lat_off, 18, calls=calls, query=query)
+    return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"zoom": 18}, tmp.cleanup)
+
+
+@register(
+    "coordinator.geo_tile",
+    "GET /tiles/geo: a 256 px map tile of a georeferenced RGB orthophoto, warped to Web "
+    "Mercator (the before/after review's background), through the HTTP app.",
+)
+def geo_tile(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+    import rasterio  # noqa: PLC0415
+    from rasterio.transform import from_origin  # noqa: PLC0415
+
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+
+    calls = 4 if ctx.quick else 32
+    lon, lat = 35.0, 31.5
+    tmp = tempfile.TemporaryDirectory()
+    pixels = np.random.default_rng(7).integers(0, 255, (3, 2000, 2000), dtype=np.uint8)
+    origin = from_origin(lon - 0.01, lat + 0.01, 1e-5, 1e-5)
+    with rasterio.open(Path(tmp.name) / "ortho.tif", "w", driver="GTiff", width=2000,
+                       height=2000, count=3, dtype="uint8", crs="EPSG:4326", tiled=True,
+                       transform=origin) as dst:  # fmt: skip
+        dst.write(pixels)
+    requests = _tiles_around("geo", lon, lat, 17, calls=calls, query={"path": "inputs:ortho.tif"})
+    return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"zoom": 17}, tmp.cleanup)

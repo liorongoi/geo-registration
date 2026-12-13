@@ -1,0 +1,186 @@
+import { act, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { App } from "./App";
+import type { JobStatus, Listing } from "./api";
+
+// OpenLayers needs a real canvas; the map is checked in the browser, not here.
+vi.mock("./components/MapView", () => ({ MapView: () => null }));
+
+class FakeSource {
+  static OPEN = 1;
+  readyState = 1;
+  static last: FakeSource | null = null;
+  listeners = new Map<string, (e: MessageEvent) => void>();
+  onerror: (() => void) | null = null;
+  constructor(readonly url: string) {
+    FakeSource.last = this;
+  }
+  addEventListener(name: string, fn: (e: MessageEvent) => void) {
+    this.listeners.set(name, fn);
+  }
+  close() {}
+  emit(name: string, data: unknown) {
+    this.listeners.get(name)?.({ data: JSON.stringify(data) } as MessageEvent);
+  }
+}
+
+const listings: Record<string, Listing> = {
+  "inputs:": {
+    root: "inputs",
+    path: "",
+    folders: [{ name: "m1", path: "inputs:m1", size: 0 }],
+    files: [],
+    kinds: {},
+    cut: false,
+  },
+  "inputs:m1": {
+    root: "inputs",
+    path: "m1",
+    folders: [],
+    files: [
+      { name: "a.tif", path: "inputs:m1/a.tif", size: 1000 },
+      { name: "a_RPC.TXT", path: "inputs:m1/a_RPC.TXT", size: 10 },
+      { name: "b.tif", path: "inputs:m1/b.tif", size: 2000 },
+    ],
+    kinds: { "a.tif": "image", "a_RPC.TXT": "rpc", "b.tif": "image" },
+    cut: false,
+  },
+};
+
+let posted: unknown[] = [];
+
+function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
+  const url = new URL(input, "http://127.0.0.1");
+  const json = (body: unknown, status = 200) =>
+    Promise.resolve(new Response(JSON.stringify(body), { status }));
+  if (url.pathname === "/storage") return json({ roots: ["inputs"] });
+  if (url.pathname.startsWith("/storage/")) {
+    const key = `${url.pathname.slice(9)}:${url.searchParams.get("path") ?? ""}`;
+    return json(listings[key] ?? { detail: "no folder" }, listings[key] ? 200 : 404);
+  }
+  if (url.pathname === "/missions") {
+    posted.push(JSON.parse(String(init?.body)));
+    return json({ detail: ["inputs:m1/b.tif: no such file"] }, 422);
+  }
+  return json({ detail: "not found" }, 404);
+}
+
+beforeEach(() => {
+  posted = [];
+  localStorage.clear();
+  vi.stubGlobal("EventSource", FakeSource);
+  vi.stubGlobal("fetch", vi.fn(fakeFetch));
+  // jsdom has no modal dialogs
+  HTMLDialogElement.prototype.showModal = function (this: HTMLDialogElement) {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function (this: HTMLDialogElement) {
+    this.open = false;
+  };
+});
+afterEach(() => vi.unstubAllGlobals());
+
+describe("the workspace", () => {
+  it("shows every step at once and says what is still needed", () => {
+    render(<App />);
+    for (const step of ["Images", "Reference", "Accuracy", "Output"]) {
+      expect(screen.getByRole("heading", { name: new RegExp(step) })).toBeInTheDocument();
+    }
+    expect(screen.getByText(/Still needed/).parentElement).toHaveTextContent(
+      "your name (top right) · images · orthophoto · DEM tiles · supplier CE90 · output folder",
+    );
+    expect(screen.getByRole("button", { name: "Run mission" })).toBeDisabled();
+  });
+
+  it("builds a mission from picked files and shows the coordinator's refusal", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.type(screen.getByLabelText("Your name"), "lior");
+    await user.click(screen.getByRole("button", { name: "Add images" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(await within(dialog).findByRole("button", { name: "m1" }));
+    await within(dialog).findByText("a_RPC.TXT");
+    expect(within(dialog).getAllByRole("checkbox")).toHaveLength(2); // the RPC is not offered
+    await user.click(within(dialog).getByRole("button", { name: "Select all 2 here" }));
+    await user.click(within(dialog).getByRole("button", { name: "Add 2" }));
+    expect(screen.getByRole("list", { name: "2 images" })).toHaveTextContent("a.tif×b.tif×");
+
+    await user.click(screen.getByRole("button", { name: "Image to image" }));
+    await user.type(screen.getByLabelText("Supplier CE90"), "4.5");
+    expect(screen.getByText(/Still needed/).parentElement).toHaveTextContent(
+      "DEM tiles · output folder",
+    );
+
+    await user.click(screen.getByRole("button", { name: "Choose tiles" }));
+    let pick = await screen.findByRole("dialog");
+    await user.click(await within(pick).findByRole("button", { name: "m1" }));
+    await user.click(await within(pick).findByLabelText("b.tif"));
+    await user.click(within(pick).getByRole("button", { name: "Add 1" }));
+    await user.click(screen.getByRole("button", { name: "Choose folder" }));
+    pick = await screen.findByRole("dialog");
+    await user.click(await within(pick).findByRole("button", { name: "m1" }));
+    await within(pick).findByText("a.tif");
+    expect(within(pick).queryAllByRole("checkbox")).toHaveLength(0);
+    await user.click(within(pick).getByRole("button", { name: "Use this folder" }));
+
+    await user.click(screen.getByRole("button", { name: "Run mission" }));
+    expect(await screen.findByText("inputs:m1/b.tif: no such file")).toBeInTheDocument();
+    expect(posted).toEqual([
+      {
+        owner: "lior",
+        images: [{ path: "inputs:m1/a.tif" }, { path: "inputs:m1/b.tif" }],
+        ortho: null,
+        dem: ["inputs:m1/b.tif"],
+        output: "inputs:m1",
+        target_ce90_m: 3,
+        vendor_ce90_m: 4.5,
+      },
+    ]);
+  });
+
+  it("lets each user choose light, dark or the system's colours, and keeps the choice", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByRole("radio", { name: "Dark" }));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(localStorage.getItem("georeg.theme")).toBe("dark");
+    await user.click(screen.getByRole("radio", { name: "Auto" }));
+    expect(document.documentElement.dataset.theme).toBeUndefined();
+  });
+
+  it("shows live jobs with their progress and controls", () => {
+    render(<App />);
+    const job: JobStatus = {
+      job_id: "0123456789abcdef",
+      owner: "dana",
+      state: "running",
+      submitted_at: Date.now() / 1000 - 90,
+      position: 0,
+      progress: 0.5,
+      images: [
+        {
+          name: "WV3_P001",
+          state: "running",
+          stage: 0,
+          tasks_done: 1,
+          tasks_total: 2,
+          progress: 0.5,
+          message: "Matching tile 42 of 160",
+        },
+      ],
+      events: ["submitted by dana with 1 images", "admitted"],
+    };
+    expect(screen.getByText(/No jobs yet/)).toBeInTheDocument();
+    act(() => FakeSource.last?.emit("jobs", [job]));
+    const card = screen.getByRole("listitem", { name: "dana 01234567" });
+    expect(within(card).getByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
+    expect(card).toHaveTextContent("0 of 1 images done");
+    expect(card).toHaveTextContent("Matching tile 42 of 160");
+    expect(within(card).getByRole("button", { name: "Pause 01234567" })).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "Stop WV3_P001" })).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Live");
+    act(() => FakeSource.last?.emit("unavailable", { detail: "x" }));
+    expect(screen.getByRole("status")).toHaveTextContent("cannot be read");
+  });
+});

@@ -17,6 +17,22 @@ uv run pre-commit install     # format, lint, type-check and data guards on comm
 uv run pytest                 # unit tests
 ```
 
+## Web app
+
+The coordinator serves the web app at `http://127.0.0.1:8000/` (`georeg serve`). It is a
+React and TypeScript app in `web/`, built into the coordinator's package:
+
+```bash
+cd web
+npm ci
+npm run build      # into src/georeg/coordinator/static, served under /app/
+npm run dev        # or: a live-reloading copy on :5173, using the coordinator on :8000
+npm test && npm run lint && npm run typecheck && npm run format:check
+```
+
+It loads nothing from the internet but the map's online basemap tiles (for now);
+`georeg serve --no-basemap` turns those off for an air-gapped site.
+
 ## Performance benchmark and speed gate
 
 ```bash
@@ -48,6 +64,8 @@ See [docs/benchmark-data.md](docs/benchmark-data.md).
 | `src/georeg/bench/` | Benchmark harness, baselines, 10% gate, CLI |
 | `src/georeg/data/` | Dataset manifests and verified downloads |
 | `src/georeg/connectors/` | External sources (generic STAC API so far) |
+| `src/georeg/coordinator/` | The job API, and the web app's server side |
+| `web/` | The web app (React, TypeScript) |
 | `benchmarks/` | Baselines per machine and dataset manifests |
 | `tools/` | CI gate scripts (coverage per path, licences) |
 | `docs/adr/` | Architecture decision records |
