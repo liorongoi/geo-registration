@@ -93,20 +93,30 @@ class Gcps:
     height: F64
     sigma_m: F64
     source: tuple[Source, ...]
-    check: np.ndarray
+    use: tuple[Use, ...]
     source_name: tuple[str, ...]
-    #: Points the operator switched off (``use`` = ``off``): neither control nor check.
-    off: np.ndarray
 
     @property
     def count(self) -> int:
         return len(self.ids)
 
+    def _is(self, use: Use) -> np.ndarray:
+        return np.array([u is use for u in self.use], dtype=bool)
+
     @property
     def control(self) -> np.ndarray:
-        """Which points are control points (the others are check points or off)."""
-        out: np.ndarray = ~(self.check | self.off)
-        return out
+        """Which points are control points."""
+        return self._is(Use.CONTROL)
+
+    @property
+    def check(self) -> np.ndarray:
+        """Which points are check points."""
+        return self._is(Use.CHECK)
+
+    @property
+    def off(self) -> np.ndarray:
+        """Which points the operator switched off: neither control nor check."""
+        return self._is(Use.OFF)
 
     @property
     def has_control(self) -> bool:
@@ -254,8 +264,8 @@ def _columns(points: list[list[object]]) -> Gcps:
         return np.array(cols[i], dtype=np.float64)
 
     return Gcps(tuple(map(str, cols[0])), num(1), num(2), num(3), num(4), num(5), num(6),
-                tuple(Source(s) for s in cols[7]), np.array([u is Use.CHECK for u in cols[8]]),
-                tuple(map(str, cols[9])), np.array([u is Use.OFF for u in cols[8]]))  # fmt: skip
+                tuple(Source(s) for s in cols[7]), tuple(cols[8]),
+                tuple(map(str, cols[9])))  # fmt: skip
 
 
 def read_gcps(path: Path, images: Iterable[str]) -> dict[str, Gcps]:
@@ -308,8 +318,7 @@ def report_gcps(gcps: Gcps, check: GcpCheck) -> dict[str, object]:
     from georeg.qa.report import finite  # noqa: PLC0415 (no JSON NaN)
 
     points = [
-        {"id": gcps.ids[k],
-         "use": "off" if gcps.off[k] else "check" if gcps.check[k] else "control",
+        {"id": gcps.ids[k], "use": gcps.use[k].value,
          "source": gcps.source[k].value, "source_name": gcps.source_name[k] or None,
          "accuracy_m": float(gcps.sigma_m[k]),
          "residual_m": {"sample": finite(float(check.residuals_m[k, 1])),
@@ -317,7 +326,7 @@ def report_gcps(gcps: Gcps, check: GcpCheck) -> dict[str, object]:
          "outlier": bool(check.outlier[k])}
         for k in range(gcps.count)
     ]  # fmt: skip
-    off = int(gcps.off.sum())
-    return {"control": gcps.count - check.checks - off, "check": check.checks, "off": off,
+    return {"control": int(gcps.control.sum()), "check": check.checks,
+            "off": int(gcps.off.sum()),
             "check_ce90_m": finite(check.ce90_m), "check_rmse_m": finite(check.rmse_m),
             "outliers": int((check.outlier & ~gcps.off).sum()), "points": points}  # fmt: skip

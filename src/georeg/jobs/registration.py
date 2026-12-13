@@ -51,7 +51,7 @@ from georeg.jobs.model import Lease, Resource
 from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
 from georeg.jobs.worker import Handler, PermanentTaskError, TaskContext
-from georeg.matching.route import MATCHERS, JobRoute, Route, choose_route
+from georeg.matching.route import JobRoute, choose_route
 from georeg.pairs import PairImage, match_pair, pair_grid
 from georeg.parsers.metadata import image_band, read_metadata
 from georeg.parsers.rpc import (
@@ -65,7 +65,6 @@ from georeg.parsers.rpc import (
 from georeg.parsers.rpc_dimap import RPC_XML_NAME
 from georeg.parsers.rpc_write import IMAGE_COPY, RpcFormat, check_image_copy, format_for, write_rpc
 from georeg.pipeline import (
-    GCP_ONLY,
     NO_REDUNDANCY,
     RegisterParams,
     RegisterResult,
@@ -291,14 +290,14 @@ class MissionTasks:
             atomic_write(work / OWN_REPORT, lambda p: p.write_text(text))
         atomic_write(work / "report.json", lambda p: p.write_text(text))
         ce90 = "no CE90" if out["ce90_m"] is None else f"CE90 {out['ce90_m']:.2f} m"
-        how = f"{result.route} route, {result.matcher}"
+        how = f"{result.route} route, {result.fitted_by}"
         joint = " (joint)" if adjustment else ""
         self.orchestrator.log(job_id, f"{name}: graded {out['grade']}{joint}, {ce90} ({how})")
         self.audit.record(worker_actor(lease.worker), "image.graded",
                           subject={"job_id": job_id, "image": name},
                           detail={"grade": out["grade"], "ce90_m": out["ce90_m"],
                                   "joint": bool(adjustment), "route": result.route,
-                                  "matcher": result.matcher})  # fmt: skip
+                                  "matcher": result.fitted_by})  # fmt: skip
 
     def _keep_for_block(  # noqa: PLR0917 (the image's run)
         self,
@@ -325,7 +324,8 @@ class MissionTasks:
         resolve = self.roots.resolve
         partners = _pairs_of(m.images, img)
         if route is None:
-            route = _route_of(result.route, result.matcher, m, _device(ctx.resource))
+            route = choose_route(_device(ctx.resource) or select_device(), result.route,
+                                 result.matcher)  # fmt: skip
         with open_image(resolve(img.path)) as src:
             me = PairImage(src, model, result.band)
             for n, other in enumerate(partners):
@@ -387,7 +387,7 @@ class MissionTasks:
                 result = relative(image, me.model, ties, dem_le90_m=own["dem_le90_m"],
                                   vendor_ce90_m=m.vendor_ce90(img), eros_c=img.eros_c,
                                   params=params, route=own["route"],
-                                  matcher=own["matcher"])  # fmt: skip
+                                  matcher=own["route_matcher"])  # fmt: skip
             else:
                 ctx.report(0.2, "reading the heights")
                 heights = footprint_heights(image, me.model, [resolve(d) for d in m.dem],
@@ -399,8 +399,7 @@ class MissionTasks:
                                  vendor_ce90_m=m.vendor_ce90(img), held=me.held,
                                  shift_only=me.shift_only, eros_c=img.eros_c,
                                  params=params, device=_device(ctx.resource),
-                                 route=own["route"], matcher=own["matcher"],
-                                 family=_gcp_family(own["route"], own["matcher"], m),
+                                 route=own["route"], matcher=own["route_matcher"],
                                  gcps=self.gcps(m, lease.job_id).get(img.name))  # fmt: skip
         except ValueError as exc:
             log(f"{img.name}: the joint correction could not be checked ({exc}); {stands}")
@@ -550,20 +549,3 @@ class MissionTasks:
                 "coverage": made.coverage, "resampling": "cubic",
                 "outside": "mask" if nodata is None else "nodata", "nodata": nodata,
                 "format": layout}  # fmt: skip
-
-
-def _route_of(route: str, matcher: str, m: Mission, dev: ComputeDevice | None) -> JobRoute:
-    """The route (and matcher) an image's result came from; for a fit to GCPs alone, the
-    mission's own choice, as its run took it."""
-    asked = m.matcher if matcher == GCP_ONLY else matcher
-    return choose_route(dev or select_device(), route, asked)
-
-
-def _gcp_family(route: str, matcher: str, m: Mission) -> str | None:
-    """For a fit to GCPs alone, the family of the matcher the mission chose (the one its
-    run checked with); None otherwise (the matcher names it). By the table, not the
-    device: a GPU-route image may be checked on a CPU worker."""
-    if matcher != GCP_ONLY:
-        return None
-    offered = MATCHERS[Route(route)]
-    return offered[m.matcher if m.matcher in offered else next(iter(offered))].family

@@ -38,7 +38,6 @@ from georeg.compute.device import ComputeDevice, select_device
 from georeg.gcp import Gcps, check_gcps, report_gcps
 from georeg.geometry._kernels import F32, F64
 from georeg.geometry.bias import (
-    MIN_POINTS,
     OUTLIER_THRESHOLDS,
     AdjustedRpc,
     BiasFit,
@@ -226,6 +225,15 @@ class RegisterResult:
     #: The QA JSON's entry for the operator's GCPs (:func:`georeg.gcp.report_gcps`), when
     #: the image has any.
     gcps: dict[str, object] | None = None
+    #: Fitted to the operator's GCPs alone (``matcher`` still names the route's matcher,
+    #: whose family chose the verifier).
+    gcp_only: bool = False
+
+    @property
+    def fitted_by(self) -> str:
+        """What the correction was fitted from, for the operator: the matcher, or
+        :data:`GCP_ONLY`."""
+        return GCP_ONLY if self.gcp_only else self.matcher
 
 
 @dataclass(frozen=True, slots=True)
@@ -830,8 +838,7 @@ def _register_with(
 ) -> RegisterResult:
     """:func:`register` with one matcher route."""
     scope = params.scope
-    # GCPs alone: the report says so (the family still picks the verifier's other one).
-    how = (job.route.value, GCP_ONLY if gcp_only else job.matcher, job.family)
+    how = (job.route.value, job.matcher, job.family)
     with _Run.open(how, image, ortho, heights, model, params, dev, vendor_ce90_m,
                    eros_c, le90, gcps) as run:  # fmt: skip
         params, grid = run.params, run.grid
@@ -859,17 +866,17 @@ def _register_with(
             train = dataclasses.replace(train, score=train.score * w)
         # GCPs alone: as few as fix the model will do, flagged. (With automatic matching an
         # empty match falls back to the next matcher instead.)
-        exact = gcp_only
-        fitted = _fit(model, train, params.huber_px, exact=exact) if train.count else None
+        fitted = _fit(model, train, params.huber_px, exact=gcp_only) if train.count else None
         result = run.grade(fitted, train, int(held.sum()), block_sets, regular, ar, dense)
-        if exact and fitted is not None:
-            order = BiasOrder.SHIFT if fitted[1] else BiasOrder.AFFINE
-            if train.count < MIN_POINTS[order]:
-                note = (f"{NO_REDUNDANCY}: {train.count} control point(s) fix the "
-                        f"{order.value} model exactly, so the fit cannot show a mis-click; "
-                        "check points or the orthophoto check are its only test")  # fmt: skip
-                result = dataclasses.replace(result, warnings=(*result.warnings, note))
-        return result
+        if not gcp_only:
+            return result
+        notes = result.warnings
+        if fitted is not None and fitted[0].exact:
+            order = "shift" if fitted[1] else "affine"
+            notes += (f"{NO_REDUNDANCY}: {train.count} control point(s) fix the {order} "
+                      "model exactly, so the fit cannot show a mis-click; check points or "
+                      "the orthophoto check are its only test",)  # fmt: skip
+        return dataclasses.replace(result, gcp_only=True, warnings=notes)
 
 
 def _in_aoi(tp: TiePoints, ar: AoiRaster | None, scope: RpcScope) -> TiePoints:
@@ -895,7 +902,6 @@ def regrade(  # noqa: PLR0917 (the image and its fit)
     device: ComputeDevice | None = None,
     route: str = Route.CPU.value,
     matcher: str = "cfog",
-    family: str | None = None,
     gcps: Gcps | None = None,
 ) -> RegisterResult:
     """Check and grade a correction ``fit`` of ``image`` found elsewhere (the joint
@@ -908,7 +914,7 @@ def regrade(  # noqa: PLR0917 (the image and its fit)
     if params.scope is not RpcScope.IMAGE:
         raise ValueError("a joint correction is graded over the whole image")
     dev = device or select_device()
-    how = (route, matcher, family or MATCHERS[Route(route)][matcher].family)
+    how = (route, matcher, MATCHERS[Route(route)][matcher].family)
     le90 = scene_dem_le90_m(heights.grid.steep_share(params.steep_grade), params)
     with _Run.open(how, image, ortho, heights, model, params, dev, vendor_ce90_m,
                    eros_c, le90, gcps) as run:  # fmt: skip

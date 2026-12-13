@@ -95,7 +95,9 @@ def report(image: Path, result: RegisterResult, target_m: float) -> dict[str, An
         "held_out": result.held_out,
         "gsd_m": finite(result.gsd_m),
         "route": result.route,
-        "matcher": result.matcher,
+        "matcher": result.fitted_by,
+        # The route's matcher: its family chose the verifier (the joint check uses it too).
+        "route_matcher": result.matcher,
         "aoi": _aoi(result.aoi),
         "sensor": _sensor(result),
         "band": list(result.band) if isinstance(result.band, tuple) else result.band,
