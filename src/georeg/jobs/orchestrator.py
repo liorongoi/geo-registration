@@ -113,6 +113,10 @@ class Orchestrator(Protocol):
         """Add a line to the job's event log (FR-PRG-004)."""
         ...
 
+    def events(self, prefix: str) -> list[tuple[str, str]]:
+        """``(job id, event)`` for every job's events starting with ``prefix``."""
+        ...
+
     def payload(self, job_id: str) -> str:
         """The payload the job was submitted with (see :class:`JobSpec`)."""
         ...

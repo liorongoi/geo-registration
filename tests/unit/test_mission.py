@@ -21,7 +21,7 @@ from rasterio.errors import NotGeoreferencedWarning
 from rasterio.transform import from_origin
 
 from georeg import cli
-from georeg.audit import MemoryAuditLog, anchors_in_events
+from georeg.audit import ANCHOR_EVENT, AuditLog, FileAuditLog, MemoryAuditLog, anchors_in_events
 from georeg.coordinator.api import create_app, missing_files
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
@@ -316,10 +316,10 @@ def _assert_model(model: RpcModel) -> None:
     assert np.hypot(got[0] - want[0], got[1] - want[1]).max() < 0.1
 
 
-def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path) -> None:
+def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path, tmp_path: Path) -> None:
     q = MemoryOrchestrator()
     job_id = _submit(q, roots)
-    audit = MemoryAuditLog()
+    audit = FileAuditLog(tmp_path / "audit.jsonl")
     _run(q, MissionTasks(q, roots, audit))
     status = q.status(job_id)
     assert status.state is JobState.DONE
@@ -337,7 +337,7 @@ def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path) -> None:
     assert (qa["grade"], qa["verified"], qa["matcher"]) == ("A", True, "sift")
     # The audit log's head is anchored in the report and in the job's events, and found.
     assert f"audit head {qa['audit']['head']}" in status.events
-    assert audit.verify(anchors_in_events([(job_id, status.events)])).anchors == 2
+    assert audit.verify(anchors_in_events(q.events(ANCHOR_EVENT))).anchors == 2
     assert qa["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
     assert qa["rpc_out"]["native"] is None
     assert qa["rpc_out"]["rpb"]["path"] == f"outputs:runs/{job_id}/eo/eo.RPB"
@@ -1133,6 +1133,27 @@ def test_an_aoi_mission_registers_each_area_of_each_image(roots: StorageRoots, s
         assert np.abs(got_s[inside] + c0 - want_s[inside]).max() < 0.3
         assert (out / name / f"{name}.RPB").exists()
         assert qa["ortho_out"]["path"].endswith(f"{name}_ortho.tif")
+
+
+class _Unreadable(FileAuditLog):
+    def head(self) -> str:
+        raise OSError("the log's disk is gone")
+
+
+@pytest.mark.parametrize("kind", ["memory", "unreadable"])
+def test_an_export_is_not_anchored_to_a_log_lost_or_unread(
+    roots: StorageRoots, share: Path, tmp_path: Path, kind: str
+) -> None:
+    """A log kept in memory dies with the process, so its head is not noted; a log that
+    cannot be read does not fail the export."""
+    q = MemoryOrchestrator()
+    audit: AuditLog = MemoryAuditLog() if kind == "memory" else _Unreadable(tmp_path / "a.jsonl")
+    job_id = _submit(q, roots, images=list(EO_ONLY))
+    _run(q, MissionTasks(q, roots, audit))
+    assert q.status(job_id).state is JobState.DONE
+    qa = json.loads((roots.resolve("outputs:runs") / job_id / "eo" / "eo_qa.json").read_text())
+    assert "audit" not in qa
+    assert q.events(ANCHOR_EVENT) == []
 
 
 def test_an_aoi_focus_mission_writes_the_rpc_files_only(roots: StorageRoots, share: Path) -> None:

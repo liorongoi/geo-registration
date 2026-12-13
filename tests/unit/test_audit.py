@@ -285,8 +285,8 @@ def test_nothing_classified_reaches_the_log(client: TestClient, log: MemoryAudit
 
 def test_anchors_are_read_from_events_and_reports(tmp_path: Path) -> None:
     h1, h2 = "a" * 64, "b" * 64
-    events = [("j1", ["queued", f"{ANCHOR_EVENT}{h1}", f"{ANCHOR_EVENT}not-a-hash"]),
-              ("j2", [])]  # fmt: skip
+    events = [("j1", f"{ANCHOR_EVENT}{h1}"), ("j1", f"{ANCHOR_EVENT}not-a-hash"),
+              ("j2", "queued")]  # fmt: skip
     assert anchors_in_events(events) == {h1: "job j1"}
     runs = tmp_path / "runs" / "j1" / "eo"
     runs.mkdir(parents=True)
@@ -295,9 +295,9 @@ def test_anchors_are_read_from_events_and_reports(tmp_path: Path) -> None:
     (runs / "bad_qa.json").write_text("{not json")
     (runs / "evil_qa.json").write_text(json.dumps({"audit": {"head": ["x"]}}))
     assert anchors_in_reports([tmp_path / "runs"]) == {h2: "eo_qa.json"}
-    assert anchors_in_reports([runs / "eo_qa.json", tmp_path / "missing_qa.json"]) == {
-        h2: "eo_qa.json"
-    }
+    assert anchors_in_reports([runs / "eo_qa.json"]) == {h2: "eo_qa.json"}
+    with pytest.raises(ValueError, match="no such report or folder: outptus"):
+        anchors_in_reports([tmp_path / "outptus"])  # a typo must not pass as "0 anchors"
 
 
 def test_the_command_checks_the_reports_anchors(
@@ -314,3 +314,16 @@ def test_the_command_checks_the_reports_anchors(
     FileAuditLog(path).record("lior", "job.submit")
     assert main(["audit-verify", "--audit-file", str(path), "--reports", str(tmp_path)]) == 2
     assert "eo_qa.json (anchor" in capsys.readouterr().out
+
+
+def test_the_api_checks_the_anchors_in_the_job_events(log: MemoryAuditLog) -> None:
+    q = MemoryOrchestrator()
+    client = TestClient(api.create_app(q, audit=log), base_url="http://127.0.0.1:8000")
+    job_id = client.post("/jobs", json=_job()).json()["job_id"]
+    q.log(job_id, f"{ANCHOR_EVENT}{log.head()}")
+    check = client.get("/audit/verify").json()
+    assert (check["intact"], check["anchors"]) == (True, 1)
+    q.log(job_id, f"{ANCHOR_EVENT}{'c' * 64}")  # a head this log never held
+    check = client.get("/audit/verify").json()
+    assert (check["intact"], check["broken_at"]) == (False, f"job {job_id} (anchor cccccccccccc)")
+    assert log.entries()[0].outcome == "failed"

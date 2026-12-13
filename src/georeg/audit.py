@@ -190,6 +190,8 @@ class AuditLog:
     ``_write`` and ``_read``."""
 
     _head: str = GENESIS
+    #: Whether the store keeps every entry for good, so that its head is worth anchoring.
+    durable: bool = True
 
     def __init__(self, wall: Callable[[], float] = time.time) -> None:
         self._wall = wall
@@ -272,6 +274,8 @@ class AuditLog:
 class NullAuditLog(AuditLog):
     """Keeps nothing: for a worker or task runner given no log."""
 
+    durable = False
+
     def _write(self, entry: Entry) -> None:
         pass
 
@@ -287,7 +291,9 @@ def _matches(e: Entry, action: str | None, since: float | None) -> bool:
 
 
 class MemoryAuditLog(AuditLog):
-    """The newest ``keep`` entries, in memory: lost with the process."""
+    """The newest ``keep`` entries, in memory: lost with the process (not anchored)."""
+
+    durable = False
 
     def __init__(self, wall: Callable[[], float] = time.time, keep: int = MAX_READ) -> None:
         super().__init__(wall)
@@ -495,21 +501,24 @@ ANCHOR_EVENT: Final = "audit head "
 _HASH = re.compile(r"[0-9a-f]{64}")
 
 
-def anchors_in_events(jobs: Iterable[tuple[str, Iterable[str]]]) -> dict[str, str]:
-    """The anchors noted in jobs' event logs: ``(job id, events)`` pairs."""
+def anchors_in_events(events: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """The anchors noted in jobs' event logs: ``(job id, event)`` pairs, as
+    ``Orchestrator.events(ANCHOR_EVENT)`` gives them."""
     found = {}
-    for job_id, events in jobs:
-        for ev in events:
-            if ev.startswith(ANCHOR_EVENT) and _HASH.fullmatch(h := ev[len(ANCHOR_EVENT) :]):
-                found[h] = f"job {job_id}"
+    for job_id, ev in events:
+        if ev.startswith(ANCHOR_EVENT) and _HASH.fullmatch(h := ev[len(ANCHOR_EVENT) :]):
+            found[h] = f"job {job_id}"
     return found
 
 
 def anchors_in_reports(paths: Iterable[Path]) -> dict[str, str]:
     """The anchors in QA reports: each path a ``*_qa.json`` or a folder searched for them.
-    A report without one, or not JSON, is passed over."""
+    A report without one, or not JSON, is passed over; a path that is not there is an error
+    (a check that found nothing to check must not pass for one that found nothing wrong)."""
     found = {}
     for p in paths:
+        if not p.exists():
+            raise ValueError(f"no such report or folder: {p.name}")
         for qa in sorted(p.rglob("*_qa.json")) if p.is_dir() else [p]:
             try:
                 h = json.loads(qa.read_text(encoding="utf-8"))["audit"]["head"]
