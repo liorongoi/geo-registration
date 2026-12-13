@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import functools
 import math
+import os
 import threading
 from collections.abc import Callable
 from typing import Any
 
 import numba
 import numpy as np
+from numba.np.ufunc.parallel import threading_layer
 from numpy.typing import ArrayLike, NDArray
 
 F64 = NDArray[np.float64]
@@ -20,23 +21,46 @@ Bool = NDArray[np.bool_]
 # the kernels skip the per-division checks. No nogil: the kernels already use every core.
 _PARALLEL = numba.njit(parallel=True, cache=True, error_model="numpy")
 
-#: One parallel kernel runs at a time in the process. Numba's "workqueue" threading layer
-#: (the only one on macOS without OpenMP or TBB) aborts the whole process when two threads
-#: launch parallel kernels at once, as a server's request threads, or a job's worker
-#: threads, would. Holding the GIL does not prevent it.
+#: One parallel kernel runs at a time in the process on Numba's "workqueue" threading layer
+#: (the only one on macOS without OpenMP or TBB): it aborts the whole process when two
+#: threads launch parallel kernels at once, as a server's request threads would. Holding
+#: the GIL does not prevent it. OpenMP and TBB are thread-safe and run without the lock.
 PARALLEL_LOCK = threading.Lock()
+#: Whether kernels take the lock: unknown (None) until the first launch picks the layer.
+_take_lock: bool | None = None
+
+
+def _reset_lock_in_child() -> None:
+    global PARALLEL_LOCK  # noqa: PLW0603 (a forked child must not inherit a held lock)
+    PARALLEL_LOCK = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_reset_lock_in_child)
+
+
+def _workqueue() -> bool:
+    try:
+        return bool(threading_layer() == "workqueue")  # type: ignore[no-untyped-call]
+    except ValueError:  # no parallel launch happened (NUMBA_DISABLE_JIT)
+        return False
 
 
 def JIT(kernel: Callable[..., Any]) -> Callable[..., Any]:  # noqa: N802 (a decorator's name)
-    """Compile ``kernel`` as a parallel Numba kernel that runs under :data:`PARALLEL_LOCK`.
-    Call it from Python only, not from another kernel."""
+    """Compile ``kernel`` as a parallel Numba kernel that runs under :data:`PARALLEL_LOCK`
+    on the workqueue layer. Call it from Python only, not from another kernel."""
     compiled = _PARALLEL(kernel)
 
-    @functools.wraps(kernel)
-    def run(*args: Any) -> Any:
+    def run(*args: Any, **kwargs: Any) -> Any:
+        global _take_lock  # noqa: PLW0603 (decided once, at the first launch)
+        if _take_lock is False:
+            return compiled(*args, **kwargs)
         with PARALLEL_LOCK:
-            return compiled(*args)
+            out = compiled(*args, **kwargs)
+            if _take_lock is None:
+                _take_lock = _workqueue()
+            return out
 
+    run.__doc__ = kernel.__doc__
     return run
 
 

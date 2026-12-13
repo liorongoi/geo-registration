@@ -7,7 +7,12 @@ import subprocess
 import sys
 import textwrap
 
+import numba
+import numpy as np
 import pytest
+
+from georeg.geometry import _kernels
+from georeg.preprocess import radiometry
 
 # Eight threads launch one parallel kernel at once, as a server's tile requests do.
 _CONCURRENT = textwrap.dedent("""
@@ -34,10 +39,18 @@ _CONCURRENT = textwrap.dedent("""
 def test_parallel_kernels_survive_concurrent_threads_on_the_workqueue_layer() -> None:
     # The workqueue layer is the only one on macOS without OpenMP or TBB, and it aborts
     # the process on concurrent launches unless the kernels take turns.
-    env = os.environ | {"NUMBA_THREADING_LAYER": "workqueue"}
+    env = os.environ | {"NUMBA_THREADING_LAYER": "workqueue", "NUMBA_NUM_THREADS": "4"}
     done = subprocess.run(  # noqa: S603 (this interpreter, a fixed script)
         [sys.executable, "-c", _CONCURRENT], env=env, capture_output=True, text=True,
-        timeout=600, check=False,
+        timeout=120, check=False,
     )  # fmt: skip
     assert done.returncode == 0, done.stderr[-2000:]
     assert done.stdout.strip() == "workqueue"
+
+
+def test_parallel_kernels_skip_the_lock_on_a_thread_safe_layer() -> None:
+    # The first launch decides; the suite's layer here is whatever Numba picked.
+    img = np.ones((4, 4), np.float32)
+    radiometry._stretch(img, 0.0, 1.0, np.empty_like(img))
+    expected = os.environ.get("NUMBA_DISABLE_JIT") != "1" and numba.threading_layer() == "workqueue"
+    assert _kernels._take_lock is expected
