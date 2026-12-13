@@ -45,12 +45,14 @@ from georeg.jobs import (
     Worker,
     registration,
 )
-from georeg.jobs.mission import EXPORT, REGISTER, Mission
+from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission
 from georeg.jobs.registration import MissionTasks, _device, native_rpc
 from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
 from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc, rpc_to_text
 from georeg.parsers.rpc_write import RpcFormat, rpc_to_rpb
 from georeg.pipeline import RegisterParams
+from georeg.qa.grade import Grade
+from georeg.qa.metrics import CE90_PER_SIGMA, LE90_PER_SIGMA
 from georeg.settings import MemorySettings, Settings, SettingsStore
 
 # ------------------------------------------------------------------------ storage roots
@@ -159,8 +161,11 @@ def test_a_mission_becomes_a_job() -> None:
     spec = m.job_spec()
     assert spec.owner == "ana"
     assert [i.name for i in spec.images] == ["eo1", "eo1-b", "eo2"]
-    stages = [(s.kind, s.resource) for s in spec.images[0].stages]
-    assert stages == [(REGISTER, Resource.GPU_PREFERRED), (EXPORT, Resource.CPU)]
+    stages = [(s.kind, s.resource, s.whole_job) for s in spec.images[0].stages]
+    # Several images: adjusted together by default (SRS FR-ENG-003).
+    assert stages == [(REGISTER, Resource.GPU_PREFERRED, False), (ADJUST, Resource.CPU, True),
+                      (EXPORT, Resource.CPU, True)]  # fmt: skip
+    assert m.joint
     assert Mission.model_validate_json(spec.payload) == m
     assert m.vendor_ce90(m.image("eo1")) == 10.0
     assert m.vendor_ce90(m.image("eo2")) == 5.0
@@ -171,6 +176,12 @@ def test_a_mission_becomes_a_job() -> None:
                          ("auto", Resource.GPU_PREFERRED)):  # fmt: skip
         spec = Mission.model_validate(_mission(route=route)).job_spec()
         assert spec.images[0].stages[0].resource is where
+    one = Mission.model_validate(_mission())  # one image: nothing to adjust it with
+    assert not one.joint
+    assert [s.kind for s in one.job_spec().images[0].stages] == [REGISTER, EXPORT]
+    alone = m.model_copy(update={"adjustment": "image"})
+    assert not alone.joint
+    assert Mission.model_validate(_mission(adjustment="joint")).joint
 
 
 @pytest.mark.parametrize(
@@ -190,6 +201,7 @@ def test_a_mission_becomes_a_job() -> None:
         ({"ortho": "refs:../x.tif"}, "'..' parts"),
         ({"dem": []}, "at least 1"),
         ({"route": "tpu"}, "route"),
+        ({"adjustment": "bundle"}, "adjustment"),
         ({"matcher": "Robust Matcher"}, "pattern"),
         ({"extra": 1}, "Extra inputs"),
         ({"owner": "a\nb"}, "pattern"),
@@ -278,7 +290,8 @@ EO_ONLY = ({"path": "inputs:eo.tif"},)
 def _submit(q: Orchestrator, roots: StorageRoots, **kw: Any) -> str:
     roots.folder("outputs").mkdir(exist_ok=True)
     images = [{"path": "inputs:eo.tif"}, {"path": "inputs:side.tif", "name": "side"}]
-    m = Mission.model_validate(_mission(images=images, route="cpu", matcher="sift") | kw)
+    m = Mission.model_validate(_mission(images=images, route="cpu", matcher="sift",
+                                        adjustment="image") | kw)  # fmt: skip
     return q.submit(m.job_spec())
 
 
@@ -332,6 +345,107 @@ def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path) -> None:
     assert sorted(p.name for p in (out / "side").iterdir()) == ["side.RPB", "side_qa.json"]
     _assert_corrected(out / "side" / "side.RPB", share)
     assert any("eo: graded A, CE90" in e and "(cpu route, sift)" in e for e in status.events)
+
+
+def test_a_joint_mission(roots: StorageRoots, share: Path) -> None:
+    """Two images of one ground, adjusted together: tie points between them join their
+    control, and each correction is checked and graded as an image's own fit is."""
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, adjustment=None)  # two images: joint by default
+    _run(q, MissionTasks(q, roots))
+    status = q.status(job_id)
+    assert [i.state for i in status.images] == [ImageState.SUCCEEDED] * 2
+    out = roots.resolve("outputs:runs") / job_id
+    for name in ("eo", "side"):
+        qa = json.loads((out / name / f"{name}_qa.json").read_text())
+        adj = qa["adjustment"]
+        assert (adj["mode"], adj["images"], adj["converged"]) == ("joint", 2, True)
+        assert adj["tie_points"] > 100
+        assert adj["own_fit"]["grade"] == "A"
+        assert (qa["grade"], qa["verified"]) == ("A", True)
+        assert qa["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
+        assert qa["bias"]["samp"][0] == pytest.approx(2.0, abs=0.05)
+    _assert_corrected(out / "side" / "side.RPB", share)
+    assert any("eo: graded A (joint)" in e for e in status.events)
+
+
+def test_a_joint_correction_that_grades_worse_leaves_the_own_fit(
+    roots: StorageRoots, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The joint correction is kept only when it ranks at least as well as the image's own
+    fit; a GPU-matched image is checked on a CPU worker by family alone."""
+    real = registration.regrade
+    seen: list[tuple[str, str]] = []
+
+    def worse(*a: Any, **kw: Any) -> Any:
+        seen.append((kw["route"], kw["matcher"]))
+        r = real(*a, **kw)
+        return dataclasses.replace(r, grade=dataclasses.replace(r.grade, grade=Grade.D))
+
+    monkeypatch.setattr(registration, "regrade", worse)
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, adjustment="joint")
+    _run(q, MissionTasks(q, roots))
+    out = roots.resolve("outputs:runs") / job_id
+    qa = json.loads((out / "eo" / "eo_qa.json").read_text())
+    assert (qa["grade"], qa["adjustment"]["mode"]) == ("A", "image")  # its own fit stands
+    assert qa["rpc_out"]["rpb"] is not None
+    assert seen == [("cpu", "sift")] * 2
+    events = q.status(job_id).events
+    assert any("joint correction graded D, its own fit A" in e for e in events)
+
+
+def test_the_block_takes_finished_images_graded_a_to_c(tmp_path: Path) -> None:
+    """An image whose register did not finish, or that graded D or F, stays out."""
+    from georeg.jobs.joint import OWN_REPORT, clear_member, keep_member, members  # noqa: PLC0415
+    from georeg.pipeline import TiePoints  # noqa: PLC0415
+
+    tp = TiePoints(*(np.arange(3.0) for _ in range(8)))
+    for name, grade in (("a", "A"), ("b", "D"), ("c", None), ("d", "C")):
+        keep_member(tmp_path / name, MODEL, tp, held=1, shift_only=False, vendor_ce90_m=10.0,
+                    gsd_m=1.0, dem_le90_m=4.0)  # fmt: skip
+        if grade is not None:
+            (tmp_path / name / OWN_REPORT).write_text(json.dumps({"grade": grade}))
+    block = members({n: tmp_path / n for n in "abcde"})
+    assert [b.name for b in block] == ["a", "d"]
+    assert block[0].prior_px == pytest.approx(10.0 / CE90_PER_SIGMA)
+    assert block[0].height_sigma_m == pytest.approx(4.0 / LE90_PER_SIGMA)
+    clear_member(tmp_path / "a")
+    assert [b.name for b in members({n: tmp_path / n for n in "ad"})] == ["d"]
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 7, 50])
+def test_each_pair_is_matched_once_and_the_work_is_shared(n: int) -> None:
+    m = Mission.model_validate(_mission(images=[{"path": f"inputs:i{k}.tif"}
+                                                for k in range(n)]))  # fmt: skip
+    pairs = [frozenset((a.name, b.name)) for a in m.images
+             for b in registration._pairs_of(m.images, a)]  # fmt: skip
+    assert len(pairs) == len(set(pairs)) == n * (n - 1) // 2
+    loads = [len(registration._pairs_of(m.images, a)) for a in m.images]
+    assert max(loads, default=0) <= n // 2
+
+
+def test_the_block_is_solved_once_per_job(
+    roots: StorageRoots, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from georeg.jobs import joint  # noqa: PLC0415
+
+    calls: list[int] = []
+    real = joint.solve
+
+    def counted(*a: Any, **kw: Any) -> Any:
+        calls.append(1)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(joint, "solve", counted)
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, adjustment="joint")
+    _run(q, MissionTasks(q, roots))
+    assert calls == [1]  # the second image's adjust task read the first one's
+    out = roots.resolve("outputs:runs") / job_id
+    for name in ("eo", "side"):
+        qa = json.loads((out / name / f"{name}_qa.json").read_text())
+        assert qa["adjustment"]["mode"] == "joint"
 
 
 def test_an_orthorectified_copy(roots: StorageRoots, share: Path) -> None:

@@ -18,6 +18,8 @@ from georeg.geometry._kernels import F64
 
 #: CE90 of a circular normal error is 2.146 sigma per axis (architecture, error budget).
 CE90_PER_SIGMA = 2.146
+#: LE90 over one sigma of a normal (one-dimensional) error.
+LE90_PER_SIGMA = 1.645
 
 
 @dataclass(frozen=True, slots=True)

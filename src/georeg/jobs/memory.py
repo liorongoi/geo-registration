@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from georeg.jobs.model import (
     IMAGE_ENDED,
     JOB_ACTIVE,
+    WAITING_FOR_JOB,
     ImageSpec,
     ImageState,
     ImageStatus,
@@ -66,6 +67,8 @@ class _Image:
     #: The current stage's ready tasks, in order, and how many of its tasks are not done.
     ready: deque[_Task] = field(default_factory=deque)
     left: int = 0
+    #: Waiting at a whole-job stage for the job's other images.
+    held: bool = False
 
     @property
     def tasks(self) -> list[_Task]:
@@ -82,6 +85,8 @@ class _Job:
     state: JobState = JobState.QUEUED
     paused: bool = False
     events: list[str] = field(default_factory=list)
+    #: Whether any image has a whole-job stage.
+    whole_job: bool = False
 
 
 class MemoryOrchestrator:
@@ -119,7 +124,14 @@ class MemoryOrchestrator:
 
     def submit(self, spec: JobSpec) -> str:
         with self._lock:
-            job = _Job(uuid.uuid4().hex, spec, next(self._order), self._wall(), [])
+            job = _Job(
+                uuid.uuid4().hex,
+                spec,
+                next(self._order),
+                self._wall(),
+                [],
+                whole_job=any(s.whole_job for i in spec.images for s in i.stages),
+            )
             ids = itertools.count()
             for ispec in spec.images:
                 image = _Image(ispec, [[_Task(f"{job.id}.{next(ids)}", s, i)
@@ -209,7 +221,7 @@ class MemoryOrchestrator:
             image.left -= 1
             if image.left == 0:
                 if task.stage + 1 < len(image.spec.stages):
-                    self._open_stage(image, task.stage + 1)
+                    self._next_stage(job, image, task.stage + 1)
                 else:
                     self._end_image(job, image, ImageState.SUCCEEDED, "succeeded")
 
@@ -259,8 +271,33 @@ class MemoryOrchestrator:
         image.ready.append(task)
         job.events.append(f"{name} queued again ({why})")
 
+    def _next_stage(self, job: _Job, image: _Image, stage: int) -> None:
+        if not image.spec.stages[stage].whole_job:
+            self._open_stage(image, stage)
+            return
+        image.stage, image.message, image.held = stage, WAITING_FOR_JOB, True
+        image.ready.clear()
+        image.left = len(image.stages[stage])
+        self._release(job)
+
+    def _release(self, job: _Job) -> None:
+        """Open the whole-job stages that every image of ``job`` has reached or ended."""
+        if not job.whole_job:
+            return  # most jobs: nothing to look at
+        held = [i for i in job.images if i.held and i.state not in IMAGE_ENDED]
+        if not held:
+            return
+        behind = min(i.stage for i in job.images if i.state not in IMAGE_ENDED)
+        for image in held:
+            if image.stage <= behind:
+                self._open_stage(image, image.stage)
+
     def _open_stage(self, image: _Image, stage: int) -> None:
-        image.stage, image.message = stage, ""  # the last stage's step no longer applies
+        image.stage, image.message, image.held = (
+            stage,
+            "",
+            False,
+        )  # the last stage's step no longer applies
         image.ready = deque(image.stages[stage])
         image.left = len(image.ready)
         for t in image.ready:
@@ -274,6 +311,7 @@ class MemoryOrchestrator:
                 t.state = TaskState.CANCELLED
         if state is not ImageState.SUCCEEDED:
             job.events.append(f"{image.spec.name}: {why}")
+        self._release(job)  # an image that ends no longer holds the others back
         if job.state in _ACTIVE and all(i.state in IMAGE_ENDED for i in job.images):
             job.state = JobState.DONE
             job.events.append("done")

@@ -34,6 +34,7 @@ from georeg.jobs.memory import LEASE_S, MAX_ADMITTED, MAX_ATTEMPTS
 from georeg.jobs.model import (
     IMAGE_ENDED,
     JOB_ACTIVE,
+    WAITING_FOR_JOB,
     ImageState,
     ImageStatus,
     JobSpec,
@@ -106,6 +107,7 @@ CREATE TABLE IF NOT EXISTS {s}.tasks (
     progress double precision NOT NULL DEFAULT 0,
     ready_seq bigint NOT NULL DEFAULT 0
 );
+ALTER TABLE {s}.tasks ADD COLUMN IF NOT EXISTS whole_job boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS tasks_by_image ON {s}.tasks (job_id, image_idx, stage);
 CREATE INDEX IF NOT EXISTS tasks_ready ON {s}.tasks (job_id, image_idx, ready_seq)
     WHERE state = 'ready';
@@ -302,19 +304,20 @@ class PostgresOrchestrator:
                 ns=[len(i.stages) for i in spec.images],
             )
             rows = [
-                (i, s, k, stage.kind, stage.resource.value)
+                (i, s, k, stage.kind, stage.resource.value, stage.whole_job)
                 for i, image in enumerate(spec.images)
                 for s, stage in enumerate(image.stages)
                 for k in range(stage.tasks)
             ]
             t.run(
                 "INSERT INTO {s}.tasks (id, job_id, image_idx, stage, idx, kind, resource, "
-                "state, ready_seq) SELECT :j || '.' || (n - 1), :j, i, st, k, kind, r, "
+                "whole_job, state, ready_seq) "
+                "SELECT :j || '.' || (n - 1), :j, i, st, k, kind, r, wj, "
                 "CASE WHEN st = 0 THEN 'ready' ELSE 'blocked' END, "
                 "CASE WHEN st = 0 THEN base.b + k ELSE 0 END "
                 "FROM unnest(CAST(:i AS int[]), CAST(:st AS int[]), CAST(:k AS int[]), "
-                "CAST(:kind AS text[]), CAST(:r AS text[])) WITH ORDINALITY "
-                "AS u(i, st, k, kind, r, n), "
+                "CAST(:kind AS text[]), CAST(:r AS text[]), CAST(:wj AS boolean[])) "
+                "WITH ORDINALITY AS u(i, st, k, kind, r, wj, n), "
                 "(SELECT nextval('{s}.ready_seq') * 1000000 AS b) base",
                 j=job_id,
                 i=[r[0] for r in rows],
@@ -322,6 +325,7 @@ class PostgresOrchestrator:
                 k=[r[2] for r in rows],
                 kind=[r[3] for r in rows],
                 r=[r[4] for r in rows],
+                wj=[r[5] for r in rows],
             )
             # Each image starts on its first stage, its tasks ready (above).
             t.run(
@@ -457,7 +461,7 @@ class PostgresOrchestrator:
             )[0]
             if left == 0:
                 if stage + 1 < n_stages:
-                    _open_stage(t, job_id, image, stage + 1)
+                    _next_stage(t, job_id, image, stage + 1)
                 else:
                     self._end_image(t, job_id, image, ImageState.SUCCEEDED, "succeeded")
 
@@ -529,6 +533,7 @@ class PostgresOrchestrator:
         )
         if state is not ImageState.SUCCEEDED:
             t.event(job_id, f"{name}: {why}")
+        _release(t, job_id)  # an image that ends no longer holds the others back
         open_images = t.one(
             "SELECT count(*) FROM {s}.images WHERE job_id = :j "
             "AND state NOT IN ('stopped', 'succeeded', 'failed')",
@@ -750,6 +755,48 @@ class _Txn:
 
     def event(self, job_id: str, text: str) -> None:
         self.run("INSERT INTO {s}.job_events (job_id, event) VALUES (:j, :e)", j=job_id, e=text)
+
+
+def _next_stage(t: _Txn, job_id: str, image: int, stage: int) -> None:
+    """Open the image's ``stage``, or, for a whole-job stage, hold the image there until
+    every image of the job has reached it or ended."""
+    n, whole = t.run(
+        "SELECT count(*), bool_or(whole_job) FROM {s}.tasks WHERE job_id = :j "
+        "AND image_idx = :i AND stage = :st",
+        j=job_id,
+        i=image,
+        st=stage,
+    )[0]
+    if not whole:
+        _open_stage(t, job_id, image, stage)
+        return
+    t.run(
+        "UPDATE {s}.images SET stage = :st, left_tasks = :n, message = :m "
+        "WHERE job_id = :j AND idx = :i",
+        st=stage,
+        n=n,
+        m=WAITING_FOR_JOB,
+        j=job_id,
+        i=image,
+    )
+    _release(t, job_id)
+
+
+def _release(t: _Txn, job_id: str) -> None:
+    """Open the whole-job stages that every image of the job has reached or ended."""
+    rows = t.run(
+        "WITH behind AS (SELECT min(stage) AS st FROM {s}.images WHERE job_id = :j "
+        "AND state <> ALL(CAST(:ended AS text[]))) "
+        "SELECT i.idx, i.stage FROM {s}.images i, behind WHERE i.job_id = :j "
+        "AND i.state <> ALL(CAST(:ended AS text[])) AND i.stage <= behind.st "
+        "AND EXISTS (SELECT 1 FROM {s}.tasks tk WHERE tk.job_id = i.job_id "
+        "AND tk.image_idx = i.idx AND tk.stage = i.stage AND tk.whole_job "
+        "AND tk.state = 'blocked') ORDER BY i.idx",
+        j=job_id,
+        ended=list(_ENDED),
+    )
+    for idx, stage in rows:
+        _open_stage(t, job_id, idx, stage)
 
 
 def _open_stage(t: _Txn, job_id: str, image: int, stage: int) -> None:

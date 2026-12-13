@@ -111,7 +111,10 @@ def test_cached_file_without_stamp_is_rehashed(tmp_path: Path) -> None:
 def test_stale_cached_file_is_downloaded_again(tmp_path: Path) -> None:
     m = _manifest()
     [res] = fx.fetch_manifest(m, tmp_path, client=Server().client())
+    st = res.path.stat()
     res.path.write_bytes(b"x" + PAYLOAD[1:])  # same size, new mtime
+    # The rewrite can land in the same mtime tick (seen on macOS): move it on explicitly.
+    os.utime(res.path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
     [again] = fx.fetch_manifest(m, tmp_path, client=Server().client())
     assert again.status is fx.Status.DOWNLOADED
     assert again.path.read_bytes() == PAYLOAD

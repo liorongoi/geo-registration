@@ -3,15 +3,21 @@
 A mission names its images, the orthophoto, the DEM tiles (and geoid), the accuracy target
 and the output folder, every file as a stored path under a named storage root
 (:mod:`georeg.jobs.storage`). :meth:`Mission.job_spec` turns it into the queue's job: each
-image runs two stages,
+image runs two or three stages,
 
 1. ``register`` (one task): orthorectify, match, fit the RPC bias, verify and grade
    (:func:`georeg.pipeline.register`): on a GPU worker when one is on line and on a CPU
    worker otherwise; only on a GPU or only on a CPU when the mission names that route;
-2. ``export`` (one task, CPU): write the corrected RPC and the QA JSON to the output folder
-   (:mod:`georeg.jobs.registration`); when the RPC came inside the image, also a copy of the
-   image carrying the corrected one; and when the mission asks for it, an orthorectified
-   copy of the image (:mod:`georeg.geometry.ortho_export`).
+   in a joint mission, also match the image with about half the others that overlap it
+   (each pair once);
+2. ``adjust``, joint missions only (one task, CPU), once every image has registered or
+   failed: the joint adjustment of the images (:mod:`georeg.jobs.joint`), whose
+   correction of the image is then checked and graded as its own fit was;
+3. ``export`` (one task, CPU; in a joint mission once every image has adjusted, as it
+   clears the work folder the adjustment reads): write the corrected RPC and the QA JSON to
+   the output folder (:mod:`georeg.jobs.registration`); when the RPC came inside the
+   image, also a copy of the image carrying the corrected one; and when the mission asks
+   for it, an orthorectified copy of the image (:mod:`georeg.geometry.ortho_export`).
 
 The mission travels with the job as its payload, in JSON, so every worker reads the same
 mission from the queue.
@@ -41,6 +47,7 @@ _WINDOWS_RESERVED: Final = re.compile(r"(?i)con|prn|aux|nul|com[0-9¹²³]|lpt[0
 MAX_DEM_TILES: Final = 10_000
 
 REGISTER: Final = "register"
+ADJUST: Final = "adjust"
 EXPORT: Final = "export"
 
 
@@ -133,6 +140,10 @@ class Mission(MissionModel):
     matcher: Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{0,39}$")] | None = None
     #: An orthorectified copy of each image, if asked for.
     ortho_export: OrthoExport | None = None
+    #: How the images' corrections are found: each on its own against the orthophoto
+    #: ("image"), or all together ("joint"), adding the tie points between overlapping
+    #: images. None: joint when the mission has several images (SRS FR-ENG-003).
+    adjustment: Literal["image", "joint"] | None = None
 
     _by_name: dict[str, MissionImage] = PrivateAttr(default_factory=dict)
 
@@ -178,10 +189,23 @@ class Mission(MissionModel):
         assert ce90 is not None  # noqa: S101 (checked in _check)
         return ce90
 
+    @property
+    def joint(self) -> bool:
+        """Whether the images are adjusted together."""
+        return (self.adjustment or ("joint" if len(self.images) > 1 else "image")) == "joint"
+
     def job_spec(self) -> JobSpec:
         """The queue's job for this mission, carrying the mission as its payload."""
         where = _WHERE.get(self.route, Resource.GPU_PREFERRED)
-        stages = (StageSpec(REGISTER, where), StageSpec(EXPORT, Resource.CPU))
+        stages: tuple[StageSpec, ...]
+        if self.joint:
+            # Export, which clears the image's work folder, waits too: every image's adjust
+            # task reads every image's part of the block.
+            stages = (StageSpec(REGISTER, where),
+                      StageSpec(ADJUST, Resource.CPU, whole_job=True),
+                      StageSpec(EXPORT, Resource.CPU, whole_job=True))  # fmt: skip
+        else:
+            stages = (StageSpec(REGISTER, where), StageSpec(EXPORT, Resource.CPU))
         images = tuple(ImageSpec(i.name, stages) for i in self.images)
         # Every field, defaults included: a worker of a later version reads the same mission.
         return JobSpec(self.owner, images, self.model_dump_json())

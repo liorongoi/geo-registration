@@ -102,6 +102,10 @@ def overlap_grid(a: TargetGrid, b: TargetGrid) -> TargetGrid | None:
 def pair_grid(a: PairImage, b: PairImage, heights: HeightService) -> TargetGrid | None:
     """The ground grid over the overlap of ``a`` and ``b`` (``heights`` covering both), at
     the coarser image's resolution in the overlap's UTM zone; None if they barely overlap."""
+    ma, mb = a.model, b.model
+    if (abs(ma.lon_off - mb.lon_off) > ma.lon_scale + mb.lon_scale
+            or abs(ma.lat_off - mb.lat_off) > ma.lat_scale + mb.lat_scale):  # fmt: skip
+        return None  # their RPCs' ground boxes are apart: no need to trace the footprints
     lon = (a.model.lon_off + b.model.lon_off) / 2
     lat = (a.model.lat_off + b.model.lat_off) / 2
     crs = utm_crs(lon, lat)
