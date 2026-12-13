@@ -41,7 +41,7 @@ _META: Final = "joint.json"
 _PAIR: Final = "pair_{}.npz"
 _GOOD: Final = frozenset("ABC")
 #: Changed whenever what the block cache holds changes.
-_CACHE_FORMAT: Final = b"block cache 2\0"
+_CACHE_FORMAT: Final = b"block cache 3\0"
 
 
 @dataclass(frozen=True, slots=True)
