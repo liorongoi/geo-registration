@@ -1,0 +1,217 @@
+// The queue and progress (SRS FR-PRG-001 to 004, FR-JOB-006): every job with its bar,
+// state, place in line, time taken and left, each image's step, and its controls.
+import { useEffect, useState } from "react";
+import { api, ApiError, type ImageStatus, type JobStatus } from "../api";
+import { duration, percent, remaining } from "../format";
+import { t, type Key } from "../i18n";
+import type { Feed, Sample } from "../useJobs";
+import { Icon } from "./Icon";
+
+type Action = "pause" | "resume" | "stop" | "rerun" | "delete";
+
+function useNow(every = 1000): number {
+  const [now, setNow] = useState(() => Date.now() / 1000);
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now() / 1000), every);
+    return () => clearInterval(id);
+  }, [every]);
+  return now;
+}
+
+/** What a job, or one of its images, can be told to do in its state. */
+export function actions(state: string, image: boolean): Action[] {
+  const can: Action[] = [];
+  if (["running", "queued", "waiting"].includes(state)) can.push("pause");
+  if (state === "paused") can.push("resume");
+  if (["running", "queued", "paused", "waiting"].includes(state)) can.push("stop");
+  if (!image && (state === "stopped" || state === "done")) can.push("rerun", "delete");
+  return can;
+}
+
+function Controls(props: { job: JobStatus; image?: ImageStatus; onError: (m: string) => void }) {
+  const { job, image } = props;
+  const run = (action: Action) => {
+    if (action === "delete" && !window.confirm(t("action.confirmDelete"))) return;
+    const call =
+      action === "delete" ? api.remove(job.job_id) : api.control(job.job_id, action, image?.name);
+    call.catch((e: unknown) =>
+      props.onError(
+        t("action.failed", {
+          action: t(`action.${action}`).toLowerCase(),
+          why: e instanceof ApiError ? e.message : String(e),
+        }),
+      ),
+    );
+  };
+  const who = image ? image.name : job.job_id.slice(0, 8);
+  return (
+    <span className="acts">
+      {actions(image ? image.state : job.state, !!image).map((a) => (
+        <button
+          key={a}
+          type="button"
+          className={`tool${a === "stop" || a === "delete" ? " danger" : ""}`}
+          aria-label={`${t(`action.${a}`)} ${who}`}
+          title={t(`action.${a}`)}
+          onClick={() => run(a)}
+        >
+          <Icon name={a} />
+        </button>
+      ))}
+    </span>
+  );
+}
+
+interface JobProps {
+  job: JobStatus;
+  first: Sample | undefined;
+  now: number;
+  onError: (m: string) => void;
+}
+
+function Job({ job, first, now, onError }: JobProps) {
+  const [open, setOpen] = useState<boolean | null>(null);
+  const showImages = open ?? (job.state === "running" || job.state === "paused");
+  const done = job.images.filter((i) => i.state === "succeeded").length;
+  const failed = job.images.filter((i) => i.state === "failed").length;
+  const left =
+    job.state === "running" && first ? remaining(first, { at: now, progress: job.progress }) : null;
+  const last = job.events[job.events.length - 1];
+  const short = job.job_id.slice(0, 8);
+  return (
+    <li className={`job ${job.state}`} aria-label={`${job.owner} ${short}`}>
+      <div className="head">
+        <strong>{job.owner}</strong>
+        <span className="id">{short}</span>
+        <span className={`chip ${job.state}`}>{t(`state.${job.state}` as Key)}</span>
+        <Controls job={job} onError={onError} />
+        <b className="pct">{percent(job.progress)}</b>
+      </div>
+      <div
+        className={`bar${failed ? " failed" : ""}`}
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.floor(job.progress * 100)}
+        aria-label={t("job.images", { done, n: job.images.length })}
+      >
+        <i style={{ width: percent(job.progress) }} />
+      </div>
+      <div className="facts">
+        <span>{t("job.images", { done, n: job.images.length })}</span>
+        {failed > 0 && <span className="bad">{t("job.failed", { n: failed })}</span>}
+        {job.state === "queued" && job.position !== null && (
+          <span>
+            {job.position <= 1 ? t("job.position") : t("job.positionN", { n: job.position })}
+          </span>
+        )}
+        {job.state !== "done" && job.state !== "stopped" && (
+          <span>{t("job.elapsed", { t: duration(now - job.submitted_at) })}</span>
+        )}
+        {left !== null && <span className="strong">{t("job.left", { t: duration(left) })}</span>}
+      </div>
+      {last && job.state !== "done" && (
+        <p className="last" title={last}>
+          {last}
+        </p>
+      )}
+      <div className="more">
+        <button
+          type="button"
+          className="link"
+          aria-expanded={showImages}
+          onClick={() => setOpen(!showImages)}
+        >
+          {showImages ? t("job.hideImages") : t("job.showImages", { n: job.images.length })}
+        </button>
+        {job.events.length > 1 && (
+          <details className="events">
+            <summary>{t("job.events", { n: job.events.length })}</summary>
+            <ol>
+              {job.events.map((e, n) => (
+                <li key={n}>{e}</li>
+              ))}
+            </ol>
+          </details>
+        )}
+      </div>
+      {showImages && (
+        <ul className="images">
+          {job.images.map((i) => (
+            <li key={i.name}>
+              <span className="name" title={i.name}>
+                {i.name}
+              </span>
+              <span className={`bar${i.state === "failed" ? " failed" : ""}`} aria-hidden="true">
+                <i style={{ width: percent(i.progress) }} />
+              </span>
+              <span className={`chip ${i.state}`}>{t(`state.${i.state}` as Key)}</span>
+              <Controls job={job} image={i} onError={onError} />
+              {i.message && (i.state === "running" || i.state === "failed") && (
+                <span className="stage" title={i.message}>
+                  {i.message}
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+interface QueueProps {
+  jobs: JobStatus[];
+  first: ReadonlyMap<string, Sample>;
+  feed: Feed;
+}
+
+export function Queue({ jobs, first, feed }: QueueProps) {
+  const now = useNow();
+  const [error, setError] = useState<string | null>(null);
+  const [cls, label] =
+    feed === "live"
+      ? ["on", t("queue.live")]
+      : feed === "unavailable"
+        ? ["off", t("queue.unavailable")]
+        : ["off", t("queue.offline")];
+  const running = jobs.filter((j) => j.state === "running").length;
+  const waiting = jobs.filter((j) => j.state === "queued").length;
+  // Newest first: what the user just ran is on top.
+  const ordered = [...jobs].reverse();
+  return (
+    <>
+      <header>
+        <h2 id="queue-title">{t("queue.title")}</h2>
+        {jobs.length > 0 && (
+          <span className="counts">{t("queue.counts", { running, waiting })}</span>
+        )}
+        <span className={`live ${cls}`} role="status">
+          {label}
+        </span>
+      </header>
+      <div className="body">
+        {error && (
+          <p className="msg bad" role="alert">
+            {error}
+          </p>
+        )}
+        {ordered.length ? (
+          <ul className="jobs">
+            {ordered.map((j) => (
+              <Job
+                key={j.job_id}
+                job={j}
+                first={first.get(j.job_id)}
+                now={now}
+                onError={setError}
+              />
+            ))}
+          </ul>
+        ) : (
+          <p className="blank">{t("queue.empty")}</p>
+        )}
+      </div>
+    </>
+  );
+}

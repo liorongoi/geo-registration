@@ -1,0 +1,133 @@
+import { describe, expect, it } from "vitest";
+import { duration, percent, remaining, size } from "./format";
+import { t } from "./i18n";
+import en from "./i18n/en.json";
+import { base, emptyDraft, missing, parent, toMission, type Draft } from "./mission";
+import { actions } from "./components/Queue";
+import { track } from "./useJobs";
+import type { JobStatus } from "./api";
+
+const complete: Draft = {
+  ...emptyDraft("lior"),
+  images: ["inputs:a/one.tif", "inputs:a/two.tif"],
+  ortho: "ortho:o.tif",
+  dem: ["height:n32.tif"],
+  output: "outputs:run",
+  vendorCe90: "5",
+};
+
+describe("the mission draft", () => {
+  it("lists every step still missing, in the form's order", () => {
+    expect(missing(emptyDraft())).toEqual([
+      "need.owner",
+      "need.images",
+      "need.ortho",
+      "need.dem",
+      "need.vendor",
+      "need.output",
+    ]);
+    expect(missing(complete)).toEqual([]);
+  });
+
+  it("allows no orthophoto only for two or more images adjusted together", () => {
+    expect(missing({ ...complete, ortho: null })).toEqual([]);
+    expect(missing({ ...complete, ortho: null, images: ["inputs:a.tif"] })).toEqual([
+      "need.ortho.none",
+    ]);
+    expect(missing({ ...complete, ortho: null, adjustment: "image" })).toEqual(["need.ortho.none"]);
+  });
+
+  it("never picks a CRS for the user", () => {
+    expect(missing({ ...complete, exportCrs: "EPSG:" })).toEqual(["need.crs"]);
+    expect(missing({ ...complete, exportCrs: "EPSG:32636" })).toEqual([]);
+  });
+
+  it("refuses a CE90 that is not a positive number", () => {
+    for (const v of ["0", "-1", "abc", " "]) {
+      expect(missing({ ...complete, vendorCe90: v })).toEqual(["need.vendor"]);
+    }
+  });
+
+  it("sends the mission the coordinator expects, leaving out what is automatic", () => {
+    expect(toMission(complete)).toEqual({
+      owner: "lior",
+      images: [{ path: "inputs:a/one.tif" }, { path: "inputs:a/two.tif" }],
+      ortho: "ortho:o.tif",
+      dem: ["height:n32.tif"],
+      output: "outputs:run",
+      target_ce90_m: 3,
+      vendor_ce90_m: 5,
+    });
+    const all = toMission({
+      ...complete,
+      ortho: null,
+      geoid: "height:egm.gtx",
+      adjustment: "joint",
+      exportCrs: "EPSG:4326",
+      target: 5,
+    });
+    expect(all).toMatchObject({
+      ortho: null,
+      geoid: "height:egm.gtx",
+      adjustment: "joint",
+      ortho_export: { crs: "EPSG:4326" },
+      target_ce90_m: 5,
+    });
+  });
+
+  it("names stored paths by their last part and their folder", () => {
+    expect(base("inputs:a/b/c.tif")).toBe("c.tif");
+    expect(base("inputs:c.tif")).toBe("c.tif");
+    expect(parent("inputs:a/b/c.tif")).toBe("inputs:a/b");
+    expect(parent("inputs:c.tif")).toBe("inputs:");
+  });
+});
+
+describe("formats", () => {
+  it("shows durations, sizes and percentages", () => {
+    expect(duration(42)).toBe("42 s");
+    expect(duration(125)).toBe("2 min");
+    expect(duration(3 * 3600 + 5 * 60)).toBe("3 h 05 min");
+    expect(size(512)).toBe("512 B");
+    expect(size(2_500_000)).toBe("2.5 MB");
+    expect(percent(0.999)).toBe("99%");
+  });
+
+  it("estimates the time left only once progress has moved", () => {
+    expect(remaining({ at: 0, progress: 0.1 }, { at: 10, progress: 0.1 })).toBeNull();
+    expect(remaining({ at: 0, progress: 0 }, { at: 60, progress: 0.25 })).toBeCloseTo(180);
+  });
+});
+
+describe("text", () => {
+  it("fills values and uses the singular for one", () => {
+    expect(t("images.count", { n: 3 })).toBe("3 images");
+    expect(t("images.count", { n: 1 })).toBe("1 image");
+    expect(t("job.images", { done: 2, n: 5 })).toBe("2 of 5 images done");
+  });
+
+  it("has every key the screens use", () => {
+    expect(Object.values(en).every((v) => v.trim().length > 0)).toBe(true);
+  });
+});
+
+describe("queue", () => {
+  it("offers only the actions a state allows", () => {
+    expect(actions("running", false)).toEqual(["pause", "stop"]);
+    expect(actions("paused", false)).toEqual(["resume", "stop"]);
+    expect(actions("done", false)).toEqual(["rerun", "delete"]);
+    expect(actions("done", true)).toEqual([]);
+    expect(actions("waiting", true)).toEqual(["pause", "stop"]);
+  });
+
+  it("remembers when it first saw each running job, and forgets ended ones", () => {
+    const job = (id: string, state: JobStatus["state"], progress: number) =>
+      ({ job_id: id, state, progress }) as JobStatus;
+    let s = track({ jobs: [], first: new Map() }, [job("a", "running", 0.1)], 100);
+    s = track(s, [job("a", "running", 0.4), job("b", "queued", 0)], 160);
+    expect(s.first.get("a")).toEqual({ at: 100, progress: 0.1 });
+    expect(s.first.has("b")).toBe(false);
+    s = track(s, [job("a", "done", 1)], 200);
+    expect(s.first.size).toBe(0);
+  });
+});

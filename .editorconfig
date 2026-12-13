@@ -10,3 +10,6 @@ trim_trailing_whitespace = true
 
 [*.{yml,yaml,toml,json,md}]
 indent_size = 2
+
+[web/**.{ts,tsx,js,mjs,json,css,html}]
+indent_size = 2

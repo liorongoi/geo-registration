@@ -15,12 +15,15 @@ open in a browser on that machine cannot drive it either, a request must name a 
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import json
 import os
 import time
 from collections import defaultdict
+from collections.abc import AsyncIterator
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal
 from urllib.parse import urlsplit
@@ -28,7 +31,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi import Path as PathParam
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import Field
 from rasterio.errors import RasterioError
 from starlette.concurrency import run_in_threadpool
@@ -36,6 +39,8 @@ from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
+from georeg.coordinator.browse import Listing, list_folder
+from georeg.coordinator.web import mount_web
 from georeg.gcp_library import (
     AREA_PATTERN,
     MAX_ADD,
@@ -71,6 +76,12 @@ _NAME = NAME_PATTERN
 _Model = MissionModel
 #: Who a request comes from until sign-in (Phase 3), when it names no one.
 ANYONE: Final = "local"
+#: How often the live job list (``/jobs/stream``) reads the queue, in seconds; how long one
+#: stream lasts before the browser opens another (EventSource reconnects by itself); and
+#: how long a quiet stream waits before a comment that keeps proxies from closing it.
+STREAM_POLL_S = 1.0
+STREAM_S = 300.0
+STREAM_KEEPALIVE_S = 15.0
 #: A folder holding this many of a mission's files is listed instead of looked up file by file.
 _LIST_FROM = 8
 
@@ -145,10 +156,76 @@ class _LocalOrigin:
         await self.app(scope, receive, send)
 
 
-def _json(value: object) -> Response:
+def _dumps(value: object) -> str:
     # Serialized here rather than by FastAPI's encoder, which walks every value again
     # (coordinator.list_jobs: 57 to 64 requests/s on a full queue of 500 images).
-    return Response(json.dumps(value, separators=(",", ":")), media_type="application/json")
+    return json.dumps(value, separators=(",", ":"))
+
+
+def _json(value: object) -> Response:
+    return Response(_dumps(value), media_type="application/json")
+
+
+class _JobFeed:
+    """The job list, read from the queue once for every open screen (FR-PRG-002: pushed,
+    not polled by each page). While at least one stream listens, one task reads the queue
+    every :data:`STREAM_POLL_S` and wakes the streams when the list has changed; with none
+    listening, nothing reads it. Lives on the server's event loop."""
+
+    def __init__(self, orchestrator: Orchestrator) -> None:
+        self.orchestrator = orchestrator
+        self.event, self.body, self.version = "jobs", "[]", 0
+        self.listeners = 0
+        self._changed: asyncio.Condition | None = None
+        self._task: asyncio.Task[None] | None = None
+
+    def _read(self) -> tuple[str, str]:
+        try:
+            return "jobs", _dumps([_status(s) for s in self.orchestrator.jobs()])
+        except Exception as exc:  # the screens say so, and the feed keeps trying
+            return "unavailable", _dumps({"detail": f"the queue cannot be read: "
+                                                    f"{type(exc).__name__}"})  # fmt: skip
+
+    async def _poll(self, changed: asyncio.Condition) -> None:
+        while self.listeners:
+            event, body = await run_in_threadpool(self._read)
+            if (event, body) != (self.event, self.body) or not self.version:
+                async with changed:
+                    self.event, self.body = event, body
+                    self.version += 1
+                    changed.notify_all()
+            await asyncio.sleep(STREAM_POLL_S)
+        self._task = None
+
+    def _newer(self, seen: int) -> bool:
+        return self.version > seen
+
+    async def stream(self, request: Request) -> AsyncIterator[str]:
+        """Server-sent events: the list now, then each change, until the stream's time
+        is up or the page goes."""
+        if self._changed is None:
+            self._changed = asyncio.Condition()
+        changed = self._changed
+        self.listeners += 1
+        if self._task is None:  # nobody listened: what it holds may be old
+            self.version = 0
+            self._task = asyncio.create_task(self._poll(changed))
+        seen, ends = 0, time.monotonic() + STREAM_S
+        try:
+            yield "retry: 2000\n\n"
+            while time.monotonic() < ends and not await request.is_disconnected():
+                async with changed:
+                    with contextlib.suppress(TimeoutError):
+                        wait = min(STREAM_KEEPALIVE_S, max(ends - time.monotonic(), 0))
+                        await asyncio.wait_for(changed.wait_for(partial(self._newer, seen)), wait)
+                    event, body, now = self.event, self.body, self.version
+                if now > seen:
+                    seen = now
+                    yield f"event: {event}\ndata: {body}\n\n"
+                else:
+                    yield ": still here\n\n"
+        finally:
+            self.listeners -= 1
 
 
 def missing_files(mission: Mission, roots: StorageRoots) -> list[str]:
@@ -296,6 +373,15 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     def jobs() -> Response:
         return _json([_status(s) for s in orchestrator.jobs()])
 
+    feed = _JobFeed(orchestrator)
+
+    @app.get("/jobs/stream")
+    async def jobs_stream(request: Request) -> StreamingResponse:
+        """The job list as server-sent events: now, then on every change."""
+        return StreamingResponse(feed.stream(request), media_type="text/event-stream",
+                                 headers={"cache-control": "no-store",
+                                          "x-accel-buffering": "no"})  # fmt: skip
+
     @app.get("/jobs/{job_id}")
     def job(job_id: str) -> Response:
         return _json(_status(orchestrator.status(job_id)))
@@ -340,6 +426,24 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     def settings_history(limit: Annotated[int, Query(ge=1, le=1000)] = 100) -> Response:
         return _json([{"at": c.at, "by": c.by, "settings": c.settings.model_dump()}
                       for c in store.history(limit)])  # fmt: skip
+
+    # The folder browser of the submission screen: the storage roots and their folders.
+
+    @app.get("/storage")
+    def storage_roots() -> dict[str, list[str]]:
+        return {"roots": list(roots.names)}
+
+    @app.get("/storage/{root}")
+    def storage_folder(
+        root: str, path: Annotated[str, Query(max_length=MAX_STORED)] = ""
+    ) -> Listing:
+        try:
+            return list_folder(roots, root, path)
+        except StorageError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        except OSError as exc:  # missing, or unreadable: the message would name the folder
+            raise HTTPException(status.HTTP_404_NOT_FOUND,
+                                f"no folder {root}:{path}") from exc  # fmt: skip
 
     # The GCP library: each area's points, kept for later images (Lior, 12 Dec).
 
@@ -413,6 +517,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                            "broken_at": check.broken_at})  # fmt: skip
         return dataclasses.asdict(check)
 
+    mount_web(app)
     return app
 
 
