@@ -156,3 +156,27 @@ export const mapApi = {
     return Object.assign({}, ...found) as Record<string, Footprint>;
   },
 };
+
+/** MultiPolygon coordinates in WGS 84: polygons of an outer ring and its holes. */
+export type Polygons = [number, number][][][];
+
+export interface SavedAoi {
+  id: string;
+  name: string;
+  description: string;
+  polygons: Polygons;
+  source_crs: string;
+  box: [number, number, number, number];
+  created_at: number;
+  created_by: string;
+}
+
+export const aoiApi = {
+  list: () => call<SavedAoi[]>("/aois"),
+  save: (name: string, polygons: Polygons, by: string, sourceCrs = "EPSG:4326") =>
+    call<{ id: string }>("/aois", {
+      method: "POST",
+      body: JSON.stringify({ aoi: { name, polygons, source_crs: sourceCrs }, by }),
+    }),
+  remove: (id: string) => call<undefined>(`/aois/${encodeURIComponent(id)}`, { method: "DELETE" }),
+};

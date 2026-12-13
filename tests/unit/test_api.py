@@ -9,7 +9,7 @@ import pytest
 import uvicorn
 from fastapi.testclient import TestClient
 
-from georeg import audit, gcp_library, settings
+from georeg import aoi_library, audit, gcp_library, settings
 from georeg.cli import main
 from georeg.coordinator import api
 from georeg.jobs import MemoryOrchestrator, Resource, TaskContext, Worker, model, postgres
@@ -185,7 +185,7 @@ def test_the_cli_serves_an_in_memory_queue_on_this_machine(
     monkeypatch.setattr(
         api,
         "serve",
-        lambda q, host, port, roots, settings, library, audit, basemaps: served.append(
+        lambda q, host, port, roots, settings, library, audit, basemaps, aois: served.append(
             (q, host, port)
         ),
     )
@@ -282,10 +282,15 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> N
         def close(self) -> None:
             made.append("audit log closed")
 
+    class FakeAois:
+        def __init__(self, connect: object, schema: str) -> None:
+            made.append(f"AOI library in {schema}")
+
     monkeypatch.setattr(gcp_library, "PostgresGcpLibrary", FakeLibrary)
+    monkeypatch.setattr(aoi_library, "PostgresAoiLibrary", FakeAois)
     monkeypatch.setattr(audit, "PostgresAuditLog", FakeAudit)
     monkeypatch.setattr(
-        api, "serve", lambda q, host, port, roots, settings, library, audit, basemaps: None
+        api, "serve", lambda q, host, port, roots, settings, library, audit, basemaps, aois: None
     )
     monkeypatch.setenv("PGPASSWORD", "x")
     assert main(["serve", "--dsn", "u@h:1/d", "--schema", "s1"]) == 0
@@ -293,6 +298,7 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> N
         "s1",
         "settings in s1",
         "GCP library in s1",
+        "AOI library in s1",
         "audit log in s1",
         "audit log closed",
     ]  # with the queue

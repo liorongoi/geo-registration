@@ -869,3 +869,34 @@ dialog::backdrop {
     transition: none !important;
   }
 }
+
+/* ---------------------------------------------------------------- AOI */
+.grow-1 {
+  flex: 1;
+}
+.hint {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.draw-bar {
+  position: absolute;
+  inset-block-start: 12px;
+  inset-inline-start: 50%;
+  translate: -50% 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 14px;
+  border-radius: 8px;
+  background: var(--brand);
+  color: var(--brand-ink);
+  box-shadow: 0 2px 8px #0003;
+  font-size: 13px;
+}
+.draw-bar .btn {
+  min-height: 28px;
+}
+
+.hint .warn {
+  color: var(--warn);
+}

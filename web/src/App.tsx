@@ -1,6 +1,9 @@
 // The one screen (SRS NFR-UI-002): the mission on the left, the map in the middle, the
 // queue with live progress on the right; nothing important behind a menu or a tab.
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { aoiApi, type SavedAoi } from "./api";
+import type { Box } from "./aoi";
+import { AreaStep, type Sketch } from "./components/AreaStep";
 import { MapView } from "./components/MapView";
 import { MissionForm } from "./components/MissionForm";
 import { Queue } from "./components/Queue";
@@ -16,6 +19,22 @@ export function App() {
     emptyDraft(localStorage.getItem(OWNER_KEY) ?? ""),
   );
   useEffect(() => localStorage.setItem(OWNER_KEY, draft.owner), [draft.owner]);
+  const [aois, setAois] = useState<SavedAoi[]>([]);
+  const [sketch, setSketch] = useState<Sketch | null>(null);
+  const [drawing, setDrawing] = useState(false);
+  const [imageBoxes, setImageBoxes] = useState<Box[]>([]);
+  const reloadAois = useCallback(
+    () =>
+      aoiApi.list().then(
+        (a) => setAois(a),
+        () => setAois([]),
+      ),
+    [],
+  );
+  useEffect(() => {
+    void reloadAois();
+  }, [reloadAois]);
+  const pick = (aoiId: string | undefined) => setDraft((d) => ({ ...d, aoiId }));
 
   return (
     <div className="app">
@@ -39,6 +58,28 @@ export function App() {
             <h2 id="mission-title">{t("mission.title")}</h2>
           </header>
           <MissionForm
+            area={
+              <AreaStep
+                extent={draft.extent}
+                aoiId={draft.aoiId}
+                aois={aois}
+                imageBoxes={imageBoxes}
+                owner={draft.owner}
+                sketch={sketch}
+                drawing={drawing}
+                onExtent={(extent) => setDraft((d) => ({ ...d, extent }))}
+                onPick={pick}
+                onSketch={(s) => {
+                  setSketch(s);
+                  setDrawing(false);
+                }}
+                onDraw={setDrawing}
+                onSaved={(id) => {
+                  void reloadAois();
+                  if (id) pick(id);
+                }}
+              />
+            }
             draft={draft}
             setDraft={setDraft}
             onSubmitted={() =>
@@ -54,7 +95,21 @@ export function App() {
           />
         </section>
         <section className="pane map" aria-label={t("map.title")}>
-          <MapView images={draft.images} ortho={draft.ortho} />
+          <MapView
+            images={draft.images}
+            ortho={draft.ortho}
+            aois={draft.extent === "aoi" ? aois : []}
+            aoiId={draft.aoiId}
+            sketch={sketch?.polygons ?? null}
+            drawing={drawing}
+            onImageBoxes={setImageBoxes}
+            onPickAoi={pick}
+            onSketch={(polygons) => {
+              setSketch({ polygons, sourceCrs: "EPSG:4326" });
+              setDrawing(false);
+            }}
+            onCancelDraw={() => setDrawing(false)}
+          />
         </section>
         <section className="pane" aria-label={t("queue.title")}>
           <Queue jobs={jobs} first={first} feed={feed} />

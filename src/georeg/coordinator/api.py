@@ -38,6 +38,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from georeg.aoi_library import Aoi, AoiLibrary, MemoryAoiLibrary
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
 from georeg.coordinator.browse import list_folder
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
@@ -117,6 +118,14 @@ PointId = PathParam(pattern=r"^[0-9a-f]{32}$")
 class PointsIn(_Model):
     points: Annotated[list[LibraryPoint], Field(min_length=1, max_length=MAX_ADD)]
     by: ChangedBy = "local"
+
+
+class AoiIn(_Model):
+    aoi: Aoi
+    by: ChangedBy = "local"
+
+
+AoiId = PathParam(pattern=r"^[0-9a-f]{32}$")
 
 
 class JobIn(_Model):
@@ -320,15 +329,18 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     library: GcpLibrary | None = None,
     audit: AuditLog | None = None,
     basemaps: bool = True,
+    aois: AoiLibrary | None = None,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
     ``library`` keeps the GCPs of each area; ``audit`` records every change made through
-    the API and every request it refuses; ``basemaps`` lets the map use online basemaps."""
+    the API and every request it refuses; ``basemaps`` lets the map use online basemaps;
+    ``aois`` keeps the saved AOIs."""
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()
     log: AuditLog = audit or MemoryAuditLog()
+    areas: AoiLibrary = aois or MemoryAoiLibrary()
     app = FastAPI(title="georeg coordinator", version="1", docs_url=None, redoc_url=None)
     app.add_middleware(_LocalOrigin)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(LOCAL_HOSTS))
@@ -467,6 +479,28 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         found = footprints(files)
         return _json({k: {"ring": v} if isinstance(v, list) else {"error": v}
                       for k, v in found.items()})  # fmt: skip
+
+    # The AOI library (FR-AOI-013): areas of interest saved for anyone to pick again.
+
+    @app.get("/aois")
+    def aoi_list() -> Response:
+        return _json([k.as_json() for k in areas.aois()])
+
+    @app.post("/aois", status_code=status.HTTP_201_CREATED)
+    def aoi_add(body: AoiIn) -> dict[str, str]:
+        try:
+            aoi_id = areas.add(body.aoi, body.by)
+        except ValueError as exc:  # the library is full
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        log.record(body.by, "aoi.add", subject={"aoi_id": aoi_id},
+                   detail={"name": body.aoi.name, "polygons": len(body.aoi.polygons)})  # fmt: skip
+        return {"id": aoi_id}
+
+    @app.delete("/aois/{aoi_id}", status_code=status.HTTP_204_NO_CONTENT)
+    def aoi_remove(aoi_id: Annotated[str, AoiId]) -> None:
+        if not areas.remove(aoi_id):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"no AOI {aoi_id}")
+        log.record(ANYONE, "aoi.remove", subject={"aoi_id": aoi_id})
 
     # The GCP library: each area's points, kept for later images (Lior, 12 Dec).
 
@@ -614,11 +648,12 @@ def serve(
     library: GcpLibrary | None = None,
     audit: AuditLog | None = None,
     basemaps: bool = True,
+    aois: AoiLibrary | None = None,
 ) -> None:
     """Run the API until interrupted."""
     check_local(host)
     import uvicorn  # noqa: PLC0415 (only the server needs it)
 
     app = create_app(orchestrator, roots, settings, library=library, audit=audit,
-                     basemaps=basemaps)  # fmt: skip
+                     basemaps=basemaps, aois=aois)  # fmt: skip
     uvicorn.run(app, host=host, port=port, log_level="info")

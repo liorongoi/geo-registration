@@ -12,8 +12,12 @@ import { fromLonLat, toLonLat } from "ol/proj";
 import VectorSource from "ol/source/Vector";
 import XYZ from "ol/source/XYZ";
 import { Fill, Stroke, Style, Text } from "ol/style";
+import Draw from "ol/interaction/Draw";
+import Modify from "ol/interaction/Modify";
+import MultiPolygon from "ol/geom/MultiPolygon";
 import { useEffect, useRef, useState } from "react";
-import { mapApi, type Basemap, type Footprint } from "../api";
+import { mapApi, type Basemap, type Footprint, type Polygons, type SavedAoi } from "../api";
+import { boxOf, type Box } from "../aoi";
 import { degrees } from "../format";
 import { t } from "../i18n";
 import { base } from "../mission";
@@ -47,12 +51,58 @@ const ORTHO_STYLE = [
   new Style({ stroke: new Stroke({ color: "#f2c060", width: 2, lineDash: [8, 6] }) }),
 ];
 
+const AOI_PICKED = [
+  new Style({ stroke: HALO }),
+  new Style({
+    stroke: new Stroke({ color: "#ff6fae", width: 2.5 }),
+    fill: new Fill({ color: "rgba(255, 111, 174, 0.12)" }),
+  }),
+];
+
+function aoiOffered(name: string): Style {
+  return new Style({
+    stroke: new Stroke({ color: "rgba(255, 255, 255, 0.9)", width: 1.5, lineDash: [4, 4] }),
+    fill: new Fill({ color: "rgba(255, 255, 255, 0.06)" }),
+    text: new Text({
+      text: name,
+      font: "600 12px 'Inter Variable', system-ui, sans-serif",
+      fill: new Fill({ color: "#ffffff" }),
+      stroke: new Stroke({ color: "rgba(0, 0, 0, 0.7)", width: 3 }),
+    }),
+  });
+}
+
+const toMap = (polygons: Polygons) =>
+  new MultiPolygon(polygons.map((p) => p.map((r) => r.map((c) => fromLonLat(c)))));
+
+const toLonLatPolygons = (g: Polygon | MultiPolygon): Polygons => {
+  const polys = g instanceof Polygon ? [g.getCoordinates()] : g.getCoordinates();
+  return polys.map((p) => p.map((r) => r.map((c) => toLonLat(c) as [number, number])));
+};
+
 interface Props {
   images: string[];
   ortho: string | null | undefined;
+  aois: SavedAoi[]; // offered for picking (FR-AOI-014)
+  aoiId: string | undefined;
+  sketch: Polygons | null; // drawn or imported, not saved yet
+  drawing: boolean;
+  onImageBoxes: (boxes: Box[]) => void;
+  onPickAoi: (id: string) => void;
+  onSketch: (polygons: Polygons) => void;
+  onCancelDraw: () => void;
 }
 
-export function MapView({ images, ortho }: Props) {
+export function MapView(props: Props) {
+  const { images, ortho, aois, aoiId, sketch, drawing } = props;
+  // The latest callbacks, for the map's own listeners, which are made once.
+  const calls = useRef(props);
+  useEffect(() => {
+    calls.current = props;
+  });
+  const areas = useRef(new VectorSource());
+  const sketched = useRef(new VectorSource());
+  const draw = useRef<Draw | null>(null);
   const target = useRef<HTMLDivElement>(null);
   const map = useRef<OlMap | null>(null);
   const tiles = useRef(new TileLayer({ zIndex: 0 }));
@@ -75,6 +125,8 @@ export function MapView({ images, ortho }: Props) {
       layers: [
         tiles.current,
         new VectorLayer({ source: outlines.current, zIndex: 1, declutter: true }),
+        new VectorLayer({ source: areas.current, zIndex: 2 }),
+        new VectorLayer({ source: sketched.current, zIndex: 3, style: AOI_PICKED }),
       ],
       view: new View({ center: fromLonLat([35, 31.5]), zoom: 6, maxZoom: 21 }),
       controls: defaultControls({ attributionOptions: { collapsible: false } }).extend([
@@ -86,6 +138,20 @@ export function MapView({ images, ortho }: Props) {
       setCursor([lon ?? 0, lat ?? 0]);
     });
     m.getViewport()?.addEventListener("pointerleave", () => setCursor(null));
+    m.on("singleclick", (e) => {
+      m.forEachFeatureAtPixel(e.pixel, (f) => {
+        const id = f.get("aoi") as string | undefined;
+        if (id) calls.current.onPickAoi(id);
+        return !!id;
+      });
+    });
+    const modify = new Modify({ source: sketched.current });
+    modify.on("modifyend", (e) => {
+      const g = e.features.item(0)?.getGeometry();
+      if (g instanceof Polygon || g instanceof MultiPolygon)
+        calls.current.onSketch(toLonLatPolygons(g));
+    });
+    m.addInteraction(modify);
     map.current = m;
     return () => m.setTarget(undefined);
   }, []);
@@ -142,6 +208,11 @@ export function MapView({ images, ortho }: Props) {
         source.clear();
         source.addFeatures(features);
         setLacking({ key, list });
+        calls.current.onImageBoxes(
+          Object.entries(found).flatMap(([path, f]) =>
+            "ring" in f && path !== ortho ? [boxOf(f.ring)] : [],
+          ),
+        );
         const extent = source.getExtent();
         if (features.length && extent && map.current) {
           map.current
@@ -155,6 +226,60 @@ export function MapView({ images, ortho }: Props) {
       live = false;
     };
   }, [key, ortho]);
+
+  // The AOIs offered, and the one picked.
+  useEffect(() => {
+    const source = areas.current;
+    source.clear();
+    source.addFeatures(
+      aois.map((a) => {
+        const f = new Feature(toMap(a.polygons));
+        f.set("aoi", a.id);
+        f.setStyle(a.id === aoiId ? AOI_PICKED : aoiOffered(a.name));
+        return f;
+      }),
+    );
+    const picked = source.getFeatures().find((f) => f.get("aoi") === aoiId);
+    const extent = picked?.getGeometry()?.getExtent();
+    if (extent && map.current) {
+      map.current.getView().fit(extent, { padding: [64, 64, 64, 64], maxZoom: 17, duration: 300 });
+    }
+  }, [aois, aoiId]);
+
+  // The AOI being drawn or imported, editable by its corners.
+  useEffect(() => {
+    const source = sketched.current;
+    source.clear();
+    if (!sketch) return;
+    source.addFeature(new Feature(toMap(sketch)));
+    const extent = source.getExtent();
+    if (extent && map.current) {
+      map.current.getView().fit(extent, { padding: [64, 64, 64, 64], maxZoom: 17, duration: 300 });
+    }
+  }, [sketch]);
+
+  // Drawing a new AOI: corners by click, finished by a double click, Escape cancels.
+  useEffect(() => {
+    const m = map.current;
+    if (!m || !drawing) return;
+    const d = new Draw({ type: "Polygon", style: AOI_PICKED });
+    d.on("drawend", (e) => {
+      const g = e.feature.getGeometry();
+      if (g instanceof Polygon) calls.current.onSketch(toLonLatPolygons(g));
+    });
+    const keys = (e: KeyboardEvent) => {
+      if (e.key === "Escape") calls.current.onCancelDraw();
+      if (e.key === "Backspace" || (e.key === "z" && (e.ctrlKey || e.metaKey))) d.removeLastPoint();
+    };
+    m.addInteraction(d);
+    draw.current = d;
+    window.addEventListener("keydown", keys);
+    return () => {
+      m.removeInteraction(d);
+      draw.current = null;
+      window.removeEventListener("keydown", keys);
+    };
+  }, [drawing]);
 
   const missing = key && lacking.key === key ? lacking.list : [];
   const pickBasemap = (id: string) => {

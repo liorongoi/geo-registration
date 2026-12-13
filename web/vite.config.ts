@@ -14,6 +14,7 @@ const routes = [
   "/health",
   "/footprints",
   "/web-config",
+  "/aois",
 ];
 
 export default defineConfig({

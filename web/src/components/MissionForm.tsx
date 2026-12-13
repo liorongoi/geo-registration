@@ -14,6 +14,7 @@ const CRS = [
 ] as const;
 
 interface Props {
+  area: ReactNode; // the Area step's body (AreaStep), which shares the map with the app
   draft: Draft;
   setDraft: (update: (d: Draft) => Draft) => void;
   onSubmitted: (jobId: string) => void;
@@ -94,7 +95,7 @@ function Chosen(props: {
   );
 }
 
-export function MissionForm({ draft: d, setDraft, onSubmitted }: Props) {
+export function MissionForm({ area, draft: d, setDraft, onSubmitted }: Props) {
   const [browsing, setBrowsing] = useState<Purpose | null>(null);
   const [state, setState] = useState<
     { s: "idle" } | { s: "sending" } | { s: "sent" } | { s: "refused"; why: string[] }
@@ -263,7 +264,11 @@ export function MissionForm({ draft: d, setDraft, onSubmitted }: Props) {
           </div>
         </Step>
 
-        <Step n={3} title={t("step.accuracy")} done={!needs.includes("need.vendor")}>
+        <Step n={3} title={t("step.area")} done={d.extent === "image" || !!d.aoiId}>
+          {area}
+        </Step>
+
+        <Step n={4} title={t("step.accuracy")} done={!needs.includes("need.vendor")}>
           <Seg
             name="target"
             label={t("target.label")}
@@ -295,7 +300,7 @@ export function MissionForm({ draft: d, setDraft, onSubmitted }: Props) {
           />
         </Step>
 
-        <Step n={4} title={t("step.output")} done={!!d.output}>
+        <Step n={5} title={t("step.output")} done={!!d.output}>
           <div className="field inline">
             <span>{t("output.label")}</span>
             <Chosen

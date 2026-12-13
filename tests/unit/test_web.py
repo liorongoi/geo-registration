@@ -246,3 +246,28 @@ def test_missing_web_app_files_are_not_audited_as_refusals() -> None:
     client.get("/app/assets/old-chunk.js")
     client.get("/jobs/nope")
     assert [e.action for e in log.entries(10, None, None)] == ["request.refused"]
+
+
+def test_aois_are_saved_listed_and_removed_through_the_api() -> None:
+    from georeg.audit import MemoryAuditLog  # noqa: PLC0415
+
+    log = MemoryAuditLog()
+    client = _client(api.create_app(MemoryOrchestrator(), audit=log))
+    square = [[35.2, 31.7], [35.3, 31.7], [35.3, 31.8], [35.2, 31.8], [35.2, 31.7]]
+    r = client.post("/aois", json={"aoi": {"name": "old town", "polygons": [[square]]},
+                                   "by": "lior"})  # fmt: skip
+    assert r.status_code == 201
+    aoi_id = r.json()["id"]
+    [kept] = client.get("/aois").json()
+    assert kept["id"] == aoi_id
+    assert kept["name"] == "old town"
+    assert kept["box"] == [35.2, 31.7, 35.3, 31.8]
+    assert kept["created_by"] == "lior"
+    bad = {"aoi": {"name": "x", "polygons": [[square[:-1]]]}}
+    assert client.post("/aois", json=bad).status_code == 422
+    assert client.delete(f"/aois/{aoi_id}").status_code == 204
+    assert client.delete(f"/aois/{aoi_id}").status_code == 404
+    assert client.get("/aois").json() == []
+    actions = [e.action for e in log.entries(10, None, None)]
+    assert "aoi.add" in actions
+    assert "aoi.remove" in actions

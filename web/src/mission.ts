@@ -16,6 +16,8 @@ export interface Draft {
   vendorCe90: string; // as typed
   adjustment: Adjustment;
   exportCrs: string | undefined; // set: also write orthorectified copies
+  extent: "image" | "aoi"; // the whole images, or an AOI (FR-AOI-001)
+  aoiId: string | undefined; // the saved AOI picked
 }
 
 export const emptyDraft = (owner = ""): Draft => ({
@@ -29,6 +31,8 @@ export const emptyDraft = (owner = ""): Draft => ({
   vendorCe90: "",
   adjustment: "auto",
   exportCrs: undefined,
+  extent: "image",
+  aoiId: undefined,
 });
 
 // The server's NAME_PATTERN (georeg.jobs.mission): its \w is Unicode, so "\w" here is
@@ -44,6 +48,7 @@ export function missing(d: Draft): Key[] {
   if (d.ortho === undefined) out.push("need.ortho");
   else if (d.ortho === null && (d.images.length < 2 || d.adjustment === "image"))
     out.push("need.ortho.none");
+  if (d.extent === "aoi") out.push(d.aoiId ? "need.aoi.later" : "need.aoi");
   if (!d.dem.length) out.push("need.dem");
   const ce90 = Number(d.vendorCe90);
   if (!d.vendorCe90.trim() || !(ce90 > 0)) out.push("need.vendor");

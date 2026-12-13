@@ -4,6 +4,7 @@ import { t } from "./i18n";
 import en from "./i18n/en.json";
 import { base, emptyDraft, missing, parent, toMission, type Draft } from "./mission";
 import { actions } from "./components/Queue";
+import { overlaps, readAoiFile, size as aoiSize } from "./aoi";
 import { track } from "./useJobs";
 import type { JobStatus } from "./api";
 
@@ -146,5 +147,59 @@ describe("queue", () => {
     expect(s.first.has("b")).toBe(false);
     s = track(s, [job("a", "done", 1)], 200);
     expect(s.first.size).toBe(0);
+  });
+});
+
+describe("areas of interest", () => {
+  const square = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [34, 31],
+        [34.1, 31],
+        [34.1, 31.1],
+        [34, 31.1],
+      ],
+    ],
+  };
+
+  it("reads GeoJSON polygons and closes open rings", () => {
+    const [polygon] = readAoiFile("a.geojson", JSON.stringify(square));
+    expect(polygon?.[0]).toHaveLength(5);
+    expect(polygon?.[0]?.[4]).toEqual([34, 31]);
+    const collection = {
+      type: "FeatureCollection",
+      features: [{ type: "Feature", properties: {}, geometry: square }],
+    };
+    expect(readAoiFile("a.json", JSON.stringify(collection))).toHaveLength(1);
+  });
+
+  it("reads KML polygons", () => {
+    const kml = `<kml xmlns="http://www.opengis.net/kml/2.2"><Placemark><Polygon><outerBoundaryIs>
+      <LinearRing><coordinates>34,31 34.1,31 34.1,31.1 34,31.1 34,31</coordinates></LinearRing>
+      </outerBoundaryIs></Polygon></Placemark></kml>`;
+    expect(readAoiFile("a.KML", kml)[0]?.[0]?.[2]).toEqual([34.1, 31.1]);
+  });
+
+  it("refuses other CRSs, other formats and files without a polygon", () => {
+    const projected = { ...square, crs: { properties: { name: "EPSG:2039" } } };
+    expect(() => readAoiFile("a.geojson", JSON.stringify(projected))).toThrow(/EPSG:2039/);
+    expect(() => readAoiFile("a.shp", "")).toThrow(/GeoJSON or KML/);
+    const point = { type: "Point", coordinates: [34, 31] };
+    expect(() => readAoiFile("a.geojson", JSON.stringify(point))).toThrow(/no polygon/);
+  });
+
+  it("measures size and overlap", () => {
+    const s = aoiSize(readAoiFile("a.geojson", JSON.stringify(square)));
+    expect(s.km2).toBeGreaterThan(100);
+    expect(s.km2).toBeLessThan(120);
+    expect(s.widthKm).toBeCloseTo(9.54, 1);
+    expect(overlaps([0, 0, 1, 1], [1, 1, 2, 2])).toBe(true);
+    expect(overlaps([0, 0, 1, 1], [1.1, 0, 2, 1])).toBe(false);
+  });
+
+  it("blocks AOI missions until they can be run", () => {
+    expect(missing({ ...complete, extent: "aoi" })).toEqual(["need.aoi"]);
+    expect(missing({ ...complete, extent: "aoi", aoiId: "a" })).toEqual(["need.aoi.later"]);
   });
 });

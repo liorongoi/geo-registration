@@ -1062,6 +1062,7 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
         library: object,
         audit: object,
         basemaps: bool,
+        aois: object,
     ) -> None:
         seen["settings"] = settings
         seen["roots"] = roots
