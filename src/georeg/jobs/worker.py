@@ -24,6 +24,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 
+import georeg
+from georeg.audit import AuditLog, NullAuditLog, worker_actor
 from georeg.jobs.model import Lease, Resource, check_worker_resource
 from georeg.jobs.orchestrator import LeaseLostError, Orchestrator
 
@@ -82,6 +84,7 @@ class Worker:
         handlers: Mapping[str, Handler],
         *,
         poll_s: float = 1.0,
+        audit: AuditLog | None = None,
     ) -> None:
         if not name:
             raise ValueError("a worker needs a name")
@@ -92,6 +95,8 @@ class Worker:
         self.resource = check_worker_resource(resource)
         self.handlers = dict(handlers)
         self.poll_s = poll_s
+        self.audit: AuditLog = audit or NullAuditLog()
+        self.actor = worker_actor(name)
         self._cv = threading.Condition()
         self._ctx: TaskContext | None = None
         self._beat: threading.Thread | None = None
@@ -101,6 +106,8 @@ class Worker:
         """Work until ``stop`` is set; sleeps ``poll_s`` when there is nothing to do, or
         when the queue cannot be reached (a database restart must not end the worker). The
         task running when ``stop`` is set is finished first."""
+        started = {"resource": self.resource, "version": georeg.__version__}
+        self.audit.record(self.actor, "worker.start", detail=started)
         try:
             while not stop.is_set():
                 try:
@@ -113,6 +120,7 @@ class Worker:
                     stop.wait(self.poll_s)
         finally:
             self.close()
+            self.audit.record(self.actor, "worker.stop", detail={"resource": self.resource})
 
     def close(self) -> None:
         """End the heartbeat thread (:meth:`run` does this when it stops)."""
@@ -133,29 +141,41 @@ class Worker:
         if handler is None:
             # Retried, not failed for good: another worker of this resource (a newer
             # version, during an upgrade) may have the handler.
-            error = f"no handler for task kind {lease.kind!r} on worker {self.name}"
-            self._settle(ctx, partial(self.orchestrator.fail, error=error))
+            missing = f"no handler for task kind {lease.kind!r} on worker {self.name}"
+            self._settle(ctx, partial(self.orchestrator.fail, error=missing))
+            self._audit_failure(lease, missing, retry=True)
             return True
         self._beat_for(ctx)
         outcome: Callable[[Lease], None]
+        error: str | None = None
+        retry = True  # whether the queue tries the task again
         try:
             handler(ctx)
             outcome = self.orchestrator.complete
         except TaskCancelledError:  # if the lease is still held, the handler gave up
             outcome = partial(self.orchestrator.fail, error="the handler cancelled the task")
         except PermanentTaskError as exc:
-            error = str(exc) or type(exc).__name__
+            error, retry = str(exc) or type(exc).__name__, False
             outcome = partial(self.orchestrator.fail, error=error, retry=False)
         except Exception as exc:  # any other failure is tried again by the queue
             log.exception("task %s failed", lease.task_id)
-            outcome = partial(self.orchestrator.fail, error=f"{type(exc).__name__}: {exc}")
+            error = f"{type(exc).__name__}: {exc}"
+            outcome = partial(self.orchestrator.fail, error=error)
         finally:
             self._beat_for(None)
         if ctx.cancelled.is_set():
             log.info("task %s dropped: its lease was lost", lease.task_id)
         else:
             self._settle(ctx, outcome)
+            if error is not None:  # not a stop (the job's stop is recorded) nor a lost lease
+                self._audit_failure(lease, error, retry)
         return True
+
+    def _audit_failure(self, lease: Lease, error: str, retry: bool) -> None:
+        self.audit.record(self.actor, "task.failed", "failed",
+                          subject={"job_id": lease.job_id, "image": lease.image,
+                                   "stage": lease.kind},
+                          detail={"error": error, "retry": retry})  # fmt: skip
 
     # One heartbeat thread per worker, for its whole life, not one per task: with
     # PostgreSQL each thread holds its own connection, so a thread per task would open a

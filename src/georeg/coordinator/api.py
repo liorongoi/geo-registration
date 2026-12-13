@@ -16,11 +16,13 @@ open in a browser on that machine cannot drive it either, a request must name a 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import os
+import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Final, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
@@ -29,9 +31,11 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import Field
 from rasterio.errors import RasterioError
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
 from georeg.gcp_library import (
     AREA_PATTERN,
     MAX_ADD,
@@ -65,6 +69,8 @@ from georeg.settings import ChangedBy, MemorySettings, Settings, SettingsStore
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
 _NAME = NAME_PATTERN
 _Model = MissionModel
+#: Who a request comes from until sign-in (Phase 3), when it names no one.
+ANYONE: Final = "local"
 #: A folder holding this many of a mission's files is listed instead of looked up file by file.
 _LIST_FROM = 8
 
@@ -178,22 +184,71 @@ def missing_files(mission: Mission, roots: StorageRoots) -> list[str]:
     return problems
 
 
-def create_app(
+def _route(scope: Scope) -> str:
+    """The route a request matched, as written (``jobs/{job_id}``, without the leading
+    slash the log would take for a folder's), not the values it carried; for one that
+    matched none (or never reached the router), its first part."""
+    route = scope.get("route")
+    if route is not None and isinstance(path := getattr(route, "path", None), str):
+        return path.lstrip("/")
+    first = str(scope.get("path", "")).lstrip("/").split("/", 1)[0][:40]
+    return f"{first}/..." if first else ""
+
+
+class _AuditRefusals:
+    """Records every request the API refuses (4xx) or fails on (5xx): which route (not the
+    values in it, which may be anything), and how.
+    A plain ASGI layer, as :class:`_LocalOrigin`."""
+
+    def __init__(self, app: ASGIApp, log: AuditLog) -> None:
+        self.app, self.log = app, log
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = time.perf_counter()
+        code = 500
+
+        async def note(message: Message) -> None:
+            nonlocal code
+            if message["type"] == "http.response.start":
+                code = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, note)
+        finally:
+            if code >= 400:  # written off the event loop: the database may be slow
+                outcome: Outcome = "refused" if code < 500 else "failed"
+                await run_in_threadpool(
+                    self.log.record, ANYONE, f"request.{outcome}", outcome,
+                    subject={"method": scope["method"], "route": _route(scope)},
+                    detail={"status": code},
+                    duration_ms=(time.perf_counter() - started) * 1e3,
+                )  # fmt: skip
+
+
+def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     orchestrator: Orchestrator,
     roots: StorageRoots | None = None,
     settings: SettingsStore | None = None,
     *,
     library: GcpLibrary | None = None,
+    audit: AuditLog | None = None,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
-    ``library`` keeps the GCPs of each area."""
+    ``library`` keeps the GCPs of each area; ``audit`` records every change made through
+    the API and every request it refuses."""
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()
+    log: AuditLog = audit or MemoryAuditLog()
     app = FastAPI(title="georeg coordinator", version="1", docs_url=None, redoc_url=None)
     app.add_middleware(_LocalOrigin)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(LOCAL_HOSTS))
+    app.add_middleware(_AuditRefusals, log=log)  # outermost: it sees the others' refusals
 
     @app.exception_handler(UnknownJobError)
     def _unknown(_: Request, exc: UnknownJobError) -> JSONResponse:
@@ -216,7 +271,10 @@ def create_app(
             spec = job.spec()
         except ValueError as exc:  # the model's rules (limits, unique image names)
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
-        return {"job_id": orchestrator.submit(spec)}
+        job_id = orchestrator.submit(spec)
+        log.record(job.owner, "job.submit", subject={"job_id": job_id},
+                   detail={"images": [i.name for i in job.images]})  # fmt: skip
+        return {"job_id": job_id}
 
     @app.post("/missions", status_code=status.HTTP_201_CREATED)
     def submit_mission(mission: Mission) -> dict[str, str]:
@@ -226,7 +284,13 @@ def create_app(
             spec = mission.with_settings(store.get()).job_spec()
         except ValueError as exc:  # the model's rules (limits)
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
-        return {"job_id": orchestrator.submit(spec)}
+        job_id = orchestrator.submit(spec)
+        log.record(mission.owner, "mission.submit", subject={"job_id": job_id},
+                   detail={"images": [i.name for i in mission.images],
+                           "adjustment": mission.adjustment,
+                           "orthophoto": mission.ortho is not None,
+                           "gcps": mission.gcps.mode if mission.gcps else None})  # fmt: skip
+        return {"job_id": job_id}
 
     @app.get("/jobs")
     def jobs() -> Response:
@@ -249,10 +313,12 @@ def create_app(
             orchestrator.rerun(job_id)
         else:
             getattr(orchestrator, action)(job_id, image)
+        log.record(ANYONE, f"job.{action}", subject={"job_id": job_id, "image": image})
 
     @app.delete("/jobs/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
     def delete(job_id: str) -> None:
         orchestrator.delete(job_id)
+        log.record(ANYONE, "job.delete", subject={"job_id": job_id})
 
     # The settings screen (Phase 3): the values now and their defaults; a change, noted
     # with who made it (anyone on this machine until sign-in, then administrators only).
@@ -263,7 +329,11 @@ def create_app(
 
     @app.put("/settings")
     def change_settings(change: SettingsIn) -> dict[str, Settings]:
+        old, new = store.get().model_dump(mode="json"), change.settings.model_dump(mode="json")
         store.put(change.settings, change.by)
+        log.record(change.by, "settings.change",
+                   detail={k: {"from": old.get(k), "to": v} for k, v in new.items()
+                           if old.get(k) != v})  # fmt: skip
         return {"settings": change.settings, "defaults": Settings()}
 
     @app.get("/settings/history")
@@ -289,9 +359,13 @@ def create_app(
     @app.post("/gcp-library/{area}", status_code=status.HTTP_201_CREATED)
     def gcp_add(area: Annotated[str, AreaPath], body: PointsIn) -> dict[str, list[str]]:
         try:
-            return {"ids": gcps.add(area, body.points, body.by)}
+            ids = gcps.add(area, body.points, body.by)
         except ValueError as exc:  # the area is full
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        names = [p.name for p in body.points][:100]
+        log.record(body.by, "gcp.add", subject={"area": area},
+                   detail={"points": len(ids), "names": names})  # fmt: skip
+        return {"ids": ids}
 
     @app.get("/gcp-library/{area}/proposals")
     def gcp_proposals(
@@ -308,12 +382,36 @@ def create_app(
         dem: Annotated[list[str] | None, Query(description="DEM tiles, as root:path")] = None,
         geoid: Annotated[str | None, Query(max_length=MAX_STORED)] = None,
     ) -> Response:
-        return _proposals(gcps, roots, area, image, csv_as=csv_as, dem=dem or [], geoid=geoid)
+        response, found = _proposals(gcps, roots, area, image, csv_as=csv_as, dem=dem or [],
+                                     geoid=geoid)  # fmt: skip
+        log.record(ANYONE, "gcp.propose", subject={"area": area, "image": image.rsplit("/", 1)[-1]},
+                   detail={"points": found, "as": "csv" if csv_as else "json"})  # fmt: skip
+        return response
 
     @app.delete("/gcp-library/{area}/{point_id}", status_code=status.HTTP_204_NO_CONTENT)
     def gcp_remove(area: Annotated[str, AreaPath], point_id: Annotated[str, PointId]) -> None:
         if not gcps.remove(area, point_id):
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"no point {point_id} in {area}")
+        log.record(ANYONE, "gcp.remove", subject={"area": area, "point_id": point_id})
+
+    # The audit log (an administrator's screen after sign-in, Phase 3).
+
+    @app.get("/audit")
+    def audit_entries(
+        limit: Annotated[int, Query(ge=1, le=MAX_READ)] = 100,
+        action: Annotated[str | None, Query(max_length=100)] = None,
+        since: Annotated[float | None, Query(description="seconds since the epoch")] = None,
+    ) -> Response:
+        return _json([e.as_json() for e in log.entries(limit, action, since)])
+
+    @app.get("/audit/verify")
+    def audit_verify() -> dict[str, object]:
+        """Whether the log's hash chain is whole, and where it first breaks if not."""
+        check = log.verify()
+        log.record(ANYONE, "audit.verify", "ok" if check.intact else "failed",
+                   detail={"entries": check.entries, "intact": check.intact,
+                           "broken_at": check.broken_at})  # fmt: skip
+        return dataclasses.asdict(check)
 
     return app
 
@@ -332,7 +430,7 @@ def _file(roots: StorageRoots, stored: str) -> Path:
 def _proposals(
     library: GcpLibrary, roots: StorageRoots, area: str, image: str, *,
     csv_as: str | None, dem: list[str], geoid: str | None,
-) -> Response:  # fmt: skip
+) -> tuple[Response, int]:  # fmt: skip
     """The library points ``image`` (root:path) sees: JSON, or a GCP file for ``csv_as``;
     ``dem`` and ``geoid`` (root:path) give the heights the library lacks."""
     if len(dem) > MAX_DEM_TILES:
@@ -349,10 +447,10 @@ def _proposals(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                             f"{image} or its DEM cannot be read") from exc  # fmt: skip
     if csv_as is not None:
-        return Response(proposals_csv(found, csv_as), media_type="text/csv")
+        return Response(proposals_csv(found, csv_as), media_type="text/csv"), len(found)
     return _json([{"id": p.kept.id, **p.kept.point.model_dump(mode="json"), "line": p.line,
                    "sample": p.sample, "height_used": p.height, "own_height": p.own_height}
-                  for p in found])  # fmt: skip
+                  for p in found]), len(found)  # fmt: skip
 
 
 def _box(text: str) -> Box:
@@ -386,10 +484,11 @@ def serve(
     *,
     settings: SettingsStore | None = None,
     library: GcpLibrary | None = None,
+    audit: AuditLog | None = None,
 ) -> None:
     """Run the API until interrupted."""
     check_local(host)
     import uvicorn  # noqa: PLC0415 (only the server needs it)
 
-    app = create_app(orchestrator, roots, settings, library=library)
+    app = create_app(orchestrator, roots, settings, library=library, audit=audit)
     uvicorn.run(app, host=host, port=port, log_level="info")

@@ -38,6 +38,7 @@ from typing import Any, Final
 import numpy as np
 
 import georeg
+from georeg.audit import AuditLog, NullAuditLog, worker_actor
 from georeg.compute import ComputeDevice, select_device
 from georeg.gcp import Gcps, read_gcps
 from georeg.geometry.height import HeightService
@@ -46,7 +47,7 @@ from georeg.geometry.ortho_export import OrthoOutput, target_crs, write_ortho
 from georeg.geometry.rpc import RpcModel
 from georeg.jobs.joint import OWN_REPORT, clear_member, keep_member, keep_pair, member, solve_once
 from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission, MissionImage, OrthoExport
-from georeg.jobs.model import Resource
+from georeg.jobs.model import Lease, Resource
 from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
 from georeg.jobs.worker import Handler, PermanentTaskError, TaskContext
@@ -159,8 +160,11 @@ class MissionTasks:
     """The ``register`` and ``export`` handlers for missions on ``orchestrator``, with the
     files under ``roots`` (this machine's storage roots)."""
 
-    def __init__(self, orchestrator: Orchestrator, roots: StorageRoots) -> None:
+    def __init__(
+        self, orchestrator: Orchestrator, roots: StorageRoots, audit: AuditLog | None = None
+    ) -> None:
         self.orchestrator, self.roots = orchestrator, roots
+        self.audit: AuditLog = audit or NullAuditLog()
         self._missions: OrderedDict[str, Mission] = OrderedDict()
         self._gcps: OrderedDict[str, dict[str, Gcps]] = OrderedDict()
         self._lock = threading.Lock()
@@ -254,11 +258,11 @@ class MissionTasks:
         if m.joint:
             self._keep_for_block(ctx, m, img, work, model, heights, result, job)
         # Last: an image is in the block only once its own report is kept.
-        self._keep(lease.job_id, lease.image, work, image, model, result, target)
+        self._keep(lease, lease.image, work, image, model, result, target)
 
     def _keep(  # noqa: PLR0917 (the run and where it goes)
         self,
-        job_id: str,
+        lease: Lease,
         name: str,
         work: Path,
         image: Path,
@@ -268,6 +272,7 @@ class MissionTasks:
         adjustment: dict[str, Any] | None = None,
     ) -> None:
         """Keep the image's report and, graded A to C, its corrected RPC for ``export``."""
+        job_id = lease.job_id
         out = report(image, result, target)
         out["adjustment"] = adjustment or {"mode": "image"}
         work.mkdir(parents=True, exist_ok=True)
@@ -285,6 +290,11 @@ class MissionTasks:
         how = f"{result.route} route, {result.matcher}"
         joint = " (joint)" if adjustment else ""
         self.orchestrator.log(job_id, f"{name}: graded {out['grade']}{joint}, {ce90} ({how})")
+        self.audit.record(worker_actor(lease.worker), "image.graded",
+                          subject={"job_id": job_id, "image": name},
+                          detail={"grade": out["grade"], "ce90_m": out["ce90_m"],
+                                  "joint": bool(adjustment), "route": result.route,
+                                  "matcher": result.matcher})  # fmt: skip
 
     def _keep_for_block(  # noqa: PLR0917 (the image's run)
         self,
@@ -406,7 +416,7 @@ class MissionTasks:
                       "tie_points": joint.tie_points, "converged": f.converged,
                       "iterations": f.iterations,
                       "own_fit": {"grade": own["grade"], "ce90_m": own["ce90_m"]}}  # fmt: skip
-        self._keep(lease.job_id, img.name, work, image, me.model, result, m.target_ce90_m,
+        self._keep(lease, img.name, work, image, me.model, result, m.target_ce90_m,
                    adjustment)  # fmt: skip
 
     # ---------------------------------------------------------------------------- export
@@ -445,6 +455,10 @@ class MissionTasks:
         }
         ctx.check()
         atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
+        self.audit.record(worker_actor(lease.worker), "image.exported",
+                          subject={"job_id": lease.job_id, "image": img.name},
+                          detail={"grade": out.get("grade"), "rpc": out["rpc_out"] is not None,
+                                  "ortho": out["ortho_out"] is not None})  # fmt: skip
         shutil.rmtree(work, ignore_errors=True)
         with contextlib.suppress(OSError):  # other images' work is still there
             work.parent.rmdir()
