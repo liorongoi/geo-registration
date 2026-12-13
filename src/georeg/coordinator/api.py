@@ -34,7 +34,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog
+from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
 from georeg.gcp_library import (
     AREA_PATTERN,
     MAX_ADD,
@@ -219,10 +219,9 @@ class _AuditRefusals:
             await self.app(scope, receive, note)
         finally:
             if code >= 400:  # written off the event loop: the database may be slow
+                outcome: Outcome = "refused" if code < 500 else "failed"
                 await run_in_threadpool(
-                    self.log.record, ANYONE,
-                    "request.refused" if code < 500 else "request.failed",
-                    "refused" if code < 500 else "failed",
+                    self.log.record, ANYONE, f"request.{outcome}", outcome,
                     subject={"method": scope["method"], "route": _route(scope)},
                     detail={"status": code},
                     duration_ms=(time.perf_counter() - started) * 1e3,

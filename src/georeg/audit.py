@@ -25,6 +25,7 @@ import collections
 import datetime as dt
 import functools
 import json
+import logging
 import os
 import re
 import socket
@@ -33,10 +34,12 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 if TYPE_CHECKING:
     import pg8000.native
+
+log = logging.getLogger(__name__)
 
 Outcome = Literal["ok", "refused", "failed"]
 REDACTED: Final = "[redacted]"
@@ -129,30 +132,9 @@ class Entry:
         return d
 
 
-class AuditLog(Protocol):
-    def record(
-        self,
-        actor: str,
-        action: str,
-        outcome: Outcome = "ok",
-        *,
-        subject: Mapping[str, object] | None = None,
-        detail: Mapping[str, object] | None = None,
-        duration_ms: float | None = None,
-    ) -> None:
-        """Keep an entry, scrubbed. Never raises: an action is not undone because the log
-        could not be written (the failure goes to the process's log)."""
-        ...
-
-    def entries(self, limit: int = 100, action: str | None = None,
-                since: float | None = None) -> list[Entry]:  # fmt: skip
-        """The newest entries first: at most ``limit``, those whose action starts with
-        ``action``, at or after ``since``."""
-        ...
-
-
-class _Log:
-    """What every store shares: the scrubbing and the clock."""
+class AuditLog:
+    """Where entries are kept. Every store scrubs and stamps them here; a store gives
+    ``_write`` and ``_read``."""
 
     def __init__(self, wall: Callable[[], float] = time.time) -> None:
         self._wall = wall
@@ -167,27 +149,47 @@ class _Log:
         detail: Mapping[str, object] | None = None,
         duration_ms: float | None = None,
     ) -> None:
-        """See :meth:`AuditLog.record`."""
+        """Keep an entry, scrubbed. Never raises: an action is not undone because the log
+        could not be written (the failure goes to the process's log)."""
         try:
             entry = Entry(self._wall(), str(scrub(actor))[:200], action[:100], outcome,
                           scrub(subject or {}), scrub(detail or {}),  # type: ignore[arg-type]
                           None if duration_ms is None else round(duration_ms, 1))  # fmt: skip
             self._write(entry)
         except Exception:  # the log must never fail an action
-            import logging  # noqa: PLC0415
+            log.warning("audit entry %s not kept", action[:100], exc_info=True)
 
-            logging.getLogger(__name__).warning("audit entry %s not kept", action[:100],
-                                                exc_info=True)  # fmt: skip
+    def entries(self, limit: int = 100, action: str | None = None,
+                since: float | None = None) -> list[Entry]:  # fmt: skip
+        """The newest entries first: at most ``limit``, those whose action starts with
+        ``action``, at or after ``since``."""
+        return self._read(max(0, min(limit, MAX_READ)), action, since)
+
+    def close(self) -> None:
+        """Let go of what the store holds open."""
 
     def _write(self, entry: Entry) -> None:
         raise NotImplementedError
+
+    def _read(self, limit: int, action: str | None, since: float | None) -> list[Entry]:
+        raise NotImplementedError
+
+
+class NullAuditLog(AuditLog):
+    """Keeps nothing: for a worker or task runner given no log."""
+
+    def _write(self, entry: Entry) -> None:
+        pass
+
+    def _read(self, limit: int, action: str | None, since: float | None) -> list[Entry]:
+        return []
 
 
 def _matches(e: Entry, action: str | None, since: float | None) -> bool:
     return (action is None or e.action.startswith(action)) and (since is None or e.at >= since)
 
 
-class MemoryAuditLog(_Log):
+class MemoryAuditLog(AuditLog):
     """The newest ``keep`` entries, in memory: lost with the process."""
 
     def __init__(self, wall: Callable[[], float] = time.time, keep: int = MAX_READ) -> None:
@@ -199,15 +201,13 @@ class MemoryAuditLog(_Log):
         with self._lock:
             self._entries.append(entry)
 
-    def entries(self, limit: int = 100, action: str | None = None,
-                since: float | None = None) -> list[Entry]:  # fmt: skip
-        """See :meth:`AuditLog.entries`."""
+    def _read(self, limit: int, action: str | None, since: float | None) -> list[Entry]:
         with self._lock:
             found = [e for e in reversed(self._entries) if _matches(e, action, since)]
-        return found[: min(limit, MAX_READ)]
+        return found[:limit]
 
 
-class FileAuditLog(_Log):
+class FileAuditLog(AuditLog):
     """JSON lines in ``path``; past ``max_bytes`` the file moves to ``path.1`` (and that one
     to ``path.2``...), ``backups`` of them kept."""
 
@@ -234,9 +234,10 @@ class FileAuditLog(_Log):
             with self.path.open("a", encoding="utf-8") as f:
                 f.write(line)
 
-    def entries(self, limit: int = 100, action: str | None = None,
-                since: float | None = None) -> list[Entry]:  # fmt: skip
-        """See :meth:`AuditLog.entries` (the current file only)."""
+    def _read(self, limit: int, action: str | None, since: float | None) -> list[Entry]:
+        # the current file only
+        if not limit:
+            return []
         with self._lock:
             lines = self.path.read_text(encoding="utf-8").splitlines() if self.path.exists() else []
         found: list[Entry] = []
@@ -247,7 +248,7 @@ class FileAuditLog(_Log):
                 continue
             if _matches(e, action, since):
                 found.append(e)
-                if len(found) >= min(limit, MAX_READ):
+                if len(found) >= limit:
                     break
         return found
 
@@ -263,7 +264,7 @@ _DDL = (
 )
 
 
-class PostgresAuditLog(_Log):
+class PostgresAuditLog(AuditLog):
     """Entries in ``<schema>.audit_log``, beside the queue."""
 
     def __init__(self, connect: Callable[[], pg8000.native.Connection], schema: str,
@@ -277,9 +278,7 @@ class PostgresAuditLog(_Log):
         self._db.run("INSERT INTO {t} (at, action, body) VALUES (:at, :a, CAST(:b AS jsonb))",
                      at=entry.at, a=entry.action, b=json.dumps(asdict(entry)))  # fmt: skip
 
-    def entries(self, limit: int = 100, action: str | None = None,
-                since: float | None = None) -> list[Entry]:  # fmt: skip
-        """See :meth:`AuditLog.entries`."""
+    def _read(self, limit: int, action: str | None, since: float | None) -> list[Entry]:
         rows = self._db.run(
             "SELECT body FROM {t} WHERE (CAST(:p AS text) IS NULL OR action LIKE :p)"
             " AND (CAST(:s AS double precision) IS NULL OR at >= :s)"
@@ -287,7 +286,7 @@ class PostgresAuditLog(_Log):
             read=True,
             p=None if action is None else _like_prefix(action),
             s=since,
-            n=min(limit, MAX_READ),
+            n=limit,
         )
         return [Entry(**(json.loads(b) if isinstance(b, str) else b)) for (b,) in rows]
 

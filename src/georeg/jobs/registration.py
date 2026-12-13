@@ -38,7 +38,7 @@ from typing import Any, Final
 import numpy as np
 
 import georeg
-from georeg.audit import AuditLog, MemoryAuditLog, worker_actor
+from georeg.audit import AuditLog, NullAuditLog, worker_actor
 from georeg.compute import ComputeDevice, select_device
 from georeg.gcp import Gcps, read_gcps
 from georeg.geometry.height import HeightService
@@ -164,7 +164,7 @@ class MissionTasks:
         self, orchestrator: Orchestrator, roots: StorageRoots, audit: AuditLog | None = None
     ) -> None:
         self.orchestrator, self.roots = orchestrator, roots
-        self.audit: AuditLog = audit or MemoryAuditLog()
+        self.audit: AuditLog = audit or NullAuditLog()
         self._missions: OrderedDict[str, Mission] = OrderedDict()
         self._gcps: OrderedDict[str, dict[str, Gcps]] = OrderedDict()
         self._lock = threading.Lock()

@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from functools import partial
 
 import georeg
-from georeg.audit import AuditLog, MemoryAuditLog, worker_actor
+from georeg.audit import AuditLog, NullAuditLog, worker_actor
 from georeg.jobs.model import Lease, Resource, check_worker_resource
 from georeg.jobs.orchestrator import LeaseLostError, Orchestrator
 
@@ -95,7 +95,8 @@ class Worker:
         self.resource = check_worker_resource(resource)
         self.handlers = dict(handlers)
         self.poll_s = poll_s
-        self.audit: AuditLog = audit or MemoryAuditLog()
+        self.audit: AuditLog = audit or NullAuditLog()
+        self.actor = worker_actor(name)
         self._cv = threading.Condition()
         self._ctx: TaskContext | None = None
         self._beat: threading.Thread | None = None
@@ -105,9 +106,8 @@ class Worker:
         """Work until ``stop`` is set; sleeps ``poll_s`` when there is nothing to do, or
         when the queue cannot be reached (a database restart must not end the worker). The
         task running when ``stop`` is set is finished first."""
-        actor = worker_actor(self.name)
         started = {"resource": self.resource, "version": georeg.__version__}
-        self.audit.record(actor, "worker.start", detail=started)
+        self.audit.record(self.actor, "worker.start", detail=started)
         try:
             while not stop.is_set():
                 try:
@@ -120,7 +120,7 @@ class Worker:
                     stop.wait(self.poll_s)
         finally:
             self.close()
-            self.audit.record(actor, "worker.stop", detail={"resource": self.resource})
+            self.audit.record(self.actor, "worker.stop", detail={"resource": self.resource})
 
     def close(self) -> None:
         """End the heartbeat thread (:meth:`run` does this when it stops)."""
@@ -141,37 +141,38 @@ class Worker:
         if handler is None:
             # Retried, not failed for good: another worker of this resource (a newer
             # version, during an upgrade) may have the handler.
-            error = f"no handler for task kind {lease.kind!r} on worker {self.name}"
-            self._settle(ctx, partial(self.orchestrator.fail, error=error))
-            self._audit_failure(lease, error, retry=True)
+            missing = f"no handler for task kind {lease.kind!r} on worker {self.name}"
+            self._settle(ctx, partial(self.orchestrator.fail, error=missing))
+            self._audit_failure(lease, missing, retry=True)
             return True
         self._beat_for(ctx)
         outcome: Callable[[Lease], None]
-        failed: tuple[str, bool] | None = None  # the error, and whether it is tried again
+        error: str | None = None
+        retry = True  # whether the queue tries the task again
         try:
             handler(ctx)
             outcome = self.orchestrator.complete
         except TaskCancelledError:  # if the lease is still held, the handler gave up
             outcome = partial(self.orchestrator.fail, error="the handler cancelled the task")
         except PermanentTaskError as exc:
-            failed = (str(exc) or type(exc).__name__, False)
-            outcome = partial(self.orchestrator.fail, error=failed[0], retry=False)
+            error, retry = str(exc) or type(exc).__name__, False
+            outcome = partial(self.orchestrator.fail, error=error, retry=False)
         except Exception as exc:  # any other failure is tried again by the queue
             log.exception("task %s failed", lease.task_id)
-            failed = (f"{type(exc).__name__}: {exc}", True)
-            outcome = partial(self.orchestrator.fail, error=failed[0])
+            error = f"{type(exc).__name__}: {exc}"
+            outcome = partial(self.orchestrator.fail, error=error)
         finally:
             self._beat_for(None)
         if ctx.cancelled.is_set():
             log.info("task %s dropped: its lease was lost", lease.task_id)
         else:
             self._settle(ctx, outcome)
-            if failed is not None:  # not a stop (the job's stop is recorded) nor a lost lease
-                self._audit_failure(lease, *failed)
+            if error is not None:  # not a stop (the job's stop is recorded) nor a lost lease
+                self._audit_failure(lease, error, retry)
         return True
 
     def _audit_failure(self, lease: Lease, error: str, retry: bool) -> None:
-        self.audit.record(worker_actor(self.name), "task.failed", "failed",
+        self.audit.record(self.actor, "task.failed", "failed",
                           subject={"job_id": lease.job_id, "image": lease.image,
                                    "stage": lease.kind},
                           detail={"error": error, "retry": retry})  # fmt: skip
