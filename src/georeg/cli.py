@@ -176,9 +176,12 @@ def _write_outputs(
 
 
 def _connect(args: argparse.Namespace) -> Callable[[], Any]:
-    """Connections to the database ``--dsn`` names (password from ``PGPASSWORD``)."""
-    from georeg.jobs.postgres import connect_from_dsn  # noqa: PLC0415 (the queue's commands)
+    """Connections to the database ``--dsn`` names (password from ``--password-file``,
+    else ``PGPASSWORD``)."""
+    from georeg.jobs.postgres import connect_from_dsn, read_password  # noqa: PLC0415
 
+    if args.password_file is not None:
+        return connect_from_dsn(args.dsn, read_password(args.password_file))
     return connect_from_dsn(args.dsn, os.environ.get("PGPASSWORD"))
 
 
@@ -239,9 +242,16 @@ def _resources(text: str) -> list[Resource]:
     return list(dict.fromkeys(values))
 
 
+def _password_arg(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument("--password-file", type=Path, metavar="PATH",
+                    help="the database password, on this file's first line (in place of "
+                         "PGPASSWORD; the Windows services use one)")  # fmt: skip
+
+
 def _queue_args(sp: argparse.ArgumentParser, *, dsn_help: str, dsn_required: bool) -> None:
     """The options naming the queue and this machine's storage roots."""
     sp.add_argument("--dsn", required=dsn_required, metavar="USER@HOST:PORT/DB", help=dsn_help)
+    _password_arg(sp)
     sp.add_argument("--schema", default="georeg_jobs", help="the queue's schema")
     sp.add_argument("--root", action="append", default=[], metavar="NAME=FOLDER",
                     help="a storage root missions name files under (repeat for each)")  # fmt: skip
@@ -465,6 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("audit-verify", help="check the audit log's hash chain")
     sp.add_argument("--dsn", metavar="USER@HOST:PORT/DB",
                     help="the queue's database (password from PGPASSWORD)")  # fmt: skip
+    _password_arg(sp)
     sp.add_argument("--schema", default="georeg_jobs", help="the queue's schema")
     sp.add_argument("--audit-file", type=Path, metavar="PATH",
                     help="or the coordinator's audit file (and its numbered files)")  # fmt: skip
@@ -472,7 +483,44 @@ def build_parser() -> argparse.ArgumentParser:
                     help="QA reports, or folders of them, whose audit heads the log must "
                          "hold")  # fmt: skip
     sp.set_defaults(fn=cmd_audit_verify)
+
+    _setup_windows_parser(sub)
     return p
+
+
+def _setup_windows_parser(sub: Any) -> None:
+    """``georeg setup-windows``, run by the MSI (see :mod:`georeg.deploy.windows`)."""
+    from georeg.deploy.windows import DEFAULT_ACCOUNT, DEFAULT_PG_PORT  # noqa: PLC0415
+
+    sp = sub.add_parser("setup-windows", help="the Windows MSI's set-up step")
+    sp.add_argument("--home", type=Path, required=True, help="the install folder")
+    sp.add_argument("--data", type=Path, required=True, help="the data folder (ProgramData)")
+    sp.add_argument("--role", choices=("coordinator", "worker"), default="coordinator")
+    sp.add_argument("--account", default=DEFAULT_ACCOUNT,
+                    help="the services' account, given access to the data folder")  # fmt: skip
+    sp.add_argument("--port", type=int, default=8000, help="the coordinator's API port")
+    sp.add_argument("--pg-port", type=int, default=DEFAULT_PG_PORT)
+    sp.add_argument("--dsn", default="",
+                    help="worker: the coordinator's database, USER@HOST:PORT/DB")  # fmt: skip
+    sp.add_argument("--roots", default="",
+                    help="storage roots, NAME=FOLDER separated by ';'")  # fmt: skip
+    sp.add_argument("--no-basemap", action="store_true")
+    sp.add_argument("--password-source", default="",
+                    help="worker: where the coordinator's db.txt was copied")  # fmt: skip
+    sp.set_defaults(fn=cmd_setup_windows)
+
+
+def cmd_setup_windows(args: argparse.Namespace) -> int:
+    from georeg.deploy.windows import DEFAULT_ACCOUNT, Layout, Options, setup  # noqa: PLC0415
+
+    roots = tuple(r.strip() for r in args.roots.split(";") if r.strip())
+    source = Path(args.password_source) if args.password_source.strip() else None
+    options = Options(args.role, args.account.strip() or DEFAULT_ACCOUNT, args.port,
+                      args.pg_port, roots, args.dsn.strip(), not args.no_basemap,
+                      source)  # fmt: skip
+    for path in setup(Layout(args.home, args.data), options):
+        print(f"wrote {path}")
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:

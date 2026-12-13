@@ -26,6 +26,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
+from pathlib import Path
 from typing import Any, Final
 
 import pg8000.native
@@ -907,6 +908,17 @@ def quoted_schema(schema: str) -> str:
     if not _SCHEMA_NAME.fullmatch(schema):
         raise ValueError(f"schema must be a lower-case SQL name, got {schema!r}")
     return f'"{schema}"'
+
+
+def read_password(path: Path) -> str:
+    """The database password kept in ``path`` (its first line; UTF-8, with or without a
+    byte-order mark, or UTF-16 as Windows PowerShell 5.1 writes it)."""
+    raw = path.read_bytes()
+    text = (raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff")
+            else raw.decode("utf-8-sig")).splitlines()  # fmt: skip
+    if not text or not text[0].strip():
+        raise ValueError(f"{path} holds no password")
+    return text[0].strip()
 
 
 def connect_from_dsn(

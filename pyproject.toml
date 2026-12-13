@@ -26,6 +26,7 @@ dependencies = [
     "fastapi>=0.168",
     "uvicorn>=0.32",
     "reportlab>=5.1",
+    # The coordinator draws the review screen's chips and the report's pictures.
     "pillow>=13.0.0",
 ]
 
