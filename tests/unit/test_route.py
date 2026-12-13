@@ -42,6 +42,13 @@ def test_auto_takes_gpu_when_both_are_there(monkeypatch: pytest.MonkeyPatch) -> 
     assert choose_route(FAKE_GPU, "cpu").route is Route.CPU  # asked for explicitly
 
 
+def test_only_a_matcher_on_a_gpu_leaves_the_cpu_free() -> None:
+    # The pipeline prepares the next tile meanwhile only then (pipeline._ahead).
+    assert choose_route(FAKE_GPU, matcher="cfog").matches_on_gpu
+    assert not choose_route(FAKE_GPU, matcher="sift").matches_on_gpu  # SIFT is on the CPU
+    assert not choose_route(CPU, matcher="cfog").matches_on_gpu
+
+
 def test_requests_that_cannot_run_are_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="needs a GPU"):
         choose_route(CPU, "gpu")
