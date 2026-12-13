@@ -24,7 +24,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from typing import Any, Final
 
@@ -92,6 +92,12 @@ CREATE TABLE IF NOT EXISTS {s}.images (
     message text NOT NULL DEFAULT '',
     PRIMARY KEY (job_id, idx)
 );
+-- Each image's task counts, kept as its tasks move, so that a job's status reads its images
+-- and not its thousands of tasks.
+ALTER TABLE {s}.images ADD COLUMN IF NOT EXISTS total_tasks integer NOT NULL DEFAULT 0;
+ALTER TABLE {s}.images ADD COLUMN IF NOT EXISTS done_tasks integer NOT NULL DEFAULT 0;
+ALTER TABLE {s}.images ADD COLUMN IF NOT EXISTS stage_tasks integer NOT NULL DEFAULT 0;
+ALTER TABLE {s}.images ADD COLUMN IF NOT EXISTS stage_kind text NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS {s}.tasks (
     id text PRIMARY KEY,
     job_id text NOT NULL REFERENCES {s}.jobs ON DELETE CASCADE,
@@ -112,6 +118,16 @@ CREATE INDEX IF NOT EXISTS tasks_by_image ON {s}.tasks (job_id, image_idx, stage
 CREATE INDEX IF NOT EXISTS tasks_ready ON {s}.tasks (job_id, image_idx, ready_seq)
     WHERE state = 'ready';
 CREATE INDEX IF NOT EXISTS tasks_leased ON {s}.tasks (expires_at) WHERE state = 'leased';
+-- Images queued before the counts were kept get theirs once.
+UPDATE {s}.images i SET total_tasks = c.total, done_tasks = c.done, stage_tasks = c.at,
+    stage_kind = COALESCE(c.kind, '')
+FROM (SELECT tk.job_id, tk.image_idx, count(*) AS total,
+        count(*) FILTER (WHERE tk.state = 'done') AS done,
+        count(*) FILTER (WHERE tk.stage = im.stage) AS at,
+        min(tk.kind) FILTER (WHERE tk.stage = im.stage) AS kind
+      FROM {s}.tasks tk JOIN {s}.images im ON im.job_id = tk.job_id AND im.idx = tk.image_idx
+      WHERE im.total_tasks = 0 GROUP BY tk.job_id, tk.image_idx) c
+WHERE i.job_id = c.job_id AND i.idx = c.image_idx AND i.total_tasks = 0;
 CREATE TABLE IF NOT EXISTS {s}.workers (
     name text PRIMARY KEY,
     resource text NOT NULL,
@@ -329,8 +345,11 @@ class PostgresOrchestrator:
             )
             # Each image starts on its first stage, its tasks ready (above).
             t.run(
-                "UPDATE {s}.images i SET left_tasks = c.n FROM (SELECT image_idx, count(*) AS n "
-                "FROM {s}.tasks WHERE job_id = :j AND stage = 0 GROUP BY image_idx) c "
+                "UPDATE {s}.images i SET left_tasks = c.n, stage_tasks = c.n, stage_kind = c.kind, "
+                "total_tasks = c.total FROM (SELECT image_idx, count(*) AS total, "
+                "count(*) FILTER (WHERE stage = 0) AS n, "
+                "min(kind) FILTER (WHERE stage = 0) AS kind "
+                "FROM {s}.tasks WHERE job_id = :j GROUP BY image_idx) c "
                 "WHERE i.job_id = :j AND i.idx = c.image_idx",
                 j=job_id,
             )
@@ -453,7 +472,7 @@ class PostgresOrchestrator:
         with self._holding(lease) as (t, job_id, image, stage):
             left, n_stages = t.run(
                 "WITH done AS (UPDATE {s}.tasks SET state = 'done', progress = 1 WHERE id = :id) "
-                "UPDATE {s}.images SET left_tasks = left_tasks - 1 "
+                "UPDATE {s}.images SET left_tasks = left_tasks - 1, done_tasks = done_tasks + 1 "
                 "WHERE job_id = :j AND idx = :i RETURNING left_tasks, n_stages",
                 id=lease.task_id,
                 j=job_id,
@@ -645,8 +664,8 @@ class PostgresOrchestrator:
             ]
             for idx in redo:
                 t.run(
-                    "UPDATE {s}.images SET state = 'waiting', message = '' WHERE job_id = :j "
-                    "AND idx = :i",
+                    "UPDATE {s}.images SET state = 'waiting', message = '', done_tasks = 0 "
+                    "WHERE job_id = :j AND idx = :i",
                     j=job_id,
                     i=idx,
                 )
@@ -698,14 +717,14 @@ class PostgresOrchestrator:
             position = None
             if rows[0][2] in _ACTIVE:
                 position = int(t.one(_POSITION, seq=rows[0][4]))
-            return _status(t, rows[0], position)
+            return _statuses(t, rows, {job_id: position}, job_id)[0]
 
     def jobs(self) -> list[JobStatus]:
         with self._txn(write=False) as t:
             rows = t.run("SELECT id, owner, state, submitted_at, seq FROM {s}.jobs ORDER BY seq")
             active = [row[0] for row in rows if row[2] in _ACTIVE]  # in order: their places
             places = {job_id: n for n, job_id in enumerate(active)}
-            return [_status(t, row, places.get(row[0])) for row in rows]
+            return _statuses(t, rows, places)
 
 
 def close_quietly(conn: pg8000.native.Connection) -> None:
@@ -760,8 +779,8 @@ class _Txn:
 def _next_stage(t: _Txn, job_id: str, image: int, stage: int) -> None:
     """Open the image's ``stage``, or, for a whole-job stage, hold the image there until
     every image of the job has reached it or ended."""
-    n, whole = t.run(
-        "SELECT count(*), bool_or(whole_job) FROM {s}.tasks WHERE job_id = :j "
+    n, whole, kind = t.run(
+        "SELECT count(*), bool_or(whole_job), min(kind) FROM {s}.tasks WHERE job_id = :j "
         "AND image_idx = :i AND stage = :st",
         j=job_id,
         i=image,
@@ -771,10 +790,11 @@ def _next_stage(t: _Txn, job_id: str, image: int, stage: int) -> None:
         _open_stage(t, job_id, image, stage)
         return
     t.run(
-        "UPDATE {s}.images SET stage = :st, left_tasks = :n, message = :m "
-        "WHERE job_id = :j AND idx = :i",
+        "UPDATE {s}.images SET stage = :st, left_tasks = :n, stage_tasks = :n, "
+        "stage_kind = :k, message = :m WHERE job_id = :j AND idx = :i",
         st=stage,
         n=n,
+        k=kind,
         m=WAITING_FOR_JOB,
         j=job_id,
         i=image,
@@ -800,51 +820,85 @@ def _release(t: _Txn, job_id: str) -> None:
 
 
 def _open_stage(t: _Txn, job_id: str, image: int, stage: int) -> None:
-    n = t.one(
+    n, kind = t.run(
         "WITH base AS (SELECT nextval('{s}.ready_seq') * 1000000 AS b), "
         "opened AS (UPDATE {s}.tasks SET state = 'ready', ready_seq = base.b + idx "
-        "FROM base WHERE job_id = :j AND image_idx = :i AND stage = :st RETURNING 1) "
-        "SELECT count(*) FROM opened",
+        "FROM base WHERE job_id = :j AND image_idx = :i AND stage = :st RETURNING kind) "
+        "SELECT count(*), min(kind) FROM opened",
         j=job_id,
         i=image,
         st=stage,
-    )
+    )[0]
     t.run(
-        "UPDATE {s}.images SET stage = :st, left_tasks = :n, message = '' "
-        "WHERE job_id = :j AND idx = :i",
+        "UPDATE {s}.images SET stage = :st, left_tasks = :n, stage_tasks = :n, "
+        "stage_kind = COALESCE(:k, ''), message = '' WHERE job_id = :j AND idx = :i",
         st=stage,
         n=n,
+        k=kind,
         j=job_id,
         i=image,
     )
 
 
-def _status(t: _Txn, row: list[Any], position: int | None) -> JobStatus:
+def _statuses(
+    t: _Txn, rows: list[list[Any]], places: Mapping[str, int | None], job_id: str | None = None
+) -> list[JobStatus]:
+    """The status of the jobs in ``rows`` (every job, or ``job_id``'s): their images' kept
+    counts, the progress of the few tasks running, and their events, each in one statement
+    for all the jobs, not one per job."""
+    params = {"j": job_id}  # None: every job
+    images: dict[str, list[list[Any]]] = {}
+    for r in t.run(
+        "SELECT job_id, idx, name, n_stages, state, stage, left_tasks, message, total_tasks, "
+        "done_tasks, stage_tasks, stage_kind FROM {s}.images "
+        "WHERE (CAST(:j AS text) IS NULL OR job_id = :j) ORDER BY job_id, idx",
+        **params,
+    ):
+        images.setdefault(r[0], []).append(r[1:])
+    running = {
+        (j, i): p
+        for j, i, p in t.run(
+            "SELECT job_id, image_idx, sum(progress) FROM {s}.tasks "
+            "WHERE state = 'leased' AND (CAST(:j AS text) IS NULL OR job_id = :j) "
+            "GROUP BY job_id, image_idx",
+            **params,
+        )
+    }
+    events: dict[str, list[str]] = {}
+    for j, e in t.run(
+        "SELECT job_id, event FROM {s}.job_events WHERE (CAST(:j AS text) IS NULL "
+        "OR job_id = :j) ORDER BY job_id, n",
+        **params,
+    ):
+        events.setdefault(j, []).append(e)
+    return [
+        _status(row, places.get(row[0]), images.get(row[0], []), running, events.get(row[0], []))
+        for row in rows
+    ]
+
+
+def _status(
+    row: list[Any],
+    position: int | None,
+    image_rows: list[list[Any]],
+    running: dict[tuple[str, int], float],
+    events: list[str],
+) -> JobStatus:
     job_id, owner, state, submitted_at, _ = row
     images = []
-    # Every image's task counts in one statement: a job has thousands of tasks.
-    for image_row in t.run(
-        "SELECT i.name, i.n_stages, i.state, i.stage, i.left_tasks, i.message, count(*), "
-        "count(*) FILTER (WHERE tk.state = 'done'), "
-        "COALESCE(sum(tk.progress) FILTER (WHERE tk.state = 'leased'), 0), "
-        "count(*) FILTER (WHERE tk.stage = i.stage), min(tk.kind) FILTER (WHERE tk.stage = "
-        "i.stage) FROM {s}.images i JOIN {s}.tasks tk ON tk.job_id = i.job_id "
-        "AND tk.image_idx = i.idx WHERE i.job_id = :j GROUP BY i.job_id, i.idx ORDER BY i.idx",
-        j=job_id,
-    ):
-        name, n_stages, image_state, at_stage, left, last_message = image_row[:6]
-        total, done, running, in_stage, kind = image_row[6:]
+    for idx, name, n_stages, image_state, at_stage, left, last_message, *counts in image_rows:
+        total, done, in_stage, kind = counts
         stage, message = at_stage, last_message
         if image_state in _ENDED:
             stage = n_stages
         elif not message:
             message = f"{kind}: {in_stage - left} of {in_stage} done"
-        progress = 1.0 if image_state == "succeeded" else (done + running) / total
+        progress = (
+            1.0 if image_state == "succeeded" else (done + running.get((job_id, idx), 0.0)) / total
+        )
         images.append(
             ImageStatus(name, ImageState(image_state), stage, done, total, progress, message)
         )
-    events = tuple(
-        e
-        for (e,) in t.run("SELECT event FROM {s}.job_events WHERE job_id = :j ORDER BY n", j=job_id)
+    return JobStatus(
+        job_id, owner, JobState(state), submitted_at, position, tuple(images), tuple(events)
     )
-    return JobStatus(job_id, owner, JobState(state), submitted_at, position, tuple(images), events)
