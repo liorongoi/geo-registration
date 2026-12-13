@@ -16,8 +16,11 @@ height          Its height above the ellipsoid in metres; empty: from the DEM.
 source          ``orthophoto`` (read off an orthophoto) or ``gnss`` (surveyed).
 accuracy_m      Its ground position's error, one sigma per axis, in metres: the
                 orthophoto's accuracy, or the survey's.
-use             ``control`` (the fit uses it; the default) or ``check`` (held out, to
-                measure the corrected RPC). Surveyed points make the best check points.
+use             ``control`` (the fit uses it; the default), ``check`` (held out, to
+                measure the corrected RPC; surveyed points make the best check points)
+                or ``off`` (kept in the file, used for neither: a point the operator
+                switched off, say one the report flags; submit the mission again to
+                refit). An ``off`` row is still read and checked like the others.
 source_name     Optional: which orthophoto or survey it came from.
 ==============  ==========================================================================
 
@@ -73,6 +76,9 @@ class Source(StrEnum):
 class Use(StrEnum):
     CONTROL = "control"
     CHECK = "check"
+    #: Kept in the file but left out of the fit and the check (the operator's call, say on
+    #: a point the report flags); the report still gives its residual.
+    OFF = "off"
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,17 +93,30 @@ class Gcps:
     height: F64
     sigma_m: F64
     source: tuple[Source, ...]
-    check: np.ndarray
+    use: tuple[Use, ...]
     source_name: tuple[str, ...]
 
     @property
     def count(self) -> int:
         return len(self.ids)
 
+    def _is(self, use: Use) -> np.ndarray:
+        return np.array([u is use for u in self.use], dtype=bool)
+
     @property
     def control(self) -> np.ndarray:
-        """Which points are control points (the rest are check points)."""
-        return ~self.check
+        """Which points are control points."""
+        return self._is(Use.CONTROL)
+
+    @property
+    def check(self) -> np.ndarray:
+        """Which points are check points."""
+        return self._is(Use.CHECK)
+
+    @property
+    def off(self) -> np.ndarray:
+        """Which points the operator switched off: neither control nor check."""
+        return self._is(Use.OFF)
 
     @property
     def has_control(self) -> bool:
@@ -110,12 +129,13 @@ class Gcps:
         rows, cols = size
         inside = (self.line >= -0.5) & (self.line <= rows - 0.5)
         inside &= (self.samp >= -0.5) & (self.samp <= cols - 0.5)
+        inside |= self.off  # a point switched off fails nothing
         if not inside.all():
             raise ValueError(f"GCP {self.ids[int(np.argmin(inside))]!r} is outside the image")
         h = self.height.copy()
         if (gap := ~np.isfinite(h)).any():
             h[gap] = heights.heights(self.lon[gap], self.lat[gap])
-        if not (ok := np.isfinite(h)).all():
+        if not (ok := np.isfinite(h) | self.off).all():
             raise ValueError(f"GCP {self.ids[int(np.argmin(ok))]!r} has no height and lies "
                              "outside the DEM")  # fmt: skip
         return h
@@ -187,7 +207,7 @@ def _position(row: Mapping[str, str], where: str) -> tuple[float, float, int | N
 
 def _point(row: Mapping[str, str], where: str) -> tuple[object, ...]:
     """The row's point after its id and image: line, samp, then the position (see
-    :func:`_position`), height, sigma, source, check, source name."""
+    :func:`_position`), height, sigma, source, use, source name."""
     line, samp = _number(row, "line", where), _number(row, "sample", where)
     a, b, epsg = _position(row, where)
     height = _number(row, "height", where, required=False)
@@ -195,9 +215,9 @@ def _point(row: Mapping[str, str], where: str) -> tuple[object, ...]:
     if not 0.0 < sigma <= 1000.0:
         raise ValueError(f"{where}: accuracy_m must be over 0 and at most 1000 m")
     source = _choice(Source, row, "source", where)
-    check = _choice(Use, row, "use", where, Use.CONTROL) is Use.CHECK
+    use = _choice(Use, row, "use", where, Use.CONTROL)
     name = (row.get("source_name") or "").strip()[:200]
-    return line, samp, a, b, epsg, height, sigma, source, check, name
+    return line, samp, a, b, epsg, height, sigma, source, use, name
 
 
 def parse_gcps(rows: Iterable[Mapping[str, str]], images: Iterable[str]) -> dict[str, Gcps]:
@@ -244,7 +264,7 @@ def _columns(points: list[list[object]]) -> Gcps:
         return np.array(cols[i], dtype=np.float64)
 
     return Gcps(tuple(map(str, cols[0])), num(1), num(2), num(3), num(4), num(5), num(6),
-                tuple(Source(s) for s in cols[7]), np.array(cols[8], dtype=bool),
+                tuple(Source(s) for s in cols[7]), tuple(cols[8]),
                 tuple(map(str, cols[9])))  # fmt: skip
 
 
@@ -298,7 +318,7 @@ def report_gcps(gcps: Gcps, check: GcpCheck) -> dict[str, object]:
     from georeg.qa.report import finite  # noqa: PLC0415 (no JSON NaN)
 
     points = [
-        {"id": gcps.ids[k], "use": "check" if gcps.check[k] else "control",
+        {"id": gcps.ids[k], "use": gcps.use[k].value,
          "source": gcps.source[k].value, "source_name": gcps.source_name[k] or None,
          "accuracy_m": float(gcps.sigma_m[k]),
          "residual_m": {"sample": finite(float(check.residuals_m[k, 1])),
@@ -306,6 +326,7 @@ def report_gcps(gcps: Gcps, check: GcpCheck) -> dict[str, object]:
          "outlier": bool(check.outlier[k])}
         for k in range(gcps.count)
     ]  # fmt: skip
-    return {"control": gcps.count - check.checks, "check": check.checks,
+    return {"control": int(gcps.control.sum()), "check": check.checks,
+            "off": int(gcps.off.sum()),
             "check_ce90_m": finite(check.ce90_m), "check_rmse_m": finite(check.rmse_m),
-            "outliers": int(check.outlier.sum()), "points": points}  # fmt: skip
+            "outliers": int((check.outlier & ~gcps.off).sum()), "points": points}  # fmt: skip

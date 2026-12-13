@@ -41,6 +41,9 @@ class BiasOrder(StrEnum):
 #: Fewest tie points per order: the parameter count per axis, plus one so that the
 #: residuals say something about the fit.
 MIN_POINTS: dict[BiasOrder, int] = {BiasOrder.SHIFT: 2, BiasOrder.AFFINE: 4}
+#: With no point to spare nothing shows a badly placed set, so the layout itself must be
+#: sound: the design's condition number (normalised image coordinates) at most this.
+MAX_EXACT_COND: Final = 50.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +113,9 @@ class BiasFit:
     #: Huber thresholds (the outliers' residuals would swamp it otherwise); NaN if no
     #: point is within them.
     rmse_px: float
+    #: Fitted from as few points as fix the model (one for a shift, three for the affine):
+    #: nothing is left over to show a bad point. Only with ``fit_bias(exact=True)``.
+    exact: bool = False
 
 
 #: A point whose residual exceeds this many Huber thresholds is an outlier: left out of
@@ -147,6 +153,7 @@ def fit_bias(  # noqa: PLR0917 (a tie point is five coordinates)
     order: BiasOrder | str = BiasOrder.AFFINE,
     huber_px: float = 1.0,
     iterations: int = 10,
+    exact: bool = False,
 ) -> BiasFit:
     """Fit the bias from tie points: ground (lon, lat, height) seen at image (line, samp).
 
@@ -158,7 +165,8 @@ def fit_bias(  # noqa: PLR0917 (a tie point is five coordinates)
     ``weights`` (for example matcher confidence) scale each point; Huber reweighting with
     threshold ``huber_px`` (pixels, on the 2-D residual) then down-weights points whose
     residual exceeds it. Raises ``ValueError`` for too few usable points or a degenerate
-    point layout.
+    point layout. ``exact`` takes one point fewer than :data:`MIN_POINTS`, as few as fix
+    the model (for points the operator measured), and says so in :attr:`BiasFit.exact`.
     """
     order = BiasOrder(order)
     if not huber_px > 0 or iterations < 1:
@@ -170,10 +178,11 @@ def fit_bias(  # noqa: PLR0917 (a tie point is five coordinates)
         raise ValueError("weights must be finite and non-negative")
     pl, ps = model.ground_to_image(x, y, z)
     ok = np.isfinite(pl) & np.isfinite(ps) & np.isfinite(li) & np.isfinite(sa) & (w0 > 0)
-    if ok.sum() < MIN_POINTS[order]:
+    least = MIN_POINTS[order] - exact
+    usable = int(ok.sum())
+    if usable < least:
         raise ValueError(
-            f"{order.value} bias needs at least {MIN_POINTS[order]} usable tie points, "
-            f"got {int(ok.sum())}"
+            f"{order.value} bias needs at least {least} usable tie points, got {usable}"
         )
     # Work on the usable points only; ``ok`` does not change between iterations.
     u, v = _normalised(model, pl[ok], ps[ok])
@@ -183,6 +192,12 @@ def fit_bias(  # noqa: PLR0917 (a tie point is five coordinates)
         raise ValueError(
             "tie points are degenerate (collinear or coincident in the image) and cannot fix "
             "the bias; spread them over the image or fit order='shift'"
+        )
+    no_spare = usable < MIN_POINTS[order]
+    if no_spare and np.linalg.cond(design) > MAX_EXACT_COND:
+        raise ValueError(
+            "too few points, nearly on one line, to fix the drift terms; "
+            "add points away from the line or fit order='shift'"
         )
     obs = np.stack([li[ok] - pl[ok], sa[ok] - ps[ok]], axis=1)
     wk = w0[ok]
@@ -206,7 +221,7 @@ def fit_bias(  # noqa: PLR0917 (a tie point is five coordinates)
     residuals[ok] = res
     weights_out = np.zeros(x.size)
     weights_out[ok] = used  # the weights of the final solve
-    return BiasFit(bias, residuals, weights_out, rmse)
+    return BiasFit(bias, residuals, weights_out, rmse, exact=no_spare)
 
 
 #: Ground points per axis of the normalised (lon, lat, height) cube used to fold the bias

@@ -65,6 +65,7 @@ from georeg.parsers.rpc import (
 from georeg.parsers.rpc_dimap import RPC_XML_NAME
 from georeg.parsers.rpc_write import IMAGE_COPY, RpcFormat, check_image_copy, format_for, write_rpc
 from georeg.pipeline import (
+    NO_REDUNDANCY,
     RegisterParams,
     RegisterResult,
     TiePoints,
@@ -199,7 +200,9 @@ class MissionTasks:
         return self._per_job(self._missions, job_id, load)
 
     def gcps(self, m: Mission, job_id: str) -> dict[str, Gcps]:
-        """The mission's GCPs, by image (none when it has no GCP file); read once per job."""
+        """The mission's GCPs, by image (none when it has no GCP file); read once per job,
+        so every image and stage of it sees one version of the file (an edit, a point
+        switched off say, is refitted by submitting the mission again)."""
         spec = m.gcps
         if spec is None:
             return {}
@@ -287,14 +290,14 @@ class MissionTasks:
             atomic_write(work / OWN_REPORT, lambda p: p.write_text(text))
         atomic_write(work / "report.json", lambda p: p.write_text(text))
         ce90 = "no CE90" if out["ce90_m"] is None else f"CE90 {out['ce90_m']:.2f} m"
-        how = f"{result.route} route, {result.matcher}"
+        how = f"{result.route} route, {result.fitted_by}"
         joint = " (joint)" if adjustment else ""
         self.orchestrator.log(job_id, f"{name}: graded {out['grade']}{joint}, {ce90} ({how})")
         self.audit.record(worker_actor(lease.worker), "image.graded",
                           subject={"job_id": job_id, "image": name},
                           detail={"grade": out["grade"], "ce90_m": out["ce90_m"],
                                   "joint": bool(adjustment), "route": result.route,
-                                  "matcher": result.matcher})  # fmt: skip
+                                  "matcher": result.fitted_by})  # fmt: skip
 
     def _keep_for_block(  # noqa: PLR0917 (the image's run)
         self,
@@ -384,7 +387,7 @@ class MissionTasks:
                 result = relative(image, me.model, ties, dem_le90_m=own["dem_le90_m"],
                                   vendor_ce90_m=m.vendor_ce90(img), eros_c=img.eros_c,
                                   params=params, route=own["route"],
-                                  matcher=own["matcher"])  # fmt: skip
+                                  matcher=own["route_matcher"])  # fmt: skip
             else:
                 ctx.report(0.2, "reading the heights")
                 heights = footprint_heights(image, me.model, [resolve(d) for d in m.dem],
@@ -396,7 +399,7 @@ class MissionTasks:
                                  vendor_ce90_m=m.vendor_ce90(img), held=me.held,
                                  shift_only=me.shift_only, eros_c=img.eros_c,
                                  params=params, device=_device(ctx.resource),
-                                 route=own["route"], matcher=own["matcher"],
+                                 route=own["route"], matcher=own["route_matcher"],
                                  gcps=self.gcps(m, lease.job_id).get(img.name))  # fmt: skip
         except ValueError as exc:
             log(f"{img.name}: the joint correction could not be checked ({exc}); {stands}")
@@ -407,7 +410,9 @@ class MissionTasks:
                 f"fit {own['grade']}; its own fit stands")  # fmt: skip
             return
         # How the image's own result came to be (a fallback matcher, say) still holds.
-        notes = tuple(w for w in own["warnings"] if w not in result.warnings)
+        # (Not "no redundancy": the joint fit has the other images' tie points too.)
+        notes = tuple(w for w in own["warnings"]
+                      if w not in result.warnings and not w.startswith(NO_REDUNDANCY))  # fmt: skip
         result = dataclasses.replace(result, warnings=(*result.warnings, *notes))
         f = joint.fit
         # With no orthophoto the CE90 is the images' agreement; the vendor's is their accuracy.

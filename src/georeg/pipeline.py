@@ -24,6 +24,7 @@ import warnings
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from typing import Final
 
 import numpy as np
 import rasterio
@@ -224,6 +225,15 @@ class RegisterResult:
     #: The QA JSON's entry for the operator's GCPs (:func:`georeg.gcp.report_gcps`), when
     #: the image has any.
     gcps: dict[str, object] | None = None
+    #: Fitted to the operator's GCPs alone (``matcher`` still names the route's matcher,
+    #: whose family chose the verifier).
+    gcp_only: bool = False
+
+    @property
+    def fitted_by(self) -> str:
+        """What the correction was fitted from, for the operator: the matcher, or
+        :data:`GCP_ONLY`."""
+        return GCP_ONLY if self.gcp_only else self.matcher
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,6 +334,10 @@ class _Tile:
 
 #: A tile is matched only if at least this share of it is covered by the image.
 MIN_VALID_SHARE = 0.1
+#: The matcher a result names when it was fitted to the operator's GCPs alone.
+GCP_ONLY: Final = "gcp"
+#: How the warning on a fit with no point to spare begins.
+NO_REDUNDANCY: Final = "no redundancy"
 
 
 def _tiles(width: int, height: int, size: int, overlap: int = 0) -> list[_Tile]:
@@ -541,12 +555,16 @@ def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
     return TiePoints(lon, lat, heights.heights(lon, lat), line, samp, mx, my, score)
 
 
-def _fit(model: RpcModel, tp: TiePoints, huber_px: float) -> tuple[BiasFit, bool] | None:
-    """Affine bias, or shift-only when the affine terms cannot be fixed; None if neither."""
+def _fit(
+    model: RpcModel, tp: TiePoints, huber_px: float, *, exact: bool = False
+) -> tuple[BiasFit, bool] | None:
+    """Affine bias, or shift-only when the affine terms cannot be fixed; None if neither.
+    ``exact``: the points are all the operator's, so as few as fix the model will do."""
     for order in (BiasOrder.AFFINE, BiasOrder.SHIFT):
         try:
             fit = fit_bias(model, tp.lon, tp.lat, tp.height, tp.line, tp.samp,
-                           weights=tp.score, order=order, huber_px=huber_px)  # fmt: skip
+                           weights=tp.score, order=order, huber_px=huber_px,
+                           exact=exact)  # fmt: skip
         except ValueError:
             continue
         return fit, order is BiasOrder.SHIFT
@@ -846,8 +864,19 @@ def _register_with(
         if scope is RpcScope.AOI_FOCUS:
             w = ar.weights(train.map_x, train.map_y, params.aoi_falloff)  # type: ignore[union-attr]
             train = dataclasses.replace(train, score=train.score * w)
-        fitted = _fit(model, train, params.huber_px) if train.count else None
-        return run.grade(fitted, train, int(held.sum()), block_sets, regular, ar, dense)
+        # GCPs alone: as few as fix the model will do, flagged. (With automatic matching an
+        # empty match falls back to the next matcher instead.)
+        fitted = _fit(model, train, params.huber_px, exact=gcp_only) if train.count else None
+        result = run.grade(fitted, train, int(held.sum()), block_sets, regular, ar, dense)
+        if not gcp_only:
+            return result
+        notes = result.warnings
+        if fitted is not None and fitted[0].exact:
+            order = "shift" if fitted[1] else "affine"
+            notes += (f"{NO_REDUNDANCY}: {train.count} control point(s) fix the {order} "
+                      "model exactly, so the fit cannot show a mis-click; check points or "
+                      "the orthophoto check are its only test",)  # fmt: skip
+        return dataclasses.replace(result, gcp_only=True, warnings=notes)
 
 
 def _in_aoi(tp: TiePoints, ar: AoiRaster | None, scope: RpcScope) -> TiePoints:

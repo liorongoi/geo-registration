@@ -79,6 +79,13 @@ def test_a_row_it_cannot_use_is_named(row: str, match: str) -> None:
         parse_gcps(_rows(row), ["side"])
 
 
+class NoHeights:
+    """A DEM with no height anywhere."""
+
+    def heights(self, lon: object, lat: object) -> np.ndarray:
+        return np.full(np.shape(lon), np.nan)
+
+
 def _points(n: int, seed: int, check_every: int = 2) -> str:
     lon, lat, h = ground_points(MODEL, n, seed=seed)
     line, samp = (v.tolist() for v in MODEL.ground_to_image(lon, lat, h))
@@ -120,15 +127,26 @@ def test_too_few_check_points_give_no_ce90() -> None:
 
 
 def test_points_off_the_image_or_the_dem_are_refused() -> None:
-    class NoHeights:
-        def heights(self, lon: object, lat: object) -> np.ndarray:
-            return np.array([np.nan])
-
     g = parse_gcps(_rows("a,img,10,20,35,31,,,,,gnss,0.1,,"), ["img"])["img"]
     with pytest.raises(ValueError, match="'a' is outside the image"):
         g.heights_from(NoHeights(), (10, 100))  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="'a' has no height"):
         g.heights_from(NoHeights(), (100, 100))  # type: ignore[arg-type]
+
+
+def test_a_point_switched_off_is_neither_control_nor_check() -> None:
+    rows = _rows("a,img,10,20,35,31,,,,5,gnss,0.1,control,\n"
+                 "b,img,10,20,35,31,,,,5,gnss,0.1,check,\n"
+                 "c,img,5000,20,35,31,,,,,gnss,0.1,off,")  # fmt: skip
+    g = parse_gcps(rows, ["img"])["img"]
+    assert (g.control.tolist(), g.check.tolist(), g.off.tolist()) == (
+        [True, False, False], [False, True, False], [False, False, True])  # fmt: skip
+    # off the image and the DEM, but switched off: it fails nothing
+    h = g.heights_from(NoHeights(), (100, 100))  # type: ignore[arg-type]
+    assert h[:2].tolist() == [5.0, 5.0]
+    entry = report_gcps(g, check_gcps(g, MODEL, None, h, gsd_m=0.5))
+    assert (entry["control"], entry["check"], entry["off"]) == (1, 1, 1)
+    assert [p["use"] for p in entry["points"]] == ["control", "check", "off"]  # type: ignore[attr-defined]
 
 
 def test_an_unreadable_file_is_an_input_error(tmp_path: Path) -> None:

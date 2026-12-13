@@ -164,3 +164,39 @@ def test_reframe_and_fold_for_a_crop() -> None:
     want = adj.ground_to_image(lo, la, hh)
     got = folded.model.ground_to_image(lo, la, hh)
     assert np.hypot(got[0] + origin[0] - want[0], got[1] + origin[1] - want[1]).max() < 1e-3
+
+
+@settings(max_examples=30, deadline=None)
+@given(seed=st.integers(0, 2**16))
+def test_an_exact_fit_takes_as_few_points_as_fix_the_model(seed: int) -> None:
+    """Three points not on a line fix the affine exactly, one point the shift; without
+    ``exact`` they are too few."""
+    lon, lat, h, line, samp = _observed(3, seed=seed)
+    try:
+        fit = fit_bias(MODEL, lon, lat, h, line, samp, exact=True)
+    except ValueError as e:  # three random points may lie nearly on one line
+        assert "nearly on one line" in str(e)  # noqa: PT017
+    else:
+        np.testing.assert_allclose(fit.bias.line, TRUE.line, atol=1e-5)
+        np.testing.assert_allclose(fit.bias.samp, TRUE.samp, atol=1e-5)
+    with pytest.raises(ValueError, match="at least 4"):
+        fit_bias(MODEL, lon, lat, h, line, samp)
+    shift = RpcBias(line=(4.0, 0.0, 0.0), samp=(-1.5, 0.0, 0.0))
+    one = [a[:1] for a in _observed(3, bias=shift, seed=seed)]
+    fit = fit_bias(MODEL, *one, order="shift", exact=True)
+    assert fit.bias.line[0] == pytest.approx(4.0)
+    assert fit.bias.samp[0] == pytest.approx(-1.5)
+    with pytest.raises(ValueError, match="at least 2"):
+        fit_bias(MODEL, *one, order="shift")
+
+
+def test_three_points_nearly_on_a_line_do_not_fix_the_drift() -> None:
+    lon, lat, h, line, samp = _observed(20)
+    k = [0, 1]
+    # a third point almost halfway between the first two: nearly one line
+    mid = [(a[0] + a[1]) / 2 for a in (lon, lat, h)]
+    pl, ps = AdjustedRpc(MODEL, TRUE).ground_to_image(*mid)
+    pts = [np.r_[a[k], m] for a, m in zip((lon, lat, h, line, samp), (*mid, pl, ps), strict=True)]
+    with pytest.raises(ValueError, match="nearly on one line"):
+        fit_bias(MODEL, *pts, exact=True)
+    assert fit_bias(MODEL, *pts, order="shift", exact=True).bias.line[1:] == (0.0, 0.0)

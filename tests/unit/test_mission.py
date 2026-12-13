@@ -456,9 +456,12 @@ def test_a_mission_with_no_orthophoto_is_a_joint_one(kw: dict[str, Any]) -> None
     assert m.inputs() == ["inputs:eo.tif", "inputs:side.tif", "height:dem.tif"]
 
 
-def _gcp_file(share: Path, name: str, n: int, *, bad: int | None = None) -> str:
+def _gcp_file(
+    share: Path, name: str, n: int, *, bad: int | None = None, uses: dict[int, str] | None = None
+) -> str:
     """A GCP file for image eo: ``n`` surveyed points measured through the true model,
-    every other one a check point; point ``bad`` mis-clicked by 25 pixels."""
+    every other one a check point (or as ``uses`` says); point ``bad`` mis-clicked by 25
+    pixels."""
     lon, lat, h = ground_points(MODEL, 4 * n, seed=11)
     line, samp = (v.tolist() for v in MODEL.ground_to_image(lon, lat, h))
     lon, lat, h = lon.tolist(), lat.tolist(), h.tolist()
@@ -467,7 +470,7 @@ def _gcp_file(share: Path, name: str, n: int, *, bad: int | None = None) -> str:
     rows = ["id,image,line,sample,lon,lat,height,source,accuracy_m,use"]
     for k, i in enumerate(inside):
         dl = 25.0 if k == bad else 0.0
-        use = "check" if k % 2 else "control"
+        use = (uses or {}).get(k, "check" if k % 2 else "control")
         rows.append(f"g{k},eo,{line[i] + dl!r},{samp[i]!r},{lon[i]!r},{lat[i]!r},{h[i]!r},"
                     f"gnss,0.05,{use}")  # fmt: skip
     (share / "inputs" / name).write_text("\n".join(rows) + "\n")
@@ -502,6 +505,52 @@ def test_a_mission_with_gcps(roots: StorageRoots, share: Path, mode: str) -> Non
     else:
         assert qa["tie_points"] > 100
     _assert_corrected(out / "eo" / "eo.RPB", share)
+
+
+@pytest.mark.parametrize(("control", "shift_only"), [(1, True), (3, False)])
+def test_a_few_gcps_alone_fix_the_model_exactly(
+    roots: StorageRoots, share: Path, control: int, shift_only: bool
+) -> None:
+    """One control point gives a shift, three (not on a line) the affine; with nothing
+    left over the report says so, and names the GCPs as what the RPC was fitted to."""
+    uses = {k: "control" if k < control else "check" for k in range(8)}
+    gcps = {"path": _gcp_file(share, f"gcps_{control}.csv", 8, uses=uses), "mode": "only"}
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, images=list(EO_ONLY), gcps=gcps)
+    _run(q, MissionTasks(q, roots))
+    qa = json.loads((roots.resolve("outputs:runs") / job_id / "eo" / "eo_qa.json").read_text())
+    assert qa["matcher"] == "gcp"
+    assert qa["bias"]["shift_only"] is shift_only
+    assert qa["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
+    assert qa["bias"]["samp"][0] == pytest.approx(2.0, abs=0.05)
+    assert any(w.startswith("no redundancy") for w in qa["warnings"])
+    assert qa["gcps"]["check_ce90_m"] < 0.2
+
+
+def test_a_point_switched_off_is_left_out_of_the_refit(roots: StorageRoots, share: Path) -> None:
+    """A mis-clicked control point is flagged, never dropped; the operator switches it off
+    in the file and the mission run again fits without it, still reporting it."""
+    q = MemoryOrchestrator()
+    path = _gcp_file(share, "gcps_off.csv", 10, bad=2)
+    first = _submit(q, roots, images=list(EO_ONLY), gcps={"path": path, "mode": "only"})
+    _run(q, MissionTasks(q, roots))
+    out = roots.resolve("outputs:runs")
+    before = json.loads((out / first / "eo" / "eo_qa.json").read_text())
+    # Five control points cannot tell which one is off: the fit leans, and the check points
+    # show it (flagged, never dropped).
+    assert before["gcps"]["outliers"] > 0
+    assert before["gcps"]["check_ce90_m"] > 1.0
+    assert "no redundancy" not in " ".join(before["warnings"])
+    _gcp_file(share, "gcps_off.csv", 10, bad=2, uses={2: "off"})
+    again = _submit(q, roots, images=list(EO_ONLY), gcps={"path": path, "mode": "only"})
+    _run(q, MissionTasks(q, roots))
+    after = json.loads((out / again / "eo" / "eo_qa.json").read_text())
+    g = after["gcps"]
+    assert (g["control"], g["check"], g["off"], g["outliers"]) == (4, 5, 1, 0)
+    assert g["points"][2]["use"] == "off"
+    assert g["points"][2]["outlier"]  # still 25 px from where the refit puts it
+    assert g["check_ce90_m"] < 0.1
+    assert after["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
 
 
 def test_gcps_are_checked_when_the_mission_runs(roots: StorageRoots, share: Path) -> None:
