@@ -25,10 +25,11 @@ mission from the queue.
 
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter
 from pathlib import PurePosixPath
-from typing import Annotated, Any, Final, Literal, Self
+from typing import Annotated, Any, Final, Literal, NamedTuple, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
@@ -131,6 +132,50 @@ class GcpInput(MissionModel):
     mode: Literal["with_auto", "only"] = "with_auto"
 
 
+#: Areas one mission may name.
+MAX_AREAS: Final = 50
+#: The longest GeoJSON one area may carry, in bytes (a detailed border is under 1 MB).
+MAX_AREA_BYTES: Final = 1_000_000
+
+
+def _polygon(geometry: dict[str, Any]) -> dict[str, Any]:
+    if len(json.dumps(geometry, separators=(",", ":"))) > MAX_AREA_BYTES:
+        raise ValueError(f"an area's geometry is over {MAX_AREA_BYTES} bytes")
+    from georeg.aoi import Aoi  # noqa: PLC0415 (the engine's: loaded when an AOI is given)
+
+    Aoi.from_geojson(geometry)  # polygons of finite (lon, lat) pairs, or ValueError
+    return geometry
+
+
+class MissionArea(MissionModel):
+    """One area of interest: its own corrected RPC, report and image clip per image."""
+
+    #: Unique within the mission, ignoring case; joins the image's name in the output
+    #: folder's (``<image>@<area>``).
+    name: Annotated[str, Field(pattern=r"^[\w](?:[\w.+-]{0,62}[\w+-])?$")]
+    #: GeoJSON in WGS 84 (lon, lat): a Polygon or MultiPolygon, or a Feature or
+    #: FeatureCollection holding them.
+    geometry: Annotated[dict[str, Any], AfterValidator(_polygon)]
+
+
+class MissionAoi(MissionModel):
+    """AOI mode (SRS FR-AOI-001, FR-AOI-010): each area is registered and exported
+    separately for every image, each image on its own (Lior, 13 Dec)."""
+
+    areas: Annotated[tuple[MissionArea, ...], Field(min_length=1, max_length=MAX_AREAS)]
+    #: ``aoi``: an RPC valid in the area only, for the image clipped to the area (the
+    #: default); ``aoi-focus``: an RPC for the whole image that favours the area.
+    scope: Literal["aoi", "aoi-focus"] = "aoi"
+
+
+class Unit(NamedTuple):
+    """What one queue entry of the mission registers: an image, or one area of it."""
+
+    name: str
+    image: MissionImage
+    area: MissionArea | None
+
+
 class Mission(MissionModel):
     owner: Name
     images: Annotated[tuple[MissionImage, ...], Field(min_length=1, max_length=MAX_IMAGES)]
@@ -160,8 +205,10 @@ class Mission(MissionModel):
     adjustment: Literal["image", "joint"] | None = None
     #: Ground control points measured by hand, if any.
     gcps: GcpInput | None = None
+    #: Areas of interest, if not the whole images.
+    aoi: MissionAoi | None = None
 
-    _by_name: dict[str, MissionImage] = PrivateAttr(default_factory=dict)
+    _by_name: dict[str, Unit] = PrivateAttr(default_factory=dict)
 
     @model_validator(mode="after")
     def _check(self) -> Self:
@@ -178,8 +225,33 @@ class Mission(MissionModel):
         if self.ortho is None and self.gcps is not None:
             raise ValueError("GCPs need an orthophoto for now: give one, or leave the GCPs "
                              "out")  # fmt: skip
-        self._by_name = {i.name: i for i in self.images}
+        if self.aoi is not None:
+            self._check_aoi(self.aoi)
+        self._by_name = {u.name: u for u in self.units()}
         return self
+
+    def _check_aoi(self, aoi: MissionAoi) -> None:
+        counts = Counter(a.name.casefold() for a in aoi.areas)
+        if repeated := [a.name for a in aoi.areas if counts[a.name.casefold()] > 1]:
+            raise ValueError("area names must be unique, ignoring case; repeated: "
+                             + ", ".join(repeated[:5]))  # fmt: skip
+        if self.ortho is None:
+            raise ValueError("an AOI mission needs an orthophoto")
+        if self.adjustment == "joint":
+            raise ValueError("an AOI mission adjusts each image on its own: leave adjustment "
+                             "out or set it to image")  # fmt: skip
+        if (n := len(self.images) * len(aoi.areas)) > MAX_IMAGES:
+            raise ValueError(f"images times areas is {n}, over {MAX_IMAGES}")
+        for u in self.units():
+            if len(u.name) > 200:
+                raise ValueError(f"{u.name[:60]}...: an image's and an area's names together "
+                                 "are over 200 characters")  # fmt: skip
+
+    def units(self) -> list[Unit]:
+        """The mission's queue entries: each image, or each image's every area."""
+        if self.aoi is None:
+            return [Unit(i.name, i, None) for i in self.images]
+        return [Unit(f"{i.name}@{a.name}", i, a) for i in self.images for a in self.aoi.areas]
 
     def with_settings(self, settings: Settings) -> Mission:
         """This mission with the system's defaults where it sets none of its own."""
@@ -202,11 +274,16 @@ class Mission(MissionModel):
         ortho = [self.ortho] if self.ortho else []
         return [*files, *ortho, *self.dem, *extra]
 
-    def image(self, name: str) -> MissionImage:
+    def unit(self, name: str) -> Unit:
+        """The queue entry ``name``: an image, or an image's area."""
         found = self._by_name.get(name)
         if found is None:
             raise KeyError(f"no image {name} in the mission")
         return found
+
+    def image(self, name: str) -> MissionImage:
+        """The image of queue entry ``name``."""
+        return self.unit(name).image
 
     def vendor_ce90(self, image: MissionImage) -> float:
         ce90 = image.vendor_ce90_m or self.vendor_ce90_m
@@ -216,6 +293,8 @@ class Mission(MissionModel):
     @property
     def joint(self) -> bool:
         """Whether the images are adjusted together."""
+        if self.aoi is not None:
+            return False
         return (self.adjustment or ("joint" if len(self.images) > 1 else "image")) == "joint"
 
     def job_spec(self) -> JobSpec:
@@ -230,6 +309,6 @@ class Mission(MissionModel):
                       StageSpec(EXPORT, Resource.CPU, whole_job=True))  # fmt: skip
         else:
             stages = (StageSpec(REGISTER, where), StageSpec(EXPORT, Resource.CPU))
-        images = tuple(ImageSpec(i.name, stages) for i in self.images)
+        images = tuple(ImageSpec(u.name, stages) for u in self.units())
         # Every field, defaults included: a worker of a later version reads the same mission.
         return JobSpec(self.owner, images, self.model_dump_json())

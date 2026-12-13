@@ -82,6 +82,14 @@ class Aoi:
         return cls.read(Path(text))
 
     @classmethod
+    def from_geojson(cls, obj: Any) -> Aoi:
+        """From a GeoJSON object (a geometry, a Feature or a FeatureCollection)."""
+        geoms = _polygons(obj)
+        if not geoms:
+            raise ValueError("AOI: no polygon")
+        return cls(tuple(geoms))
+
+    @classmethod
     def box(cls, lon0: float, lat0: float, lon1: float, lat1: float) -> Aoi:
         if not all(map(math.isfinite, (lon0, lat0, lon1, lat1))):
             raise ValueError("AOI box: values must be finite")
@@ -103,10 +111,10 @@ class Aoi:
             obj = json.loads(data)
         except (UnicodeDecodeError, json.JSONDecodeError) as e:
             raise ValueError(f"AOI: {path.name} is not GeoJSON ({e})") from None
-        geoms = _polygons(obj)
-        if not geoms:
-            raise ValueError(f"AOI: {path.name} has no polygon")
-        return cls(tuple(geoms))
+        try:
+            return cls.from_geojson(obj)
+        except ValueError as e:
+            raise ValueError(f"AOI: {path.name}: {e}") from None
 
     def bounds(self) -> tuple[float, float, float, float]:
         """(lon0, lat0, lon1, lat1)."""

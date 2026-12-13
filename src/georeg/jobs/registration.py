@@ -38,6 +38,7 @@ from typing import Any, Final
 import numpy as np
 
 import georeg
+from georeg.aoi import Aoi, RpcScope
 from georeg.audit import AuditLog, NullAuditLog, worker_actor
 from georeg.compute import ComputeDevice, select_device
 from georeg.gcp import Gcps, read_gcps
@@ -75,6 +76,7 @@ from georeg.pipeline import (
     regrade,
     relative,
     scene_dem_le90_m,
+    write_crop,
 )
 from georeg.qa.grade import Grade, GradeParams
 from georeg.qa.report import atomic_write, report, writable_rpc
@@ -126,10 +128,11 @@ def _input_errors_final(handler: Handler) -> Handler:
 
 
 def _params(m: Mission, band: Band | None = None) -> RegisterParams:
-    """The registration settings of the mission's images."""
+    """The registration settings of the mission's images (and its AOI scope)."""
     target = m.target_ce90_m
+    scope = RpcScope.IMAGE if m.aoi is None else RpcScope(m.aoi.scope)
     return RegisterParams(band=band, grade=GradeParams(target_m=target),
-                          verify=VerifyParams(outlier_floor_m=target))  # fmt: skip
+                          verify=VerifyParams(outlier_floor_m=target), scope=scope)  # fmt: skip
 
 
 def _pairs_of(images: Sequence[MissionImage], img: MissionImage) -> list[MissionImage]:
@@ -220,9 +223,11 @@ class MissionTasks:
     def register(self, ctx: TaskContext) -> None:
         lease = ctx.lease
         m = self.mission(lease.job_id)
-        img = m.image(lease.image)
+        unit = m.unit(lease.image)
+        img = unit.image
         if m.ortho_export is not None:
             target_crs(m.ortho_export.crs)  # an unknown CRS fails now, not after the work
+        aoi = None if unit.area is None else Aoi.from_geojson(unit.area.geometry)
         _, work = self._folders(m, lease.job_id, lease.image)
         resolve = self.roots.resolve
         image = resolve(img.path)
@@ -255,7 +260,7 @@ class MissionTasks:
             result = register(image, resolve(m.ortho), heights, model,
                               vendor_ce90_m=m.vendor_ce90(img), eros_c=img.eros_c,
                               params=params, route=m.route, matcher=m.matcher, device=dev,
-                              gcps=gcps, gcp_only=only and control)  # fmt: skip
+                              gcps=gcps, gcp_only=only and control, aoi=aoi)  # fmt: skip
         ctx.check()
         clear_member(work)  # an earlier try's part of the block
         if m.joint:
@@ -444,14 +449,23 @@ class MissionTasks:
         out["rpc_out"] = out["ortho_out"] = None
         if corrected.exists():  # graded A to C (D and F are not exported: FR-OUT-010)
             model = read_rpc_text(corrected)
-            out["rpc_out"] = self._write_rpcs(ctx, img, model, folder)
+            source = self.roots.resolve(img.path)
+            crop = (out.get("aoi") or {}).get("crop")
+            if crop is None:
+                out["rpc_out"] = self._write_rpcs(ctx, img, model, folder)
+            else:  # scope aoi: the RPC is the area's clip's (pixel (0, 0) at its corner)
+                out["rpc_out"] = self._write_clip(ctx, source, lease.image, model, folder,
+                                                  tuple(crop.values()))  # fmt: skip
+                source = self.roots.resolve(out["rpc_out"]["clip"]["path"])
             if (spec := m.ortho_export) is not None:
-                out["ortho_out"] = self._write_ortho(ctx, m, img, spec=spec, model=model,
-                                                     folder=folder, work=work)  # fmt: skip
+                out["ortho_out"] = self._write_ortho(ctx, m, source, lease.image, spec=spec,
+                                                     model=model, folder=folder,
+                                                     work=work)  # fmt: skip
         out["job"] = {
             "job_id": lease.job_id,
             "owner": m.owner,
             "image": img.path,
+            "area": None if (area := m.unit(lease.image).area) is None else area.name,
             "ortho": m.ortho,
             "dem": list(m.dem),
             "geoid": m.geoid,
@@ -503,6 +517,26 @@ class MissionTasks:
                 written["image"] = {"error": str(exc)}
         return written
 
+    def _write_clip(  # noqa: PLR0917 (the clip and where it goes)
+        self,
+        ctx: TaskContext,
+        image: Path,
+        name: str,
+        model: RpcModel,
+        folder: Path,
+        crop: tuple[int, ...],
+    ) -> dict[str, Any]:
+        """Write ``<name>.tif``, the area's clip of ``image`` carrying its corrected RPC
+        ``model``, and ``<name>.RPB`` beside it; the QA JSON's ``rpc_out`` entry."""
+        ctx.report(0.05, "clipping the image to the area")
+        clip = folder / f"{name}.tif"
+        r0, c0, rows, cols = crop
+        atomic_write(clip, lambda p: write_crop(image, p, (r0, c0, rows, cols), model))
+        rpb = self._written(folder / f"{name}.RPB", model, clip, RpcFormat.RPB)
+        return {"clip": {"path": self.roots.store(clip), "crop": dict(zip(
+            ("row0", "col0", "rows", "cols"), crop, strict=True))}, "rpb": rpb,
+            "native": None, "image": None}  # fmt: skip
+
     def _written(self, out: Path, model: RpcModel, image: Path, fmt: RpcFormat) -> dict[str, Any]:
         """Write ``model`` to ``out`` as ``fmt``; its entry in the QA JSON."""
         error = atomic_write(out, functools.partial(_write, model, image, fmt))
@@ -512,21 +546,21 @@ class MissionTasks:
         self,
         ctx: TaskContext,
         m: Mission,
-        img: MissionImage,
+        image: Path,
+        name: str,
         *,
         spec: OrthoExport,
         model: RpcModel,
         folder: Path,
         work: Path,
     ) -> dict[str, Any]:
-        """Write ``<image>_ortho.tif``, the image orthorectified with its corrected RPC; the
-        QA JSON's ``ortho_out`` entry."""
+        """Write ``<name>_ortho.tif``, ``image`` orthorectified with its corrected RPC
+        ``model``; the QA JSON's ``ortho_out`` entry."""
         resolve = self.roots.resolve
-        image = resolve(img.path)
         ctx.report(0.1, "reading the heights for the orthophoto")
         heights = footprint_heights(image, model, [resolve(d) for d in m.dem],
                                     resolve(m.geoid) if m.geoid else None)  # fmt: skip
-        out = folder / f"{img.name}_ortho.tif"
+        out = folder / f"{name}_ortho.tif"
         nodata = spec.nodata if spec.outside == "nodata" else None  # else masked
         layout = spec.format or OrthoDefaults().format  # set when submitted, by the settings
 
