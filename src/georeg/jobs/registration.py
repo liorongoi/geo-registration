@@ -255,7 +255,7 @@ class MissionTasks:
             only = m.gcps is not None and m.gcps.mode == "only"
             control = gcps is not None and gcps.has_control
             if only and not control:
-                self.orchestrator.log(lease.job_id, f"{img.name}: no GCP control points; "
+                self.orchestrator.log(lease.job_id, f"{lease.image}: no GCP control points; "
                                       "matched automatically")  # fmt: skip
             result = register(image, resolve(m.ortho), heights, model,
                               vendor_ce90_m=m.vendor_ce90(img), eros_c=img.eros_c,
@@ -452,10 +452,14 @@ class MissionTasks:
             source = self.roots.resolve(img.path)
             crop = (out.get("aoi") or {}).get("crop")
             if crop is None:
-                out["rpc_out"] = self._write_rpcs(ctx, img, model, folder)
+                # An area of the whole image (aoi-focus): the RPC files only, not a copy of
+                # the whole image for every area.
+                out["rpc_out"] = self._write_rpcs(ctx, img, model, folder,
+                                                  copy_image=m.aoi is None)  # fmt: skip
             else:  # scope aoi: the RPC is the area's clip's (pixel (0, 0) at its corner)
+                window = (crop["row0"], crop["col0"], crop["rows"], crop["cols"])
                 out["rpc_out"] = self._write_clip(ctx, source, lease.image, model, folder,
-                                                  tuple(crop.values()))  # fmt: skip
+                                                  window)  # fmt: skip
                 source = self.roots.resolve(out["rpc_out"]["clip"]["path"])
             if (spec := m.ortho_export) is not None:
                 out["ortho_out"] = self._write_ortho(ctx, m, source, lease.image, spec=spec,
@@ -475,7 +479,7 @@ class MissionTasks:
         ctx.check()
         atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
         self.audit.record(worker_actor(lease.worker), "image.exported",
-                          subject={"job_id": lease.job_id, "image": img.name},
+                          subject={"job_id": lease.job_id, "image": lease.image},
                           detail={"grade": out.get("grade"), "rpc": out["rpc_out"] is not None,
                                   "ortho": out["ortho_out"] is not None})  # fmt: skip
         shutil.rmtree(work, ignore_errors=True)
@@ -483,11 +487,17 @@ class MissionTasks:
             work.parent.rmdir()
 
     def _write_rpcs(
-        self, ctx: TaskContext, img: MissionImage, model: RpcModel, folder: Path
+        self,
+        ctx: TaskContext,
+        img: MissionImage,
+        model: RpcModel,
+        folder: Path,
+        *,
+        copy_image: bool = True,
     ) -> dict[str, Any]:
-        """Write the corrected RPC in the supplier's format and as ``<image>.RPB`` (and an
-        image copy carrying it, when it came inside the image); the QA JSON's ``rpc_out``
-        entry, with each file's stored path."""
+        """Write the corrected RPC in the supplier's format and as ``<image>.RPB`` (and, if
+        ``copy_image``, an image copy carrying it, when it came inside the image); the QA
+        JSON's ``rpc_out`` entry, with each file's stored path."""
         image = self.roots.resolve(img.path)
         sidecar = self.roots.resolve(img.rpc) if img.rpc else None
         native = native_rpc(image, sidecar)
@@ -506,7 +516,7 @@ class MissionTasks:
         # An RPC inside a GeoTIFF or NITF: also a copy of the image carrying the corrected
         # one (Lior, 12 Dec), as the supplier delivered it; the RPC files stand without it.
         written["image"] = None
-        if native is None and (fmt := format_for(image)) in IMAGE_COPY:
+        if copy_image and native is None and (fmt := format_for(image)) in IMAGE_COPY:
             ctx.check()
             ctx.report(0.05, "copying the image with the corrected RPC inside")
             try:
@@ -524,14 +534,13 @@ class MissionTasks:
         name: str,
         model: RpcModel,
         folder: Path,
-        crop: tuple[int, ...],
+        crop: tuple[int, int, int, int],
     ) -> dict[str, Any]:
         """Write ``<name>.tif``, the area's clip of ``image`` carrying its corrected RPC
         ``model``, and ``<name>.RPB`` beside it; the QA JSON's ``rpc_out`` entry."""
         ctx.report(0.05, "clipping the image to the area")
         clip = folder / f"{name}.tif"
-        r0, c0, rows, cols = crop
-        atomic_write(clip, lambda p: write_crop(image, p, (r0, c0, rows, cols), model))
+        atomic_write(clip, lambda p: write_crop(image, p, crop, model))
         rpb = self._written(folder / f"{name}.RPB", model, clip, RpcFormat.RPB)
         return {"clip": {"path": self.roots.store(clip), "crop": dict(zip(
             ("row0", "col0", "rows", "cols"), crop, strict=True))}, "rpb": rpb,

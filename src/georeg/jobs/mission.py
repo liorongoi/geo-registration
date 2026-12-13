@@ -136,6 +136,8 @@ class GcpInput(MissionModel):
 MAX_AREAS: Final = 50
 #: The longest GeoJSON one area may carry, in bytes (a detailed border is under 1 MB).
 MAX_AREA_BYTES: Final = 1_000_000
+#: The most all of a mission's areas may hold together (a job's payload is at most 8 MiB).
+MAX_AREAS_BYTES: Final = 4_000_000
 
 
 def _polygon(geometry: dict[str, Any]) -> dict[str, Any]:
@@ -219,18 +221,21 @@ class Mission(MissionModel):
                              + ", ".join(repeated[:5]))  # fmt: skip
         if self.vendor_ce90_m is None and any(i.vendor_ce90_m is None for i in self.images):
             raise ValueError("give vendor_ce90_m for the mission or for every image")
+        if self.aoi is not None:  # first: its orthophoto rule is the one that applies
+            self._check_aoi(self.aoi)
         if self.ortho is None and not (len(self.images) > 1 and self.adjustment != "image"):
             raise ValueError("a mission without an orthophoto needs two or more images, "
                              "adjusted jointly")  # fmt: skip
         if self.ortho is None and self.gcps is not None:
             raise ValueError("GCPs need an orthophoto for now: give one, or leave the GCPs "
                              "out")  # fmt: skip
-        if self.aoi is not None:
-            self._check_aoi(self.aoi)
         self._by_name = {u.name: u for u in self.units()}
         return self
 
     def _check_aoi(self, aoi: MissionAoi) -> None:
+        size = sum(len(json.dumps(a.geometry, separators=(",", ":"))) for a in aoi.areas)
+        if size > MAX_AREAS_BYTES:
+            raise ValueError(f"the areas' geometry is {size} bytes, over {MAX_AREAS_BYTES}")
         counts = Counter(a.name.casefold() for a in aoi.areas)
         if repeated := [a.name for a in aoi.areas if counts[a.name.casefold()] > 1]:
             raise ValueError("area names must be unique, ignoring case; repeated: "

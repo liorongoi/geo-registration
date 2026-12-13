@@ -126,3 +126,12 @@ def test_weights_on_a_coarsened_grid() -> None:
     w = ar.weights([25.0, 15.0], [5.0, 5.0], 0.1)  # 5 degrees east of the AOI
     assert w[1] == 1.0
     assert w[0] == pytest.approx(0.1 ** (5.0 / ar.width_m), rel=0.05)
+
+
+def test_coordinates_must_be_degrees(tmp_path: Path) -> None:
+    """Projected coordinates (metres, say UTM) are refused, once, with the file's name."""
+    ring = [[700000, 3500000], [700100, 3500000], [700100, 3500100], [700000, 3500000]]
+    path = tmp_path / "utm.json"
+    path.write_text(json.dumps({"type": "Polygon", "coordinates": [ring]}))
+    with pytest.raises(ValueError, match=r"^AOI: utm.json: coordinates must be \(lon, lat\) in"):
+        Aoi.read(path)

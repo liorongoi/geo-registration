@@ -46,6 +46,7 @@ from georeg.jobs import (
     Worker,
     registration,
 )
+from georeg.jobs import mission as mission_mod
 from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission
 from georeg.jobs.registration import MissionTasks, _device, native_rpc
 from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
@@ -1131,6 +1132,21 @@ def test_an_aoi_mission_registers_each_area_of_each_image(roots: StorageRoots, s
         assert qa["ortho_out"]["path"].endswith(f"{name}_ortho.tif")
 
 
+def test_an_aoi_focus_mission_writes_the_rpc_files_only(roots: StorageRoots, share: Path) -> None:
+    """Scope aoi-focus: the whole image's RPC, fitted on the area; no copy of the whole image
+    for each area, and the audit names the area's entry."""
+    q, audit = MemoryOrchestrator(), MemoryAuditLog()
+    job_id = _submit(q, roots, images=list(EO_ONLY),
+                     aoi={"areas": [CENTRE], "scope": "aoi-focus"})  # fmt: skip
+    _run(q, MissionTasks(q, roots, audit=audit))
+    qa = json.loads((roots.resolve("outputs:runs") / job_id / "eo@centre" /
+                     "eo@centre_qa.json").read_text())  # fmt: skip
+    assert qa["grade"] in {"A", "B"}, qa["reasons"]
+    assert qa["rpc_out"]["image"] is None
+    assert qa["rpc_out"]["rpb"]["path"].endswith("eo.RPB")
+    assert [e.subject["image"] for e in audit.entries(action="image.exported")] == ["eo@centre"]
+
+
 def test_an_aoi_mission_is_checked(roots: StorageRoots, share: Path) -> None:
     def make(**kw: Any) -> Mission:
         return Mission.model_validate(_mission(**kw))
@@ -1159,9 +1175,24 @@ def test_an_aoi_mission_is_checked(roots: StorageRoots, share: Path) -> None:
         ({"aoi": {"areas": [CENTRE | {"name": "a/b"}]}}, "pattern"),
         ({"aoi": {"areas": []}}, "at least 1"),
         ({"aoi": one | {"scope": "image"}}, "aoi"),
+        ({"aoi": one, "ortho": None}, "an AOI mission needs an orthophoto"),
+        (
+            {"aoi": {"areas": [_area("utm", 700000, 3500000, 700100, 3500100)]}},
+            "in degrees",
+        ),
     ]:
         with pytest.raises(ValidationError, match=match):
             make(**kw)
+
+
+def test_an_aoi_missions_areas_are_capped_together(
+    roots: StorageRoots, share: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each area may be under its own cap and all of them still too much for one job."""
+    monkeypatch.setattr(mission_mod, "MAX_AREAS_BYTES", 300)
+    areas = [CENTRE | {"name": f"a{k}"} for k in range(3)]
+    with pytest.raises(ValidationError, match="over 300"):
+        Mission.model_validate(_mission(aoi={"areas": areas}))
 
 
 def test_an_area_off_the_image_fails_that_entry_only(roots: StorageRoots, share: Path) -> None:

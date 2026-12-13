@@ -114,7 +114,7 @@ class Aoi:
         try:
             return cls.from_geojson(obj)
         except ValueError as e:
-            raise ValueError(f"AOI: {path.name}: {e}") from None
+            raise ValueError(f"AOI: {path.name}: {str(e).removeprefix('AOI: ')}") from None
 
     def bounds(self) -> tuple[float, float, float, float]:
         """(lon0, lat0, lon1, lat1)."""
@@ -126,6 +126,9 @@ class Aoi:
             xy = np.zeros(0)
         if xy.ndim != 2 or xy.shape[1] < 2 or not np.isfinite(xy[:, :2]).all():
             raise ValueError("AOI: coordinates must be finite (lon, lat) pairs")
+        lon, lat = xy[:, 0], xy[:, 1]
+        if (np.abs(lon) > 180).any() or (np.abs(lat) > 90).any():
+            raise ValueError("AOI: coordinates must be (lon, lat) in degrees (WGS 84)")
         return (
             float(xy[:, 0].min()),
             float(xy[:, 1].min()),

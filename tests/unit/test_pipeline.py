@@ -18,7 +18,7 @@ from hypothesis import strategies as st
 from rasterio.crs import CRS
 from rasterio.transform import from_origin
 
-from georeg import cli
+from georeg import cli, pipeline
 from georeg.aoi import Aoi, RpcScope
 from georeg.compute import DeviceKind, select_device
 from georeg.geometry.bias import RpcBias
@@ -810,3 +810,16 @@ def test_roma_follows_a_failed_fallback_on_steep_scenes(
     r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=steep, device=gpu)
     assert r.matcher == "roma"
     assert len(r.warnings) == 2  # sift failed, then RoMa ran
+
+
+def test_write_crop_copies_in_strips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scene: tuple[Path, Path]
+) -> None:
+    """A crop taller than a strip comes out whole: every strip, the short last one too."""
+    monkeypatch.setattr(pipeline, "CROP_STRIP", 7)
+    out = tmp_path / "clip.tif"
+    pipeline.write_crop(scene[0], out, (101, 53, 30, 41), MODEL)
+    with open_image(out) as dst, open_image(scene[0]) as src:
+        np.testing.assert_array_equal(
+            dst.read(), src.read(window=rasterio.windows.Window(53, 101, 41, 30))
+        )
