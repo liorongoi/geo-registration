@@ -58,6 +58,11 @@ OUTLIER_SIGMAS: Final = 3.0
 MIN_CHECK_POINTS: Final = 3
 #: The most rows a GCP file may hold.
 MAX_ROWS: Final = 100_000
+#: The longest point id.
+ID_LENGTH: Final = 64
+#: The columns of the GCP files georeg writes (positions as lon, lat; see the table above).
+COLUMNS: Final = ("id", "image", "line", "sample", "lon", "lat", "height", "source",
+                  "accuracy_m", "use", "source_name")  # fmt: skip
 
 
 class Source(StrEnum):
@@ -206,8 +211,8 @@ def parse_gcps(rows: Iterable[Mapping[str, str]], images: Iterable[str]) -> dict
             raise ValueError(f"a GCP file holds at most {MAX_ROWS} rows")
         where = f"row {n}"
         pid, image = (row.get("id") or "").strip(), (row.get("image") or "").strip()
-        if not pid or len(pid) > 64:
-            raise ValueError(f"{where}: id must be 1 to 64 characters")
+        if not pid or len(pid) > ID_LENGTH:
+            raise ValueError(f"{where}: id must be 1 to {ID_LENGTH} characters")
         if image not in known:
             raise ValueError(f"{where}: no image {image[:64]!r} in the mission")
         if (image, pid) in seen:

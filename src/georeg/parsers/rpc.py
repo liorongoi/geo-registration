@@ -184,13 +184,17 @@ def open_image(path: str | Path, mode: str = "r", **options: str) -> DatasetRead
         return rasterio.open(path, mode, **options)
 
 
-def read_rpc(image: Path) -> RpcModel:
-    """The RPC model of an image, from GDAL or a known sidecar.
+def read_rpc(image: Path, src: DatasetReader | None = None) -> RpcModel:
+    """The RPC model of an image, from GDAL or a known sidecar; ``src``, the image already
+    open, saves opening it again.
 
     Raises :class:`RpcFormatError` if none is found or it is invalid. Errors opening the
     image itself (missing file, unsupported format) come from rasterio unchanged.
     """
-    with open_image(image) as src:
+    if src is None:
+        with open_image(image) as opened:
+            md = opened.tags(ns="RPC")
+    else:
         md = src.tags(ns="RPC")
     if md:
         try:

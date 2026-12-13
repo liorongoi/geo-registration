@@ -28,6 +28,7 @@ from fastapi import Path as PathParam
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import Field
+from rasterio.errors import RasterioError
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -39,7 +40,14 @@ from georeg.gcp_library import (
     LibraryPoint,
     MemoryGcpLibrary,
 )
-from georeg.jobs.mission import NAME_PATTERN, Mission, MissionModel
+from georeg.gcp_proposals import image_proposals, proposals_csv
+from georeg.jobs.mission import (
+    IMAGE_NAME_PATTERN,
+    MAX_DEM_TILES,
+    NAME_PATTERN,
+    Mission,
+    MissionModel,
+)
 from georeg.jobs.model import (
     MAX_IMAGES,
     MAX_STAGES,
@@ -50,7 +58,7 @@ from georeg.jobs.model import (
     StageSpec,
 )
 from georeg.jobs.orchestrator import JobStateError, Orchestrator, UnknownJobError
-from georeg.jobs.storage import StorageRoots, split
+from georeg.jobs.storage import MAX_STORED, StorageError, StorageRoots, split
 from georeg.settings import ChangedBy, MemorySettings, Settings, SettingsStore
 
 #: Host names a request may carry (TrustedHostMiddleware compares them without the port).
@@ -285,12 +293,66 @@ def create_app(
         except ValueError as exc:  # the area is full
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
 
+    @app.get("/gcp-library/{area}/proposals")
+    def gcp_proposals(
+        area: Annotated[str, AreaPath],
+        image: Annotated[str, Query(description="the image, as root:path", max_length=MAX_STORED)],
+        csv_as: Annotated[
+            str | None,
+            Query(
+                alias="csv",
+                pattern=IMAGE_NAME_PATTERN,
+                description="a GCP file for the mission's image of this name",
+            ),
+        ] = None,
+        dem: Annotated[list[str] | None, Query(description="DEM tiles, as root:path")] = None,
+        geoid: Annotated[str | None, Query(max_length=MAX_STORED)] = None,
+    ) -> Response:
+        return _proposals(gcps, roots, area, image, csv_as=csv_as, dem=dem or [], geoid=geoid)
+
     @app.delete("/gcp-library/{area}/{point_id}", status_code=status.HTTP_204_NO_CONTENT)
     def gcp_remove(area: Annotated[str, AreaPath], point_id: Annotated[str, PointId]) -> None:
         if not gcps.remove(area, point_id):
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"no point {point_id} in {area}")
 
     return app
+
+
+def _file(roots: StorageRoots, stored: str) -> Path:
+    """The file ``stored`` (root:path) names: 422 for a bad path, 404 for a missing file."""
+    try:
+        path = roots.resolve(stored)
+    except StorageError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    if not path.is_file():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no file {stored}")
+    return path
+
+
+def _proposals(
+    library: GcpLibrary, roots: StorageRoots, area: str, image: str, *,
+    csv_as: str | None, dem: list[str], geoid: str | None,
+) -> Response:  # fmt: skip
+    """The library points ``image`` (root:path) sees: JSON, or a GCP file for ``csv_as``;
+    ``dem`` and ``geoid`` (root:path) give the heights the library lacks."""
+    if len(dem) > MAX_DEM_TILES:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            f"at most {MAX_DEM_TILES} DEM tiles")  # fmt: skip
+    path = _file(roots, image)
+    tiles = [_file(roots, t) for t in dem]
+    geoid_path = _file(roots, geoid) if geoid else None
+    try:
+        found = image_proposals(library, area, path, tiles, geoid_path)
+    except ValueError as exc:  # no usable RPC, no DEM (messages name files, not folders)
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"{image}: {exc}") from exc
+    except (RasterioError, OSError) as exc:  # their messages carry this machine's folders
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            f"{image} or its DEM cannot be read") from exc  # fmt: skip
+    if csv_as is not None:
+        return Response(proposals_csv(found, csv_as), media_type="text/csv")
+    return _json([{"id": p.kept.id, **p.kept.point.model_dump(mode="json"), "line": p.line,
+                   "sample": p.sample, "height_used": p.height, "own_height": p.own_height}
+                  for p in found])  # fmt: skip
 
 
 def _box(text: str) -> Box:

@@ -23,7 +23,7 @@ traced; every other test run exercises the compiled kernels.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, cast
 
@@ -387,6 +387,23 @@ class RpcModel:
             (iters > 0).reshape(shape),
             int(iters.max(initial=0)),
         )
+
+
+def corners_to_ground(
+    model: RpcModel, size: tuple[int, int], heights: Sequence[float], *, edges: bool = False
+) -> tuple[F64, F64]:
+    """Longitude and latitude of an image's corners and centre at each of ``heights``:
+    the corner pixels' centres, or with ``edges`` their outer edges. ``size`` is (rows,
+    columns). ValueError if any does not project to the ground."""
+    pad = 0.5 if edges else 0.0
+    top, left, bottom, right = -pad, -pad, size[0] - 1.0 + pad, size[1] - 1.0 + pad
+    n = len(heights)
+    line = np.tile([top, top, bottom, bottom, (top + bottom) / 2], n)
+    samp = np.tile([left, right, left, right, (left + right) / 2], n)
+    g = model.image_to_ground(line, samp, np.repeat(np.asarray(heights, np.float64), 5))
+    if not g.converged.all():
+        raise ValueError("the image corners do not project to the ground")
+    return g.lon, g.lat
 
 
 def gsd_m(model: RpcModel, height: float) -> float:
