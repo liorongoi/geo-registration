@@ -140,13 +140,13 @@ MAX_AREA_BYTES: Final = 1_000_000
 MAX_AREAS_BYTES: Final = 4_000_000
 
 
-def _polygon(geometry: dict[str, Any]) -> dict[str, Any]:
-    if len(json.dumps(geometry, separators=(",", ":"))) > MAX_AREA_BYTES:
-        raise ValueError(f"an area's geometry is over {MAX_AREA_BYTES} bytes")
-    from georeg.aoi import Aoi  # noqa: PLC0415 (the engine's: loaded when an AOI is given)
-
-    Aoi.from_geojson(geometry)  # polygons of finite (lon, lat) pairs, or ValueError
-    return geometry
+def _unique_ignoring_case(names: list[str], what: str) -> None:
+    """Refuse repeated ``names`` (output folders are named after them, and Windows and macOS
+    ignore case)."""
+    counts = Counter(n.casefold() for n in names)
+    if repeated := [n for n in names if counts[n.casefold()] > 1]:
+        raise ValueError(f"{what} names must be unique, ignoring case; repeated: "
+                         + ", ".join(repeated[:5]))  # fmt: skip
 
 
 class MissionArea(MissionModel):
@@ -157,7 +157,19 @@ class MissionArea(MissionModel):
     name: Annotated[str, Field(pattern=r"^[\w](?:[\w.+-]{0,62}[\w+-])?$")]
     #: GeoJSON in WGS 84 (lon, lat): a Polygon or MultiPolygon, or a Feature or
     #: FeatureCollection holding them.
-    geometry: Annotated[dict[str, Any], AfterValidator(_polygon)]
+    geometry: dict[str, Any]
+    #: The geometry's size as compact JSON, in bytes.
+    _bytes: int = PrivateAttr(default=0)
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        self._bytes = len(json.dumps(self.geometry, separators=(",", ":")))
+        if self._bytes > MAX_AREA_BYTES:
+            raise ValueError(f"an area's geometry is over {MAX_AREA_BYTES} bytes")
+        from georeg.aoi import Aoi  # noqa: PLC0415 (the engine's: loaded when an AOI is given)
+
+        Aoi.from_geojson(self.geometry)  # polygons of finite (lon, lat) pairs, or ValueError
+        return self
 
 
 class MissionAoi(MissionModel):
@@ -214,32 +226,25 @@ class Mission(MissionModel):
 
     @model_validator(mode="after")
     def _check(self) -> Self:
-        # Output folders are named after the images, and Windows and macOS ignore case.
-        counts = Counter(i.name.casefold() for i in self.images)
-        if repeated := [i.name for i in self.images if counts[i.name.casefold()] > 1]:
-            raise ValueError("image names must be unique, ignoring case; repeated: "
-                             + ", ".join(repeated[:5]))  # fmt: skip
+        _unique_ignoring_case([i.name for i in self.images], "image")
         if self.vendor_ce90_m is None and any(i.vendor_ce90_m is None for i in self.images):
             raise ValueError("give vendor_ce90_m for the mission or for every image")
+        units = self._units()
         if self.aoi is not None:  # first: its orthophoto rule is the one that applies
-            self._check_aoi(self.aoi)
+            self._check_aoi(self.aoi, units)
         if self.ortho is None and not (len(self.images) > 1 and self.adjustment != "image"):
             raise ValueError("a mission without an orthophoto needs two or more images, "
                              "adjusted jointly")  # fmt: skip
         if self.ortho is None and self.gcps is not None:
             raise ValueError("GCPs need an orthophoto for now: give one, or leave the GCPs "
                              "out")  # fmt: skip
-        self._by_name = {u.name: u for u in self.units()}
+        self._by_name = {u.name: u for u in units}
         return self
 
-    def _check_aoi(self, aoi: MissionAoi) -> None:
-        size = sum(len(json.dumps(a.geometry, separators=(",", ":"))) for a in aoi.areas)
-        if size > MAX_AREAS_BYTES:
+    def _check_aoi(self, aoi: MissionAoi, units: list[Unit]) -> None:
+        if (size := sum(a._bytes for a in aoi.areas)) > MAX_AREAS_BYTES:
             raise ValueError(f"the areas' geometry is {size} bytes, over {MAX_AREAS_BYTES}")
-        counts = Counter(a.name.casefold() for a in aoi.areas)
-        if repeated := [a.name for a in aoi.areas if counts[a.name.casefold()] > 1]:
-            raise ValueError("area names must be unique, ignoring case; repeated: "
-                             + ", ".join(repeated[:5]))  # fmt: skip
+        _unique_ignoring_case([a.name for a in aoi.areas], "area")
         if self.ortho is None:
             raise ValueError("an AOI mission needs an orthophoto")
         if self.adjustment == "joint":
@@ -247,13 +252,16 @@ class Mission(MissionModel):
                              "out or set it to image")  # fmt: skip
         if (n := len(self.images) * len(aoi.areas)) > MAX_IMAGES:
             raise ValueError(f"images times areas is {n}, over {MAX_IMAGES}")
-        for u in self.units():
+        for u in units:
             if len(u.name) > 200:
                 raise ValueError(f"{u.name[:60]}...: an image's and an area's names together "
                                  "are over 200 characters")  # fmt: skip
 
     def units(self) -> list[Unit]:
         """The mission's queue entries: each image, or each image's every area."""
+        return list(self._by_name.values())
+
+    def _units(self) -> list[Unit]:
         if self.aoi is None:
             return [Unit(i.name, i, None) for i in self.images]
         return [Unit(f"{i.name}@{a.name}", i, a) for i in self.images for a in self.aoi.areas]
@@ -298,9 +306,8 @@ class Mission(MissionModel):
     @property
     def joint(self) -> bool:
         """Whether the images are adjusted together."""
-        if self.aoi is not None:
-            return False
-        return (self.adjustment or ("joint" if len(self.images) > 1 else "image")) == "joint"
+        default = "joint" if len(self.images) > 1 and self.aoi is None else "image"
+        return (self.adjustment or default) == "joint"
 
     def job_spec(self) -> JobSpec:
         """The queue's job for this mission, carrying the mission as its payload."""

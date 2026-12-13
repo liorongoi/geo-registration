@@ -1143,7 +1143,7 @@ def test_an_aoi_focus_mission_writes_the_rpc_files_only(roots: StorageRoots, sha
                      "eo@centre_qa.json").read_text())  # fmt: skip
     assert qa["grade"] in {"A", "B"}, qa["reasons"]
     assert qa["rpc_out"]["image"] is None
-    assert qa["rpc_out"]["rpb"]["path"].endswith("eo.RPB")
+    assert qa["rpc_out"]["rpb"]["path"].endswith("eo@centre/eo@centre.RPB")
     assert [e.subject["image"] for e in audit.entries(action="image.exported")] == ["eo@centre"]
 
 

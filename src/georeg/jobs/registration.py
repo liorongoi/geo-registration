@@ -434,7 +434,8 @@ class MissionTasks:
     def export(self, ctx: TaskContext) -> None:
         lease = ctx.lease
         m = self.mission(lease.job_id)
-        img = m.image(lease.image)
+        unit = m.unit(lease.image)
+        img = unit.image
         folder, work = self._folders(m, lease.job_id, lease.image)
         qa = folder / f"{lease.image}_qa.json"
         try:
@@ -454,12 +455,11 @@ class MissionTasks:
             if crop is None:
                 # An area of the whole image (aoi-focus): the RPC files only, not a copy of
                 # the whole image for every area.
-                out["rpc_out"] = self._write_rpcs(ctx, img, model, folder,
+                out["rpc_out"] = self._write_rpcs(ctx, img, lease.image, model, folder,
                                                   copy_image=m.aoi is None)  # fmt: skip
             else:  # scope aoi: the RPC is the area's clip's (pixel (0, 0) at its corner)
-                window = (crop["row0"], crop["col0"], crop["rows"], crop["cols"])
                 out["rpc_out"] = self._write_clip(ctx, source, lease.image, model, folder,
-                                                  window)  # fmt: skip
+                                                  crop)  # fmt: skip
                 source = self.roots.resolve(out["rpc_out"]["clip"]["path"])
             if (spec := m.ortho_export) is not None:
                 out["ortho_out"] = self._write_ortho(ctx, m, source, lease.image, spec=spec,
@@ -469,7 +469,7 @@ class MissionTasks:
             "job_id": lease.job_id,
             "owner": m.owner,
             "image": img.path,
-            "area": None if (area := m.unit(lease.image).area) is None else area.name,
+            "area": None if unit.area is None else unit.area.name,
             "ortho": m.ortho,
             "dem": list(m.dem),
             "geoid": m.geoid,
@@ -490,24 +490,25 @@ class MissionTasks:
         self,
         ctx: TaskContext,
         img: MissionImage,
+        name: str,
         model: RpcModel,
         folder: Path,
         *,
         copy_image: bool = True,
     ) -> dict[str, Any]:
-        """Write the corrected RPC in the supplier's format and as ``<image>.RPB`` (and, if
+        """Write the corrected RPC in the supplier's format and as ``<name>.RPB`` (and, if
         ``copy_image``, an image copy carrying it, when it came inside the image); the QA
         JSON's ``rpc_out`` entry, with each file's stored path."""
         image = self.roots.resolve(img.path)
         sidecar = self.roots.resolve(img.rpc) if img.rpc else None
         native = native_rpc(image, sidecar)
-        rpb = f"{img.name}.RPB"
+        rpb = f"{name}.RPB"
         targets = [] if native is None else [("native", *native)]
         if native is None or native[0].casefold() != rpb.casefold():
             targets.append(("rpb", rpb, RpcFormat.RPB))
         written: dict[str, Any] = {"native": None}  # None: embedded, the .RPB carries it
-        for role, name, fmt in targets:
-            out = folder / name
+        for role, file, fmt in targets:
+            out = folder / file
             try:
                 written[role] = self._written(out, model, image, fmt)
             except RpcFormatError as exc:
@@ -521,7 +522,7 @@ class MissionTasks:
             ctx.report(0.05, "copying the image with the corrected RPC inside")
             try:
                 check_image_copy(fmt, image)  # the headers, before a large copy
-                out = folder / f"{img.name}{image.suffix}"
+                out = folder / f"{name}{image.suffix}"
                 written["image"] = self._written(out, model, image, fmt)
             except RpcFormatError as exc:
                 written["image"] = {"error": str(exc)}
@@ -534,17 +535,21 @@ class MissionTasks:
         name: str,
         model: RpcModel,
         folder: Path,
-        crop: tuple[int, int, int, int],
+        crop: dict[str, int],
     ) -> dict[str, Any]:
         """Write ``<name>.tif``, the area's clip of ``image`` carrying its corrected RPC
         ``model``, and ``<name>.RPB`` beside it; the QA JSON's ``rpc_out`` entry."""
         ctx.report(0.05, "clipping the image to the area")
         clip = folder / f"{name}.tif"
-        atomic_write(clip, lambda p: write_crop(image, p, crop, model))
+        window = (crop["row0"], crop["col0"], crop["rows"], crop["cols"])
+        atomic_write(clip, lambda p: write_crop(image, p, window, model))
         rpb = self._written(folder / f"{name}.RPB", model, clip, RpcFormat.RPB)
-        return {"clip": {"path": self.roots.store(clip), "crop": dict(zip(
-            ("row0", "col0", "rows", "cols"), crop, strict=True))}, "rpb": rpb,
-            "native": None, "image": None}  # fmt: skip
+        return {
+            "clip": {"path": self.roots.store(clip), "crop": crop},
+            "rpb": rpb,
+            "native": None,
+            "image": None,
+        }
 
     def _written(self, out: Path, model: RpcModel, image: Path, fmt: RpcFormat) -> dict[str, Any]:
         """Write ``model`` to ``out`` as ``fmt``; its entry in the QA JSON."""
