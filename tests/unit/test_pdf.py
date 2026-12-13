@@ -7,6 +7,7 @@ import math
 from types import SimpleNamespace
 from typing import Any
 
+import cv2
 import numpy as np
 import pytest
 
@@ -206,3 +207,15 @@ def test_the_orthophoto_takes_a_grey_images_tones() -> None:
     empty = image.copy()
     empty[..., 3] = 0
     assert (pdf._matched(ortho, empty) == ortho).all()
+
+
+def test_the_offset_in_a_close_up_is_measured_east_and_north() -> None:
+    rng = np.random.default_rng(2)
+    grey = cv2.GaussianBlur(rng.random((200, 200)).astype(np.float32), (0, 0), 3)
+    ortho = np.full((200, 200, 4), 255, np.uint8)
+    ortho[..., :3] = (grey / grey.max() * 255).astype(np.uint8)[..., None]
+    image = np.roll(ortho, (4, 6), axis=(0, 1))  # 4 pixels south, 6 east
+    off = pdf._offset(image, ortho, 0.5)
+    assert off is not None
+    assert off == pytest.approx((3.0, -2.0), abs=0.3)
+    assert pdf._offset(image, np.zeros_like(ortho), 0.5) is None  # no orthophoto there

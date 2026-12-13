@@ -80,6 +80,13 @@ LOG_LINES: Final = 40
 #: Close-ups the report shows, and their side on the ground: the larger of
 #: :data:`CLOSE_M` metres and :data:`CLOSE_PX` of the image's pixels.
 CLOSE_UPS: Final = 4
+#: Checkerboard squares across a close-up, about: few and large, so each holds a road or a
+#: roof whose break at the borders shows (Lior, 13 Dec: ten metres was too small).
+CLOSE_ACROSS: Final = 4
+#: A close-up's squares: at least this many metres, and this many times the supplier's
+#: error, so a shift is a step at the borders and not a whole square.
+CLOSE_SQUARE_M: Final = 30.0
+CLOSE_SQUARE_ERRORS: Final = 4.0
 CLOSE_M: Final = 60.0
 CLOSE_PX: Final = 200
 #: Arrows across the image for the correction (a grid of this many on a side).
@@ -258,6 +265,27 @@ def _matched(ortho: np.ndarray, image: np.ndarray) -> np.ndarray:
         rgb[..., b] = (rgb[..., b] - o.mean()) * (i.std() / max(float(o.std()), 1e-3)) + i.mean()
     out[..., :3] = np.clip(rgb, 0, 255).astype(np.uint8)
     return out
+
+
+#: The least phase-correlation peak that counts as a measured offset in a close-up.
+MIN_PEAK: Final = 0.03
+
+
+def _offset(image: np.ndarray, ortho: np.ndarray, gp: float) -> tuple[float, float] | None:
+    """Where ``image`` sits against ``ortho`` (east and north, metres; ``gp`` metres a
+    pixel), by phase correlation of the two drawings: a check, independent of the run,
+    that a close-up shows what the QA says. None where it cannot tell."""
+    both = (image[..., 3] > 0) & (ortho[..., 3] > 0)
+    if both.mean() < 0.5:
+        return None
+    grey = [cv2.cvtColor(np.ascontiguousarray(p[..., :3]), cv2.COLOR_RGB2GRAY).astype(np.float32)
+            for p in (ortho, image)]  # fmt: skip
+    for g in grey:
+        g[~both] = g[both].mean()
+        g[:] -= g.mean()
+    window = cv2.createHanningWindow(grey[0].shape[::-1], cv2.CV_32F)
+    (dx, dy), peak = cv2.phaseCorrelate(grey[0], grey[1], window)
+    return (dx * gp, -dy * gp) if peak >= MIN_PEAK else None
 
 
 def _faded(rgba: np.ndarray) -> np.ndarray:
@@ -1000,6 +1028,7 @@ class _Scene:
     whole: Box = (0.0, 0.0, 0.0, 0.0)
     shown: Box = (0.0, 0.0, 0.0, 0.0)  # the checkerboard's: the AOI's, else the whole
     side: float = 0.0  # a close-up's, metres
+    square: float = 0.0  # a close-up's checkerboard squares, metres
     spots: list[tuple[float, float]] = field(default_factory=list)
     #: Each close-up's view, the orthophoto and the image before, by its place.
     drawn: dict[tuple[float, float], tuple[_View, np.ndarray, np.ndarray]] = field(
@@ -1036,8 +1065,15 @@ class _Scene:
             self.shown = _box(area, AOI_MARGIN) if area else self.whole
             gsd = self.qa.get("gsd_m")
             side = max(CLOSE_M, CLOSE_PX * gsd if isinstance(gsd, (int, float)) else 0.0)
-            # at least CLOSE_M, at most a third of the area shown, in whole tens
-            self.side = max(10.0, 10.0 * round(min(side, _width_m(self.shown) / 3) / 10))
+            mid = ((self.shown[0] + self.shown[2]) / 2, (self.shown[1] + self.shown[3]) / 2)
+            error = math.hypot(*self.shift.at(*mid)) if self.shift is not None else math.nan
+            error = error if math.isfinite(error) else 0.0
+            self.square = 5.0 * math.ceil(max(CLOSE_SQUARE_M,
+                                              CLOSE_SQUARE_ERRORS * error) / 5)  # fmt: skip
+            # at least CLOSE_M and CLOSE_ACROSS squares, at most a third of the area shown,
+            # in whole tens
+            side = min(max(side, CLOSE_ACROSS * self.square), _width_m(self.shown) / 3)
+            self.side = max(10.0, 10.0 * round(side / 10))
             if self.f.ortho is not None:  # close-ups need an orthophoto to set against
                 self.spots = self._detailed(_spots(self.qa, self.shown, self.side,
                                                    3 * CLOSE_UPS, self.footprint))  # fmt: skip
@@ -1111,9 +1147,9 @@ def _close_ups(s: _Scene) -> list[Flowable]:
     if not spots:
         return []
     blocks = _blocks(s.qa, kept=True)
-    squares = square_for(side_m)
+    squares = s.square
     story: list[Flowable] = [
-        Paragraph(f"Close-ups: checkerboard against the orthophoto ({squares} m squares)",
+        Paragraph(f"Close-ups: checkerboard against the orthophoto ({squares:g} m squares)",
                   _H2),
         Paragraph(f"{_plural(len(spots), 'place')} {_distance(side_m)} across at the image's "
                   "own resolution, numbered as on the footprint map: the image through the "
@@ -1143,6 +1179,7 @@ def _close_ups(s: _Scene) -> list[Flowable]:
         v, ortho, drawn = s.drawn[lon, lat]
         board = v.checker(squares, lat)
         ortho = _matched(ortho, drawn)
+        later = None if s.after is None else v.draw(s.after)
         gp = v.ground_px()
         notes = [f"{abs(lat):.5f}°{'N' if lat >= 0 else 'S'} "
                  f"{abs(lon):.5f}°{'E' if lon >= 0 else 'W'}"]  # fmt: skip
@@ -1162,10 +1199,17 @@ def _close_ups(s: _Scene) -> list[Flowable]:
             _arrows(v, np.array([[b["lon"], b["lat"]]]),
                     np.array([[b["east_m"], b["north_m"]]]), _GREEN, after,
                     share=0.15, name="error left ", longest=max(lefts))  # fmt: skip
+        measured = []
+        for when, picture in (("before", drawn), ("after", later)):
+            if picture is not None:
+                off = _offset(picture, ortho, gp)
+                measured.append(f"{when} {math.hypot(*off):.1f} m {_towards(*off)}"
+                                if off is not None else f"{when} not measurable")  # fmt: skip
+        notes.append("offset measured in the pictures: " + ", ".join(measured))
         pictures = [_Picture(_over(drawn, ortho, board), 84 * mm, before,
                              f"{k} · Before: the supplier's RPC")]  # fmt: skip
-        if s.after is not None:
-            pictures.append(_Picture(_over(v.draw(s.after), ortho, board), 84 * mm, after,
+        if later is not None:
+            pictures.append(_Picture(_over(later, ortho, board), 84 * mm, after,
                                      f"{k} · After: the corrected RPC"))  # fmt: skip
         story.append(KeepTogether([
             Paragraph(f"<b>{k}</b> · " + _esc("; ".join(notes)), _SMALL), Spacer(1, 2),
