@@ -843,36 +843,42 @@ def _open_stage(t: _Txn, job_id: str, image: int, stage: int) -> None:
 def _statuses(
     t: _Txn, rows: list[list[Any]], places: Mapping[str, int | None], job_id: str | None = None
 ) -> list[JobStatus]:
-    """The status of the jobs in ``rows`` (every job, or ``job_id``'s): their images' kept
+    """The status of the jobs in ``rows`` (every job, or ``job_id``'s, when it is given):
+    their images' kept
     counts, the progress of the few tasks running, and their events, each in one statement
     for all the jobs, not one per job."""
-    params = {"j": job_id}  # None: every job
     images: dict[str, list[list[Any]]] = {}
     for r in t.run(
         "SELECT job_id, idx, name, n_stages, state, stage, left_tasks, message, total_tasks, "
         "done_tasks, stage_tasks, stage_kind FROM {s}.images "
-        "WHERE (CAST(:j AS text) IS NULL OR job_id = :j) ORDER BY job_id, idx",
-        **params,
+        "WHERE (CAST(:j AS text) IS NULL OR job_id = :j) "
+        "ORDER BY job_id, idx",
+        j=job_id,
     ):
         images.setdefault(r[0], []).append(r[1:])
-    running = {
-        (j, i): p
-        for j, i, p in t.run(
-            "SELECT job_id, image_idx, sum(progress) FROM {s}.tasks "
-            "WHERE state = 'leased' AND (CAST(:j AS text) IS NULL OR job_id = :j) "
-            "GROUP BY job_id, image_idx",
-            **params,
-        )
-    }
+    running: dict[str, dict[int, float]] = {}
+    for j, i, p in t.run(
+        "SELECT job_id, image_idx, sum(progress) FROM {s}.tasks "
+        "WHERE state = 'leased' AND (CAST(:j AS text) IS NULL OR job_id = :j) "
+        "GROUP BY job_id, image_idx",
+        j=job_id,
+    ):
+        running.setdefault(j, {})[i] = p
     events: dict[str, list[str]] = {}
     for j, e in t.run(
-        "SELECT job_id, event FROM {s}.job_events WHERE (CAST(:j AS text) IS NULL "
-        "OR job_id = :j) ORDER BY job_id, n",
-        **params,
+        "SELECT job_id, event FROM {s}.job_events "
+        "WHERE (CAST(:j AS text) IS NULL OR job_id = :j) ORDER BY job_id, n",
+        j=job_id,
     ):
         events.setdefault(j, []).append(e)
     return [
-        _status(row, places.get(row[0]), images.get(row[0], []), running, events.get(row[0], []))
+        _status(
+            row,
+            places.get(row[0]),
+            images.get(row[0], []),
+            running.get(row[0], {}),
+            events.get(row[0], []),
+        )
         for row in rows
     ]
 
@@ -881,7 +887,7 @@ def _status(
     row: list[Any],
     position: int | None,
     image_rows: list[list[Any]],
-    running: dict[tuple[str, int], float],
+    running: dict[int, float],
     events: list[str],
 ) -> JobStatus:
     job_id, owner, state, submitted_at, _ = row
@@ -893,9 +899,7 @@ def _status(
             stage = n_stages
         elif not message:
             message = f"{kind}: {in_stage - left} of {in_stage} done"
-        progress = (
-            1.0 if image_state == "succeeded" else (done + running.get((job_id, idx), 0.0)) / total
-        )
+        progress = 1.0 if image_state == "succeeded" else (done + running.get(idx, 0.0)) / total
         images.append(
             ImageStatus(name, ImageState(image_state), stage, done, total, progress, message)
         )
