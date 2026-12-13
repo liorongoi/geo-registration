@@ -75,6 +75,11 @@ function aoiOffered(name: string): Style {
 const toMap = (polygons: Polygons) =>
   new MultiPolygon(polygons.map((p) => p.map((r) => r.map((c) => fromLonLat(c)))));
 
+/** Moves the view to show ``extent``, with room around it. */
+function fitTo(m: OlMap | null, extent: number[] | null | undefined, maxZoom = 17) {
+  if (extent) m?.getView().fit(extent, { padding: [64, 64, 64, 64], maxZoom, duration: 300 });
+}
+
 const toLonLatPolygons = (g: Polygon | MultiPolygon): Polygons => {
   const polys = g instanceof Polygon ? [g.getCoordinates()] : g.getCoordinates();
   return polys.map((p) => p.map((r) => r.map((c) => toLonLat(c) as [number, number])));
@@ -149,8 +154,10 @@ export function MapView(props: Props) {
     const modify = new Modify({ source: sketched.current });
     modify.on("modifyend", (e) => {
       const g = e.features.item(0)?.getGeometry();
-      if (g instanceof Polygon || g instanceof MultiPolygon)
-        calls.current.onSketch(toLonLatPolygons(g));
+      if (g instanceof Polygon || g instanceof MultiPolygon) {
+        sent.current = toLonLatPolygons(g);
+        calls.current.onSketch(sent.current);
+      }
     });
     m.addInteraction(modify);
     map.current = m;
@@ -217,9 +224,7 @@ export function MapView(props: Props) {
         );
         const extent = source.getExtent();
         if (features.length && extent && map.current) {
-          map.current
-            .getView()
-            .fit(extent, { padding: [48, 48, 48, 48], maxZoom: 16, duration: 300 });
+          fitTo(map.current, extent, 16);
         }
       },
       (e: Error) => {
@@ -233,42 +238,40 @@ export function MapView(props: Props) {
     };
   }, [key, ortho]);
 
-  // The AOIs offered, and the one picked; the view goes to it when the pick changes.
-  const fitted = useRef<string | undefined>(undefined);
+  // The AOIs offered, built when the list changes; a pick restyles two features and moves
+  // the view to the picked one.
+  const byId = useRef(new Map<string, Feature>());
   useEffect(() => {
-    const source = areas.current;
-    source.clear();
-    source.addFeatures(
+    const features = new Map(
       aois.map((a) => {
         const f = new Feature(toMap(a.polygons));
-        f.set("aoi", a.id);
-        f.setStyle(a.id === aoiId ? AOI_PICKED : aoiOffered(a.name));
-        return f;
+        f.setProperties({ aoi: a.id, name: a.name });
+        f.setStyle(aoiOffered(a.name));
+        return [a.id, f] as const;
       }),
     );
-    const picked = source.getFeatures().find((f) => f.get("aoi") === aoiId);
-    const extent = picked?.getGeometry()?.getExtent();
-    const fresh = fitted.current !== aoiId;
-    fitted.current = picked ? aoiId : undefined;
-    if (fresh && extent && map.current) {
-      map.current.getView().fit(extent, { padding: [64, 64, 64, 64], maxZoom: 17, duration: 300 });
-    }
-  }, [aois, aoiId]);
-
-  // The AOI being drawn or imported, editable by its corners; the view goes to it when it
-  // appears, not after each corner moved.
-  const hadSketch = useRef(false);
+    byId.current = features;
+    areas.current.clear();
+    areas.current.addFeatures([...features.values()]);
+  }, [aois]);
   useEffect(() => {
+    const f = aoiId ? byId.current.get(aoiId) : undefined;
+    if (!f) return;
+    f.setStyle(AOI_PICKED);
+    fitTo(map.current, f.getGeometry()?.getExtent());
+    return () => f.setStyle(aoiOffered(f.get("name") as string));
+  }, [aois, aoiId]); // aois: the features are new after each list change
+
+  // The AOI being drawn or imported, editable by its corners. A corner moved on the map is
+  // already there: only a sketch from elsewhere (drawn, imported) is rebuilt and fitted.
+  const sent = useRef<Polygons | null>(null);
+  useEffect(() => {
+    if (sketch && sketch === sent.current) return;
     const source = sketched.current;
     source.clear();
-    const fresh = !hadSketch.current;
-    hadSketch.current = !!sketch;
     if (!sketch) return;
     source.addFeature(new Feature(toMap(sketch)));
-    const extent = source.getExtent();
-    if (fresh && extent && map.current) {
-      map.current.getView().fit(extent, { padding: [64, 64, 64, 64], maxZoom: 17, duration: 300 });
-    }
+    fitTo(map.current, source.getExtent());
   }, [sketch]);
 
   // Drawing a new AOI: corners by click, finished by a double click, Escape cancels.

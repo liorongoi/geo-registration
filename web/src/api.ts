@@ -157,6 +157,9 @@ export const mapApi = {
   },
 };
 
+/** (west, south, east, north), WGS 84 degrees. */
+export type Box = [number, number, number, number];
+
 /** MultiPolygon coordinates in WGS 84: polygons of an outer ring and its holes. */
 export type Polygons = [number, number][][][];
 
@@ -166,10 +169,13 @@ export interface SavedAoi {
   description: string;
   polygons: Polygons;
   source_crs: string;
-  box: [number, number, number, number];
+  box: Box;
   created_at: number;
   created_by: string;
 }
+
+/** The text of an error, for the screen. */
+export const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export const aoiApi = {
   list: () => call<SavedAoi[]>("/aois"),

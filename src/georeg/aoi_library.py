@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Annotated, Final, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from georeg.gcp_library import Box
+
 if TYPE_CHECKING:
     import pg8000.native
 
@@ -32,8 +34,6 @@ Position = tuple[
     Annotated[float, Field(ge=-90, le=90, allow_inf_nan=False)],
 ]
 Ring = Annotated[list[Position], Field(min_length=4)]
-#: (west, south, east, north), WGS 84 degrees.
-Box = tuple[float, float, float, float]
 
 
 class Aoi(BaseModel):
@@ -71,25 +71,19 @@ class Aoi(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class KeptAoi:
-    """An AOI in the library: ``body`` is the AOI and its ``box`` as JSON text, checked when
-    it was added and served as kept, so a later, stricter limit hides no saved AOI and a
-    listing neither re-validates nor re-encodes the polygons (coordinator.list_aois);
-    ``created_at`` in seconds since the epoch."""
+    """An AOI in the library: ``json_text`` is the object the API lists (id, the AOI, its
+    ``box``, ``created_at`` in seconds since the epoch, ``created_by``), checked and encoded
+    once when it was added and served as kept, so a later, stricter limit hides no saved AOI
+    and a listing neither re-validates nor re-encodes the polygons (coordinator.list_aois)."""
 
     id: str
-    body: str
-    created_at: float
-    created_by: str
-
-    def json_text(self) -> str:
-        """The AOI as the API gives it: one JSON object."""
-        head = json.dumps({"id": self.id, "created_at": self.created_at,
-                           "created_by": self.created_by})  # fmt: skip
-        return f"{head[:-1]},{self.body[1:]}"
+    json_text: str
 
 
-def _body(aoi: Aoi) -> str:
-    return json.dumps({**aoi.model_dump(mode="json"), "box": aoi.box()}, separators=(",", ":"))
+def _kept(i: str, aoi: Aoi, at: float, by: str) -> KeptAoi:
+    body = {"id": i, **aoi.model_dump(mode="json"), "box": aoi.box(), "created_at": at,
+            "created_by": by}  # fmt: skip
+    return KeptAoi(i, json.dumps(body, separators=(",", ":")))
 
 
 class AoiLibrary(Protocol):
@@ -120,7 +114,7 @@ class MemoryAoiLibrary:
             if len(self._kept) >= MAX_AOIS:
                 raise ValueError(f"the library holds at most {MAX_AOIS} AOIs")
             i = uuid.uuid4().hex
-            self._kept[i] = KeptAoi(i, _body(aoi), self._wall(), by)
+            self._kept[i] = _kept(i, aoi, self._wall(), by)
             return i
 
     def aois(self) -> list[KeptAoi]:
@@ -156,7 +150,8 @@ class PostgresAoiLibrary:
             [[n]] = run(_COUNT)
             if n >= MAX_AOIS:
                 raise ValueError(f"the library holds at most {MAX_AOIS} AOIs")
-            run(_INSERT, i=i, b=_body(aoi), t=self._wall(), by=by)
+            at = self._wall()
+            run(_INSERT, i=i, b=_kept(i, aoi, at, by).json_text, t=at, by=by)
         return i
 
     def aois(self) -> list[KeptAoi]:
@@ -174,12 +169,10 @@ class PostgresAoiLibrary:
 
 _TABLE = (
     "CREATE TABLE IF NOT EXISTS {t} (seq bigserial PRIMARY KEY, id text UNIQUE NOT NULL, "
-    "body jsonb NOT NULL, created_at double precision NOT NULL, created_by text NOT NULL)"
+    "body text NOT NULL, created_at double precision NOT NULL, created_by text NOT NULL)"
 )
 _LOCK = "SELECT pg_advisory_xact_lock(7308, hashtext(:k))"
 _COUNT = "SELECT count(*) FROM {t}"
-_INSERT = (
-    "INSERT INTO {t} (id, body, created_at, created_by) VALUES (:i, CAST(:b AS jsonb), :t, :by)"
-)
-_ALL = "SELECT id, body::text, created_at, created_by FROM {t} ORDER BY seq DESC"
+_INSERT = "INSERT INTO {t} (id, body, created_at, created_by) VALUES (:i, :b, :t, :by)"
+_ALL = "SELECT id, body FROM {t} ORDER BY seq DESC"
 _DELETE = "DELETE FROM {t} WHERE id = :i RETURNING id"

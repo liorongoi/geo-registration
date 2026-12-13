@@ -6,10 +6,12 @@ import type Geometry from "ol/geom/Geometry";
 import GeometryCollection from "ol/geom/GeometryCollection";
 import MultiPolygon from "ol/geom/MultiPolygon";
 import Polygon from "ol/geom/Polygon";
-import { getArea } from "ol/sphere";
-import type { Polygons } from "./api";
+import { getArea, getDistance } from "ol/sphere";
+import { boundingExtent } from "ol/extent";
+import type { Box, Polygons } from "./api";
 
-export type Box = [number, number, number, number];
+export type { Box };
+export { intersects as overlaps } from "ol/extent";
 
 /** The polygons of a GeoJSON or KML file, in WGS 84; Error naming what is wrong. */
 export function readAoiFile(name: string, text: string): Polygons {
@@ -54,25 +56,21 @@ export function readAoiFile(name: string, text: string): Polygons {
   );
 }
 
-export function boxOf(rings: [number, number][]): Box {
-  const xs = rings.map((p) => p[0]);
-  const ys = rings.map((p) => p[1]);
-  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
-}
-
-export function overlaps(a: Box, b: Box): boolean {
-  return a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
+export function boxOf(points: [number, number][]): Box {
+  return boundingExtent(points) as Box;
 }
 
 /** Area on the ground in square kilometres, and the extent's width and height in km. */
-export function size(polygons: Polygons): { km2: number; widthKm: number; heightKm: number } {
-  const geom = new MultiPolygon(polygons);
-  const km2 = getArea(geom, { projection: "EPSG:4326" }) / 1e6;
-  const [w, s, e, n] = boxOf(polygons.flat(2) as unknown as [number, number][]);
-  const midLat = ((s + n) / 2) * (Math.PI / 180);
+export function size(
+  polygons: Polygons,
+  box: Box = boxOf(polygons.flat(2) as unknown as [number, number][]),
+): { km2: number; widthKm: number; heightKm: number } {
+  const km2 = getArea(new MultiPolygon(polygons), { projection: "EPSG:4326" }) / 1e6;
+  const [w, s, e, n] = box;
+  const mid = (s + n) / 2;
   return {
     km2,
-    widthKm: (e - w) * 111.32 * Math.cos(midLat),
-    heightKm: (n - s) * 110.57,
+    widthKm: getDistance([w, mid], [e, mid]) / 1000,
+    heightKm: getDistance([w, s], [w, n]) / 1000,
   };
 }

@@ -222,6 +222,12 @@ h3 {
   gap: 8px;
   flex-wrap: wrap;
 }
+.row.nowrap {
+  flex-wrap: nowrap;
+}
+.grow {
+  flex: 1;
+}
 .chosen {
   display: flex;
   align-items: center;
@@ -859,7 +865,6 @@ dialog::backdrop {
   flex-wrap: wrap;
 }
 .dlg-foot .grow {
-  flex: 1;
   color: var(--muted);
   font-size: 13px;
 }
@@ -871,12 +876,12 @@ dialog::backdrop {
 }
 
 /* ---------------------------------------------------------------- AOI */
-.grow-1 {
-  flex: 1;
-}
 .hint {
   font-size: 12.5px;
   color: var(--muted);
+}
+.hint .warn {
+  color: var(--warn);
 }
 .draw-bar {
   position: absolute;
@@ -895,8 +900,4 @@ dialog::backdrop {
 }
 .draw-bar .btn {
   min-height: 28px;
-}
-
-.hint .warn {
-  color: var(--warn);
 }

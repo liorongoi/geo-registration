@@ -1,9 +1,8 @@
 // The one screen (SRS NFR-UI-002): the mission on the left, the map in the middle, the
 // queue with live progress on the right; nothing important behind a menu or a tab.
 import { useCallback, useEffect, useState } from "react";
-import { aoiApi, type SavedAoi } from "./api";
-import type { Box } from "./aoi";
-import { AreaStep, type Sketch } from "./components/AreaStep";
+import { aoiApi, type Box, type Polygons, type SavedAoi } from "./api";
+import { AreaStep } from "./components/AreaStep";
 import { MapView } from "./components/MapView";
 import { MissionForm } from "./components/MissionForm";
 import { Queue } from "./components/Queue";
@@ -12,6 +11,7 @@ import { emptyDraft, type Draft } from "./mission";
 import { useJobs } from "./useJobs";
 
 const OWNER_KEY = "georeg.owner";
+const NO_AOIS: SavedAoi[] = [];
 
 export function App() {
   const { jobs, first, feed } = useJobs();
@@ -20,21 +20,20 @@ export function App() {
   );
   useEffect(() => localStorage.setItem(OWNER_KEY, draft.owner), [draft.owner]);
   const [aois, setAois] = useState<SavedAoi[]>([]);
-  const [sketch, setSketch] = useState<Sketch | null>(null);
+  const [sketch, setSketch] = useState<Polygons | null>(null);
   const [drawing, setDrawing] = useState(false);
   const [imageBoxes, setImageBoxes] = useState<Box[]>([]);
-  const reloadAois = useCallback(
-    () =>
-      aoiApi.list().then(
-        (a) => setAois(a),
-        () => setAois([]),
-      ),
-    [],
-  );
+  const reloadAois = useCallback(() => aoiApi.list().then(setAois, () => setAois(NO_AOIS)), []);
   useEffect(() => {
     void reloadAois();
   }, [reloadAois]);
   const pick = (aoiId: string | undefined) => setDraft((d) => ({ ...d, aoiId }));
+  const takeSketch = (s: Polygons | null) => {
+    setSketch(s);
+    setDrawing(false);
+  };
+  // Off the AOI extent the map shows no AOI and draws nothing; drawing also stops.
+  const aoiMode = draft.extent === "aoi";
 
   return (
     <div className="app">
@@ -72,14 +71,11 @@ export function App() {
                   if (extent !== "aoi") setDrawing(false);
                 }}
                 onPick={pick}
-                onSketch={(s) => {
-                  setSketch(s);
-                  setDrawing(false);
-                }}
+                onSketch={takeSketch}
                 onDraw={setDrawing}
-                onSaved={(id) => {
+                onChanged={(id) => {
                   void reloadAois();
-                  if (id) pick(id);
+                  pick(id);
                 }}
               />
             }
@@ -101,16 +97,13 @@ export function App() {
           <MapView
             images={draft.images}
             ortho={draft.ortho}
-            aois={draft.extent === "aoi" ? aois : []}
+            aois={aoiMode ? aois : NO_AOIS}
             aoiId={draft.aoiId}
-            sketch={draft.extent === "aoi" ? (sketch?.polygons ?? null) : null}
-            drawing={draft.extent === "aoi" && drawing}
+            sketch={aoiMode ? sketch : null}
+            drawing={aoiMode && drawing}
             onImageBoxes={setImageBoxes}
             onPickAoi={pick}
-            onSketch={(polygons) => {
-              setSketch({ polygons, sourceCrs: "EPSG:4326" });
-              setDrawing(false);
-            }}
+            onSketch={takeSketch}
             onCancelDraw={() => setDrawing(false)}
           />
         </section>
