@@ -17,7 +17,15 @@ from rasterio.enums import ColorInterp
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.transform import from_origin
 
-from georeg.parsers.metadata import SensorMetadata, _float, image_band, read_metadata
+from georeg.parsers.metadata import (
+    SensorMetadata,
+    UnknownBandsError,
+    _float,
+    band_choices,
+    image_band,
+    parse_band,
+    read_metadata,
+)
 
 IMD = """version = "28.4";
 generationTime = 2020-01-01T00:00:00.000000Z;
@@ -295,6 +303,31 @@ def test_image_band_override_and_errors() -> None:
     # Known colours without a panchromatic band or all of red, green and blue.
     with pytest.raises(ValueError, match="--bands"):
         image_band(3, SensorMetadata(bands=("N", "R", "G")))
+
+
+def test_unknown_colours_offer_the_usual_choices() -> None:
+    with pytest.raises(UnknownBandsError) as err:
+        image_band(4, SensorMetadata())
+    assert err.value.count == 4
+    assert band_choices(4) == (("3,2,1", "1,2,3", "1", "2", "3", "4"), "3,2,1")
+    assert band_choices(8)[0][:3] == ("5,3,2", "1,2,3", "3,2,1")
+    assert band_choices(3) == (("1,2,3", "3,2,1", "1", "2", "3"), "1,2,3")
+    assert band_choices(2) == (("1", "2"), "1")
+    many = band_choices(40)[0]
+    assert len(many) == 19  # within a question's 20 options
+    for option in many:
+        image_band(40, SensorMetadata(), parse_band(option))  # every option is usable
+
+
+@pytest.mark.parametrize(("text", "band"), [("1", 1), ("3,2,1", (3, 2, 1))])
+def test_bands_are_parsed(text: str, band: object) -> None:
+    assert parse_band(text) == band
+
+
+@pytest.mark.parametrize("bad", ["", "a", "1,2", "0", "1,2,0"])
+def test_bad_bands_are_refused(bad: str) -> None:
+    with pytest.raises(ValueError, match="band"):
+        parse_band(bad)
 
 
 def test_unreadable_values_are_unknown(tmp_path: Path) -> None:

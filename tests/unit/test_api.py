@@ -12,7 +12,15 @@ from fastapi.testclient import TestClient
 from georeg import aoi_library, audit, gcp_library, settings
 from georeg.cli import main
 from georeg.coordinator import api
-from georeg.jobs import MemoryOrchestrator, Resource, TaskContext, Worker, model, postgres
+from georeg.jobs import (
+    Ask,
+    MemoryOrchestrator,
+    Resource,
+    TaskContext,
+    Worker,
+    model,
+    postgres,
+)
 
 
 def stages(*kinds: str, resource: str = "cpu", tasks: int = 1) -> list[dict[str, Any]]:
@@ -82,6 +90,37 @@ def test_a_job_runs_to_the_end_through_the_api_and_a_worker(
     assert s["state"] == "done"
     assert s["progress"] == 1
     assert {i["state"] for i in s["images"]} == {"succeeded"}
+
+
+def test_questions_are_listed_and_answered(client: TestClient, queue: MemoryOrchestrator) -> None:
+    """FR-ASK-001 to 004: the "needs your input" inbox, per owner, and its answers."""
+    jid = submit(client, images=1)
+    lease = queue.claim("w", Resource.CPU)
+    assert lease is not None
+    ask = Ask("bands", "Which bands are red, green and blue?", ("3,2,1", "1,2,3"), "3,2,1",
+              '{"bands": 4}')  # fmt: skip
+    qid = queue.ask(lease, ask)
+    (listed,) = client.get("/questions").json()
+    assert listed == {"id": qid, "job_id": jid, "owner": "lior", "image": "img0",
+                      "key": "bands", "text": ask.text, "options": ["3,2,1", "1,2,3"],
+                      "suggestion": "3,2,1", "evidence": '{"bands": 4}',
+                      "asked_at": listed["asked_at"], "state": "open", "answer": "",
+                      "answered_by": ""}  # fmt: skip
+    assert client.get("/questions", params={"owner": "lior"}).json() == [listed]
+    assert client.get("/questions", params={"owner": "ana"}).json() == []
+    assert client.get("/questions", params={"job_id": jid}).json() == [listed]
+    assert client.get(f"/jobs/{jid}").json()["images"][0]["state"] == "needs-input"
+    url = f"/jobs/{jid}/questions/{qid}"
+    assert client.post(url, json={"answer": "4,3,2"}).status_code == 422  # not an option
+    assert client.post(url, json={"answer": "3,2,1", "by": "lior"}).status_code == 204
+    assert client.post(url, json={"answer": "3,2,1"}).status_code == 409  # answered
+    assert client.post(f"/jobs/{jid}/questions/{'0' * 32}",
+                       json={"answer": "3,2,1"}).status_code == 404  # fmt: skip
+    assert client.post(f"/jobs/{jid}/questions/x", json={"answer": "3,2,1"}).status_code == 422
+    assert client.get("/questions").json() == []
+    (done,) = client.get("/questions", params={"answered": True}).json()
+    assert (done["state"], done["answer"], done["answered_by"]) == ("answered", "3,2,1", "lior")
+    assert client.get(f"/jobs/{jid}").json()["images"][0]["state"] == "waiting"
 
 
 def test_pause_resume_stop_rerun_and_delete(client: TestClient) -> None:

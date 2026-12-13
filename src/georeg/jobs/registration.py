@@ -48,13 +48,19 @@ from georeg.geometry.ortho_export import OrthoOutput, target_crs, write_ortho
 from georeg.geometry.rpc import RpcModel
 from georeg.jobs.joint import OWN_REPORT, clear_member, keep_member, keep_pair, member, solve_once
 from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission, MissionImage, OrthoExport
-from georeg.jobs.model import Lease, Resource
+from georeg.jobs.model import Ask, Lease, Resource
 from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
-from georeg.jobs.worker import Handler, PermanentTaskError, TaskContext
+from georeg.jobs.worker import Handler, NeedsAnswerError, PermanentTaskError, TaskContext
 from georeg.matching.route import JobRoute, choose_route
 from georeg.pairs import PairImage, match_pair, pair_grid
-from georeg.parsers.metadata import image_band, read_metadata
+from georeg.parsers.metadata import (
+    UnknownBandsError,
+    band_choices,
+    image_band,
+    parse_band,
+    read_metadata,
+)
 from georeg.parsers.rpc import (
     RpcFormatError,
     find_sidecar,
@@ -105,6 +111,19 @@ def native_rpc(image: Path, sidecar: Path | None) -> tuple[str, RpcFormat] | Non
         sidecar = next((f for f in found if f.name.lower().endswith(_SIDECAR_ENDS)
                         or RPC_XML_NAME.match(f.name)), None) or find_sidecar(image)  # fmt: skip
     return None if sidecar is None else (sidecar.name, format_for(sidecar))
+
+
+#: The key of the question on a multi-band image's colours.
+BANDS: Final = "bands"
+
+
+def bands_question(count: int) -> Ask:
+    """The question for an image of ``count`` bands whose colours are not known."""
+    options, suggestion = band_choices(count)
+    return Ask(BANDS, f"The image has {count} bands, and neither the file nor its metadata "
+               "says which are red, green and blue. Which bands should be matched? Give "
+               "the red, green and blue band numbers (for example 3,2,1), or one band.",
+               options, suggestion, json.dumps({"bands": count}))  # fmt: skip
 
 
 def _device(resource: Resource) -> ComputeDevice | None:
@@ -235,7 +254,12 @@ class MissionTasks:
         geoid = resolve(m.geoid) if m.geoid else None
         dem = [resolve(d) for d in m.dem]
         ctx.report(0.0, "reading the image, its RPC and the heights")
-        model, band, heights = prepare(image, dem, geoid, rpc)
+        given = ctx.answer(BANDS)
+        try:
+            model, band, heights = prepare(image, dem, geoid, rpc,
+                                           parse_band(given) if given else None)  # fmt: skip
+        except UnknownBandsError as exc:  # ask, don't guess (FR-ASK-001)
+            raise NeedsAnswerError(bands_question(exc.count)) from None
         ctx.check()
         target = m.target_ce90_m
         params = _params(m, band)
@@ -262,6 +286,9 @@ class MissionTasks:
                               params=params, route=m.route, matcher=m.matcher, device=dev,
                               gcps=gcps, gcp_only=only and control, aoi=aoi)  # fmt: skip
         ctx.check()
+        if given:  # the report says what the user chose (FR-ASK-005)
+            told = f"bands {given}, as answered by the user"
+            result = dataclasses.replace(result, warnings=(*result.warnings, told))
         clear_member(work)  # an earlier try's part of the block
         if m.joint:
             self._keep_for_block(ctx, m, img, work, model, heights, result, job)
@@ -340,7 +367,10 @@ class MissionTasks:
                 try:
                     their = read_rpc_text(resolve(other.rpc)) if other.rpc else read_rpc(path)
                     with open_image(path) as osrc:
-                        band = image_band(osrc.count, read_metadata(osrc), None)
+                        given = self.orchestrator.answers(ctx.lease.job_id, other.name)
+                        told = given.get(BANDS)  # the partner's own answer, if it was asked
+                        band = image_band(osrc.count, read_metadata(osrc),
+                                          parse_band(told) if told else None)  # fmt: skip
                         them = PairImage(osrc, their, band)
                         grid = pair_grid(me, them, heights)
                         if grid is None:

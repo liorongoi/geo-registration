@@ -9,7 +9,10 @@ stopped, deleted, or timed out and given to someone else) the context's ``cancel
 is set; the handler checks it with :meth:`TaskContext.check` between steps and drops its
 work. A handler that raises fails the task: :class:`PermanentTaskError` fails it for good,
 anything else is tried again up to the queue's ``max_attempts``, as is a task of a kind this
-worker has no handler for.
+worker has no handler for. A handler that cannot go on without the user raises
+:class:`NeedsAnswerError`: the task goes back to the queue and its image waits for the
+answer (FR-ASK-001), which the handler reads with :meth:`TaskContext.answer` when the task
+runs again.
 
 The worker talks to the queue only through :class:`~georeg.jobs.orchestrator.Orchestrator`,
 so it runs the same against the in-memory queue, PostgreSQL, or (from Phase 5) a remote one.
@@ -26,7 +29,7 @@ from functools import partial
 
 import georeg
 from georeg.audit import AuditLog, NullAuditLog, worker_actor
-from georeg.jobs.model import Lease, Resource, check_worker_resource
+from georeg.jobs.model import Ask, Lease, Resource, check_worker_resource
 from georeg.jobs.orchestrator import LeaseLostError, Orchestrator
 
 log = logging.getLogger(__name__)
@@ -42,6 +45,14 @@ class TaskCancelledError(Exception):
     """Raised by :meth:`TaskContext.check` once the task's lease is lost."""
 
 
+class NeedsAnswerError(Exception):
+    """The task cannot go on without the user's answer to ``ask`` (FR-ASK-001)."""
+
+    def __init__(self, ask: Ask) -> None:
+        super().__init__(ask.text)
+        self.ask = ask
+
+
 @dataclass
 class TaskContext:
     """What a handler sees: its lease, a way to report progress, and the cancel flag."""
@@ -50,6 +61,9 @@ class TaskContext:
     #: What the worker runs on: a CPU worker runs a GPU-preferred task on the CPU.
     resource: Resource
     cancelled: threading.Event = field(default_factory=threading.Event)
+    #: Reads the answers given for the task's image (see :meth:`answer`).
+    _answers: Callable[[], Mapping[str, str]] = dict
+    _answered: Mapping[str, str] | None = None
     _progress: float | None = None
     _message: str = ""
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -61,6 +75,13 @@ class TaskContext:
         with self._lock:
             self._progress = min(max(progress, 0.0), 1.0)
             self._message = message
+
+    def answer(self, key: str) -> str | None:
+        """The user's answer for ``key`` on this task's image, or None if not asked yet
+        (raise :class:`NeedsAnswerError` to ask). Read once per task."""
+        if self._answered is None:
+            self._answered = self._answers()
+        return self._answered.get(key)
 
     def check(self) -> None:
         """Raise :class:`TaskCancelledError` if the task no longer belongs to this worker."""
@@ -136,7 +157,8 @@ class Worker:
         lease = self.orchestrator.claim(self.name, self.resource)
         if lease is None:
             return False
-        ctx = TaskContext(lease, self.resource)
+        answers = partial(self.orchestrator.answers, lease.job_id, lease.image)
+        ctx = TaskContext(lease, self.resource, _answers=answers)
         handler = self.handlers.get(lease.kind)
         if handler is None:
             # Retried, not failed for good: another worker of this resource (a newer
@@ -146,12 +168,16 @@ class Worker:
             self._audit_failure(lease, missing, retry=True)
             return True
         self._beat_for(ctx)
-        outcome: Callable[[Lease], None]
+        outcome: Callable[[Lease], object]
         error: str | None = None
         retry = True  # whether the queue tries the task again
+        asked: str | None = None  # the key of a question the handler asked
         try:
             handler(ctx)
             outcome = self.orchestrator.complete
+        except NeedsAnswerError as exc:  # not a failure: the image waits for the user
+            outcome = partial(self.orchestrator.ask, ask=exc.ask)
+            asked = exc.ask.key
         except TaskCancelledError:  # if the lease is still held, the handler gave up
             outcome = partial(self.orchestrator.fail, error="the handler cancelled the task")
         except PermanentTaskError as exc:
@@ -169,6 +195,11 @@ class Worker:
             self._settle(ctx, outcome)
             if error is not None:  # not a stop (the job's stop is recorded) nor a lost lease
                 self._audit_failure(lease, error, retry)
+            if asked is not None:
+                self.audit.record(self.actor, "task.ask",
+                                  subject={"job_id": lease.job_id, "image": lease.image,
+                                           "stage": lease.kind},
+                                  detail={"key": asked})  # fmt: skip
         return True
 
     def _audit_failure(self, lease: Lease, error: str, retry: bool) -> None:
@@ -214,7 +245,7 @@ class Worker:
                 log.warning("could not renew task %s", ctx.lease.task_id, exc_info=True)
 
     @staticmethod
-    def _settle(ctx: TaskContext, report: Callable[[Lease], None]) -> None:
+    def _settle(ctx: TaskContext, report: Callable[[Lease], object]) -> None:
         try:
             report(ctx.lease)
         except LeaseLostError:  # stopped or timed out meanwhile: someone else owns it now

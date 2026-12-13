@@ -22,6 +22,11 @@ The rules every implementation keeps:
   that succeeded are kept). A worker whose task was stopped or deleted learns it when it
   next renews or reports (:class:`LeaseLostError`) and drops its work.
 * **Independence** (FR-JOB-008): an image that fails ends only itself.
+* **Ask, don't guess** (FR-ASK-001 to 005): a task that cannot go on without the user asks
+  (:meth:`Orchestrator.ask`): it goes back to the queue, its try not counted, and its image
+  waits (``needs-input``) while the rest of the job runs on. Once answered, the image runs
+  again and the task reads the answer (:meth:`Orchestrator.answers`). Questions and
+  answers go to the job's event log. An image that ends withdraws its open questions.
 
 Users and permissions (who may stop what) belong to the API layer above this one.
 """
@@ -30,7 +35,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from georeg.jobs.model import JobSpec, JobStatus, Lease, Resource
+from georeg.jobs.model import Ask, JobSpec, JobStatus, Lease, Question, Resource
 
 
 class JobError(Exception):
@@ -83,6 +88,29 @@ class Orchestrator(Protocol):
         """The task failed with ``error``: it is tried again (unless ``retry`` is False or
         it has had ``max_attempts``), else its image fails. Raises
         :class:`LeaseLostError` as :meth:`renew` does."""
+        ...
+
+    def ask(self, lease: Lease, ask: Ask) -> str:
+        """The task cannot go on without an answer to ``ask``; returns the question's id.
+        The task goes back to the queue (this try not counted) and its image waits
+        (``needs-input``) until :meth:`answer`. An open question of the image with the same
+        key is replaced. Raises :class:`LeaseLostError` as :meth:`renew` does."""
+        ...
+
+    def answer(self, job_id: str, question_id: str, answer: str, by: str) -> None:
+        """Answer an open question for ``by``; its image runs again once it has no other
+        open question (unless it was paused). Raises :class:`UnknownJobError` for no such
+        question, :class:`JobStateError` if it is no longer open, ``ValueError`` for an
+        answer that is not one of its options."""
+        ...
+
+    def answers(self, job_id: str, image: str) -> dict[str, str]:
+        """The answers given for ``image`` of the job, by key (the latest of each)."""
+        ...
+
+    def questions(self, job_id: str | None = None, *, open_only: bool = True) -> list[Question]:
+        """The questions of one job, or of every job (the inbox; the API keeps each user
+        to their own, FR-ASK-004), oldest first."""
         ...
 
     def expire(self) -> list[str]:

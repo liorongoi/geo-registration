@@ -21,6 +21,7 @@ from georeg.jobs.model import (
     IMAGE_ENDED,
     JOB_ACTIVE,
     WAITING_FOR_JOB,
+    Ask,
     ImageSpec,
     ImageState,
     ImageStatus,
@@ -28,6 +29,8 @@ from georeg.jobs.model import (
     JobState,
     JobStatus,
     Lease,
+    Question,
+    QuestionState,
     Resource,
     TaskState,
     check_worker_resource,
@@ -43,6 +46,8 @@ LEASE_S = 60.0
 MAX_ATTEMPTS = 3
 
 _ACTIVE = JOB_ACTIVE
+#: Image states whose ready tasks are handed out.
+_CLAIMABLE = frozenset({ImageState.WAITING, ImageState.RUNNING})
 
 
 @dataclass(slots=True)
@@ -76,6 +81,17 @@ class _Image:
 
 
 @dataclass(slots=True)
+class _Question:
+    id: str
+    image: str
+    ask: Ask
+    asked_at: float
+    state: QuestionState = QuestionState.OPEN
+    answer: str = ""
+    answered_by: str = ""
+
+
+@dataclass(slots=True)
 class _Job:
     id: str
     spec: JobSpec
@@ -87,6 +103,11 @@ class _Job:
     events: list[str] = field(default_factory=list)
     #: Whether any image has a whole-job stage.
     whole_job: bool = False
+    questions: list[_Question] = field(default_factory=list)
+
+    def open_questions(self, image: str) -> list[_Question]:
+        return [q for q in self.questions
+                if q.image == image and q.state is QuestionState.OPEN]  # fmt: skip
 
 
 class MemoryOrchestrator:
@@ -168,7 +189,7 @@ class MemoryOrchestrator:
                 if job.state is not JobState.RUNNING:
                     continue
                 for image in job.images:
-                    if image.state is ImageState.PAUSED or image.state in IMAGE_ENDED:
+                    if image.state not in _CLAIMABLE:
                         continue
                     if image.ready and image.spec.stages[image.stage].resource in wanted:
                         task = image.ready.popleft()
@@ -239,6 +260,67 @@ class MemoryOrchestrator:
         with self._lock:
             return self._expire()
 
+    # ------------------------------------------------------------------- questions
+
+    def ask(self, lease: Lease, ask: Ask) -> str:
+        with self._lock:
+            job, image, task = self._held(lease)
+            name = image.spec.name
+            for old in job.open_questions(name):
+                if old.ask.key == ask.key:
+                    old.state = QuestionState.WITHDRAWN
+            question = _Question(uuid.uuid4().hex, name, ask, self._wall())
+            job.questions.append(question)
+            # Back to the front of the queue, this try not counted: nothing went wrong.
+            task.state, task.worker, task.progress = TaskState.READY, "", 0.0
+            task.attempts -= 1
+            image.ready.appendleft(task)
+            if image.state is not ImageState.PAUSED:  # a user's pause stands
+                image.state = ImageState.ASKING
+            image.message = f"needs your input: {ask.text}"
+            job.events.append(f"{name}: asked ({ask.key}): {ask.text}")
+            return question.id
+
+    def answer(self, job_id: str, question_id: str, answer: str, by: str) -> None:
+        with self._lock:
+            job = self._job(job_id)
+            q = next((q for q in job.questions if q.id == question_id), None)
+            if q is None:
+                raise UnknownJobError(f"job {job_id} has no question {question_id}")
+            if q.state is not QuestionState.OPEN:
+                raise JobStateError(f"question {question_id} is {q.state.value}")
+            q.ask.check_answer(answer)
+            q.state, q.answer, q.answered_by = QuestionState.ANSWERED, answer, by
+            job.events.append(f"{q.image}: {q.ask.key} answered {answer!r} by {by}")
+            image = self._image(job, q.image)
+            if image.state is ImageState.ASKING and not job.open_questions(q.image):
+                image.state, image.message = self._unpaused(image), ""
+
+    def answers(self, job_id: str, image: str) -> dict[str, str]:
+        with self._lock:
+            job = self._job(job_id)
+            self._image(job, image)
+            return {q.ask.key: q.answer for q in job.questions
+                    if q.image == image and q.state is QuestionState.ANSWERED}  # fmt: skip
+
+    def questions(self, job_id: str | None = None, *, open_only: bool = True) -> list[Question]:
+        with self._lock:
+            if job_id is not None:
+                jobs = [self._job(job_id)]
+            else:
+                jobs = sorted(self._jobs.values(), key=lambda j: j.order)
+            found = [(j, q) for j in jobs for q in j.questions
+                     if not open_only or q.state is QuestionState.OPEN]  # fmt: skip
+            found.sort(key=lambda jq: jq[1].asked_at)  # stable: ties keep submission order
+            return [Question(q.id, j.id, j.spec.owner, q.image, q.ask, q.asked_at, q.state,
+                             q.answer, q.answered_by) for j, q in found]  # fmt: skip
+
+    @staticmethod
+    def _unpaused(image: _Image) -> ImageState:
+        """An image's state once it may run again."""
+        running = any(t.state in (TaskState.LEASED, TaskState.DONE) for t in image.tasks)
+        return ImageState.RUNNING if running else ImageState.WAITING
+
     def _lease_until(self, task: _Task, until: float) -> None:
         task.expires_at = until
         heapq.heappush(self._expiry, (until, task.id, task.attempts))
@@ -306,6 +388,8 @@ class MemoryOrchestrator:
     def _end_image(self, job: _Job, image: _Image, state: ImageState, why: str) -> None:
         image.state, image.message = state, why
         image.ready.clear()
+        for q in job.open_questions(image.spec.name):
+            q.state = QuestionState.WITHDRAWN
         for t in image.tasks:
             if t.state in (TaskState.BLOCKED, TaskState.READY, TaskState.LEASED):
                 t.state = TaskState.CANCELLED
@@ -350,9 +434,12 @@ class MemoryOrchestrator:
                 if image.state in IMAGE_ENDED:
                     raise JobStateError(f"image {name} is {image.state.value}: it cannot be "
                                         f"{verb}")  # fmt: skip
-                running = any(t.state in (TaskState.LEASED, TaskState.DONE) for t in image.tasks)
-                image.state = ImageState.PAUSED if paused else (
-                    ImageState.RUNNING if running else ImageState.WAITING)  # fmt: skip
+                if paused:
+                    image.state = ImageState.PAUSED
+                elif job.open_questions(name):  # still waiting for the user
+                    image.state = ImageState.ASKING
+                else:
+                    image.state = self._unpaused(image)
                 job.events.append(f"{name}: {verb}")
                 return
             job.paused = paused

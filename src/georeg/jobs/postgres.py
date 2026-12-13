@@ -35,12 +35,15 @@ from georeg.jobs.model import (
     IMAGE_ENDED,
     JOB_ACTIVE,
     WAITING_FOR_JOB,
+    Ask,
     ImageState,
     ImageStatus,
     JobSpec,
     JobState,
     JobStatus,
     Lease,
+    Question,
+    QuestionState,
     Resource,
     TaskState,
     check_worker_resource,
@@ -128,6 +131,23 @@ FROM (SELECT tk.job_id, tk.image_idx, count(*) AS total,
       FROM {s}.tasks tk JOIN {s}.images im ON im.job_id = tk.job_id AND im.idx = tk.image_idx
       WHERE im.total_tasks = 0 GROUP BY tk.job_id, tk.image_idx) c
 WHERE i.job_id = c.job_id AND i.idx = c.image_idx AND i.total_tasks = 0;
+CREATE TABLE IF NOT EXISTS {s}.questions (
+    id text PRIMARY KEY,
+    seq bigserial,
+    job_id text NOT NULL REFERENCES {s}.jobs ON DELETE CASCADE,
+    image_idx integer NOT NULL,
+    key text NOT NULL,
+    text text NOT NULL,
+    options text[] NOT NULL,
+    suggestion text NOT NULL,
+    evidence text NOT NULL,
+    asked_at double precision NOT NULL,
+    state text NOT NULL,
+    answer text NOT NULL DEFAULT '',
+    answered_by text NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS questions_by_image ON {s}.questions (job_id, image_idx, seq);
+CREATE INDEX IF NOT EXISTS questions_open ON {s}.questions (seq) WHERE state = 'open';
 CREATE TABLE IF NOT EXISTS {s}.workers (
     name text PRIMARY KEY,
     resource text NOT NULL,
@@ -498,6 +518,121 @@ class PostgresOrchestrator:
         with self._txn() as t:
             return self._expire(t)
 
+    # ------------------------------------------------------------------- questions
+
+    def ask(self, lease: Lease, ask: Ask) -> str:
+        with self._holding(lease) as (t, job_id, image, _):
+            question_id = uuid.uuid4().hex
+            t.run(
+                "UPDATE {s}.questions SET state = 'withdrawn' WHERE job_id = :j "
+                "AND image_idx = :i AND key = :k AND state = 'open'",
+                j=job_id,
+                i=image,
+                k=ask.key,
+            )
+            t.run(
+                "INSERT INTO {s}.questions (id, job_id, image_idx, key, text, options, "
+                "suggestion, evidence, asked_at, state) VALUES (:id, :j, :i, :k, :text, "
+                "CAST(:o AS text[]), :sug, :ev, :at, 'open')",
+                id=question_id,
+                j=job_id,
+                i=image,
+                k=ask.key,
+                text=ask.text,
+                o=list(ask.options),
+                sug=ask.suggestion,
+                ev=ask.evidence,
+                at=self._wall(),
+            )
+            # Back in its place in the queue, this try not counted: nothing went wrong.
+            t.run(
+                "UPDATE {s}.tasks SET state = 'ready', worker = '', progress = 0, "
+                "attempts = attempts - 1 WHERE id = :id",
+                id=lease.task_id,
+            )
+            name = t.one(
+                "UPDATE {s}.images SET message = :m, state = CASE WHEN state = 'paused' "
+                "THEN 'paused' ELSE 'needs-input' END WHERE job_id = :j AND idx = :i "
+                "RETURNING name",
+                m=f"needs your input: {ask.text}",
+                j=job_id,
+                i=image,
+            )
+            t.event(job_id, f"{name}: asked ({ask.key}): {ask.text}")
+            return question_id
+
+    def answer(self, job_id: str, question_id: str, answer: str, by: str) -> None:
+        with self._txn() as t:
+            rows = t.run(
+                "SELECT q.image_idx, q.key, q.text, q.options, q.suggestion, q.state, i.name "
+                "FROM {s}.questions q JOIN {s}.images i ON i.job_id = q.job_id "
+                "AND i.idx = q.image_idx WHERE q.job_id = :j AND q.id = :id FOR UPDATE",
+                j=job_id,
+                id=question_id,
+            )
+            if not rows:
+                self._job(t, job_id)  # an unknown job says so
+                raise UnknownJobError(f"job {job_id} has no question {question_id}")
+            image, key, text, options, suggestion, state, name = rows[0]
+            if state != QuestionState.OPEN.value:
+                raise JobStateError(f"question {question_id} is {state}")
+            Ask(key, text, tuple(options or ()), suggestion).check_answer(answer)
+            t.run(
+                "UPDATE {s}.questions SET state = 'answered', answer = :a, answered_by = :b "
+                "WHERE id = :id",
+                a=answer,
+                b=by,
+                id=question_id,
+            )
+            t.event(job_id, f"{name}: {key} answered {answer!r} by {by}")
+            t.run(
+                "UPDATE {s}.images i SET message = '', state = CASE WHEN EXISTS "
+                "(SELECT 1 FROM {s}.tasks tk WHERE tk.job_id = i.job_id AND tk.image_idx = i.idx "
+                "AND tk.state IN ('leased', 'done')) THEN 'running' ELSE 'waiting' END "
+                "WHERE i.job_id = :j AND i.idx = :i AND i.state = 'needs-input' AND NOT EXISTS "
+                "(SELECT 1 FROM {s}.questions q WHERE q.job_id = i.job_id "
+                "AND q.image_idx = i.idx AND q.state = 'open')",
+                j=job_id,
+                i=image,
+            )
+
+    def answers(self, job_id: str, image: str) -> dict[str, str]:
+        with self._txn(write=False) as t:
+            self._job_exists(t, job_id)
+            idx, _ = self._image(t, job_id, image)
+            rows = t.run(
+                "SELECT key, answer FROM {s}.questions WHERE job_id = :j AND image_idx = :i "
+                "AND state = 'answered' ORDER BY seq",
+                j=job_id,
+                i=idx,
+            )
+            return {str(k): str(a) for k, a in rows}
+
+    def questions(self, job_id: str | None = None, *, open_only: bool = True) -> list[Question]:
+        with self._txn(write=False) as t:
+            if job_id is not None:
+                self._job_exists(t, job_id)
+            rows = t.run(
+                "SELECT q.id, q.job_id, j.owner, i.name, q.key, q.text, q.options, "
+                "q.suggestion, q.evidence, q.asked_at, q.state, q.answer, q.answered_by "
+                "FROM {s}.questions q JOIN {s}.jobs j ON j.id = q.job_id "
+                "JOIN {s}.images i ON i.job_id = q.job_id AND i.idx = q.image_idx "
+                "WHERE (CAST(:j AS text) IS NULL OR q.job_id = :j) "
+                "AND (NOT :open OR q.state = 'open') ORDER BY q.asked_at, j.seq, q.seq",
+                j=job_id,
+                open=open_only,
+            )
+            return [
+                Question(qid, jid, owner, name, Ask(key, text, tuple(opts or ()), sug, ev),
+                         at, QuestionState(state), answer, by)
+                for qid, jid, owner, name, key, text, opts, sug, ev, at, state, answer, by in rows
+            ]  # fmt: skip
+
+    @staticmethod
+    def _job_exists(t: _Txn, job_id: str) -> None:
+        if not t.run("SELECT 1 FROM {s}.jobs WHERE id = :id", id=job_id):
+            raise UnknownJobError(f"no job {job_id}")
+
     def _expire(self, t: _Txn) -> list[str]:
         out = []
         rows = t.run(
@@ -547,6 +682,12 @@ class PostgresOrchestrator:
         t.run(
             "UPDATE {s}.tasks SET state = 'cancelled' WHERE job_id = :j AND image_idx = :i "
             "AND state IN ('blocked', 'ready', 'leased')",
+            j=job_id,
+            i=image,
+        )
+        t.run(
+            "UPDATE {s}.questions SET state = 'withdrawn' WHERE job_id = :j "
+            "AND image_idx = :i AND state = 'open'",
             j=job_id,
             i=image,
         )
@@ -607,11 +748,18 @@ class PostgresOrchestrator:
                     j=job_id,
                     i=idx,
                 )
-                new = (
-                    ImageState.PAUSED
-                    if paused
-                    else (ImageState.RUNNING if running else ImageState.WAITING)
+                asking = not paused and t.run(
+                    "SELECT 1 FROM {s}.questions WHERE job_id = :j AND image_idx = :i "
+                    "AND state = 'open' LIMIT 1",
+                    j=job_id,
+                    i=idx,
                 )
+                if paused:
+                    new = ImageState.PAUSED
+                elif asking:  # still waiting for the user
+                    new = ImageState.ASKING
+                else:
+                    new = ImageState.RUNNING if running else ImageState.WAITING
                 t.run(
                     "UPDATE {s}.images SET state = :st WHERE job_id = :j AND idx = :i",
                     st=new.value,
