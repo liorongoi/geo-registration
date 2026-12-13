@@ -5,6 +5,8 @@ import { App } from "./App";
 import type { JobStatus, Listing } from "./api";
 
 class FakeSource {
+  static OPEN = 1;
+  readyState = 1;
   static last: FakeSource | null = null;
   listeners = new Map<string, (e: MessageEvent) => void>();
   onerror: (() => void) | null = null;

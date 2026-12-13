@@ -32,8 +32,19 @@ export function useJobs(): State & { feed: Feed } {
       setFeed("live");
     });
     source.addEventListener("unavailable", () => setFeed("unavailable"));
-    source.onerror = () => setFeed("offline"); // EventSource reconnects by itself
-    return () => source.close();
+    // EventSource reconnects by itself, also when the server ends a stream (every few
+    // minutes): only a connection still down after a moment is shown.
+    let late: ReturnType<typeof setTimeout> | undefined;
+    source.onerror = () => {
+      clearTimeout(late);
+      late = setTimeout(() => {
+        if (source.readyState !== EventSource.OPEN) setFeed("offline");
+      }, 3000);
+    };
+    return () => {
+      clearTimeout(late);
+      source.close();
+    };
   }, []);
   return { ...state, feed };
 }

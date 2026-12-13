@@ -207,7 +207,7 @@ class _JobFeed:
             self._changed = asyncio.Condition()
         changed = self._changed
         self.listeners += 1
-        if self._task is None:  # nobody listened: what it holds may be old
+        if self._task is None or self._task.done():  # nobody listened, or it ended: old
             self.version = 0
             self._task = asyncio.create_task(self._poll(changed))
         seen, ends = 0, time.monotonic() + STREAM_S

@@ -56,7 +56,7 @@ def kind(name: str) -> Kind:
 def _inside(path: Path, base: Path) -> bool:
     try:
         return path.resolve().is_relative_to(base)
-    except OSError:
+    except (OSError, RuntimeError):  # RuntimeError: a link loop, on Python 3.12
         return False
 
 
@@ -81,14 +81,16 @@ def list_folder(roots: StorageRoots, root: str, rel: str = "") -> Listing:
                 cut = True
                 break
             try:
-                normalize(prefix + e.name)  # a name a stored path cannot carry: not offered
+                stored = prefix + e.name
+                if normalize(stored) != stored:  # a name a stored path cannot carry
+                    continue  # (such as a\b on Linux, stored as a/b): not offered
                 if e.is_symlink() and not _inside(Path(e.path), base):
                     continue
                 if e.is_dir():
-                    folders.append({"name": e.name, "path": prefix + e.name, "size": 0})
+                    folders.append({"name": e.name, "path": stored, "size": 0})
                 elif e.is_file():
                     size = e.stat().st_size
-                    files.append({"name": e.name, "path": prefix + e.name, "size": size})
+                    files.append({"name": e.name, "path": stored, "size": size})
             except (OSError, StorageError):  # or gone or unreadable while listed
                 continue
     for group in (folders, files):

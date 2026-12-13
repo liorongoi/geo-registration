@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -194,6 +195,21 @@ def test_a_link_out_of_its_root_is_not_offered(shared: Path) -> None:
     assert [f["name"] for f in m1["folders"]] == ["deep", "inside"]
     r = _browse(shared).get("/storage/inputs", params={"path": "m1/escape"})
     assert r.status_code == 404
+
+
+def test_a_link_loop_or_a_backslash_name_is_left_out(shared: Path) -> None:
+    try:
+        (shared / "m1" / "loop").symlink_to(shared / "m1" / "loop")
+    except OSError:
+        pytest.skip("this machine cannot make links")
+    names = ["a\\b.tif"] if os.sep == "/" else []
+    for name in names:
+        (shared / "m1" / name).write_bytes(b"x")
+    m1 = _browse(shared).get("/storage/inputs", params={"path": "m1"})
+    assert m1.status_code == 200
+    listed = [f["name"] for f in (*m1.json()["folders"], *m1.json()["files"])]
+    assert "loop" not in listed
+    assert not set(names) & set(listed)
 
 
 def test_a_big_folder_is_cut(shared: Path, monkeypatch: pytest.MonkeyPatch) -> None:

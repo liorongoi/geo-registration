@@ -59,6 +59,10 @@ packages = ["src/georeg"]
 # The web app, built by `npm run build` in web/ (not kept in git).
 artifacts = ["src/georeg/coordinator/static/**"]
 
+[tool.hatch.build.targets.sdist]
+# Also in the sdist, which is git-ignored by default: `uv build` makes the wheel from it.
+artifacts = ["src/georeg/coordinator/static/**"]
+
 # ---------------------------------------------------------------- ruff
 [tool.ruff]
 line-length = 100

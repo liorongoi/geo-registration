@@ -37,6 +37,15 @@ describe("the mission draft", () => {
     expect(missing({ ...complete, ortho: null, adjustment: "image" })).toEqual(["need.ortho.none"]);
   });
 
+  it("takes the names the server takes, in any script", () => {
+    for (const owner of ["ליאור", "José Ñ", "dana@site"]) {
+      expect(missing({ ...complete, owner })).toEqual([]);
+    }
+    for (const owner of ["-x", "a\tb", "a/b"]) {
+      expect(missing({ ...complete, owner })).toEqual(["need.owner"]);
+    }
+  });
+
   it("never picks a CRS for the user", () => {
     expect(missing({ ...complete, exportCrs: "EPSG:" })).toEqual(["need.crs"]);
     expect(missing({ ...complete, exportCrs: "EPSG:32636" })).toEqual([]);

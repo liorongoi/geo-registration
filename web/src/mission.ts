@@ -31,7 +31,10 @@ export const emptyDraft = (owner = ""): Draft => ({
   exportCrs: undefined,
 });
 
-const OWNER = /^[\w][\w .:@+-]{0,199}$/u;
+// The server's NAME_PATTERN (georeg.jobs.mission): its \w is Unicode, so "\w" here is
+// spelled out (JavaScript's \w is ASCII only, even with the u flag).
+const W = String.raw`\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}`;
+const OWNER = new RegExp(`^[${W}][${W} .:@+-]{0,199}$`, "u");
 
 /** What the draft still needs before it can run, as message keys, in the form's order. */
 export function missing(d: Draft): Key[] {

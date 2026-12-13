@@ -236,3 +236,38 @@ def gcp_proposals(ctx: BenchContext) -> Workload:
         points,
         lambda: shutil.rmtree(folder, ignore_errors=True),
     )
+
+
+@register(
+    "coordinator.list_folder",
+    "GET /storage/{root} on a folder of 2,000 files (an image delivery), through the HTTP app.",
+)
+def list_folder(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    from fastapi.testclient import TestClient  # noqa: PLC0415 (server-side only)
+
+    from georeg.coordinator.api import create_app  # noqa: PLC0415
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+
+    files = 200 if ctx.quick else 2000
+    calls = 5 if ctx.quick else 50
+    tmp = tempfile.TemporaryDirectory()
+    folder = Path(tmp.name) / "delivery"
+    folder.mkdir()
+    for i in range(files):
+        (folder / f"IMG_{i:05d}{('.tif', '_RPC.TXT', '.XML', '.dt1')[i % 4]}").touch()
+    roots = StorageRoots({"inputs": tmp.name})
+    client = TestClient(create_app(MemoryOrchestrator(), roots), base_url="http://127.0.0.1:8000")
+
+    def run() -> object:
+        for _ in range(calls):
+            client.get("/storage/inputs", params={"path": "delivery"}).raise_for_status()
+        return calls
+
+    def done() -> None:
+        client.close()
+        tmp.cleanup()
+
+    return Workload(run, items=calls, unit="requests", close=done, params={"files": files})

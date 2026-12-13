@@ -218,6 +218,17 @@ export function MissionForm({ draft: d, setDraft, onSubmitted }: Props) {
               unset={t("geoid.optional")}
               label={t("ortho.pick")}
               onChange={() => setBrowsing("geoid")}
+              extra={
+                d.geoid && (
+                  <button
+                    type="button"
+                    className="btn quiet small"
+                    onClick={() => set({ geoid: undefined })}
+                  >
+                    {t("images.clear")}
+                  </button>
+                )
+              }
             />
           </div>
         </Step>
@@ -285,12 +296,12 @@ export function MissionForm({ draft: d, setDraft, onSubmitted }: Props) {
             <input
               id="export"
               type="checkbox"
-              checked={!!d.exportCrs}
+              checked={d.exportCrs !== undefined}
               onChange={(e) => set({ exportCrs: e.target.checked ? "EPSG:" : undefined })}
             />
             {t("export.label")}
           </label>
-          {d.exportCrs && (
+          {d.exportCrs !== undefined && (
             <label className="field" htmlFor="export-crs" style={{ marginBlock: "8px 0" }}>
               <span>{t("export.crs")}</span>
               <input

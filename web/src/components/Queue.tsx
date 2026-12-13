@@ -28,10 +28,15 @@ export function actions(state: string, image: boolean): Action[] {
   return can;
 }
 
-function Controls(props: { job: JobStatus; image?: ImageStatus; onError: (m: string) => void }) {
+function Controls(props: {
+  job: JobStatus;
+  image?: ImageStatus;
+  onError: (m: string | null) => void;
+}) {
   const { job, image } = props;
   const run = (action: Action) => {
     if (action === "delete" && !window.confirm(t("action.confirmDelete"))) return;
+    props.onError(null); // a new action: the last one's failure no longer stands
     const call =
       action === "delete" ? api.remove(job.job_id) : api.control(job.job_id, action, image?.name);
     call.catch((e: unknown) =>
@@ -66,7 +71,7 @@ interface JobProps {
   job: JobStatus;
   first: Sample | undefined;
   now: number;
-  onError: (m: string) => void;
+  onError: (m: string | null) => void;
 }
 
 function Job({ job, first, now, onError }: JobProps) {
