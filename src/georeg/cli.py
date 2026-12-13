@@ -538,7 +538,7 @@ def cmd_gate_run(args: argparse.Namespace) -> int:
         mission, output, truth = args.mission, args.output, None
     body = json.loads(mission.read_text())
     m = Mission.model_validate(body)
-    job = follow(http(args.url), body, poll_s=args.poll, output=output)
+    job = follow(http(args.url), body, poll_s=args.poll, output=output if m.joint else None)
     slack = EARLY_SLACK_S + args.poll  # an early export is seen at the next poll
     report = check(job, output, truth, m.target_ce90_m, joint=m.joint, slack_s=slack)
     text = json.dumps(report, indent=1)

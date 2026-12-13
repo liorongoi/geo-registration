@@ -44,7 +44,7 @@ from rasterio.windows import Window
 
 from georeg.geometry.rpc import RpcModel, corners_to_ground
 from georeg.geometry.synthetic import square_scene, synthetic_block, upsample_nodes
-from georeg.jobs.model import JOB_ACTIVE
+from georeg.jobs.model import JOB_ACTIVE, PROVISIONAL
 from georeg.pairs import utm_crs
 from georeg.parsers.rpc import rpc_to_gdal_metadata
 from georeg.parsers.rpc_write import parse_rpb, rpc_to_rpb
@@ -277,11 +277,10 @@ def follow(
             seen = timeline.setdefault(name, {})
             for key in (f"stage:{image['stage']}", image["state"]):
                 seen.setdefault(key, now)
-            early = None if output is None else output / job_id / name / "provisional"
-            if (
-                early is not None
-                and "provisional" not in seen
-                and (early / f"{name}_qa.json").exists()
+            if (  # until it ends: after that a first sight would be late anyway
+                output is not None
+                and not seen.keys() & {"provisional", "succeeded", "failed"}
+                and (output / job_id / name / PROVISIONAL / f"{name}_qa.json").exists()
             ):
                 seen["provisional"] = now
         if job["state"] not in JOB_ACTIVE:
@@ -328,10 +327,8 @@ def check(  # noqa: PLR0917 (the job, and what it is held to)
     exports = sorted(t["succeeded"] for t in timeline.values() if "succeeded" in t)
     errors = [r["error_p90_m"] for r in images.values() if "error_p90_m" in r]
     early = sorted(t["provisional"] for t in timeline.values() if "provisional" in t)
-    if joint and not any("provisional" in t for t in timeline.values()):
-        late = list(images)  # none seen: was the output folder watched (follow's output)?
-    else:
-        late = [n for n in images if joint and not _early(timeline.get(n, {}), slack_s)]
+    # (none seen at all: was the output folder watched? see follow's ``output``)
+    late = [n for n in images if not _early(timeline.get(n, {}), slack_s)] if joint else []
     passed = (
         not late
         and job["state"] == "done"
@@ -360,9 +357,11 @@ def check(  # noqa: PLR0917 (the job, and what it is held to)
 def _early(seen: dict[str, float], slack_s: float) -> bool:
     """Whether an image's provisional export was seen within ``slack_s`` of its register
     task's end: when it was first seen past its first stage, or ended."""
+    if "provisional" not in seen:
+        return False
     past = [t for k, t in seen.items() if k.startswith("stage:") and k != "stage:0"]
     past += [seen[k] for k in ("succeeded", "failed") if k in seen]
-    return "provisional" in seen and bool(past) and seen["provisional"] <= min(past) + slack_s
+    return bool(past) and seen["provisional"] <= min(past) + slack_s
 
 
 def _error_p90(true: RpcModel, corrected: RpcModel) -> float:
