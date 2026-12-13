@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import rasterio
 from fastapi.testclient import TestClient
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -15,14 +16,22 @@ from hypothesis import strategies as st
 from georeg.coordinator import api
 from georeg.gcp import parse_gcps
 from georeg.gcp_library import Kept, LibraryPoint, MemoryGcpLibrary
-from georeg.gcp_proposals import footprint_box, image_proposals, proposals_csv, propose
-from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model
+from georeg.gcp_proposals import (
+    NeedsDemError,
+    footprint_box,
+    image_proposals,
+    proposals_csv,
+    propose,
+)
+from georeg.geometry.synthetic import SMALL_SCENE, flat_heights, open_rpc_image, scene_model
 from georeg.jobs.memory import MemoryOrchestrator
 from georeg.jobs.storage import StorageRoots
 
 MODEL = scene_model(scene=SMALL_SCENE)
 SIZE = (1000, 1000)
 H = MODEL.height_off + 120.0
+#: Flat terrain at the model's height offset, under the whole scene.
+DEM = flat_heights(MODEL)
 
 
 def _ground(line: float, samp: float, height: float) -> tuple[float, float]:
@@ -53,7 +62,9 @@ def scene(tmp_path: Path) -> Path:
 def test_points_in_the_image_are_proposed_where_its_rpc_puts_them() -> None:
     kept = _kept(_point("a", 100.0, 200.0), _point("off", 100.0, 1400.0),
                  _point("b", 900.5, 10.25, height=None))  # fmt: skip
-    found = propose(kept, MODEL, SIZE)
+    with pytest.raises(NeedsDemError, match="1 library points here have no height"):
+        propose(kept, MODEL, SIZE)
+    found = propose(kept, MODEL, SIZE, DEM)
     assert [p.kept.point.name for p in found] == ["a", "b"]
     assert [v for p in found for v in (p.line, p.sample)] == pytest.approx(
         [100.0, 200.0, 900.5, 10.25], abs=1e-6
@@ -84,7 +95,24 @@ def test_points_outside_the_rpcs_heights_or_across_the_antimeridian_are_left_out
         footprint_box(fiji, SIZE)
 
 
+def _write_dem(path: Path) -> Path:
+    grid = DEM.grid
+    with rasterio.open(path, "w", driver="GTiff", width=grid.values.shape[1],
+                       height=grid.values.shape[0], count=1, dtype="float32", crs="EPSG:4326",
+                       transform=grid.transform) as dst:  # fmt: skip
+        dst.write(grid.values, 1)
+    return path
+
+
 def test_the_library_is_searched_in_the_images_footprint(scene: Path) -> None:
+    library = MemoryGcpLibrary()
+    library.add("crau", [_point("a", 10.0, 20.0), _point("b", 500.0, 500.0)], "lior")
+    library.add("crau", [_point("c", 700.0, 300.0, height=None)], "lior")
+    with pytest.raises(NeedsDemError):
+        image_proposals(library, "crau", scene)
+    found = image_proposals(library, "crau", scene, [_write_dem(scene.parent / "dem.tif")])
+    assert [p.kept.point.name for p in found] == ["a", "b", "c"]
+    assert (found[2].line, found[2].sample) == pytest.approx((700.0, 300.0), abs=1e-3)
     library = MemoryGcpLibrary()
     library.add("crau", [_point("a", 10.0, 20.0), _point("b", 500.0, 500.0)], "lior")
     library.add("crau", [_point("far", 10.0, 20.0).model_copy(update={"lon": 0.0})], "lior")
@@ -97,7 +125,7 @@ def test_the_gcp_file_reads_back_as_the_proposals() -> None:
                         source_name="ortho 2024"),
                  _point("dup", 300.0, 300.0), _point("dup ", 400.0, 400.0),
                  _point("=cmd", 500.0, 500.0, height=None))  # fmt: skip
-    text = proposals_csv(propose(kept, MODEL, SIZE), "img 1")
+    text = proposals_csv(propose(kept, MODEL, SIZE, DEM), "img 1")
     rows = list(csv.DictReader(io.StringIO(text)))
     assert [r["id"] for r in rows] == ["a", f"dup {kept[1].id}", f"dup {kept[2].id}",
                                        "'=cmd"]  # fmt: skip
@@ -137,6 +165,18 @@ def test_proposals_through_the_api(scene: Path) -> None:
         )
     bad_name = {"image": "inputs:scene.tif", "csv": "=x"}
     assert client.get("/gcp-library/crau/proposals", params=bad_name).status_code == 422
+    library.add("crau", [_point("b", 600.0, 600.0, height=None)], "lior")
+    r = client.get("/gcp-library/crau/proposals", params={"image": "inputs:scene.tif"})
+    assert r.status_code == 422
+    assert "give the DEM" in r.text
+    _write_dem(scene.parent / "dem.tif")
+    with_dem = {"image": "inputs:scene.tif", "dem": ["inputs:dem.tif"]}
+    r = client.get("/gcp-library/crau/proposals", params=with_dem)
+    assert [(p["name"], p["own_height"]) for p in r.json()] == [("a", True), ("b", False)]
+    for bad, code in (({"dem": ["inputs:none.tif"]}, 404), ({"dem": ["inputs:notes.txt"]}, 422),
+                      ({"dem": ["inputs:dem.tif"], "geoid": "inputs:none.tif"}, 404)):  # fmt: skip
+        params = {"image": "inputs:scene.tif"} | bad
+        assert client.get("/gcp-library/crau/proposals", params=params).status_code == code
 
 
 def test_an_image_whose_corners_do_not_project_is_refused() -> None:

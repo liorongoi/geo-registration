@@ -41,7 +41,13 @@ from georeg.gcp_library import (
     MemoryGcpLibrary,
 )
 from georeg.gcp_proposals import image_proposals, proposals_csv
-from georeg.jobs.mission import IMAGE_NAME_PATTERN, NAME_PATTERN, Mission, MissionModel
+from georeg.jobs.mission import (
+    IMAGE_NAME_PATTERN,
+    MAX_DEM_TILES,
+    NAME_PATTERN,
+    Mission,
+    MissionModel,
+)
 from georeg.jobs.model import (
     MAX_IMAGES,
     MAX_STAGES,
@@ -299,8 +305,10 @@ def create_app(
                 description="a GCP file for the mission's image of this name",
             ),
         ] = None,
+        dem: Annotated[list[str] | None, Query(description="DEM tiles, as root:path")] = None,
+        geoid: Annotated[str | None, Query(max_length=MAX_STORED)] = None,
     ) -> Response:
-        return _proposals(gcps, roots, area, image, csv_as)
+        return _proposals(gcps, roots, area, image, csv_as=csv_as, dem=dem or [], geoid=geoid)
 
     @app.delete("/gcp-library/{area}/{point_id}", status_code=status.HTTP_204_NO_CONTENT)
     def gcp_remove(area: Annotated[str, AreaPath], point_id: Annotated[str, PointId]) -> None:
@@ -310,23 +318,36 @@ def create_app(
     return app
 
 
-def _proposals(
-    library: GcpLibrary, roots: StorageRoots, area: str, image: str, csv_as: str | None
-) -> Response:
-    """The library points ``image`` (root:path) sees: JSON, or a GCP file for ``csv_as``."""
+def _file(roots: StorageRoots, stored: str) -> Path:
+    """The file ``stored`` (root:path) names: 422 for a bad path, 404 for a missing file."""
     try:
-        path = roots.resolve(image)
+        path = roots.resolve(stored)
     except StorageError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
     if not path.is_file():
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no file {image}")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no file {stored}")
+    return path
+
+
+def _proposals(
+    library: GcpLibrary, roots: StorageRoots, area: str, image: str, *,
+    csv_as: str | None, dem: list[str], geoid: str | None,
+) -> Response:  # fmt: skip
+    """The library points ``image`` (root:path) sees: JSON, or a GCP file for ``csv_as``;
+    ``dem`` and ``geoid`` (root:path) give the heights the library lacks."""
+    if len(dem) > MAX_DEM_TILES:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            f"at most {MAX_DEM_TILES} DEM tiles")  # fmt: skip
+    path = _file(roots, image)
+    tiles = [_file(roots, t) for t in dem]
+    geoid_path = _file(roots, geoid) if geoid else None
     try:
-        found = image_proposals(library, area, path)
-    except ValueError as exc:  # no usable RPC (the message names the file, not its folder)
+        found = image_proposals(library, area, path, tiles, geoid_path)
+    except ValueError as exc:  # no usable RPC, no DEM (messages name files, not folders)
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"{image}: {exc}") from exc
     except (RasterioError, OSError) as exc:  # their messages carry this machine's folders
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
-                            f"{image} cannot be read as an image") from exc  # fmt: skip
+                            f"{image} or its DEM cannot be read") from exc  # fmt: skip
     if csv_as is not None:
         return Response(proposals_csv(found, csv_as), media_type="text/csv")
     return _json([{"id": p.kept.id, **p.kept.point.model_dump(mode="json"), "line": p.line,
