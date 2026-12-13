@@ -425,3 +425,37 @@ def image_tile(ctx: BenchContext) -> Workload:
     requests = [(f"/tiles/image/{z}/{x0 + k % 2}/{y0 + k // 2 % 2}.png", query)
                 for k in range(calls)]  # fmt: skip
     return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"zoom": z}, tmp.cleanup)
+
+
+@register(
+    "coordinator.geo_tile",
+    "GET /tiles/geo: a 256 px map tile of a georeferenced RGB orthophoto, warped to Web "
+    "Mercator (the before/after review's background), through the HTTP app.",
+)
+def geo_tile(ctx: BenchContext) -> Workload:
+    import math  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+    import rasterio  # noqa: PLC0415
+    from rasterio.transform import from_origin  # noqa: PLC0415
+
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+
+    calls = 4 if ctx.quick else 32
+    lon, lat = 35.0, 31.5
+    tmp = tempfile.TemporaryDirectory()
+    pixels = np.random.default_rng(7).integers(0, 255, (3, 2000, 2000), dtype=np.uint8)
+    origin = from_origin(lon - 0.01, lat + 0.01, 1e-5, 1e-5)
+    with rasterio.open(Path(tmp.name) / "ortho.tif", "w", driver="GTiff", width=2000,
+                       height=2000, count=3, dtype="uint8", crs="EPSG:4326", tiled=True,
+                       transform=origin) as dst:  # fmt: skip
+        dst.write(pixels)
+    z, n = 17, 1 << 17
+    x0 = int((lon + 180) / 360 * n)
+    y0 = int((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * n)
+    query = {"path": "inputs:ortho.tif"}
+    requests = [(f"/tiles/geo/{z}/{x0 + k % 2}/{y0 + k // 2 % 2}.png", query)
+                for k in range(calls)]  # fmt: skip
+    return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"zoom": z}, tmp.cleanup)

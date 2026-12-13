@@ -85,7 +85,7 @@ export function ReviewView({ jobId, unit, onClose }: Props) {
     if (!review || !left.current) return;
     const view = new View({ center: fromLonLat([35, 31.5]), zoom: 6, maxZoom: 22 });
     const halves = [
-      { target: left.current, tiles: imageTiles(review.before.image, null, review) },
+      { target: left.current, tiles: imageTiles(review.before.image, review.before.rpc, review) },
       ...(review.after && right.current
         ? [
             {

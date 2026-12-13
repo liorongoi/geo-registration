@@ -3,6 +3,7 @@ RPC, of the orthophoto, and what a finished image's review shows."""
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import math
@@ -20,6 +21,7 @@ from georeg.coordinator import api, review
 from georeg.geometry.synthetic import SMALL_SCENE, flat_heights, open_rpc_image, scene_model
 from georeg.jobs.memory import MemoryOrchestrator
 from georeg.jobs.storage import StorageRoots
+from georeg.parsers.rpc import rpc_to_text
 from georeg.parsers.rpc_write import parse_rpb, read_rpc_file, rpc_to_rpb
 
 MODEL = scene_model(scene=SMALL_SCENE)
@@ -70,6 +72,9 @@ def test_an_rpb_reads_back_as_written(tmp_path: Path) -> None:
     assert back.line_off == MODEL.line_off
     (tmp_path / "a.RPB").write_text(rpc_to_rpb(MODEL), encoding="ascii")
     assert read_rpc_file(tmp_path / "a.RPB").samp_scale == MODEL.samp_scale
+    # errBias follows BEGIN_GROUP = IMAGE, which has no ";": it is read all the same.
+    errs = parse_rpb(rpc_to_rpb(dataclasses.replace(MODEL, err_bias=1.5, err_rand=0.5)))
+    assert (errs.err_bias, errs.err_rand) == (1.5, 0.5)
 
 
 def test_an_image_tile_is_drawn_through_the_rpc_given(share: Path) -> None:
@@ -176,3 +181,29 @@ def test_a_finished_images_review_through_the_api(share: Path) -> None:
     assert r.status_code == 422
     assert "not a mission" in r.text
     assert client.get("/tiles/geo/30/0/0.png", params={"path": "in:ortho.tif"}).status_code == 422
+
+
+@pytest.mark.filterwarnings("ignore::rasterio.errors.NotGeoreferencedWarning")
+def test_an_image_whose_rpc_the_mission_gave_apart_is_drawn_through_it(share: Path) -> None:
+    # The image carries no RPC; its supplier's RPC is a sidecar the mission names.
+    (share / "rpcs").mkdir()
+    (share / "rpcs" / "supplier.txt").write_text(rpc_to_text(MODEL), encoding="ascii")
+    with rasterio.open(share / "raw.tif") as src:
+        pixels = src.read()
+    with rasterio.open(share / "bare.tif", "w", driver="GTiff", width=1000, height=1000,
+                       count=1, dtype="uint16") as dst:  # fmt: skip
+        dst.write(pixels)
+    rpc = share / "rpcs" / "supplier.txt"
+    drawn = review.image_tile(share / "bare.tif", *CENTRE, rpc=rpc, dem=[share / "dem.tif"],
+                              geoid=None)  # fmt: skip
+    assert _rgba(drawn)[..., 3].all()
+    (share / "out").mkdir()
+    client = TestClient(api.create_app(MemoryOrchestrator(), StorageRoots({"in": share})),
+                        base_url="http://127.0.0.1:8000")  # fmt: skip
+    mission = {"owner": "lior", "images": [{"path": "in:bare.tif", "rpc": "in:rpcs/supplier.txt"}],
+               "ortho": "in:ortho.tif", "dem": ["in:dem.tif"], "output": "in:out",
+               "vendor_ce90_m": 5}  # fmt: skip
+    job_id = client.post("/missions", json=mission).json()["job_id"]
+    _qa(share, job_id, "bare", graded=False)
+    got = client.get(f"/jobs/{job_id}/review", params={"unit": "bare"}).json()
+    assert got["before"]["rpc"] == "in:rpcs/supplier.txt"

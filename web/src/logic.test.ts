@@ -217,12 +217,17 @@ describe("areas of interest", () => {
     expect(missing({ ...complete, extent: "aoi", aoiId: "a", adjustment: "joint" })).toEqual([
       "need.aoi.joint",
     ]);
+    expect(missing({ ...complete, extent: "aoi", aoiId: "a", ortho: null })).toEqual([
+      "need.aoi.ortho",
+    ]);
   });
 
   it("sends the picked AOI as the mission's area, named as a mission area must be", () => {
     expect(areaName("North field 2")).toBe("North_field_2");
     expect(areaName("-edge.")).toBe("area_-edge_");
     expect(areaName("שדה")).toBe("שדה");
+    expect(areaName("נָהָר")).toBe("נ_ה_ר"); // the server's \w takes no marks
+    expect(areaName("𝐀".repeat(70))).toBe("𝐀".repeat(64)); // 64 characters, none cut in half
     const polygons: Polygons = [
       [
         [

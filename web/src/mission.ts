@@ -50,7 +50,11 @@ export function missing(d: Draft): Key[] {
   if (!OWNER.test(d.owner.trim())) out.push("need.owner");
   if (!d.images.length) out.push("need.images");
   if (d.ortho === undefined) out.push("need.ortho");
-  else if (d.ortho === null && (d.images.length < 2 || d.adjustment === "image"))
+  else if (
+    d.ortho === null &&
+    d.extent !== "aoi" && // an AOI mission needs one outright (need.aoi.ortho below)
+    (d.images.length < 2 || d.adjustment === "image")
+  )
     out.push("need.ortho.none");
   if (d.gcps && d.ortho === null) out.push("need.points");
   if (d.extent === "aoi") {
@@ -66,15 +70,18 @@ export function missing(d: Draft): Key[] {
   return out;
 }
 
+// Python's \w as the server's re module has it: str.isalnum() or "_" (no combining marks
+// or joiners, which W above allows).
+const AREA_W = String.raw`\p{L}\p{N}_`;
+
 /** A saved AOI's name as a mission area's (georeg.jobs.mission.MissionArea): word
- *  characters and . + -, up to 64, starting with a word character; the rest become _. */
+ *  characters and . + -, up to 64 (characters, as Python counts them), starting with a
+ *  word character; the rest become _. */
 export function areaName(name: string): string {
-  const out = name
-    .trim()
-    .replace(new RegExp(`[^${W}.+-]`, "gu"), "_")
-    .slice(0, 64);
-  const word = new RegExp(`^[${W}]`, "u");
-  const fixed = word.test(out) ? out : `area_${out}`.slice(0, 64);
+  const cut = (s: string) => Array.from(s).slice(0, 64).join("");
+  const out = cut(name.trim().replace(new RegExp(`[^${AREA_W}.+-]`, "gu"), "_"));
+  const word = new RegExp(`^[${AREA_W}]`, "u");
+  const fixed = word.test(out) ? out : cut(`area_${out}`);
   return fixed.endsWith(".") ? `${fixed.slice(0, -1)}_` : fixed;
 }
 

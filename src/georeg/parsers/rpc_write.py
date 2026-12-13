@@ -114,7 +114,9 @@ def rpc_to_rpb(model: RpcModel) -> str:
     return "\n".join([*lines, "END_GROUP = IMAGE", "END;"]) + "\n"
 
 
-_RPB_VALUE = re.compile(r"^\s*(\w+)\s*=\s*([^;]*);", re.MULTILINE)
+#: ``name = value;``: a value in parentheses may span lines, any other ends on its line (so
+#: ``BEGIN_GROUP = IMAGE``, which has no ``;``, does not swallow the line after it).
+_RPB_VALUE = re.compile(r"^\s*(\w+)\s*=\s*(\([^)]*\)|[^;\n]*);", re.MULTILINE)
 
 
 def parse_rpb(text: str) -> RpcModel:

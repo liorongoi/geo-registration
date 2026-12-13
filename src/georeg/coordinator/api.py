@@ -559,14 +559,19 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         except ValueError as exc:  # a job submitted as tasks, not as a mission
             why = "the job is not a mission: it has nothing to review"
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, why) from exc
-        if unit not in {u.name for u in mission.units()}:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, f"the job has no image {unit}")
+        try:
+            image = mission.unit(unit).image
+        except KeyError:
+            raise HTTPException(status.HTTP_404_NOT_FOUND,
+                                f"the job has no image {unit}") from None  # fmt: skip
         try:
             output = roots.resolve(mission.output)
-            return _json(review.review(output, job_id, unit, roots.store))
+            return _json(review.review(output, job_id, unit, roots.store, rpc=image.rpc))
         except (StorageError, ValueError, UnicodeDecodeError) as exc:
+            # A StorageError's message can name this machine's folders.
+            readable = isinstance(exc, ValueError) and not isinstance(exc, StorageError)
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
-                                f"{unit}: {exc}" if isinstance(exc, ValueError)
+                                f"{unit}: {exc}" if readable
                                 else f"{unit}'s results cannot be read") from exc  # fmt: skip
         except OSError as exc:  # its message names this machine's folders
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,

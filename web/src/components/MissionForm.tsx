@@ -100,6 +100,11 @@ export function MissionForm({ area, points, draft: d, aoi, setDraft, onSubmitted
   };
 
   const submit = async () => {
+    // The picked AOI no longer in the library: refuse rather than run the whole images.
+    if (d.extent === "aoi" && !aoi) {
+      setState({ s: "refused", why: [t("need.aoi")] });
+      return;
+    }
     setState({ s: "sending" });
     try {
       const { job_id } = await api.submit(toMission(d, aoi));

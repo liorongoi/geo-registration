@@ -30,9 +30,9 @@ from rasterio.enums import Resampling as RioResampling
 from rasterio.transform import from_origin
 from rasterio.vrt import WarpedVRT
 
-from georeg.coordinator.footprints import footprint
 from georeg.geometry.height import HeightService
 from georeg.geometry.ortho import TargetGrid, ground_coordinates, orthorectify
+from georeg.geometry.rpc import corners_to_ground
 from georeg.parsers.rpc import open_image, read_rpc
 from georeg.parsers.rpc_write import read_rpc_file
 
@@ -113,27 +113,36 @@ def _png(values: np.ndarray, valid: np.ndarray, lv: np.ndarray) -> bytes:
 
 
 @functools.lru_cache(maxsize=64)
-def _outline(path: Path, mtime_ns: int) -> tuple[float, float, float, float]:
-    """The image's ground box (W, S, E, N degrees) through its own RPC, to skip tiles that
-    miss it."""
-    del mtime_ns
-    lons, lats = zip(*footprint(path), strict=True)
-    return min(lons), min(lats), max(lons), max(lats)
+def _outline(
+    path: Path, mtime_ns: int, rpc: Path | None, rpc_mtime_ns: int
+) -> tuple[float, float, float, float]:
+    """The image's ground box (W, S, E, N degrees) through ``rpc`` (None: its own RPC) over
+    the whole height range the RPC models, so terrain anywhere in it stays inside; the
+    mtimes key the cache."""
+    del mtime_ns, rpc_mtime_ns
+    with open_image(path) as src:
+        size = (src.height, src.width)
+        model = read_rpc(path, src) if rpc is None else read_rpc_file(rpc)
+    heights = [model.height_off - model.height_scale, model.height_off,
+               model.height_off + model.height_scale]  # fmt: skip
+    lon, lat = corners_to_ground(model, size, heights, edges=True)
+    return float(np.min(lon)), float(np.min(lat)), float(np.max(lon)), float(np.max(lat))
 
 
-#: A corrected RPC moves the image by metres, its clip lies inside it: a margin of a
-#: thousandth of a degree (about 100 m) around the image's own outline covers both.
-_MARGIN: Final = 1e-3
+#: Slack around that box, for an image edge that bows between its corners: a ten-thousandth
+#: of a degree, about 10 m.
+_MARGIN: Final = 1e-4
 
 
-def _near(path: Path) -> tuple[float, float, float, float]:
-    """The image's ground box with the margin: where a tile may show it."""
-    w, s, e, n = _outline(path, path.stat().st_mtime_ns)
+def _near(path: Path, rpc: Path | None) -> tuple[float, float, float, float]:
+    """The image's ground box through ``rpc`` with the margin: where a tile may show it."""
+    rpc_mtime = rpc.stat().st_mtime_ns if rpc is not None else 0
+    w, s, e, n = _outline(path, path.stat().st_mtime_ns, rpc, rpc_mtime)
     return w - _MARGIN, s - _MARGIN, e + _MARGIN, n + _MARGIN
 
 
-def _misses(path: Path, box: tuple[float, float, float, float]) -> bool:
-    w, s, e, n = _near(path)
+def _misses(path: Path, rpc: Path | None, box: tuple[float, float, float, float]) -> bool:
+    w, s, e, n = _near(path, rpc)
     return box[2] < w or box[0] > e or box[3] < s or box[1] > n
 
 
@@ -150,9 +159,10 @@ def image_tile(
 ) -> bytes | None:
     """The tile of ``image`` orthorectified through ``rpc`` (a sidecar; None: the image's
     own RPC) over the DEM; None where the image is not. ``whole``: the image a clip was
-    cut from, whose stretch it keeps so the two halves match."""
+    cut from, whose stretch it keeps so the two halves match (the clip's outline is its own,
+    through ``rpc``, so ``whole`` needs no RPC of its own here)."""
     box = _lon_lat_bounds(z, x, y)
-    if _misses(whole or image, box):
+    if _misses(image, rpc, box):
         return None
     w, s, e, n = tile_bounds(z, x, y)
     grid = TargetGrid(_MERCATOR, from_origin(w, n, (e - w) / TILE, (n - s) / TILE), TILE, TILE)
@@ -162,10 +172,10 @@ def image_tile(
     with open_image(image) as src:
         model = read_rpc(image, src) if rpc is None else read_rpc_file(rpc)
         made = orthorectify(src, model, heights, grid)
-    # Far from the image an RPC's polynomials fold back into it: only ground near the
-    # image's outline shows it.
+    # Far from the image an RPC's polynomials fold back into it: only ground inside the
+    # image's outline over its RPC's height range shows it.
     lon, lat = ground_coordinates(grid)
-    w, s, e, n = _near(whole or image)
+    w, s, e, n = _near(image, rpc)
     valid = made.valid & (lon >= w) & (lon <= e) & (lat >= s) & (lat <= n)
     if not valid.any():
         return None
@@ -199,11 +209,14 @@ def geo_tile(path: Path, z: int, x: int, y: int) -> bytes | None:
     return _png(data[:-1].astype(np.float64), valid, levels(path, bands))
 
 
-def review(output: Path, job_id: str, unit: str, store: Any) -> dict[str, Any]:
+def review(
+    output: Path, job_id: str, unit: str, store: Any, rpc: str | None = None
+) -> dict[str, Any]:
     """What the review of ``unit`` (an image, or ``<image>@<area>``) of the job shows, from
     its QA JSON in ``output``: the image before (the supplier's RPC) and, when graded A to
     C, after (the corrected RPC), the orthophoto and the heights. ``store`` gives a path's
-    stored form. ValueError when the image has no QA JSON yet."""
+    stored form; ``rpc``, the supplier's RPC sidecar when the mission gave one (stored).
+    ValueError when the image has no QA JSON yet."""
     qa_path = output / job_id / unit / f"{unit}_qa.json"
     if not qa_path.is_file():
         raise ValueError(f"{unit} has no results yet")
@@ -221,7 +234,7 @@ def review(output: Path, job_id: str, unit: str, store: Any) -> dict[str, Any]:
         "unit": unit,
         "qa": store(qa_path),
         "grade": grade.get("grade") if isinstance(grade, dict) else grade,
-        "before": {"image": job.get("image"), "rpc": None},
+        "before": {"image": job.get("image"), "rpc": rpc},
         "after": after,
         "ortho": job.get("ortho"),
         "dem": job.get("dem") or [],

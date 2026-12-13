@@ -303,7 +303,7 @@ export interface Review {
   unit: string; // the image, or <image>@<area>
   qa: string; // its QA JSON, stored
   grade: string | null;
-  before: { image: string; rpc: null };
+  before: { image: string; rpc: string | null }; // rpc: the supplier's sidecar, if given apart
   after: { image: string; rpc: string } | null; // null: graded D or F, nothing exported
   ortho: string | null;
   dem: string[];
