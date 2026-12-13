@@ -36,6 +36,16 @@ def _dump(log: MemoryAuditLog) -> str:
         ("read /srv/imagery/secret-site/scene1.tif", "read scene1.tif"),
         (r"C:\Data\Site\scene.tif is missing", "scene.tif is missing"),
         (r"\\fileserver\share\x\y.tif", "y.tif"),
+        (
+            "RasterioIOError: /mnt/Imagery Archive/site x/a.tif: no such file",
+            "RasterioIOError: a.tif: no such file",
+        ),
+        (r"N:\Survey Data\inputs\x.tif: no such file", "x.tif: no such file"),
+        (r"\\fs01\Survey Data\in\x.tif", "x.tif"),
+        (
+            "cannot read /data/a.tif: failed, see /var/log/y.txt",
+            "cannot read a.tif: failed, see y.txt",
+        ),
         ("~/georeg-work/jobs/a.json", "a.json"),
         ("db.internal.example:5432 is down", "[redacted] is down"),
         ("from [fe80::1ff:fe23:4567:890a]:8000", "from [redacted]"),

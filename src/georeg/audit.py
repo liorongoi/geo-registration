@@ -66,14 +66,17 @@ _NETWORK = re.compile(
     r"|\[?(?<![\w:])(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?::"  # IPv6 with ::
     r"(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?(?![\w:])\]?(?::\d+)?"
     r"|\b(?:pass\w*|pwd|secret|token|api[_-]?key)\s*[=:]\s*\S+"  # password=...
-    r"|\b(?:localhost|[a-z][\w-]*(?:\.[\w-]+)+):\d{2,5}\b",  # host.domain:port
+    r"|\b(?:localhost|[a-z][\w-]*(?:\.[\w-]+)+):\d{2,5}\b"  # host.domain:port
+    r"|\bhost\s+\S+\s+and\s+port\s+\d+",  # a driver's "host db.lan and port 5432"
     re.IGNORECASE,
 )
 #: Positions in text: two or more decimal numbers in a row ("34.78 32.07", "[34.7, 32.1]"),
 #: or one with four decimals or more (a degree's ten-thousandth is about 10 m).
 _POSITIONS = re.compile(r"-?\d{1,3}\.\d+(?:\s*[,;\s]\s*-?\d{1,3}\.\d+)+|-?\d{1,3}\.\d{4,}")
 #: An absolute folder (POSIX, home, Windows drive or share): its last part is kept.
-_FOLDER = re.compile(r"(?<![\w.])(?:~|[a-z]:)?[/\\]{1,2}(?:[^\s/\\'\"]+[/\\])+", re.IGNORECASE)
+# A folder's names may hold single spaces ("Survey Data"), not ": " (where a message goes on).
+_FOLDER = re.compile(r"(?<![\w.])(?:~|[a-z]:)?[/\\]{1,2}"
+                     r"(?:[^\s/\\'\"]+(?: [^\s/\\'\":]+)*[/\\])+", re.IGNORECASE)  # fmt: skip
 
 
 @functools.cache
