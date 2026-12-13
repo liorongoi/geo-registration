@@ -18,6 +18,7 @@ export interface Draft {
   exportCrs: string | undefined; // set: also write orthorectified copies
   extent: "image" | "aoi"; // the whole images, or an AOI (FR-AOI-001)
   aoiId: string | undefined; // the saved AOI picked
+  gcps: { path: string; mode: "with_auto" | "only" } | undefined; // the GCP file (georeg.gcp)
 }
 
 export const emptyDraft = (owner = ""): Draft => ({
@@ -33,6 +34,7 @@ export const emptyDraft = (owner = ""): Draft => ({
   exportCrs: undefined,
   extent: "image",
   aoiId: undefined,
+  gcps: undefined,
 });
 
 // The server's NAME_PATTERN (georeg.jobs.mission): its \w is Unicode, so "\w" here is
@@ -48,6 +50,7 @@ export function missing(d: Draft): Key[] {
   if (d.ortho === undefined) out.push("need.ortho");
   else if (d.ortho === null && (d.images.length < 2 || d.adjustment === "image"))
     out.push("need.ortho.none");
+  if (d.gcps && d.ortho === null) out.push("need.points");
   if (d.extent === "aoi") out.push(d.aoiId ? "need.aoi.later" : "need.aoi");
   if (!d.dem.length) out.push("need.dem");
   const ce90 = Number(d.vendorCe90);
@@ -71,6 +74,7 @@ export function toMission(d: Draft): MissionBody {
   if (d.geoid) body.geoid = d.geoid;
   if (d.adjustment !== "auto") body.adjustment = d.adjustment;
   if (d.exportCrs) body.ortho_export = { crs: d.exportCrs };
+  if (d.gcps) body.gcps = d.gcps.mode === "only" ? d.gcps : { path: d.gcps.path };
   return body;
 }
 

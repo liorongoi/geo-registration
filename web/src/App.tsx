@@ -1,10 +1,13 @@
 // The one screen (SRS NFR-UI-002): the mission on the left, the map in the middle, the
 // queue with live progress on the right; nothing important behind a menu or a tab.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { aoiApi, type Box, type Polygons, type SavedAoi } from "./api";
 import { AreaStep } from "./components/AreaStep";
 import { MapView } from "./components/MapView";
 import { MissionForm } from "./components/MissionForm";
+import { PointEditor, type Spot } from "./components/PointEditor";
+import { PointsStep } from "./components/PointsStep";
+import type { EditPoint } from "./points";
 import { Queue } from "./components/Queue";
 import { t } from "./i18n";
 import { emptyDraft, type Draft } from "./mission";
@@ -25,6 +28,25 @@ export function App() {
   const [drawing, setDrawing] = useState(false);
   const [showAll, setShowAll] = useState(0);
   const [theme, setTheme] = useState<Theme>(savedTheme);
+  const [editing, setEditing] = useState(false); // the point editor is open
+  const [points, setPoints] = useState<EditPoint[]>([]);
+  const [selected, setSelected] = useState<string | undefined>(undefined);
+  const [spot, setSpot] = useState<Spot | null>(null);
+  const marks = useMemo(
+    () =>
+      editing
+        ? points
+            .filter((p) => p.onGround)
+            .map((p) => ({
+              key: p.key,
+              lon: p.lon,
+              lat: p.lat,
+              label: p.id,
+              on: p.key === selected,
+            }))
+        : [],
+    [editing, points, selected],
+  );
   const [imageBoxes, setImageBoxes] = useState<Box[]>([]);
   const reloadAois = useCallback(() => aoiApi.list().then(setAois, () => setAois(NO_AOIS)), []);
   useEffect(() => {
@@ -99,6 +121,20 @@ export function App() {
                 }}
               />
             }
+            points={
+              <PointsStep
+                gcps={draft.gcps}
+                count={points.length}
+                onMode={(mode) =>
+                  setDraft((d) => (d.gcps ? { ...d, gcps: { ...d.gcps, mode } } : d))
+                }
+                onOpen={() => setEditing(true)}
+                onRemove={() => {
+                  setDraft((d) => ({ ...d, gcps: undefined }));
+                  setPoints([]);
+                }}
+              />
+            }
             draft={draft}
             setDraft={setDraft}
             onSubmitted={() =>
@@ -113,7 +149,7 @@ export function App() {
             }
           />
         </section>
-        <section className="pane map" aria-label={t("map.title")}>
+        <section className={`pane map${editing ? " editing" : ""}`} aria-label={t("map.title")}>
           <MapView
             images={draft.images}
             ortho={draft.ortho}
@@ -126,7 +162,30 @@ export function App() {
             onSketch={takeSketch}
             onCancelDraw={() => setDrawing(false)}
             showAll={showAll}
+            marks={marks}
+            onSpot={
+              editing ? (lon, lat) => setSpot((s) => ({ lon, lat, n: (s?.n ?? 0) + 1 })) : undefined
+            }
           />
+          {editing && (
+            <PointEditor
+              images={draft.images}
+              ortho={draft.ortho}
+              dem={draft.dem}
+              output={draft.output}
+              owner={draft.owner}
+              file={draft.gcps?.path}
+              points={points}
+              setPoints={setPoints}
+              selected={selected}
+              onSelect={setSelected}
+              spot={spot}
+              onSaved={(path) =>
+                setDraft((d) => ({ ...d, gcps: { path, mode: d.gcps?.mode ?? "with_auto" } }))
+              }
+              onClose={() => setEditing(false)}
+            />
+          )}
         </section>
         <section className="pane" aria-label={t("queue.title")}>
           <Queue jobs={jobs} first={first} feed={feed} />

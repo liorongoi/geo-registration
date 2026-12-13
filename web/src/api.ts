@@ -52,6 +52,7 @@ export interface MissionBody {
   vendor_ce90_m: number;
   adjustment?: "image" | "joint";
   ortho_export?: { crs: string };
+  gcps?: { path: string; mode?: "with_auto" | "only" };
 }
 
 export class ApiError extends Error {
@@ -185,4 +186,104 @@ export const aoiApi = {
       body: JSON.stringify({ aoi: { name, polygons, source_crs: sourceCrs }, by }),
     }),
   remove: (id: string) => call<undefined>(`/aois/${encodeURIComponent(id)}`, { method: "DELETE" }),
+};
+
+// The point editor (FR-REV-002, FR-REV-003).
+
+/** One point in one image, as the mission's GCP file holds it (georeg.gcp). */
+export interface GcpRow {
+  id: string;
+  image: string; // the mission's image name: the file name without its suffix
+  line: number;
+  sample: number;
+  lon: number;
+  lat: number;
+  height: number | null; // above the ellipsoid; null: from the DEM
+  source: "orthophoto" | "gnss";
+  accuracy_m: number;
+  use: "control" | "check" | "off";
+  source_name: string;
+}
+
+/** A view around a point: its picture, and where its pixels are. */
+export interface Chip {
+  url: string; // an object URL; revoke it when replaced
+  origin?: [number, number, number]; // image: line0, sample0, file pixels per screen pixel
+  corners?: [number, number][]; // orthophoto: (lon, lat), clockwise from the top left
+}
+
+/** A run's QA file, as far as the point editor reads it. */
+export interface QaSummary {
+  image: string;
+  grade: string;
+  reasons: string[];
+  gcps: {
+    check_ce90_m: number | null;
+    outliers: number;
+    points: {
+      id: string;
+      use: string;
+      outlier: boolean;
+      residual_m: { line: number | null; sample: number | null };
+    }[];
+  } | null;
+}
+
+/** A library point proposed in an image: where its RPC puts it. */
+export interface Proposed {
+  id: string;
+  name: string;
+  lon: number;
+  lat: number;
+  height: number | null;
+  source: "orthophoto" | "gnss";
+  accuracy_m: number;
+  source_name: string;
+  line: number;
+  sample: number;
+}
+
+const q = (params: Record<string, string | number>) =>
+  new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])).toString();
+
+async function chip(path: string, header: string): Promise<{ url: string; header: string }> {
+  const r = await fetch(path);
+  if (!r.ok) {
+    let body: unknown = null;
+    try {
+      body = await r.json();
+    } catch {
+      // not JSON
+    }
+    const found = details(body);
+    throw new ApiError(r.status, found.length ? found : [`${r.status} ${r.statusText}`]);
+  }
+  return { url: URL.createObjectURL(await r.blob()), header: r.headers.get(header) ?? "" };
+}
+
+export const pointApi = {
+  imageChip: async (path: string, line: number, sample: number, size: number, zoom: number) => {
+    const c = await chip(`/chips/image?${q({ path, line, sample, size, zoom })}`, "X-Chip-Origin");
+    return { url: c.url, origin: c.header.split(",").map(Number) as Chip["origin"] } as Chip;
+  },
+  orthoChip: async (path: string, lon: number, lat: number, size: number, zoom: number) => {
+    const c = await chip(`/chips/ortho?${q({ path, lon, lat, size, zoom })}`, "X-Chip-Corners");
+    const corners = c.header.split(";").map((p) => p.split(",").map(Number) as [number, number]);
+    return { url: c.url, corners } as Chip;
+  },
+  locate: (path: string, lon: number, lat: number) =>
+    call<{ line: number; sample: number }>(`/locate?${q({ path, lon, lat })}`),
+  load: (path: string) => call<Record<keyof GcpRow, string>[]>(`/gcp-file?${q({ path })}`),
+  save: (path: string, rows: GcpRow[], by: string) =>
+    call<undefined>(`/gcp-file?${q({ path })}`, {
+      method: "PUT",
+      body: JSON.stringify({ rows, by }),
+    }),
+  qa: (path: string) => call<QaSummary>(`/qa?${q({ path })}`),
+  areas: () => call<Record<string, number>>("/gcp-library"),
+  propose: (area: string, image: string, dem: string[]) =>
+    call<Proposed[]>(
+      `/gcp-library/${encodeURIComponent(area)}/proposals?${q({ image })}` +
+        dem.map((d) => `&dem=${encodeURIComponent(d)}`).join(""),
+    ),
 };

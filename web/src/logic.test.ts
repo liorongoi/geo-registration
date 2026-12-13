@@ -5,6 +5,18 @@ import en from "./i18n/en.json";
 import { base, emptyDraft, missing, parent, toMission, type Draft } from "./mission";
 import { actions } from "./components/Queue";
 import { overlaps, readAoiFile, size as aoiSize } from "./aoi";
+import {
+  blockers,
+  fromFile,
+  fromProposals,
+  groundAt,
+  groundXY,
+  imageAt,
+  imageName,
+  imageXY,
+  toRows,
+  withResults,
+} from "./points";
 import { track } from "./useJobs";
 import type { JobStatus } from "./api";
 
@@ -201,5 +213,95 @@ describe("areas of interest", () => {
   it("blocks AOI missions until they can be run", () => {
     expect(missing({ ...complete, extent: "aoi" })).toEqual(["need.aoi"]);
     expect(missing({ ...complete, extent: "aoi", aoiId: "a" })).toEqual(["need.aoi.later"]);
+  });
+});
+
+describe("the point editor", () => {
+  it("turns a click in an image view into (line, sample) and back", () => {
+    const origin: [number, number, number] = [100, 200, 2];
+    const at = imageAt(origin, 10, 20);
+    expect(at).toEqual({ line: 139.5, sample: 219.5 });
+    expect(imageXY(origin, at.line, at.sample)).toEqual({ x: 10, y: 20 });
+  });
+
+  it("turns a click in an orthophoto view into (lon, lat) and back", () => {
+    const corners: [number, number][] = [
+      [34, 32],
+      [34.01, 32.001],
+      [34.011, 31.991],
+      [34.001, 31.99],
+    ];
+    const g = groundAt(corners, 256, 64, 128);
+    const back = groundXY(corners, 256, g.lon, g.lat);
+    expect(back.x).toBeCloseTo(64, 0);
+    expect(back.y).toBeCloseTo(128, 0);
+    expect(groundAt(corners, 256, 0, 0)).toEqual({ lon: 34, lat: 32 });
+  });
+
+  it("names images as missions do", () => {
+    expect(imageName("inputs:mission_a/WV3_P001.tif")).toBe("WV3_P001");
+  });
+
+  it("reads a file's rows, proposals and a run's results, and says what blocks a save", () => {
+    const row = {
+      id: "A",
+      image: "img",
+      line: "10",
+      sample: "20",
+      lon: "34.1",
+      lat: "31.2",
+      height: "",
+      source: "gnss",
+      accuracy_m: "0.05",
+      use: "check",
+      source_name: "survey",
+    };
+    const a = fromFile(row);
+    expect(a).toMatchObject({
+      id: "A",
+      height: null,
+      source: "gnss",
+      use: "check",
+      inImage: true,
+      onGround: true,
+    });
+    const b = fromFile({ ...row, id: "B", line: "" });
+    expect(b?.inImage).toBe(false);
+    const proposed = fromProposals(
+      [
+        {
+          id: "x",
+          name: "A",
+          lon: 34,
+          lat: 31,
+          height: null,
+          source: "orthophoto",
+          accuracy_m: 1,
+          source_name: "",
+          line: 5,
+          sample: 6,
+        },
+      ],
+      "img",
+      new Set(["A"]),
+    );
+    expect(proposed[0]).toMatchObject({ id: "A 2", proposed: true, inImage: false });
+    const points = [a!, b!, ...proposed]; // eslint-disable-line @typescript-eslint/no-non-null-assertion
+    expect(blockers(points)).toEqual([
+      { key: "pts.unconfirmed", n: 1 },
+      { key: "pts.unplaced", n: 1 },
+    ]);
+    const qa = {
+      image: "img",
+      grade: "C",
+      reasons: [],
+      gcps: {
+        check_ce90_m: 2,
+        outliers: 1,
+        points: [{ id: "A", use: "check", outlier: true, residual_m: { line: 3, sample: 4 } }],
+      },
+    };
+    expect(withResults(points, qa)[0]?.result).toEqual({ outlier: true, line: 3, sample: 4 });
+    expect(toRows([a!])[0]).not.toHaveProperty("key"); // eslint-disable-line @typescript-eslint/no-non-null-assertion
   });
 });

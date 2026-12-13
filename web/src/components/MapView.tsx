@@ -5,13 +5,14 @@ import Feature, { type FeatureLike } from "ol/Feature";
 import OlMap from "ol/Map";
 import View from "ol/View";
 import { defaults as defaultControls, ScaleLine } from "ol/control";
+import Point from "ol/geom/Point";
 import Polygon from "ol/geom/Polygon";
 import TileLayer from "ol/layer/Tile";
 import VectorLayer from "ol/layer/Vector";
 import { fromLonLat, toLonLat } from "ol/proj";
 import VectorSource from "ol/source/Vector";
 import XYZ from "ol/source/XYZ";
-import { Fill, Stroke, Style, Text } from "ol/style";
+import { Circle as CircleStyle, Fill, Stroke, Style, Text } from "ol/style";
 import Draw from "ol/interaction/Draw";
 import Modify from "ol/interaction/Modify";
 import MultiPolygon from "ol/geom/MultiPolygon";
@@ -91,6 +92,31 @@ function aoiStyle(f: FeatureLike): Style[] {
   return style;
 }
 
+// A control point on the map: a ring, orange when picked in the editor's table.
+const pinStyles = new Map<string, Style>();
+function pinStyle(f: FeatureLike): Style {
+  const on = !!f.get("on");
+  const key = `${on ? 1 : 0}${f.get("name") as string}`;
+  let s = pinStyles.get(key);
+  if (!s) {
+    s = new Style({
+      image: new CircleStyle({
+        radius: on ? 7 : 5,
+        fill: new Fill({ color: on ? "#ff4f00" : "#ffffff" }),
+        stroke: new Stroke({ color: "#0e0f11", width: 2 }),
+      }),
+      text: new Text({
+        text: f.get("name") as string,
+        font: "600 12px 'Geist Variable', system-ui, sans-serif",
+        offsetY: -15,
+        ...AOI_LABEL,
+      }),
+    });
+    pinStyles.set(key, s);
+  }
+  return s;
+}
+
 const toMap = (polygons: Polygons) =>
   new MultiPolygon(polygons.map((p) => p.map((r) => r.map((c) => fromLonLat(c)))));
 
@@ -116,10 +142,13 @@ interface Props {
   onSketch: (polygons: Polygons) => void;
   onCancelDraw: () => void;
   showAll: number; // each change moves the view to every saved AOI
+  marks: { key: string; lon: number; lat: number; label: string; on: boolean }[]; // GCPs
+  onSpot: ((lon: number, lat: number) => void) | undefined; // a click, for the point editor
 }
 
 export function MapView(props: Props) {
-  const { images, ortho, aois, aoiId, sketch, drawing, showAll } = props;
+  const { images, ortho, aois, aoiId, sketch, drawing, showAll, marks } = props;
+  const pins = useRef(new VectorSource());
   // The latest callbacks, for the map's own listeners, which are made once.
   const calls = useRef(props);
   useEffect(() => {
@@ -152,6 +181,7 @@ export function MapView(props: Props) {
         new VectorLayer({ source: outlines.current, zIndex: 1, declutter: true }),
         new VectorLayer({ source: areas.current, zIndex: 2, style: aoiStyle }),
         new VectorLayer({ source: sketched.current, zIndex: 3, style: AOI_PICKED }),
+        new VectorLayer({ source: pins.current, zIndex: 4, style: pinStyle }),
       ],
       view: new View({ center: fromLonLat([35, 31.5]), zoom: 6, maxZoom: 21 }),
       controls: defaultControls({ attributionOptions: { collapsible: false } }).extend([
@@ -178,6 +208,11 @@ export function MapView(props: Props) {
     m.getViewport()?.addEventListener("pointerleave", () => setCursor(null));
     m.on("singleclick", (e) => {
       if (draw.current) return; // a click while drawing adds a corner, it picks nothing
+      const spot = calls.current.onSpot;
+      if (spot) {
+        const [lon, lat] = toLonLat(e.coordinate);
+        return spot(lon ?? 0, lat ?? 0); // the point editor's views go there
+      }
       m.forEachFeatureAtPixel(e.pixel, (f) => {
         const id = f.get("aoi") as string | undefined;
         if (id) calls.current.onPickAoi(id);
@@ -293,6 +328,18 @@ export function MapView(props: Props) {
     fitTo(map.current, f.getGeometry()?.getExtent());
     return () => f.set("picked", false);
   }, [aois, aoiId]); // aois: the features are new after each list change
+
+  // The control points, while the point editor is open.
+  useEffect(() => {
+    pins.current.clear();
+    pins.current.addFeatures(
+      marks.map((m) => {
+        const f = new Feature(new Point(fromLonLat([m.lon, m.lat])));
+        f.setProperties({ name: m.label, on: m.on });
+        return f;
+      }),
+    );
+  }, [marks]);
 
   useEffect(() => {
     if (showAll) fitTo(map.current, areas.current.getExtent(), 15);

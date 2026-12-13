@@ -15,6 +15,7 @@ const CRS = [
 
 interface Props {
   area: ReactNode; // the Area step's body (AreaStep), which shares the map with the app
+  points: ReactNode; // the Control points step's body, which opens the point editor
   draft: Draft;
   setDraft: (update: (d: Draft) => Draft) => void;
   onSubmitted: (jobId: string) => void;
@@ -96,7 +97,7 @@ function Chosen(props: {
   );
 }
 
-export function MissionForm({ area, draft: d, setDraft, onSubmitted }: Props) {
+export function MissionForm({ area, points, draft: d, setDraft, onSubmitted }: Props) {
   const [browsing, setBrowsing] = useState<Purpose | null>(null);
   const [state, setState] = useState<
     { s: "idle" } | { s: "sending" } | { s: "sent" } | { s: "refused"; why: string[] }
@@ -115,14 +116,14 @@ export function MissionForm({ area, draft: d, setDraft, onSubmitted }: Props) {
     if (browsing === "output") set({ output: paths[0] });
   };
   const startAt = (p: Purpose): string | undefined => {
-    const near =
-      {
-        images: d.images[0],
-        ortho: d.ortho,
-        dem: d.dem[0],
-        geoid: d.geoid,
-        output: d.output,
-      }[p] ?? d.images[0];
+    const nearby: Partial<Record<Purpose, string | null | undefined>> = {
+      images: d.images[0],
+      ortho: d.ortho,
+      dem: d.dem[0],
+      geoid: d.geoid,
+      output: d.output,
+    };
+    const near = nearby[p] ?? d.images[0];
     return near ? (p === "output" && near === d.output ? near : parent(near)) : undefined;
   };
 
@@ -265,11 +266,15 @@ export function MissionForm({ area, draft: d, setDraft, onSubmitted }: Props) {
           </div>
         </Step>
 
-        <Step n={3} title={t("step.area")} done={d.extent === "image" || !!d.aoiId}>
+        <Step n={3} title={t("step.points")} done={!!d.gcps}>
+          {points}
+        </Step>
+
+        <Step n={4} title={t("step.area")} done={d.extent === "image" || !!d.aoiId}>
           {area}
         </Step>
 
-        <Step n={4} title={t("step.accuracy")} done={!needs.includes("need.vendor")}>
+        <Step n={5} title={t("step.accuracy")} done={!needs.includes("need.vendor")}>
           <Seg
             name="target"
             label={t("target.label")}
@@ -301,7 +306,7 @@ export function MissionForm({ area, draft: d, setDraft, onSubmitted }: Props) {
           />
         </Step>
 
-        <Step n={5} title={t("step.output")} done={!!d.output}>
+        <Step n={6} title={t("step.output")} done={!!d.output}>
           <div className="field inline">
             <span>{t("output.label")}</span>
             <Chosen
