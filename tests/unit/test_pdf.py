@@ -190,3 +190,19 @@ def test_close_ups_skip_places_without_edges(monkeypatch: pytest.MonkeyPatch) ->
     pictures[1.0, 0.0] = pictures[2.0, 0.0] = flat
     scene.drawn = {}
     assert pdf._Scene._detailed(scene, list(pictures)) == [(0.0, 0.0)]  # type: ignore[arg-type]
+
+
+def test_the_orthophoto_takes_a_grey_images_tones() -> None:
+    rng = np.random.default_rng(1)
+    image = np.full((32, 32, 4), 255, np.uint8)
+    image[..., :3] = rng.integers(40, 80, (32, 32, 1))  # grey, dark, low contrast
+    ortho = np.full((32, 32, 4), 255, np.uint8)
+    ortho[..., :3] = rng.integers(0, 255, (32, 32, 3))  # colour, bright, high contrast
+    out = pdf._matched(ortho, image)
+    assert (out[..., 0] == out[..., 1]).all()
+    assert (out[..., 1] == out[..., 2]).all()
+    assert abs(out[..., 0].mean() - image[..., 0].mean()) < 2
+    assert abs(out[..., 0].std() - image[..., 0].std()) < 2
+    empty = image.copy()
+    empty[..., 3] = 0
+    assert (pdf._matched(ortho, empty) == ortho).all()

@@ -241,6 +241,25 @@ def _edge_share(edges: np.ndarray, rgba: np.ndarray) -> float:
     return float(edges[drawn].mean()) if drawn.any() else 0.0
 
 
+def _matched(ortho: np.ndarray, image: np.ndarray) -> np.ndarray:
+    """``ortho`` with the look of ``image``: grey if it is, each band's mean and spread
+    matched to it where both have data, so a checkerboard's borders show only an offset,
+    not a change of colour or contrast."""
+    out = ortho.copy()
+    both = (ortho[..., 3] > 0) & (image[..., 3] > 0)
+    if not both.any():
+        return out
+    rgb = ortho[..., :3].astype(np.float32)
+    img = image[..., :3].astype(np.float32)
+    if (np.ptp(img[both], axis=1) == 0).all():  # a grey image: a grey orthophoto
+        rgb = np.repeat(rgb @ np.array([[0.299], [0.587], [0.114]], np.float32), 3, axis=2)
+    for b in range(3):
+        o, i = rgb[..., b][both], img[..., b][both]
+        rgb[..., b] = (rgb[..., b] - o.mean()) * (i.std() / max(float(o.std()), 1e-3)) + i.mean()
+    out[..., :3] = np.clip(rgb, 0, 255).astype(np.uint8)
+    return out
+
+
 def _faded(rgba: np.ndarray) -> np.ndarray:
     """``rgba`` in light grey on white: a quiet background for arrows and points."""
     grey = rgba[..., :3].astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)
@@ -1101,7 +1120,8 @@ def _close_ups(s: _Scene) -> list[Flowable]:
                   "supplier's RPC (before) and the corrected RPC (after) in alternating "
                   "squares with the orthophoto. An offset shows as roads and edges that break "
                   "at the square borders; after the correction they run straight on. Only "
-                  "places with detail in both are shown. The yellow arrow "
+                  "places with detail in both are shown, and the orthophoto takes the image's "
+                  "tones so that only an offset shows. The yellow arrow "
                   "is the supplier's error there, which way and how far it put the image; "
                   "the green one is the error left at the nearest check point. Each is "
                   "drawn longer than life, by one factor for the page, in the keys.", _BODY),
@@ -1122,6 +1142,7 @@ def _close_ups(s: _Scene) -> list[Flowable]:
     for k, ((lon, lat), move, b) in enumerate(zip(spots, moves, checks, strict=True), 1):
         v, ortho, drawn = s.drawn[lon, lat]
         board = v.checker(squares, lat)
+        ortho = _matched(ortho, drawn)
         gp = v.ground_px()
         notes = [f"{abs(lat):.5f}°{'N' if lat >= 0 else 'S'} "
                  f"{abs(lon):.5f}°{'E' if lon >= 0 else 'W'}"]  # fmt: skip
