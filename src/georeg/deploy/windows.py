@@ -20,6 +20,7 @@ is the same command.
 
 from __future__ import annotations
 
+import functools
 import os
 import secrets
 import shutil
@@ -28,8 +29,12 @@ import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from html import escape  # XML-safe: & < > " ' (writing only; nothing is parsed)
-from pathlib import Path
-from typing import Final
+from pathlib import Path, PureWindowsPath
+from typing import Any, Final
+
+from georeg.jobs.postgres import connect_from_dsn, read_password
+from georeg.jobs.storage import ROOT_NAME
+from georeg.qa.report import atomic_write
 
 #: The services the MSI registers; their WinSW configurations are written here.
 COORDINATOR: Final = "georeg-coordinator"
@@ -43,6 +48,8 @@ PG_HOST: Final = "127.0.0.1"
 DEFAULT_PG_PORT: Final = 55433
 DEFAULT_ACCOUNT: Final = r"NT AUTHORITY\NetworkService"
 
+SYSTEM: Final = "S-1-5-18"
+ADMINS: Final = "S-1-5-32-544"
 #: Accounts Windows gives the right to log on as a service already.
 _BUILT_IN: Final = ("NT AUTHORITY\\", "NT SERVICE\\", "LOCALSYSTEM")
 
@@ -118,44 +125,59 @@ class Options:
     def __post_init__(self) -> None:
         if self.role not in {"coordinator", "worker"}:
             raise ValueError(f"role must be coordinator or worker, got {self.role!r}")
-        if self.role == "worker" and not self.dsn:
-            raise ValueError("a worker needs --dsn, the coordinator's database")
-        for r in self.roots:
+        if self.role == "worker":
+            if not self.dsn:
+                raise ValueError("a worker needs --dsn, the coordinator's database")
+            connect_from_dsn(self.dsn)  # checks its form; connects to nothing
+        names = [r.partition("=")[0] for r in self.roots]
+        for r in self.roots:  # the service's own rules (StorageRoots), for Windows folders
             name, sep, folder = r.partition("=")
-            if not (sep and name and folder):
-                raise ValueError(f"a storage root is NAME=FOLDER, got {r!r}")
+            if not (sep and ROOT_NAME.fullmatch(name) and PureWindowsPath(folder).is_absolute()):
+                raise ValueError(f"a storage root is name=folder, with a lower-case name and "
+                                 f"an absolute folder, got {r!r}")  # fmt: skip
+            if names.count(name) > 1:
+                raise ValueError(f"root {name} given twice")
         if not (0 < self.port < 65536 and 0 < self.pg_port < 65536):
             raise ValueError("ports must be between 1 and 65535")
 
 
+Foreign = Callable[[list[Path], str], list[Path]]
+
+
 def setup(layout: Layout, options: Options, run: Run | None = None,
           grant: Callable[[str], None] | None = None,
-          foreign: Callable[[Path, str], list[Path]] | None = None) -> list[Path]:  # fmt: skip
+          foreign: Foreign | None = None) -> list[Path]:  # fmt: skip
     """Prepares this machine for the services the MSI registers; returns the files
     written. ``run`` runs a command (``subprocess.run(check=True)`` by default); ``grant``
     gives an account the right to log on as a service (the Windows LSA by default);
-    ``foreign`` lists what under a folder is owned by anyone but SYSTEM, Administrators
-    and the account (read from Windows by default)."""
+    ``foreign`` picks, from the paths given, those owned by anyone but SYSTEM,
+    Administrators and the account (read from Windows by default)."""
     run = run or _run
     account = local_account(options.account)
-    # A data folder someone else made (any user may create folders in ProgramData) could
-    # hold a planted database, password, cache or service configuration: refuse it.
-    if layout.data.exists() and (odd := (foreign or foreign_owned)(layout.data, account)):
-        shown = ", ".join(str(p) for p in odd[:5])
-        raise ValueError(f"{layout.data} holds files owned by other users ({shown}); "
-                         "check and remove them, then install again")  # fmt: skip
+    # Any user may create folders in ProgramData, so a data folder this step has not
+    # closed before could hold a planted database, password, cache or configuration:
+    # every file in it is checked, and every right below it reset. Once closed (the
+    # marker, in a folder only administrators may write to), only the top is checked.
+    marker = layout.data / ".closed"
+    deep = not marker.exists()
+    if layout.data.exists():
+        paths = _walk(layout.data) if deep else [layout.data, marker]
+        if odd := (foreign or foreign_owned)(paths, account):
+            shown = ", ".join(str(p) for p in odd[:5])
+            raise ValueError(f"{layout.data} holds files owned by other users ({shown}); "
+                             "check and remove them, then install again")  # fmt: skip
     if not account.upper().startswith(_BUILT_IN):
         (grant or grant_service_logon)(account)
-    # The data folder first: owned by Administrators, every explicit right below it reset,
-    # closed to other users, so that nothing under it can be planted or read.
     layout.data.mkdir(parents=True, exist_ok=True)
-    run(["icacls", str(layout.data), "/setowner", "*S-1-5-32-544", "/T", "/C", "/Q"])
-    run(["icacls", str(layout.data), "/reset", "/T", "/C", "/Q"])
+    if deep:
+        run(["icacls", str(layout.data), "/setowner", f"*{ADMINS}", "/T", "/C", "/Q"])
+        run(["icacls", str(layout.data), "/reset", "/T", "/C", "/Q"])
     _restrict(layout.data, account, run, write=False)
+    marker.touch()
     for d in (layout.logs, layout.numba):
-        d.mkdir(parents=True, exist_ok=True)
+        d.mkdir(exist_ok=True)
         _restrict(d, account, run, write=True)
-    layout.password_file.parent.mkdir(parents=True, exist_ok=True)
+    layout.password_file.parent.mkdir(exist_ok=True)
     _restrict(layout.password_file.parent, account, run, write=False)
     if options.role == "coordinator":
         if not layout.password_file.exists():
@@ -169,39 +191,42 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
         dsn = f"{DB_USER}@{PG_HOST}:{options.pg_port}/{DB_NAME}"
         argv = ["serve", "--host", "127.0.0.1", "--port", str(options.port),
                 "--workers", "auto"] + ([] if options.basemap else ["--no-basemap"])  # fmt: skip
-        service, title = COORDINATOR, "georeg coordinator"
+        service, depends = COORDINATOR, POSTGRES
     else:
-        source = options.password_source or layout.password_file
-        if source != layout.password_file:  # into the closed folder, then checked
-            shutil.copyfile(source, layout.password_file)
+        if options.password_source:  # into the closed folder, then checked
+            shutil.copyfile(options.password_source, layout.password_file)
         if not layout.password_file.exists():
             raise ValueError(f"give the coordinator's {layout.password_file.name} "
                              "(DBPASSWORDFILE)")  # fmt: skip
         read_password(layout.password_file)
-        dsn, argv, service, title = options.dsn, ["worker"], WORKER, "georeg worker"
+        dsn, argv, service, depends = options.dsn, ["worker"], WORKER, None
     argv += ["--dsn", dsn, "--password-file", str(layout.password_file)]
     for r in options.roots:
         argv += ["--root", r]
     layout.services.mkdir(exist_ok=True)  # the MSI's, with its WinSW copies
     xml = layout.services / f"{service}.xml"
-    xml.write_text(service_xml(layout, service, title, argv,
-                               POSTGRES if options.role == "coordinator" else None),
-                   encoding="utf-8")  # fmt: skip
+    text = service_xml(layout, service, argv, depends)
+    atomic_write(xml, lambda p: p.write_text(text, encoding="utf-8"))
     return [xml]
 
 
-def service_xml(layout: Layout, service: str, title: str, argv: Sequence[str],
-                depends: str | None) -> str:  # fmt: skip
+def _walk(folder: Path) -> list[Path]:
+    """``folder`` and everything under it."""
+    return [folder] + [Path(d) / n for d, dirs, files in os.walk(folder) for n in dirs + files]
+
+
+def service_xml(layout: Layout, service: str, argv: Sequence[str], depends: str | None) -> str:
     """The WinSW configuration of one service: ``python -m georeg.cli`` with ``argv``,
     restarted after a failure, its output kept in rolled log files. The account is not
     here: the MSI sets it on the service."""
-    args = " ".join(_quote(a) for a in ["-I", "-m", "georeg.cli", *argv])
+    title = service.replace("-", " ")
+    args = subprocess.list2cmdline(["-I", "-m", "georeg.cli", *argv])
     dep = f"  <depend>{escape(depends)}</depend>\n" if depends else ""
     return (
         "<service>\n"
         f"  <id>{escape(service)}</id>\n"
         f"  <name>{escape(title)}</name>\n"
-        f"  <description>{escape(title)} (georeg)</description>\n"
+        f"  <description>The {escape(title)} service</description>\n"
         f"  <executable>{escape(str(layout.python))}</executable>\n"
         f"  <arguments>{escape(args)}</arguments>\n"
         f"  <workingdirectory>{escape(str(layout.data))}</workingdirectory>\n"
@@ -218,24 +243,6 @@ def service_xml(layout: Layout, service: str, title: str, argv: Sequence[str],
     )
 
 
-def _quote(arg: str) -> str:
-    """One argument quoted for a Windows command line (CommandLineToArgvW's rules)."""
-    if arg and not any(c in arg for c in ' \t"'):
-        return arg
-    out, slashes = ['"'], 0
-    for c in arg:
-        if c == "\\":
-            slashes += 1
-            continue
-        if c == '"':
-            out.append("\\" * (2 * slashes + 1) + '"')
-        else:
-            out.append("\\" * slashes + c)
-        slashes = 0
-    out.append("\\" * (2 * slashes) + '"')
-    return "".join(out)
-
-
 def _new_password(path: Path) -> None:
     """A new random database password in ``path`` (created, never overwritten)."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -250,7 +257,7 @@ def _restrict(folder: Path, account: str, run: Run, *, write: bool) -> None:
     right = "(OI)(CI)M" if write else "(OI)(CI)RX"
     who = _WELL_KNOWN.get(account.upper(), account)  # names differ by Windows language
     run(["icacls", str(folder), "/inheritance:r",
-         "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F",
+         "/grant:r", f"*{SYSTEM}:(OI)(CI)F", "/grant:r", f"*{ADMINS}:(OI)(CI)F",
          "/grant:r", f"{who}:{right}"])  # fmt: skip
 
 
@@ -258,15 +265,17 @@ def _run(argv: Sequence[str]) -> None:
     subprocess.run(list(argv), check=True, stdout=subprocess.DEVNULL)  # noqa: S603 (no shell)
 
 
-def read_password(path: Path) -> str:
-    """The database password kept in ``path`` (its first line; UTF-8, with or without a
-    byte-order mark, or UTF-16 as Windows PowerShell 5.1 writes it)."""
-    raw = path.read_bytes()
-    text = (raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff")
-            else raw.decode("utf-8-sig")).splitlines()  # fmt: skip
-    if not text or not text[0].strip():
-        raise ValueError(f"{path} holds no password")
-    return text[0].strip()
+@functools.cache
+def _advapi() -> Any:  # pragma: no cover (Windows only)
+    import ctypes  # noqa: PLC0415
+
+    return ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+
+
+def _local_free(p: object) -> None:  # pragma: no cover (Windows only)
+    import ctypes  # noqa: PLC0415
+
+    ctypes.windll.kernel32.LocalFree(p)  # type: ignore[attr-defined,unused-ignore]
 
 
 def _account_sid(account: str) -> bytes:  # pragma: no cover (Windows only; CI installs it)
@@ -274,7 +283,7 @@ def _account_sid(account: str) -> bytes:  # pragma: no cover (Windows only; CI i
     import ctypes  # noqa: PLC0415
     from ctypes import wintypes  # noqa: PLC0415
 
-    advapi = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    advapi = _advapi()
     sid = ctypes.create_string_buffer(68)
     sid_size, domain_size = wintypes.DWORD(68), wintypes.DWORD(256)
     domain, use = ctypes.create_unicode_buffer(256), wintypes.DWORD()
@@ -288,30 +297,28 @@ def _account_sid(account: str) -> bytes:  # pragma: no cover (Windows only; CI i
 def _sid_text(sid: object) -> str:  # pragma: no cover (Windows only)
     import ctypes  # noqa: PLC0415
 
-    advapi = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    advapi = _advapi()
     text = ctypes.c_wchar_p()
     if not advapi.ConvertSidToStringSidW(sid, ctypes.byref(text)):
         raise OSError("cannot read a SID")
     try:
         return str(text.value)
     finally:
-        ctypes.windll.kernel32.LocalFree(text)  # type: ignore[attr-defined,unused-ignore]
+        _local_free(text)
 
 
-def foreign_owned(folder: Path, account: str) -> list[Path]:  # pragma: no cover (Windows)
-    """What under ``folder`` (itself included) is owned by anyone but SYSTEM,
-    Administrators and ``account``."""
+def foreign_owned(paths: list[Path], account: str) -> list[Path]:  # pragma: no cover (Windows)
+    """Those of ``paths`` owned by anyone but SYSTEM, Administrators and ``account``."""
     import ctypes  # noqa: PLC0415
 
     if os.name != "nt":
         raise OSError("reading file owners needs Windows")
-    advapi = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    advapi = _advapi()
     known = _WELL_KNOWN.get(account.upper())
     own = known[1:] if known else _sid_text(ctypes.create_string_buffer(_account_sid(account)))
-    allowed = {"S-1-5-18", "S-1-5-32-544", own}
+    allowed = {SYSTEM, ADMINS, own}
     owner_info, se_file_object = 1, 1
     found = []
-    paths = [folder] + [Path(d) / n for d, dirs, files in os.walk(folder) for n in dirs + files]
     for path in paths:
         owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
         status = advapi.GetNamedSecurityInfoW(str(path), se_file_object, owner_info,
@@ -323,7 +330,7 @@ def foreign_owned(folder: Path, account: str) -> list[Path]:  # pragma: no cover
             if _sid_text(owner) not in allowed:
                 found.append(path)
         finally:
-            ctypes.windll.kernel32.LocalFree(descriptor)  # type: ignore[attr-defined,unused-ignore]
+            _local_free(descriptor)
     return found
 
 
@@ -335,7 +342,7 @@ def grant_service_logon(account: str) -> None:  # pragma: no cover (Windows only
 
     if os.name != "nt":
         raise OSError("granting a service logon right needs Windows")
-    advapi = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    advapi = _advapi()
 
     class LsaString(ctypes.Structure):
         _fields_ = [("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT),

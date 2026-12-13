@@ -17,10 +17,9 @@ from georeg.deploy.windows import (
     WORKER,
     Layout,
     Options,
-    _quote,
-    read_password,
     setup,
 )
+from georeg.jobs.postgres import read_password
 
 ACCOUNT = r"EXAMPLE\svc-georeg"
 
@@ -40,7 +39,7 @@ class Recorder:
 
 def _setup(layout: Layout, options: Options, run: Recorder,
            grant: Callable[[str], None]) -> list[Path]:  # fmt: skip
-    return setup(layout, options, run, grant, lambda folder, account: [])
+    return setup(layout, options, run, grant, lambda paths, account: [])
 
 
 def _refuse(account: str) -> None:
@@ -128,27 +127,17 @@ def test_a_worker_uses_the_coordinators_database(layout: Layout) -> None:
     [
         ({"role": "router"}, "role"),
         ({"role": "worker"}, "--dsn"),
-        ({"roots": ("work",)}, "NAME=FOLDER"),
+        ({"roots": ("work",)}, "name=folder"),
+        ({"roots": ("work=relative",)}, "absolute"),
+        ({"roots": ("Work=C:\\w",)}, "lower-case"),
+        ({"roots": ("w=C:\\a", "w=C:\\b")}, "twice"),
+        ({"role": "worker", "dsn": "not-a-dsn"}, "user@host"),
         ({"port": 0}, "ports"),
     ],
 )
 def test_bad_choices_are_refused(kwargs: dict[str, object], match: str) -> None:
     with pytest.raises(ValueError, match=match):
         Options(**kwargs)  # type: ignore[arg-type]
-
-
-@pytest.mark.parametrize(
-    ("arg", "quoted"),
-    [
-        ("plain", "plain"),
-        ("with space", '"with space"'),
-        (r"C:\a b\\", r'"C:\a b\\\\"'),
-        ('say "hi"', r'"say \"hi\""'),
-        ("", '""'),
-    ],
-)
-def test_arguments_are_quoted_for_windows(arg: str, quoted: str) -> None:
-    assert _quote(arg) == quoted
 
 
 def test_an_empty_password_file_is_refused(tmp_path: Path) -> None:
@@ -199,7 +188,8 @@ def test_a_data_folder_another_user_made_is_refused(layout: Layout) -> None:
     planted.write_text("chosen-by-someone-else\n")
     run = Recorder()
     with pytest.raises(ValueError, match="owned by other users"):
-        setup(layout, Options(), run, _refuse, lambda folder, account: [planted])
+        setup(layout, Options(), run, _refuse,
+              lambda paths, account: [p for p in paths if p == planted])  # fmt: skip
     assert run.calls == []  # nothing changed
 
 
@@ -207,3 +197,25 @@ def test_every_explicit_right_under_the_data_folder_is_reset(layout: Layout) -> 
     run = Recorder()
     _setup(layout, Options(), run, _refuse)
     assert ["icacls", str(layout.data), "/reset", "/T", "/C", "/Q"] in run.calls
+
+
+def test_a_closed_data_folder_is_checked_only_at_the_top(layout: Layout) -> None:
+    """Every file is checked and every right reset the first time; afterwards, inside a
+    folder only administrators may write to, the top and the marker suffice (a large
+    database is not walked on every upgrade)."""
+    seen: list[list[Path]] = []
+
+    def foreign(paths: list[Path], account: str) -> list[Path]:
+        seen.append(paths)
+        return []
+
+    layout.data.mkdir(parents=True)
+    (layout.data / "old.log").write_text("x")
+    first = Recorder()
+    setup(layout, Options(), first, _refuse, foreign)
+    assert layout.data / "old.log" in seen[0]
+    assert any("/reset" in c for c in first.calls)
+    again = Recorder()
+    setup(layout, Options(), again, _refuse, foreign)
+    assert seen[1] == [layout.data, layout.data / ".closed"]
+    assert not any("/reset" in c or "/setowner" in c for c in again.calls)

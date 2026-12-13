@@ -35,7 +35,6 @@ from rasterio.errors import RasterioError
 
 from georeg.aoi import Aoi, RpcScope
 from georeg.audit import AuditLog
-from georeg.deploy.windows import DEFAULT_ACCOUNT, DEFAULT_PG_PORT, read_password
 from georeg.geometry.ortho import Band
 from georeg.geometry.rpc import RpcModel
 from georeg.jobs.model import Resource, check_worker_resource
@@ -179,7 +178,7 @@ def _write_outputs(
 def _connect(args: argparse.Namespace) -> Callable[[], Any]:
     """Connections to the database ``--dsn`` names (password from ``--password-file``,
     else ``PGPASSWORD``)."""
-    from georeg.jobs.postgres import connect_from_dsn  # noqa: PLC0415 (the queue's commands)
+    from georeg.jobs.postgres import connect_from_dsn, read_password  # noqa: PLC0415
 
     if args.password_file is not None:
         return connect_from_dsn(args.dsn, read_password(args.password_file))
@@ -491,6 +490,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _setup_windows_parser(sub: Any) -> None:
     """``georeg setup-windows``, run by the MSI (see :mod:`georeg.deploy.windows`)."""
+    from georeg.deploy.windows import DEFAULT_ACCOUNT, DEFAULT_PG_PORT  # noqa: PLC0415
+
     sp = sub.add_parser("setup-windows", help="the Windows MSI's set-up step")
     sp.add_argument("--home", type=Path, required=True, help="the install folder")
     sp.add_argument("--data", type=Path, required=True, help="the data folder (ProgramData)")
@@ -510,7 +511,7 @@ def _setup_windows_parser(sub: Any) -> None:
 
 
 def cmd_setup_windows(args: argparse.Namespace) -> int:
-    from georeg.deploy.windows import Layout, Options, setup  # noqa: PLC0415
+    from georeg.deploy.windows import DEFAULT_ACCOUNT, Layout, Options, setup  # noqa: PLC0415
 
     roots = tuple(r.strip() for r in args.roots.split(";") if r.strip())
     source = Path(args.password_source) if args.password_source.strip() else None

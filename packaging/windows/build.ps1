@@ -16,7 +16,10 @@
 param(
   [string]$Out = "build\windows",
   [string]$CertFile = "",
-  [string]$TimestampUrl = "http://timestamp.digicert.com"
+  [string]$TimestampUrl = "http://timestamp.digicert.com",
+  # "high" for a release; pull requests build faster with "medium".
+  [ValidateSet("none", "low", "medium", "high", "mszip")]
+  [string]$Compression = "high"
 )
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
@@ -56,8 +59,9 @@ try {
 
   Write-Host "4/6 Matcher weights and the bundled programs, checked against their SHA-256"
   foreach ($m in "src/georeg/matching/weights.toml", "packaging/windows/downloads.toml") {
-    if (-not (Select-String -Path $m -Pattern '^frozen = true' -Quiet)) {
-      throw "$m is not frozen: its downloads would not be checked (run georeg-data freeze)"
+    $state = uv run georeg-data validate $m
+    if ($state -notmatch "\(frozen,") {
+      throw "$m is not frozen, so its downloads would not be checked: run georeg-data freeze on it, review and commit the checksums"
     }
   }
   uv run georeg-data fetch src/georeg/matching/weights.toml --root $Cache
@@ -67,21 +71,16 @@ try {
   Copy-Item (Join-Path $Cache "weights") (Join-Path $Stage "weights") -Recurse
   Copy-Item (Join-Path $Cache "windows-bundle\winsw\WinSW-x64.exe") (Join-Path $Stage "winsw")
   $PgZip = Get-ChildItem (Join-Path $Cache "windows-bundle\postgresql") -Filter "*.zip" | Select-Object -First 1
-  $PgTmp = Join-Path $Out "pgsql-unzipped"
-  if (Test-Path $PgTmp) { Remove-Item -Recurse -Force $PgTmp }
-  Expand-Archive $PgZip.FullName -DestinationPath $PgTmp
-  # The server, its libraries and tools; not pgAdmin, StackBuilder or the docs.
-  New-Item -ItemType Directory -Force (Join-Path $Stage "pgsql") | Out-Null
-  foreach ($d in "bin", "lib", "share") {
-    Copy-Item (Join-Path $PgTmp "pgsql\$d") (Join-Path $Stage "pgsql") -Recurse
-  }
+  # The server, its libraries and tools straight into place (Windows' tar): not
+  # pgAdmin, StackBuilder or the docs.
+  tar -xf $PgZip.FullName -C $Stage pgsql/bin pgsql/lib pgsql/share
   Remove-Item -Recurse -Force -ErrorAction SilentlyContinue `
     (Join-Path $Stage "pgsql\bin\pgAdmin*"), (Join-Path $Stage "pgsql\bin\stackbuilder*")
 
   Write-Host "5/6 The MSI"
   $Msi = Join-Path $Out "georeg-$Version.msi"
   wix build packaging/windows/georeg.wxs -arch x64 -ext WixToolset.Util.wixext `
-    -bindpath "Bundle=$Stage" -d "Version=$Version" -o $Msi
+    -bindpath "Bundle=$Stage" -d "Version=$Version" -d "Compression=$Compression" -o $Msi
 
   Write-Host "6/6 Signing"
   if ($CertFile) {

@@ -27,7 +27,7 @@
            UpgradeCode="319e5ef6-31ae-4b7d-8a15-0666e755a339" Compressed="yes">
     <MajorUpgrade DowngradeErrorMessage="A newer georeg is already installed."
                   AllowSameVersionUpgrades="yes" />
-    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="$(Compression)" />
 
     <Property Id="ROLE" Secure="yes" />
     <Property Id="SERVICEACCOUNT" Secure="yes" />

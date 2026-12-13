@@ -47,14 +47,13 @@ jobs:
           dotnet tool install --global wix --version 6.0.2
           wix extension add --global WixToolset.Util.wixext/6.0.2
       - run: uv sync --no-dev
-      - name: The bundled programs' checksums are pinned
-        run: |
-          $m = Get-Content packaging/windows/downloads.toml -Raw
-          if ($m -notmatch 'frozen = true') {
-            uv run georeg-data freeze packaging/windows/downloads.toml --root build/windows/downloads --version 1.0.0
-            Get-Content packaging/windows/downloads.toml | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-            throw "downloads.toml is not frozen: review the checksums above and commit them"
-          }
+      - name: Downloads (cached; each is checked against its pinned SHA-256 anyway)
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/windows/downloads
+            build/windows/uv-python
+          key: windows-bundle-${{ hashFiles('packaging/windows/downloads.toml', 'src/georeg/matching/weights.toml') }}
       - name: Signing certificate
         id: cert
         env:
@@ -68,7 +67,11 @@ jobs:
       - name: Build
         env:
           GEOREG_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
-        run: pwsh packaging/windows/build.ps1 -Out build/windows -CertFile "${{ steps.cert.outputs.file }}"
+        # A release on main is compressed hard; a pull request's MSI is only installed once.
+        run: >-
+          pwsh packaging/windows/build.ps1 -Out build/windows
+          -CertFile "${{ steps.cert.outputs.file }}"
+          -Compression ${{ github.event_name == 'pull_request' && 'medium' || 'high' }}
       - name: Install as a site would
         run: |
           New-Item -ItemType Directory -Force C:\georeg-work | Out-Null
