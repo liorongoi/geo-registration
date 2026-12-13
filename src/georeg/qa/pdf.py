@@ -240,6 +240,16 @@ _IMAGE_EDGE: Final = (255, 40, 120)
 _BOTH: Final = (0, 0, 0)
 
 
+#: The least share of a close-up's pixels on edges, in the orthophoto and in the image.
+MIN_EDGES: Final = 0.02
+
+
+def _edge_share(edges: np.ndarray, rgba: np.ndarray) -> float:
+    """The share of the picture's drawn pixels on ``edges``."""
+    drawn = rgba[..., 3] > 0
+    return float(edges[drawn].mean()) if drawn.any() else 0.0
+
+
 def _with_edges(image: np.ndarray, edges: np.ndarray) -> np.ndarray:
     """The image faded, its own edges in magenta and the orthophoto's ``edges`` in cyan:
     where the two agree they coincide (black); an offset shows as doubled lines."""
@@ -275,13 +285,16 @@ class _Marks:
     arrows: list[Arrow] = field(default_factory=list)
     #: Ground metres per pixel: a scale bar and a north arrow.
     ground_px: float | None = None
-    #: An arrow key: its length in pixels and what it stands for.
-    key: tuple[float, str] | None = None
+    #: An arrow key: its length in pixels, what it stands for and its colour.
+    key: tuple[float, str, Colour] | None = None
 
 
 def _arrow(c: Canvas, start: tuple[float, float], end: tuple[float, float], colour: Colour) -> None:
-    """An arrow from ``start`` to ``end``, points, with a white edge to stand out."""
+    """An arrow from ``start`` to ``end``, points, edged to stand out: white round a dark
+    colour, black round a light one."""
     (x0, y0), (x1, y1) = start, end
+    light = 0.299 * colour.red + 0.587 * colour.green + 0.114 * colour.blue > 0.6
+    edge = colors.black if light else colors.white
     dx, dy = x1 - x0, y1 - y0
     n = math.hypot(dx, dy)
     if n < 1.5:  # too short to show a direction
@@ -291,12 +304,12 @@ def _arrow(c: Canvas, start: tuple[float, float], end: tuple[float, float], colo
     head = min(4.5, n * 0.5)
     ux, uy = dx / n, dy / n
     bx, by = x1 - ux * head, y1 - uy * head
-    for width, col in ((2.6, colors.white), (1.2, colour)):
+    for width, col in ((2.8, edge), (1.4, colour)):
         c.setStrokeColor(col)
         c.setLineWidth(width)
         c.line(x0, y0, bx, by)
     c.setFillColor(colour)
-    c.setStrokeColor(colors.white)
+    c.setStrokeColor(edge)
     c.setLineWidth(0.5)
     p = c.beginPath()
     p.moveTo(x1, y1)
@@ -395,11 +408,11 @@ class _Picture(Flowable):
             y = min(max(max(b, e) - 12, 2), self.h - 12)
             _label(c, x, y, text, size=9)
         if m.key:
-            length, text = m.key
+            length, text, colour = m.key
             n = length * self.scale
             x = self.w - 6 - c.stringWidth(text, "Helvetica-Bold", 7)
-            _patch(c, x - n - 8, 3.5, n + 5, 10)
-            _arrow(c, (x - n - 5, 8.5), (x - 5, 8.5), colors.black)
+            _patch(c, x - n - 11, 3.5, n + 8, 10)
+            _arrow(c, (x - n - 8, 8.5), (x - 8, 8.5), colour)  # clear of the label
             _label(c, x, 5, text)
         if self.caption:
             c.setFont("Helvetica-Bold", 8)
@@ -801,6 +814,8 @@ _ORANGE: Final = colors.HexColor("#ff5a00")
 _BLUE: Final = colors.HexColor("#0066ff")
 _GREEN: Final = colors.HexColor("#0b8a3e")
 _RED: Final = colors.HexColor("#d0021b")
+#: The supplier's error in a close-up: apart from the magenta and cyan edges.
+_YELLOW: Final = colors.HexColor("#f5c400")
 _RULE: Final = colors.HexColor("#dddddd")
 _GREY: Final = colors.HexColor("#666666")
 
@@ -987,6 +1002,10 @@ class _Scene:
     shown: Box = (0.0, 0.0, 0.0, 0.0)  # the checkerboard's: the AOI's, else the whole
     side: float = 0.0  # a close-up's, metres
     spots: list[tuple[float, float]] = field(default_factory=list)
+    #: Each close-up's view, the orthophoto's edges and the image before, by its place.
+    drawn: dict[tuple[float, float], tuple[_View, np.ndarray, np.ndarray]] = field(
+        default_factory=dict
+    )
     v: _View | None = None
     base: np.ndarray | None = None
     faded: np.ndarray | None = None
@@ -1021,12 +1040,33 @@ class _Scene:
             # at least CLOSE_M, at most a third of the area shown, in whole tens
             self.side = max(10.0, 10.0 * round(min(side, _width_m(self.shown) / 3) / 10))
             if self.f.ortho is not None:  # close-ups need an orthophoto to set against
-                self.spots = _spots(self.qa, self.shown, self.side, CLOSE_UPS, self.footprint)
+                self.spots = self._detailed(_spots(self.qa, self.shown, self.side,
+                                                   3 * CLOSE_UPS, self.footprint))  # fmt: skip
             self.v = _View.around(self.whole)
             self.base = self.v.draw(self.ortho_tile if self.f.ortho is not None
                                     else self.before)  # fmt: skip
             self.faded = _faded(self.base)
         return self.v, self.base, self.faded
+
+    def _detailed(self, spots: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        """The first CLOSE_UPS of ``spots`` with enough edges, in the orthophoto and in the
+        image, to show an offset (a field or water shows nothing); the one with the most
+        if none has."""
+        best, most = spots[:1], -1.0
+        kept: list[tuple[float, float]] = []
+        for spot in spots:
+            v = _View.around(_around(*spot, self.side))
+            ortho, before = v.draw(self.ortho_tile), v.draw(self.before)
+            edges = _edges(ortho)
+            share = min(_edge_share(edges, ortho), _edge_share(_edges(before), before))
+            self.drawn[spot] = (v, edges, before)
+            if share >= MIN_EDGES:
+                kept.append(spot)
+                if len(kept) == CLOSE_UPS:
+                    break
+            elif share > most:
+                best, most = [spot], share
+        return kept or best
 
     def marks(self, v: _View, **more: Any) -> _Marks:
         """Marks with the image's outline and the AOI, a scale bar and a north arrow."""
@@ -1109,14 +1149,14 @@ def _close_ups(s: _Scene) -> list[Flowable]:
                   "supplier's RPC (before) and the corrected RPC (after), with its edges in "
                   "magenta and the orthophoto's in cyan. Where the two agree the edges "
                   "coincide and show black; an offset shows as doubled magenta and cyan "
-                  "lines. The red arrow is the supplier's error there, which way and how far "
-                  "it put the image; the green one, at the same scale, is the error left at "
-                  "the nearest check point.", _BODY),
+                  "lines. Only places with enough edges in both are shown. The yellow arrow "
+                  "is the supplier's error there, which way and how far it put the image; "
+                  "the green one is the error left at the nearest check point. Each is "
+                  "drawn longer than life, by the factor in its picture's key.", _BODY),
     ]  # fmt: skip
     for k, (lon, lat) in enumerate(spots, 1):
-        v = _View.around(_around(lon, lat, side_m))
+        v, edges, drawn = s.drawn[lon, lat]
         gp = v.ground_px()
-        edges = _edges(v.draw(s.ortho_tile))
         notes = [f"{abs(lat):.5f}°{'N' if lat >= 0 else 'S'} "
                  f"{abs(lon):.5f}°{'E' if lon >= 0 else 'W'}"]  # fmt: skip
         before, after = _Marks(ground_px=gp), _Marks(ground_px=gp)
@@ -1127,7 +1167,8 @@ def _close_ups(s: _Scene) -> list[Flowable]:
                          f"correction moved it {_towards(*move)}")  # fmt: skip
             # the error is the opposite of the correction: drawn where the image sits
             # against the orthophoto, longer than life so it reads
-            _arrows(v, np.array([[lon, lat]]), -np.array([move]), _RED, before, share=0.25)
+            _arrows(v, np.array([[lon, lat]]), -np.array([move]), _YELLOW, before,
+                    share=0.25, name="supplier's error ")  # fmt: skip
         if blocks:
             x, y = _east_north(lon, lat, [b["lon"] for b in blocks], [b["lat"] for b in blocks])
             near = int(np.argmin(np.hypot(x, y)))
@@ -1138,9 +1179,8 @@ def _close_ups(s: _Scene) -> list[Flowable]:
                              "correction")  # fmt: skip
                 _arrows(v, np.array([[b["lon"], b["lat"]]]),
                         np.array([[b["east_m"], b["north_m"]]]), _GREEN, after,
-                        share=0.25, scale_of=math.hypot(*move) if all(map(math.isfinite, move))
-                        else None)  # fmt: skip
-        pictures = [_Picture(_with_edges(v.draw(s.before), edges), 84 * mm, before,
+                        share=0.25, name="error left ")  # fmt: skip
+        pictures = [_Picture(_with_edges(drawn, edges), 84 * mm, before,
                              f"{k} · Before: the supplier's RPC")]  # fmt: skip
         if s.after is not None:
             pictures.append(_Picture(_with_edges(v.draw(s.after), edges), 84 * mm, after,
@@ -1153,17 +1193,19 @@ def _close_ups(s: _Scene) -> list[Flowable]:
 
 
 def _arrows(v: _View, at: np.ndarray, move: np.ndarray, colour: Colour, marks: _Marks, *,
-            share: float = 0.12, scale_of: float | None = None) -> None:  # fmt: skip
+            share: float = 0.12, name: str = "") -> None:  # fmt: skip
     """Arrows of ``move`` (rows of east and north, metres) at ``at`` (rows of lon and lat),
-    longer than life by a round factor, and their key, onto ``marks``; none for none. The
-    longest (or an arrow ``scale_of`` metres long, to share another picture's scale) is
-    about ``share`` of the picture."""
+    longer than life by a round factor, and their key (``name``d), onto ``marks``; none for
+    none. The longest is about ``share`` of the picture."""
     if not len(move):
         return
     gp = v.ground_px()
-    lengths = np.hypot(move[:, 0], move[:, 1]) if scale_of is None else np.array([scale_of])
-    times, key = _arrow_scale(lengths, v.width * gp, share)
-    marks.key = (key * times / gp, f"{_distance(key)} (drawn \N{MULTIPLICATION SIGN}{times:g})")
+    times, key = _arrow_scale(np.hypot(move[:, 0], move[:, 1]), v.width * gp, share)
+    marks.key = (
+        key * times / gp,
+        f"{name}{_distance(key)} (drawn \N{MULTIPLICATION SIGN}{times:g})",
+        colour,
+    )
     for (x, y), (e, n) in zip(at, move, strict=True):
         px, py = v.pixel(float(x), float(y))
         marks.arrows.append((px, py, e * times / gp, -n * times / gp, colour))

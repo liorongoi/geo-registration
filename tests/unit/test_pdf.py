@@ -176,3 +176,32 @@ def test_edges_that_agree_show_black_and_an_offset_doubles_them() -> None:
     assert not (off == 0).all(axis=2)[:, 20:44].any()  # no coincident edge near either
     assert (off == pdf._EDGE).all(axis=2).any()
     assert (off == pdf._IMAGE_EDGE).all(axis=2).any()
+
+
+def test_close_ups_skip_places_without_edges(monkeypatch: pytest.MonkeyPatch) -> None:
+    flat = np.full((64, 64, 4), 120, np.uint8)
+    flat[..., 3] = 255
+    busy = flat.copy()
+    busy[:, ::8, :3] = 255  # roads every eight pixels
+    pictures = {(0.0, 0.0): flat, (1.0, 0.0): busy, (2.0, 0.0): busy}
+
+    class View:
+        def __init__(self, box: tuple[float, ...]) -> None:
+            self.at = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+
+        @classmethod
+        def around(cls, box: tuple[float, ...]) -> View:
+            return cls(box)
+
+        def draw(self, tile: Any) -> np.ndarray:
+            return pictures[min(pictures, key=lambda p: math.dist(p, self.at))]
+
+    monkeypatch.setattr(pdf, "_View", View)
+    monkeypatch.setattr(pdf, "CLOSE_UPS", 1)
+    scene = SimpleNamespace(side=10.0, ortho_tile=None, before=None, drawn={})
+    assert pdf._Scene._detailed(scene, list(pictures)) == [(1.0, 0.0)]  # type: ignore[arg-type]
+    assert set(scene.drawn) == {(0.0, 0.0), (1.0, 0.0)}  # stopped once one was found
+    # with nothing busy, the one with most edges rather than none
+    pictures[1.0, 0.0] = pictures[2.0, 0.0] = flat
+    scene.drawn = {}
+    assert pdf._Scene._detailed(scene, list(pictures)) == [(0.0, 0.0)]  # type: ignore[arg-type]
