@@ -131,6 +131,25 @@ def test_points_off_the_image_or_the_dem_are_refused() -> None:
         g.heights_from(NoHeights(), (100, 100))  # type: ignore[arg-type]
 
 
+def test_a_point_switched_off_is_neither_control_nor_check() -> None:
+    class NoHeights:
+        def heights(self, lon: object, lat: object) -> np.ndarray:
+            return np.full(np.shape(lon), np.nan)
+
+    rows = _rows("a,img,10,20,35,31,,,,5,gnss,0.1,control,\n"
+                 "b,img,10,20,35,31,,,,5,gnss,0.1,check,\n"
+                 "c,img,5000,20,35,31,,,,,gnss,0.1,off,")  # fmt: skip
+    g = parse_gcps(rows, ["img"])["img"]
+    assert (g.control.tolist(), g.check.tolist(), g.off.tolist()) == (
+        [True, False, False], [False, True, False], [False, False, True])  # fmt: skip
+    # off the image and the DEM, but switched off: it fails nothing
+    h = g.heights_from(NoHeights(), (100, 100))  # type: ignore[arg-type]
+    assert h[:2].tolist() == [5.0, 5.0]
+    entry = report_gcps(g, check_gcps(g, MODEL, None, h, gsd_m=0.5))
+    assert (entry["control"], entry["check"], entry["off"]) == (1, 1, 1)
+    assert [p["use"] for p in entry["points"]] == ["control", "check", "off"]  # type: ignore[attr-defined]
+
+
 def test_an_unreadable_file_is_an_input_error(tmp_path: Path) -> None:
     path = tmp_path / "gcps.csv"
     path.write_text(HEADER + "\na,img," + "1" * 200_000 + ",2,35,31,,,,,gnss,0.1,,\n")

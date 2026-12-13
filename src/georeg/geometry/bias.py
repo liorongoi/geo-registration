@@ -41,6 +41,9 @@ class BiasOrder(StrEnum):
 #: Fewest tie points per order: the parameter count per axis, plus one so that the
 #: residuals say something about the fit.
 MIN_POINTS: dict[BiasOrder, int] = {BiasOrder.SHIFT: 2, BiasOrder.AFFINE: 4}
+#: Fewest points that fix each order exactly (no residual left to show a bad point): one
+#: point gives a shift, three not on one line the affine. For the operator's GCPs alone.
+EXACT_POINTS: dict[BiasOrder, int] = {BiasOrder.SHIFT: 1, BiasOrder.AFFINE: 3}
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +150,7 @@ def fit_bias(  # noqa: PLR0917 (a tie point is five coordinates)
     order: BiasOrder | str = BiasOrder.AFFINE,
     huber_px: float = 1.0,
     iterations: int = 10,
+    exact: bool = False,
 ) -> BiasFit:
     """Fit the bias from tie points: ground (lon, lat, height) seen at image (line, samp).
 
@@ -158,7 +162,8 @@ def fit_bias(  # noqa: PLR0917 (a tie point is five coordinates)
     ``weights`` (for example matcher confidence) scale each point; Huber reweighting with
     threshold ``huber_px`` (pixels, on the 2-D residual) then down-weights points whose
     residual exceeds it. Raises ``ValueError`` for too few usable points or a degenerate
-    point layout.
+    point layout. ``exact`` lowers the fewest points to :data:`EXACT_POINTS` (a fit with
+    nothing left over, for points the operator measured).
     """
     order = BiasOrder(order)
     if not huber_px > 0 or iterations < 1:
@@ -170,10 +175,10 @@ def fit_bias(  # noqa: PLR0917 (a tie point is five coordinates)
         raise ValueError("weights must be finite and non-negative")
     pl, ps = model.ground_to_image(x, y, z)
     ok = np.isfinite(pl) & np.isfinite(ps) & np.isfinite(li) & np.isfinite(sa) & (w0 > 0)
-    if ok.sum() < MIN_POINTS[order]:
+    least = (EXACT_POINTS if exact else MIN_POINTS)[order]
+    if ok.sum() < least:
         raise ValueError(
-            f"{order.value} bias needs at least {MIN_POINTS[order]} usable tie points, "
-            f"got {int(ok.sum())}"
+            f"{order.value} bias needs at least {least} usable tie points, got {int(ok.sum())}"
         )
     # Work on the usable points only; ``ok`` does not change between iterations.
     u, v = _normalised(model, pl[ok], ps[ok])

@@ -24,6 +24,7 @@ import warnings
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from typing import Final
 
 import numpy as np
 import rasterio
@@ -37,6 +38,7 @@ from georeg.compute.device import ComputeDevice, select_device
 from georeg.gcp import Gcps, check_gcps, report_gcps
 from georeg.geometry._kernels import F32, F64
 from georeg.geometry.bias import (
+    MIN_POINTS,
     OUTLIER_THRESHOLDS,
     AdjustedRpc,
     BiasFit,
@@ -324,6 +326,8 @@ class _Tile:
 
 #: A tile is matched only if at least this share of it is covered by the image.
 MIN_VALID_SHARE = 0.1
+#: The matcher a result names when it was fitted to the operator's GCPs alone.
+GCP_ONLY: Final = "gcp"
 
 
 def _tiles(width: int, height: int, size: int, overlap: int = 0) -> list[_Tile]:
@@ -541,12 +545,16 @@ def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
     return TiePoints(lon, lat, heights.heights(lon, lat), line, samp, mx, my, score)
 
 
-def _fit(model: RpcModel, tp: TiePoints, huber_px: float) -> tuple[BiasFit, bool] | None:
-    """Affine bias, or shift-only when the affine terms cannot be fixed; None if neither."""
+def _fit(
+    model: RpcModel, tp: TiePoints, huber_px: float, *, exact: bool = False
+) -> tuple[BiasFit, bool] | None:
+    """Affine bias, or shift-only when the affine terms cannot be fixed; None if neither.
+    ``exact``: the points are all the operator's, so as few as fix the model will do."""
     for order in (BiasOrder.AFFINE, BiasOrder.SHIFT):
         try:
             fit = fit_bias(model, tp.lon, tp.lat, tp.height, tp.line, tp.samp,
-                           weights=tp.score, order=order, huber_px=huber_px)  # fmt: skip
+                           weights=tp.score, order=order, huber_px=huber_px,
+                           exact=exact)  # fmt: skip
         except ValueError:
             continue
         return fit, order is BiasOrder.SHIFT
@@ -820,7 +828,8 @@ def _register_with(
 ) -> RegisterResult:
     """:func:`register` with one matcher route."""
     scope = params.scope
-    how = (job.route.value, job.matcher, job.family)
+    # GCPs alone: the report says so (the family still picks the verifier's other one).
+    how = (job.route.value, GCP_ONLY if gcp_only else job.matcher, job.family)
     with _Run.open(how, image, ortho, heights, model, params, dev, vendor_ce90_m,
                    eros_c, le90, gcps) as run:  # fmt: skip
         params, grid = run.params, run.grid
@@ -846,8 +855,18 @@ def _register_with(
         if scope is RpcScope.AOI_FOCUS:
             w = ar.weights(train.map_x, train.map_y, params.aoi_falloff)  # type: ignore[union-attr]
             train = dataclasses.replace(train, score=train.score * w)
-        fitted = _fit(model, train, params.huber_px) if train.count else None
-        return run.grade(fitted, train, int(held.sum()), block_sets, regular, ar, dense)
+        # Only the operator's points: as few as fix the model will do, flagged.
+        exact = tp.count == 0
+        fitted = _fit(model, train, params.huber_px, exact=exact) if train.count else None
+        result = run.grade(fitted, train, int(held.sum()), block_sets, regular, ar, dense)
+        if exact and fitted is not None:
+            order = BiasOrder.SHIFT if fitted[1] else BiasOrder.AFFINE
+            if train.count < MIN_POINTS[order]:
+                note = (f"no redundancy: {train.count} control point(s) fix the "
+                        f"{order.value} model exactly, so the fit cannot show a mis-click; "
+                        "check points or the orthophoto check are its only test")  # fmt: skip
+                result = dataclasses.replace(result, warnings=(*result.warnings, note))
+        return result
 
 
 def _in_aoi(tp: TiePoints, ar: AoiRaster | None, scope: RpcScope) -> TiePoints:
@@ -885,7 +904,9 @@ def regrade(  # noqa: PLR0917 (the image and its fit)
     if params.scope is not RpcScope.IMAGE:
         raise ValueError("a joint correction is graded over the whole image")
     dev = device or select_device()
-    how = (route, matcher, MATCHERS[Route(route)][matcher].family)
+    offered = MATCHERS[Route(route)]
+    family = offered[matcher if matcher in offered else next(iter(offered))].family  # GCP_ONLY
+    how = (route, matcher, family)
     le90 = scene_dem_le90_m(heights.grid.steep_share(params.steep_grade), params)
     with _Run.open(how, image, ortho, heights, model, params, dev, vendor_ce90_m,
                    eros_c, le90, gcps) as run:  # fmt: skip

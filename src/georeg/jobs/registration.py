@@ -65,6 +65,7 @@ from georeg.parsers.rpc import (
 from georeg.parsers.rpc_dimap import RPC_XML_NAME
 from georeg.parsers.rpc_write import IMAGE_COPY, RpcFormat, check_image_copy, format_for, write_rpc
 from georeg.pipeline import (
+    GCP_ONLY,
     RegisterParams,
     RegisterResult,
     TiePoints,
@@ -199,13 +200,17 @@ class MissionTasks:
         return self._per_job(self._missions, job_id, load)
 
     def gcps(self, m: Mission, job_id: str) -> dict[str, Gcps]:
-        """The mission's GCPs, by image (none when it has no GCP file); read once per job."""
+        """The mission's GCPs, by image (none when it has no GCP file); read once per job
+        and file version: a rerun after the operator edits the file (switching a point off,
+        say) refits with the edit."""
         spec = m.gcps
         if spec is None:
             return {}
         names = [i.name for i in m.images]
-        return self._per_job(self._gcps, job_id,
-                             lambda: read_gcps(self.roots.resolve(spec.path), names))  # fmt: skip
+        path = self.roots.resolve(spec.path)
+        st = path.stat()
+        return self._per_job(self._gcps, f"{job_id}/{st.st_mtime_ns}/{st.st_size}",
+                             lambda: read_gcps(path, names))  # fmt: skip
 
     def _folders(self, m: Mission, job_id: str, image: str) -> tuple[Path, Path]:
         """The image's output folder and work folder."""
@@ -321,8 +326,9 @@ class MissionTasks:
         resolve = self.roots.resolve
         partners = _pairs_of(m.images, img)
         if route is None:
+            fitted_by = None if result.matcher == GCP_ONLY else result.matcher
             route = choose_route(_device(ctx.resource) or select_device(), result.route,
-                                 result.matcher)  # fmt: skip
+                                 fitted_by)  # fmt: skip
         with open_image(resolve(img.path)) as src:
             me = PairImage(src, model, result.band)
             for n, other in enumerate(partners):
