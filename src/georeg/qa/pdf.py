@@ -243,18 +243,20 @@ MIN_EDGES: Final = 0.02
 
 
 #: The shortest straight edge that counts towards a close-up's place, metres.
-LINE_M: Final = 15.0
+LINE_M: Final = 20.0
 
 
 def _lines_m(rgba: np.ndarray, gp: float) -> float:
-    """The length, metres, of the picture's straight edges at least LINE_M long."""
+    """How much long straight edge the picture has: the sum of the squares of the lengths
+    (metres) of its straight edges at least LINE_M long, so a track or road that crosses
+    several squares outweighs many short roof edges."""
     edges = _edges(rgba).astype(np.uint8) * 255
     lines = cv2.HoughLinesP(edges, 1, math.pi / 180, 30, minLineLength=LINE_M / gp,
                             maxLineGap=2.0 / gp)  # fmt: skip
     if lines is None:
         return 0.0
     x0, y0, x1, y1 = lines.reshape(-1, 4).T.astype(np.float64)
-    return float(np.hypot(x1 - x0, y1 - y0).sum() * gp)
+    return float(((np.hypot(x1 - x0, y1 - y0) * gp) ** 2).sum())
 
 
 def _edge_share(edges: np.ndarray, rgba: np.ndarray) -> float:
