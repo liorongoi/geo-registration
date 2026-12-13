@@ -727,7 +727,11 @@ def test_answers_are_checked(q: Orchestrator) -> None:
         q.answer(jid, qid, "3,2,1", "ana")
     free = q.ask(take(q, "c1", CPU), Ask("crs", "Which CRS?"))  # no options: any text
     q.answer(jid, free, "EPSG:2039", "ana")
-    assert q.answers(jid, "a") == {"bands": "1,2,3", "crs": "EPSG:2039"}
+    usual = dataclasses.replace(BANDS, key="rgb", free=True)  # the options, or any text
+    other = q.ask(take(q, "c1", CPU), usual)
+    assert q.questions(jid)[0].ask == usual
+    q.answer(jid, other, "5,3,2", "ana")
+    assert q.answers(jid, "a") == {"bands": "1,2,3", "crs": "EPSG:2039", "rgb": "5,3,2"}
 
 
 def test_asking_again_replaces_the_open_question(q: Orchestrator) -> None:

@@ -192,10 +192,10 @@ class Worker:
         if ctx.cancelled.is_set():
             log.info("task %s dropped: its lease was lost", lease.task_id)
         else:
-            self._settle(ctx, outcome)
+            settled = self._settle(ctx, outcome)
             if error is not None:  # not a stop (the job's stop is recorded) nor a lost lease
                 self._audit_failure(lease, error, retry)
-            if asked is not None:
+            if asked is not None and settled:  # the question exists
                 self.audit.record(self.actor, "task.ask",
                                   subject={"job_id": lease.job_id, "image": lease.image,
                                            "stage": lease.kind},
@@ -245,10 +245,14 @@ class Worker:
                 log.warning("could not renew task %s", ctx.lease.task_id, exc_info=True)
 
     @staticmethod
-    def _settle(ctx: TaskContext, report: Callable[[Lease], object]) -> None:
+    def _settle(ctx: TaskContext, report: Callable[[Lease], object]) -> bool:
+        """Report the task's outcome; whether the queue took it."""
         try:
             report(ctx.lease)
         except LeaseLostError:  # stopped or timed out meanwhile: someone else owns it now
             log.info("task %s was no longer ours to report", ctx.lease.task_id)
         except Exception:  # the queue is unreachable: the lease runs out and it is retried
             log.warning("could not report task %s", ctx.lease.task_id, exc_info=True)
+        else:
+            return True
+        return False

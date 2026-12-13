@@ -46,7 +46,16 @@ from georeg.geometry.height import HeightService
 from georeg.geometry.ortho import Band
 from georeg.geometry.ortho_export import OrthoOutput, target_crs, write_ortho
 from georeg.geometry.rpc import RpcModel
-from georeg.jobs.joint import OWN_REPORT, clear_member, keep_member, keep_pair, member, solve_once
+from georeg.jobs.joint import (
+    OWN_REPORT,
+    clear_member,
+    keep_member,
+    keep_pair,
+    leave_pair,
+    left_to,
+    member,
+    solve_once,
+)
 from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission, MissionImage, OrthoExport
 from georeg.jobs.model import Ask, Lease, Resource
 from georeg.jobs.orchestrator import Orchestrator
@@ -55,6 +64,7 @@ from georeg.jobs.worker import Handler, NeedsAnswerError, PermanentTaskError, Ta
 from georeg.matching.route import JobRoute, choose_route
 from georeg.pairs import PairImage, match_pair, pair_grid
 from georeg.parsers.metadata import (
+    SensorMetadata,
     UnknownBandsError,
     band_choices,
     image_band,
@@ -117,13 +127,29 @@ def native_rpc(image: Path, sidecar: Path | None) -> tuple[str, RpcFormat] | Non
 BANDS: Final = "bands"
 
 
-def bands_question(count: int) -> Ask:
-    """The question for an image of ``count`` bands whose colours are not known."""
+def bands_question(count: int, unusable: str | None = None) -> Ask:
+    """The question for an image of ``count`` bands whose colours are not known (asked
+    again, saying why, after an ``unusable`` answer)."""
     options, suggestion = band_choices(count)
-    return Ask(BANDS, f"The image has {count} bands, and neither the file nor its metadata "
-               "says which are red, green and blue. Which bands should be matched? Give "
-               "the red, green and blue band numbers (for example 3,2,1), or one band.",
-               options, suggestion, json.dumps({"bands": count}))  # fmt: skip
+    text = (f"The image has {count} bands, and neither the file nor its metadata says which "
+            "are red, green and blue. Which bands should be matched? Give the red, green "
+            "and blue band numbers (for example 3,2,1), or one band.")  # fmt: skip
+    if unusable is not None:
+        text = f"The answer {unusable!r} cannot be used. {text}"
+    return Ask(BANDS, text, options, suggestion, json.dumps({"bands": count}), free=True)
+
+
+def _told_band(image: Path, given: str | None) -> Band | None:
+    """The band the user's answer ``given`` names for ``image``; asks again when the image
+    cannot use it (a free answer)."""
+    if given is None:
+        return None
+    with open_image(image) as src:
+        count = src.count
+    try:
+        return image_band(count, SensorMetadata(), parse_band(given))
+    except ValueError:
+        raise NeedsAnswerError(bands_question(count, given)) from None
 
 
 def _device(resource: Resource) -> ComputeDevice | None:
@@ -256,8 +282,7 @@ class MissionTasks:
         ctx.report(0.0, "reading the image, its RPC and the heights")
         given = ctx.answer(BANDS)
         try:
-            model, band, heights = prepare(image, dem, geoid, rpc,
-                                           parse_band(given) if given else None)  # fmt: skip
+            model, band, heights = prepare(image, dem, geoid, rpc, _told_band(image, given))
         except UnknownBandsError as exc:  # ask, don't guess (FR-ASK-001)
             raise NeedsAnswerError(bands_question(exc.count)) from None
         ctx.check()
@@ -354,7 +379,13 @@ class MissionTasks:
                     gsd_m=result.gsd_m, dem_le90_m=result.dem_le90_m or 1.0,
                     relative=no_ortho)  # fmt: skip
         resolve = self.roots.resolve
-        partners = _pairs_of(m.images, img)
+        job_id = ctx.lease.job_id
+        # Its own pairs, and those an image left to it while it waited for its band answer.
+        partners = _pairs_of(m.images, img) + [
+            p for p in m.images
+            if p is not img and img in _pairs_of(m.images, p)
+            and left_to(self._folders(m, job_id, p.name)[1], img.name)
+        ]  # fmt: skip
         if route is None:
             route = choose_route(_device(ctx.resource) or select_device(), result.route,
                                  result.matcher)  # fmt: skip
@@ -367,7 +398,7 @@ class MissionTasks:
                 try:
                     their = read_rpc_text(resolve(other.rpc)) if other.rpc else read_rpc(path)
                     with open_image(path) as osrc:
-                        given = self.orchestrator.answers(ctx.lease.job_id, other.name)
+                        given = self.orchestrator.answers(job_id, other.name)
                         told = given.get(BANDS)  # the partner's own answer, if it was asked
                         band = image_band(osrc.count, read_metadata(osrc),
                                           parse_band(told) if told else None)  # fmt: skip
@@ -376,6 +407,10 @@ class MissionTasks:
                         if grid is None:
                             continue
                         keep_pair(work, other.name, match_pair(me, them, heights, grid, route))
+                except UnknownBandsError:  # it asks the user, then matches the pair itself
+                    leave_pair(work, other.name)
+                    self.orchestrator.log(job_id, f"{img.name}: the tie points with "
+                                          f"{other.name} wait for its band answer")  # fmt: skip
                 except (OSError, ValueError, RpcFormatError) as exc:  # its own task says why
                     why = f"{type(exc).__name__}: {exc}"
                     self.orchestrator.log(ctx.lease.job_id, f"{img.name}: no tie points with "

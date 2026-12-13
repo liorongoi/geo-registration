@@ -141,13 +141,15 @@ CREATE TABLE IF NOT EXISTS {s}.questions (
     options text[] NOT NULL,
     suggestion text NOT NULL,
     evidence text NOT NULL,
+    free boolean NOT NULL DEFAULT false,
     asked_at double precision NOT NULL,
     state text NOT NULL,
     answer text NOT NULL DEFAULT '',
     answered_by text NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS questions_by_image ON {s}.questions (job_id, image_idx, seq);
-CREATE INDEX IF NOT EXISTS questions_open ON {s}.questions (seq) WHERE state = 'open';
+CREATE INDEX IF NOT EXISTS questions_open ON {s}.questions (asked_at) WHERE state = 'open';
+CREATE INDEX IF NOT EXISTS questions_asked ON {s}.questions (asked_at);
 CREATE TABLE IF NOT EXISTS {s}.workers (
     name text PRIMARY KEY,
     resource text NOT NULL,
@@ -532,8 +534,8 @@ class PostgresOrchestrator:
             )
             t.run(
                 "INSERT INTO {s}.questions (id, job_id, image_idx, key, text, options, "
-                "suggestion, evidence, asked_at, state) VALUES (:id, :j, :i, :k, :text, "
-                "CAST(:o AS text[]), :sug, :ev, :at, 'open')",
+                "suggestion, evidence, free, asked_at, state) VALUES (:id, :j, :i, :k, :text, "
+                "CAST(:o AS text[]), :sug, :ev, :free, :at, 'open')",
                 id=question_id,
                 j=job_id,
                 i=image,
@@ -542,6 +544,7 @@ class PostgresOrchestrator:
                 o=list(ask.options),
                 sug=ask.suggestion,
                 ev=ask.evidence,
+                free=ask.free,
                 at=self._wall(),
             )
             # Back in its place in the queue, this try not counted: nothing went wrong.
@@ -564,7 +567,8 @@ class PostgresOrchestrator:
     def answer(self, job_id: str, question_id: str, answer: str, by: str) -> None:
         with self._txn() as t:
             rows = t.run(
-                "SELECT q.image_idx, q.key, q.text, q.options, q.suggestion, q.state, i.name "
+                "SELECT q.image_idx, q.key, q.text, q.options, q.suggestion, q.free, q.state, "
+                "i.name "
                 "FROM {s}.questions q JOIN {s}.images i ON i.job_id = q.job_id "
                 "AND i.idx = q.image_idx WHERE q.job_id = :j AND q.id = :id FOR UPDATE",
                 j=job_id,
@@ -573,10 +577,10 @@ class PostgresOrchestrator:
             if not rows:
                 self._job(t, job_id)  # an unknown job says so
                 raise UnknownJobError(f"job {job_id} has no question {question_id}")
-            image, key, text, options, suggestion, state, name = rows[0]
+            image, key, text, options, suggestion, free, state, name = rows[0]
             if state != QuestionState.OPEN.value:
                 raise JobStateError(f"question {question_id} is {state}")
-            Ask(key, text, tuple(options or ()), suggestion).check_answer(answer)
+            Ask(key, text, tuple(options or ()), suggestion, free=free).check_answer(answer)
             t.run(
                 "UPDATE {s}.questions SET state = 'answered', answer = :a, answered_by = :b "
                 "WHERE id = :id",
@@ -614,7 +618,7 @@ class PostgresOrchestrator:
                 self._job_exists(t, job_id)
             rows = t.run(
                 "SELECT q.id, q.job_id, j.owner, i.name, q.key, q.text, q.options, "
-                "q.suggestion, q.evidence, q.asked_at, q.state, q.answer, q.answered_by "
+                "q.suggestion, q.evidence, q.free, q.asked_at, q.state, q.answer, q.answered_by "
                 "FROM {s}.questions q JOIN {s}.jobs j ON j.id = q.job_id "
                 "JOIN {s}.images i ON i.job_id = q.job_id AND i.idx = q.image_idx "
                 "WHERE (CAST(:j AS text) IS NULL OR q.job_id = :j) "
@@ -623,9 +627,10 @@ class PostgresOrchestrator:
                 open=open_only,
             )
             return [
-                Question(qid, jid, owner, name, Ask(key, text, tuple(opts or ()), sug, ev),
+                Question(qid, jid, owner, name, Ask(key, text, tuple(opts or ()), sug, ev, free),
                          at, QuestionState(state), answer, by)
-                for qid, jid, owner, name, key, text, opts, sug, ev, at, state, answer, by in rows
+                for qid, jid, owner, name, key, text, opts, sug, ev, free, at, state, answer, by
+                in rows
             ]  # fmt: skip
 
     @staticmethod

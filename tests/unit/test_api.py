@@ -103,7 +103,7 @@ def test_questions_are_listed_and_answered(client: TestClient, queue: MemoryOrch
     (listed,) = client.get("/questions").json()
     assert listed == {"id": qid, "job_id": jid, "owner": "lior", "image": "img0",
                       "key": "bands", "text": ask.text, "options": ["3,2,1", "1,2,3"],
-                      "suggestion": "3,2,1", "evidence": '{"bands": 4}',
+                      "suggestion": "3,2,1", "evidence": '{"bands": 4}', "free": False,
                       "asked_at": listed["asked_at"], "state": "open", "answer": "",
                       "answered_by": ""}  # fmt: skip
     assert client.get("/questions", params={"owner": "lior"}).json() == [listed]
@@ -118,7 +118,7 @@ def test_questions_are_listed_and_answered(client: TestClient, queue: MemoryOrch
                        json={"answer": "3,2,1"}).status_code == 404  # fmt: skip
     assert client.post(f"/jobs/{jid}/questions/x", json={"answer": "3,2,1"}).status_code == 422
     assert client.get("/questions").json() == []
-    (done,) = client.get("/questions", params={"answered": True}).json()
+    (done,) = client.get("/questions", params={"include_closed": True}).json()
     assert (done["state"], done["answer"], done["answered_by"]) == ("answered", "3,2,1", "lior")
     assert client.get(f"/jobs/{jid}").json()["images"][0]["state"] == "waiting"
 

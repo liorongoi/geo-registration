@@ -173,7 +173,8 @@ def _question(q: Question) -> dict[str, Any]:
     a = q.ask
     return {"id": q.id, "job_id": q.job_id, "owner": q.owner, "image": q.image,
             "key": a.key, "text": a.text, "options": list(a.options),
-            "suggestion": a.suggestion, "evidence": a.evidence, "asked_at": q.asked_at,
+            "suggestion": a.suggestion, "evidence": a.evidence, "free": a.free,
+            "asked_at": q.asked_at,
             "state": q.state, "answer": q.answer, "answered_by": q.answered_by}  # fmt: skip
 
 
@@ -460,16 +461,19 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         log.record(ANYONE, f"job.{action}", subject={"job_id": job_id, "image": image})
 
     # Ask, don't guess (FR-ASK-001 to 005): the "needs your input" inbox and its answers.
-    # Each user sees the questions of their own jobs (FR-ASK-004); until sign-in the
-    # owner is taken from the request, as a job's is.
+    # Each user sees the questions of their own jobs (FR-ASK-004): until sign-in (Phase 3)
+    # the owner and who answers are taken from the request, as a job's owner is, and
+    # anyone on this machine may answer; sign-in will tie both to the signed-in user.
 
     @app.get("/questions")
     def questions(
         owner: Annotated[str | None, Query(pattern=_NAME)] = None,
         job_id: Annotated[str | None, Query(max_length=64)] = None,
-        answered: bool = False,
+        include_closed: bool = False,
     ) -> Response:
-        found = orchestrator.questions(job_id, open_only=not answered)
+        """Open questions, oldest first; with ``include_closed``, answered and withdrawn
+        ones too."""
+        found = orchestrator.questions(job_id, open_only=not include_closed)
         return _json([_question(q) for q in found if owner is None or q.owner == owner])
 
     @app.post("/jobs/{job_id}/questions/{question_id}", status_code=status.HTTP_204_NO_CONTENT)

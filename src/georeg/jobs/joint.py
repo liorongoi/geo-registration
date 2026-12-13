@@ -39,6 +39,8 @@ _VENDOR: Final = "vendor_rpc.txt"
 _CONTROL: Final = "control.npz"
 _META: Final = "joint.json"
 _PAIR: Final = "pair_{}.npz"
+#: A pair the image left to its partner, whose band order was not yet known.
+_LEFT: Final = "left_to_{}"
 _GOOD: Final = frozenset("ABC")
 #: Changed whenever what the block cache holds changes.
 _CACHE_FORMAT: Final = b"block cache 3\0"
@@ -94,8 +96,20 @@ def clear_member(work: Path) -> None:
     """Remove the image's part of the block (an earlier try's), and its own report."""
     for name in (OWN_REPORT, _META, _CONTROL, _VENDOR):
         (work / name).unlink(missing_ok=True)
-    for old in work.glob(_PAIR.format("*")):
-        old.unlink()
+    for pattern in (_PAIR, _LEFT):
+        for old in work.glob(pattern.format("*")):
+            old.unlink()
+
+
+def leave_pair(work: Path, other: str) -> None:
+    """Leave the pair of the image and ``other`` for ``other`` to match: it is waiting
+    for the user to say which of its bands to match."""
+    (work / _LEFT.format(other)).touch()
+
+
+def left_to(work: Path, other: str) -> bool:
+    """Whether the image of ``work`` left its pair with ``other`` for ``other`` to match."""
+    return (work / _LEFT.format(other)).exists()
 
 
 def keep_pair(work: Path, other: str, ties: PairTies) -> None:

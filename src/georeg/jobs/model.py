@@ -181,15 +181,18 @@ class Ask:
     """A question a task cannot go on without (FR-ASK-001: never choose silently).
 
     ``key`` names what the answer settles for its image (for example ``"bands"``), so the
-    task reads the answer back when it runs again; ``options`` are the choices (none: any
-    text), ``suggestion`` the app's own pick among them, and ``evidence`` what the user
-    needs to decide, as text or JSON the UI shows with the card (FR-ASK-003)."""
+    task reads the answer back when it runs again; ``options`` are the choices (none, or
+    ``free``: any text as well, the options being the usual ones), ``suggestion`` the
+    app's own pick, and ``evidence`` what the user needs to decide, as text or JSON the UI
+    shows with the card (FR-ASK-003). The task checks a free answer itself, and asks again
+    if it cannot use it."""
 
     key: str
     text: str
     options: tuple[str, ...] = ()
     suggestion: str = ""
     evidence: str = ""
+    free: bool = False
 
     def __post_init__(self) -> None:
         if not self.key or len(self.key) > MAX_OPTION:
@@ -203,7 +206,12 @@ class Ask:
             raise ValueError(f"each option has 1 to {MAX_OPTION} characters")
         if len(set(self.options)) < len(self.options):
             raise ValueError("a question's options must differ")
-        if self.suggestion and self.options and self.suggestion not in self.options:
+        if (
+            self.suggestion
+            and self.options
+            and not self.free
+            and (self.suggestion not in self.options)
+        ):
             raise ValueError("the suggestion must be one of the options")
         if len(self.suggestion) > MAX_OPTION:
             raise ValueError(f"a suggestion has at most {MAX_OPTION} characters")
@@ -211,9 +219,9 @@ class Ask:
             raise ValueError(f"a question's evidence may hold at most {MAX_EVIDENCE_BYTES} bytes")
 
     def check_answer(self, answer: str) -> None:
-        """Raise ``ValueError`` unless ``answer`` is one of the options (or, with none, a
-        text of 1 to MAX_OPTION characters)."""
-        if self.options and answer not in self.options:
+        """Raise ``ValueError`` unless ``answer`` is one of the options (or, with none or
+        ``free``, a text of 1 to MAX_OPTION characters)."""
+        if self.options and not self.free and answer not in self.options:
             raise ValueError(f"the answer must be one of: {', '.join(self.options)}")
         if not answer or len(answer) > MAX_OPTION:
             raise ValueError(f"an answer has 1 to {MAX_OPTION} characters")
