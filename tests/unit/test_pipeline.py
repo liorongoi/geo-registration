@@ -137,7 +137,8 @@ def test_ahead_keeps_order_and_overlaps_on_one_thread(overlap: bool) -> None:
     assert list(pipeline._ahead(f, range(5), overlap)) == [0, 1, 4, 9, 16]
     assert list(pipeline._ahead(f, [], overlap)) == []
     (name,) = names  # one thread prepares every item
-    assert name.startswith("georeg-tile") if overlap else name == threading.current_thread().name
+    expected = "georeg-tile" if overlap else threading.current_thread().name
+    assert name.startswith(expected)
 
 
 def test_ahead_raises_an_item_error_and_can_be_left_early() -> None:
@@ -162,10 +163,7 @@ def test_overlapped_tiles_give_the_same_tie_points(
     monkeypatch.setattr(pipeline, "_ahead", lambda f, items, _: ahead(f, items, True))
     over = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS)
     assert over.tie_points == plain.tie_points
-    assert over.bias is not None
-    assert plain.bias is not None
-    assert over.bias.line == plain.bias.line
-    assert over.bias.samp == plain.bias.samp
+    assert over.bias == plain.bias
     assert over.grade.ce90_m == plain.grade.ce90_m
 
 

@@ -398,10 +398,11 @@ def _block_mean(img: F32, k: int) -> F32:
     as GDAL's average reduction does. The shape must be a multiple of ``k``."""
     rows, cols = img.shape[0] // k, img.shape[1] // k
     blocks = img.reshape(rows, k, cols, k)
-    n = np.count_nonzero(~np.isnan(blocks), axis=(1, 3))
+    nan = np.isnan(blocks)
+    n = k * k - nan.sum(axis=(1, 3))
     # errstate, not catch_warnings: that one changes the filters of every thread.
     with np.errstate(invalid="ignore", divide="ignore"):  # all-NaN blocks
-        mean: F32 = (np.nansum(blocks, axis=(1, 3)) / n).astype(np.float32)
+        mean: F32 = (np.where(nan, 0.0, blocks).sum(axis=(1, 3)) / n).astype(np.float32)
     return mean
 
 
