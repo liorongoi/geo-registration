@@ -36,7 +36,7 @@ def _reset_lock_in_child() -> None:
     PARALLEL_LOCK = threading.Lock()
 
 
-if sys.platform != "win32":  # Windows has no fork
+if sys.platform != "win32":  # pragma: no branch (Windows has no fork)
     os.register_at_fork(after_in_child=_reset_lock_in_child)
 
 
