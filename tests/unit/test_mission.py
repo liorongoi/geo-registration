@@ -21,7 +21,7 @@ from rasterio.errors import NotGeoreferencedWarning
 from rasterio.transform import from_origin
 
 from georeg import cli
-from georeg.audit import MemoryAuditLog
+from georeg.audit import AuditLog, FileAuditLog, MemoryAuditLog
 from georeg.coordinator.api import create_app, missing_files
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
@@ -46,6 +46,7 @@ from georeg.jobs import (
     Worker,
     registration,
 )
+from georeg.jobs import mission as mission_mod
 from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission
 from georeg.jobs.registration import MissionTasks, _device, native_rpc
 from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
@@ -315,10 +316,10 @@ def _assert_model(model: RpcModel) -> None:
     assert np.hypot(got[0] - want[0], got[1] - want[1]).max() < 0.1
 
 
-def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path) -> None:
+def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path, tmp_path: Path) -> None:
     q = MemoryOrchestrator()
     job_id = _submit(q, roots)
-    audit = MemoryAuditLog()
+    audit = FileAuditLog(tmp_path / "audit.jsonl")
     _run(q, MissionTasks(q, roots, audit))
     status = q.status(job_id)
     assert status.state is JobState.DONE
@@ -334,6 +335,9 @@ def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path) -> None:
     # Embedded RPC: the standard .RPB carries the corrected RPC.
     qa = json.loads((out / "eo" / "eo_qa.json").read_text())
     assert (qa["grade"], qa["verified"], qa["matcher"]) == ("A", True, "sift")
+    # The audit log's head is anchored in the report and in the job's events, and found.
+    assert audit.anchors()[qa["audit"]["head"]] == f"job {job_id} eo"
+    assert audit.verify().anchors == 2
     assert qa["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
     assert qa["rpc_out"]["native"] is None
     assert qa["rpc_out"]["rpb"]["path"] == f"outputs:runs/{job_id}/eo/eo.RPB"
@@ -1077,3 +1081,151 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
     assert seen["roots"].names == ("inputs",)
     assert isinstance(seen["settings"], MemorySettings)  # no database: in memory
     assert sorted(seen["threads"]) == ["node1/cpu", "node1/gpu"]
+
+
+def _area(name: str, lon0: float, lat0: float, lon1: float, lat1: float) -> dict[str, Any]:
+    ring = [[lon0, lat0], [lon1, lat0], [lon1, lat1], [lon0, lat1], [lon0, lat0]]
+    return {
+        "name": name,
+        "geometry": {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {"type": "Polygon", "coordinates": [ring]},
+        },
+    }
+
+
+#: Two areas in the scene (about 420 and 300 px across), and one well outside it.
+CENTRE = _area("centre", 35.2060, 31.7670, 35.2130, 31.7730)
+CORNER = _area("corner", 35.2100, 31.7710, 35.2150, 31.7750)
+AWAY = _area("away", 36.0, 31.0, 36.1, 31.1)
+
+
+def test_an_aoi_mission_registers_each_area_of_each_image(roots: StorageRoots, share: Path) -> None:
+    """Each area of each image is its own queue entry, folder and report; scope aoi gives
+    the area's clip carrying an RPC with pixel (0, 0) at its corner, and its orthophoto."""
+    q = MemoryOrchestrator()
+    aoi = {"areas": [CENTRE, CORNER]}
+    job_id = _submit(q, roots, images=list(EO_ONLY), aoi=aoi,
+                     ortho_export={"crs": "EPSG:32636"})  # fmt: skip
+    assert [i.name for i in q.status(job_id).images] == ["eo@centre", "eo@corner"]
+    _run(q, MissionTasks(q, roots))
+    out = roots.resolve("outputs:runs") / job_id
+    for name in ("eo@centre", "eo@corner"):
+        qa = json.loads((out / name / f"{name}_qa.json").read_text())
+        assert qa["grade"] in {"A", "B"}, qa["reasons"]
+        assert qa["aoi"]["scope"] == "aoi"
+        assert qa["job"]["area"] == name.split("@")[1]
+        clip = out / name / f"{name}.tif"
+        assert qa["rpc_out"]["clip"]["path"].endswith(f"{name}/{name}.tif")
+        r0, c0, rows, cols = qa["aoi"]["crop"].values()
+        with open_image(clip) as dst, open_image(share / "inputs" / "eo.tif") as src:
+            assert (dst.height, dst.width) == (rows, cols)
+            np.testing.assert_array_equal(
+                dst.read(1), src.read(1, window=rasterio.windows.Window(c0, r0, cols, rows))
+            )
+        # The clip's RPC is the true model, moved to the clip's corner.
+        lon, lat, h = ground_points(MODEL, 400)
+        clip_model = read_rpc(clip)
+        got_l, got_s = clip_model.ground_to_image(lon, lat, h)
+        want_l, want_s = MODEL.ground_to_image(lon, lat, h)
+        inside = (want_l > r0) & (want_l < r0 + rows) & (want_s > c0) & (want_s < c0 + cols)
+        assert inside.sum() > 10
+        assert np.abs(got_l[inside] + r0 - want_l[inside]).max() < 0.3
+        assert np.abs(got_s[inside] + c0 - want_s[inside]).max() < 0.3
+        assert (out / name / f"{name}.RPB").exists()
+        assert qa["ortho_out"]["path"].endswith(f"{name}_ortho.tif")
+
+
+class _Unreadable(FileAuditLog):
+    def _anchor(self, where: str, at: float) -> str | None:
+        raise OSError("the log's disk is gone")
+
+
+@pytest.mark.parametrize("kind", ["memory", "unreadable"])
+def test_an_export_is_not_anchored_to_a_log_lost_or_unread(
+    roots: StorageRoots, share: Path, tmp_path: Path, kind: str
+) -> None:
+    """A log kept in memory dies with the process, so its head is not noted; a log that
+    cannot be read does not fail the export."""
+    q = MemoryOrchestrator()
+    audit: AuditLog = MemoryAuditLog() if kind == "memory" else _Unreadable(tmp_path / "a.jsonl")
+    job_id = _submit(q, roots, images=list(EO_ONLY))
+    _run(q, MissionTasks(q, roots, audit))
+    assert q.status(job_id).state is JobState.DONE
+    qa = json.loads((roots.resolve("outputs:runs") / job_id / "eo" / "eo_qa.json").read_text())
+    assert "audit" not in qa
+    assert audit.anchors() == {}
+
+
+def test_an_aoi_focus_mission_writes_the_rpc_files_only(roots: StorageRoots, share: Path) -> None:
+    """Scope aoi-focus: the whole image's RPC, fitted on the area; no copy of the whole image
+    for each area, and the audit names the area's entry."""
+    q, audit = MemoryOrchestrator(), MemoryAuditLog()
+    job_id = _submit(q, roots, images=list(EO_ONLY),
+                     aoi={"areas": [CENTRE], "scope": "aoi-focus"})  # fmt: skip
+    _run(q, MissionTasks(q, roots, audit=audit))
+    qa = json.loads((roots.resolve("outputs:runs") / job_id / "eo@centre" /
+                     "eo@centre_qa.json").read_text())  # fmt: skip
+    assert qa["grade"] in {"A", "B"}, qa["reasons"]
+    assert qa["rpc_out"]["image"] is None
+    assert qa["rpc_out"]["rpb"]["path"].endswith("eo@centre/eo@centre.RPB")
+    assert [e.subject["image"] for e in audit.entries(action="image.exported")] == ["eo@centre"]
+
+
+def test_an_aoi_mission_is_checked(roots: StorageRoots, share: Path) -> None:
+    def make(**kw: Any) -> Mission:
+        return Mission.model_validate(_mission(**kw))
+
+    one = {"areas": [CENTRE]}
+    m = make(images=[{"path": "inputs:eo.tif"}, {"path": "inputs:side.tif"}], aoi=one)
+    assert not m.joint  # each image on its own (Lior, 13 Dec)
+    assert [u.name for u in m.units()] == ["eo@centre", "side@centre"]
+    assert m.image("side@centre").name == "side"
+    assert m.unit("eo@centre").area == m.aoi.areas[0]  # type: ignore[union-attr]
+    for kw, match in [
+        ({"aoi": {"areas": [CENTRE, CENTRE | {"name": "CENTRE"}]}}, "area names must be"),
+        ({"aoi": one, "adjustment": "joint"}, "each image on its own"),
+        (
+            {
+                "aoi": one,
+                "ortho": None,
+                "images": [{"path": "inputs:eo.tif"}, {"path": "inputs:side.tif"}],
+            },
+            "orthophoto",
+        ),
+        (
+            {"aoi": {"areas": [CENTRE | {"geometry": {"type": "Point", "coordinates": [1, 2]}}]}},
+            "Polygon",
+        ),
+        ({"aoi": {"areas": [CENTRE | {"name": "a/b"}]}}, "pattern"),
+        ({"aoi": {"areas": []}}, "at least 1"),
+        ({"aoi": one | {"scope": "image"}}, "aoi"),
+        ({"aoi": one, "ortho": None}, "an AOI mission needs an orthophoto"),
+        (
+            {"aoi": {"areas": [_area("utm", 700000, 3500000, 700100, 3500100)]}},
+            "in degrees",
+        ),
+    ]:
+        with pytest.raises(ValidationError, match=match):
+            make(**kw)
+
+
+def test_an_aoi_missions_areas_are_capped_together(
+    roots: StorageRoots, share: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each area may be under its own cap and all of them still too much for one job."""
+    monkeypatch.setattr(mission_mod, "MAX_AREAS_BYTES", 300)
+    areas = [CENTRE | {"name": f"a{k}"} for k in range(3)]
+    with pytest.raises(ValidationError, match="over 300"):
+        Mission.model_validate(_mission(aoi={"areas": areas}))
+
+
+def test_an_area_off_the_image_fails_that_entry_only(roots: StorageRoots, share: Path) -> None:
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, images=list(EO_ONLY), aoi={"areas": [CENTRE, AWAY]})
+    _run(q, MissionTasks(q, roots))
+    states = {i.name: (i.state, i.message) for i in q.status(job_id).images}
+    assert states["eo@centre"][0] is ImageState.SUCCEEDED
+    assert states["eo@away"][0] is ImageState.FAILED
+    assert "AOI" in states["eo@away"][1]

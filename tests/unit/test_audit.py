@@ -16,6 +16,7 @@ from georeg.audit import (
     REDACTED,
     FileAuditLog,
     MemoryAuditLog,
+    anchors_in_reports,
     scrub,
     scrub_text,
     worker_actor,
@@ -278,3 +279,49 @@ def test_nothing_classified_reaches_the_log(client: TestClient, log: MemoryAudit
     host = socket.gethostname()
     if len(host) >= 3 and host != "localhost":
         assert host not in dump
+
+
+def test_anchors_are_read_from_reports(tmp_path: Path) -> None:
+    h2 = "b" * 64
+    runs = tmp_path / "runs" / "j1" / "eo"
+    runs.mkdir(parents=True)
+    (runs / "eo_qa.json").write_text(json.dumps({"audit": {"head": h2}}))
+    (runs / "old_qa.json").write_text(json.dumps({"grade": "A"}))  # from before anchors
+    (runs / "bad_qa.json").write_text("{not json")
+    (runs / "evil_qa.json").write_text(json.dumps({"audit": {"head": ["x"]}}))
+    assert anchors_in_reports([tmp_path / "runs"]) == {h2: "eo_qa.json"}
+    assert anchors_in_reports([runs / "eo_qa.json"]) == {h2: "eo_qa.json"}
+    with pytest.raises(ValueError, match="no such report or folder: outptus"):
+        anchors_in_reports([tmp_path / "outptus"])  # a typo must not pass as "0 anchors"
+
+
+def test_the_command_checks_the_reports_anchors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "audit.jsonl"
+    log = FileAuditLog(path)
+    log.record("lior", "job.submit")
+    qa = tmp_path / "eo_qa.json"
+    qa.write_text(json.dumps({"audit": {"head": log.head()}}))
+    assert main(["audit-verify", "--audit-file", str(path), "--reports", str(qa)]) == 0
+    assert "1 anchors found" in capsys.readouterr().out
+    path.unlink()  # the whole log written again from the start
+    FileAuditLog(path).record("lior", "job.submit")
+    assert main(["audit-verify", "--audit-file", str(path), "--reports", str(tmp_path)]) == 2
+    assert "eo_qa.json (anchor" in capsys.readouterr().out
+
+
+def test_the_api_checks_the_anchors_the_store_keeps(tmp_path: Path) -> None:
+    log = FileAuditLog(tmp_path / "audit.jsonl")
+    client = TestClient(api.create_app(MemoryOrchestrator(), audit=log),
+                        base_url="http://127.0.0.1:8000")  # fmt: skip
+    client.post("/jobs", json=_job()).raise_for_status()
+    assert log.anchor("job j1 eo") == log.head()
+    check = client.get("/audit/verify").json()
+    assert (check["intact"], check["anchors"]) == (True, 1)
+    anchors = tmp_path / "audit_anchors.jsonl"  # a head this log never held
+    with anchors.open("a") as f:
+        f.write(json.dumps({"hash": "c" * 64, "where": "job j2 eo", "at": 0}) + "\n")
+    check = client.get("/audit/verify").json()
+    assert (check["intact"], check["broken_at"]) == (False, "job j2 eo (anchor cccccccccccc)")
+    assert log.entries()[0].outcome == "failed"

@@ -634,7 +634,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         check = log.verify()
         log.record(ANYONE, "audit.verify", "ok" if check.intact else "failed",
                    detail={"entries": check.entries, "intact": check.intact,
-                           "broken_at": check.broken_at})  # fmt: skip
+                           "broken_at": check.broken_at,
+                           "anchors": check.anchors})  # fmt: skip
         return dataclasses.asdict(check)
 
     mount_web(app, basemaps=basemaps)
