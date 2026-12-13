@@ -42,6 +42,7 @@ jobs:
     name: Build, install and uninstall the MSI
     if: github.event.action != 'labeled' || github.event.label.name == 'gate'
     runs-on: windows-latest
+    # The gate's condition, twice (timeout-minutes cannot read env): keep the two alike.
     timeout-minutes: ${{ (inputs.gate || contains(github.event.pull_request.labels.*.name, 'gate')) && 300 || 60 }}
     env:
       GATE: ${{ (inputs.gate || contains(github.event.pull_request.labels.*.name, 'gate')) && 'C:\gate' || '' }}
@@ -143,18 +144,9 @@ jobs:
       - name: The gate's mission through the installed services' API
         if: ${{ env.GATE != '' }}
         run: |
-          $report = "$env:RUNNER_TEMP\gate-report.json"
-          uv run --no-dev georeg gate run $env:GATE --url http://127.0.0.1:8000 --report $report | Out-Null
-          $code = $LASTEXITCODE
-          if (-not (Test-Path $report)) {
-            "Gate: no report (gate run exited with $code)" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-            throw "the gate did not finish"
-          }
-          $r = Get-Content $report -Raw | ConvertFrom-Json
-          "Gate: passed $($r.passed), $($r.succeeded) of $($r.images) images in $($r.seconds) s, " +
-            "exports from $($r.first_export_s) s to $($r.last_export_s) s, " +
-            "worst CE90 against the truth $($r.worst_error_p90_m) m" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-          if ($code -ne 0) { throw "the gate failed" }
+          uv run --no-dev georeg gate run $env:GATE --url http://127.0.0.1:8000 `
+            --report "$env:RUNNER_TEMP\gate-report.json" --summary $env:GITHUB_STEP_SUMMARY | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "the gate failed or did not finish ($LASTEXITCODE)" }
       - name: Uninstall
         run: |
           $msi = (Get-ChildItem build/windows -Filter "georeg-*.msi").FullName

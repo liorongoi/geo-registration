@@ -59,11 +59,11 @@ jobs:
           python-version: "3.12"
       - run: uv sync
       - name: Fetch matcher weights (checksums pinned in weights.toml)
-        run: uv run georeg-data fetch src/georeg/matching/weights.toml --root ~/georeg-weights
+        run: uv run georeg-data fetch src/georeg/matching/weights.toml --root ~/georeg-weights  # as GEOREG_WEIGHTS (the shell expands ~ here only)
       - name: Make the mission
         run: |
-          echo "GATE=$RUNNER_TEMP/gate" >> "$GITHUB_ENV"
-          GATE="$RUNNER_TEMP/gate"
+          export GATE="$RUNNER_TEMP/gate"
+          echo "GATE=$GATE" >> "$GITHUB_ENV"
           rm -rf "$GATE"
           uv run georeg gate make "$GATE" --images "$IMAGES"
       - name: Start the coordinator with this machine's workers
@@ -81,23 +81,7 @@ jobs:
       - name: Run the mission through the API
         run: |
           uv run georeg gate run "$GATE" --url http://127.0.0.1:8700 \
-            --report "$RUNNER_TEMP/gate-report.json" > /dev/null
-      - name: Summary
-        if: always()
-        run: |
-          uv run python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
-          import json, os, pathlib
-          p = pathlib.Path(os.environ["RUNNER_TEMP"], "gate-report.json")
-          if not p.exists():
-              print("No report: the run did not finish.")
-          else:
-              r = json.loads(p.read_text())
-              keys = ("passed", "state", "images", "succeeded", "seconds", "first_export_s",
-                      "last_export_s", "grades", "worst_error_p90_px")
-              print("| | |\n|---|---|")
-              for k in keys:
-                  print(f"| {k} | {r[k]} |")
-          EOF
+            --report "$RUNNER_TEMP/gate-report.json" --summary "$GITHUB_STEP_SUMMARY" > /dev/null
       - name: Stop the coordinator
         if: always()
         run: |

@@ -257,15 +257,22 @@ def photograph(models: Sequence[RpcModel], height: float, seed: int = 0) -> list
     lon0 = min(float(g.lon.min()) for g in grounds)
     lat0 = max(float(g.lat.max()) for g in grounds)
     east = M_PER_DEG * np.cos(np.radians(lat0))  # metres per degree east; 1 m ground pixels
-    px = np.arange(float(side))
-
-    def upsample(v: F64) -> F32:  # bilinear, from the nodes to every pixel, in float64
-        across = np.stack([np.interp(px, nodes, row) for row in v.reshape(k, k)])
-        return np.stack([np.interp(px, nodes, col) for col in across.T], axis=1).astype(np.float32)
-
-    cols = [upsample((g.lon - lon0) * east) for g in grounds]
-    rows = [upsample((lat0 - g.lat) * M_PER_DEG) for g in grounds]
+    cols = [upsample_nodes((g.lon - lon0) * east, nodes, side) for g in grounds]
+    rows = [upsample_nodes((lat0 - g.lat) * M_PER_DEG, nodes, side) for g in grounds]
     size = (int(max(r.max() for r in rows)) + 2, int(max(c.max() for c in cols)) + 2)
     ground = (1000.0 + 400.0 * texture(size, seed)).astype(np.float32)
     return [np.asarray(cv2.remap(ground, c, r, cv2.INTER_LINEAR), np.float32)
             for c, r in zip(cols, rows, strict=True)]  # fmt: skip
+
+
+def upsample_nodes(values: F64, nodes: F64, side: int) -> F32:
+    """Bilinear interpolation of ``values`` (``nodes`` x ``nodes``, at those pixel
+    positions on both axes, flattened) to every pixel of a ``side`` x ``side`` image."""
+    k = nodes.size
+    px = np.arange(float(side))
+    i = np.clip(np.searchsorted(nodes, px, "right") - 1, 0, k - 2)
+    f = (px - nodes[i]) / (nodes[i + 1] - nodes[i])
+    v = values.reshape(k, k)
+    across = v[:, i] * (1.0 - f) + v[:, i + 1] * f  # (k, side): along each node row
+    out = across[i] * (1.0 - f)[:, np.newaxis] + across[i + 1] * f[:, np.newaxis]
+    return out.astype(np.float32)

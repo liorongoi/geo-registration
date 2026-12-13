@@ -24,7 +24,8 @@ import math
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -38,8 +39,10 @@ from rasterio.transform import Affine, from_origin
 from rasterio.warp import transform as warp
 from rasterio.windows import Window
 
-from georeg.geometry.rpc import RpcModel
-from georeg.geometry.synthetic import square_scene, synthetic_block
+from georeg.geometry.rpc import RpcModel, corners_to_ground
+from georeg.geometry.synthetic import square_scene, synthetic_block, upsample_nodes
+from georeg.jobs.model import JOB_ACTIVE
+from georeg.pairs import utm_crs
 from georeg.parsers.rpc import rpc_to_gdal_metadata
 from georeg.parsers.rpc_write import parse_rpb, rpc_to_rpb
 
@@ -59,7 +62,6 @@ MAX_ROW_DEG: Final = 4.0
 #: Polls of the job that may fail in a row (the coordinator restarting, a busy moment)
 #: before ``follow`` gives up: ten minutes at one a second.
 MAX_FAILED_POLLS: Final = 600
-_ENDED: Final = frozenset({"done", "failed", "stopped"})
 
 
 # ---------------------------------------------------------------------------- make
@@ -112,10 +114,9 @@ class _Grid:
 
 
 def _ortho_grid(models: list[RpcModel]) -> _Grid:
-    """A 1 m UTM grid over every image's ground (its edges, projected), 200 m to spare."""
+    """A 1 m UTM grid over every image's ground, with 200 m to spare."""
     lon, lat = _footprints(models)
-    zone = int((float(lon.mean()) + 180.0) // 6.0) + 1
-    crs = CRS.from_epsg(32600 + zone)
+    crs = utm_crs(float(lon.mean()), float(lat.mean()))
     x, y = warp(CRS.from_epsg(4326), crs, lon.tolist(), lat.tolist())
     x0, y1 = math.floor(min(x)) - 200, math.ceil(max(y)) + 200
     width, height = math.ceil(max(x)) + 200 - x0, y1 - (math.floor(min(y)) - 200)
@@ -123,17 +124,10 @@ def _ortho_grid(models: list[RpcModel]) -> _Grid:
 
 
 def _footprints(models: list[RpcModel]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """The ground (lon, lat) of every image's edges, every tenth of a side."""
-    t = np.linspace(0.0, 1.0, 11)
-    edge = np.concatenate([t, np.ones(11), t[::-1], np.zeros(11)])
-    other = np.concatenate([np.zeros(11), t, np.ones(11), t[::-1]])
-    lons, lats = [], []
-    for m in models:
-        side = 2.0 * m.line_scale
-        g = m.image_to_ground(edge * side, other * side, np.full(edge.size, HEIGHT_M))
-        lons.append(g.lon)
-        lats.append(g.lat)
-    return np.concatenate(lons), np.concatenate(lats)
+    """The ground (lon, lat) of every image's corners (outer edges) and centre."""
+    rings = [corners_to_ground(m, (round(2 * m.line_scale),) * 2, [HEIGHT_M], edges=True)
+             for m in models]  # fmt: skip
+    return np.concatenate([r[0] for r in rings]), np.concatenate([r[1] for r in rings])
 
 
 def _write_ortho(path: Path, grid: _Grid, seed: int) -> None:
@@ -143,12 +137,12 @@ def _write_ortho(path: Path, grid: _Grid, seed: int) -> None:
 
     def noise(k: int) -> NDArray[np.float32]:
         rng = np.random.default_rng([seed, k + 1])  # k from -1
-        return rng.normal(0.0, 1.0, (grid.height + 2 * _MARGIN, _CHUNK)).astype(np.float32)
+        return rng.standard_normal((grid.height + 2 * _MARGIN, _CHUNK), np.float32)
 
     profile = {"driver": "GTiff", "width": grid.width, "height": grid.height, "count": 1,
                "dtype": "uint16", "crs": grid.crs, "transform": grid.transform,
                "tiled": True, "blockxsize": 512, "blockysize": 512, "compress": "deflate",
-               "predictor": 2, "BIGTIFF": "IF_SAFER"}  # fmt: skip
+               "predictor": 2, "num_threads": "ALL_CPUS", "BIGTIFF": "IF_SAFER"}  # fmt: skip
     chunks = math.ceil(grid.width / _CHUNK)
     with rasterio.open(path, "w", **profile) as dst:
         here, after = noise(-1), noise(0)
@@ -197,24 +191,17 @@ def _write_image(
     c0, r0 = int(np.floor(col.min())) - 2, int(np.floor(row.min())) - 2
     c1, r1 = int(np.ceil(col.max())) + 3, int(np.ceil(row.max())) + 3
     window = Window(c0, r0, c1 - c0, r1 - r0)
-    src = ortho.read(1, window=window).astype(np.float32)
-    px = np.arange(float(side))
-    k = nodes.size
-
-    def upsample(v: NDArray[np.float64]) -> NDArray[np.float32]:
-        across = np.stack([np.interp(px, nodes, r) for r in v.reshape(k, k)])
-        return np.stack([np.interp(px, nodes, c) for c in across.T], axis=1).astype(np.float32)
-
+    src = ortho.read(1, window=window, out_dtype="float32")
     # The orthophoto's pixel (c, r) is centred at c + 0.5, r + 0.5 of its transform.
-    cols, rows = upsample(col - c0 - 0.5), upsample(row - r0 - 0.5)
+    cols = upsample_nodes(col - c0 - 0.5, nodes, side)
+    rows = upsample_nodes(row - r0 - 0.5, nodes, side)
     data = np.asarray(cv2.remap(src, cols, rows, cv2.INTER_LINEAR), np.float32)
-    data += np.random.default_rng(int(true.lon_off * 1e6)).normal(
-        0.0, 4.0, data.shape
-    )  # sensor noise
+    noise = np.random.default_rng(int(true.lon_off * 1e6)).standard_normal(data.shape, np.float32)
+    data += 4.0 * noise  # the sensor's
     out = np.clip(data, 0, 65535).astype(np.uint16)
     with rasterio.open(path, "w", driver="GTiff", width=side, height=side, count=1,
                        dtype="uint16", tiled=True, blockxsize=512, blockysize=512,
-                       compress="deflate", predictor=2,
+                       compress="deflate", predictor=2, num_threads="ALL_CPUS",
                        rpcs=RPC.from_gdal(rpc_to_gdal_metadata(vendor))) as dst:  # fmt: skip
         dst.write(out, 1)
 
@@ -222,12 +209,14 @@ def _write_image(
 # ----------------------------------------------------------------------------- run
 
 
-Getter = Callable[[str], Any]
-Poster = Callable[[str, dict[str, Any]], Any]
+#: A call of the coordinator's API: ``api(path)`` GETs, ``api(path, body)`` POSTs JSON.
+Api = Callable[..., Any]
 
 
-def http(url: str) -> tuple[Getter, Poster]:
-    """GET and POST of JSON on the coordinator at ``url`` (http or https only)."""
+def http(url: str) -> Api:
+    """The JSON API of the coordinator at ``url`` (http or https only). A refusal (4xx)
+    is a ValueError with the API's reason; a server error (5xx) an OSError, as an
+    unreachable coordinator is: :func:`follow` waits those out."""
     if not url.startswith(("http://", "https://")):
         raise ValueError(f"{url}: give the coordinator's http:// or https:// address")
     base = url.rstrip("/")
@@ -241,22 +230,14 @@ def http(url: str) -> tuple[Getter, Poster]:
                 return json.loads(r.read() or b"null")
         except urllib.error.HTTPError as exc:  # the API's reason, which a user can act on
             detail = exc.read(64_000).decode(errors="replace")
-            raise ValueError(
-                f"{req.get_method()} {path}: {exc.code} {exc.reason}: {detail}"
-            ) from None
+            text = f"{req.get_method()} {path}: {exc.code} {exc.reason}: {detail}"
+            raise (OSError if exc.code >= 500 else ValueError)(text) from None
 
-    def get(path: str) -> Any:
-        return call(path)
-
-    def post(path: str, body: dict[str, Any]) -> Any:
-        return call(path, body)
-
-    return get, post
+    return call
 
 
 def follow(
-    get: Getter,
-    post: Poster,
+    api: Api,
     mission: dict[str, Any],
     *,
     poll_s: float = 1.0,
@@ -266,14 +247,14 @@ def follow(
 ) -> dict[str, Any]:
     """Submit ``mission``, follow its job to its end; the job's last status, with
     ``timeline``: for each image, the seconds from submission when it was first seen at
-    each stage (``stage:register`` ...) and in each end state (``succeeded`` ...)."""
+    each stage (``stage:0`` for the first ...) and in each state (``succeeded`` ...)."""
     t0 = clock()
-    job_id: str = post("/missions", mission)["job_id"]
+    job_id: str = api("/missions", mission)["job_id"]
     timeline: dict[str, dict[str, float]] = {}
     failed = 0
     while True:
         try:
-            job: dict[str, Any] = get(f"/jobs/{job_id}")
+            job: dict[str, Any] = api(f"/jobs/{job_id}")
         except OSError:  # unreachable for a moment: try again, up to a point
             failed += 1
             if failed > MAX_FAILED_POLLS:
@@ -286,16 +267,14 @@ def follow(
             seen = timeline.setdefault(image["name"], {})
             for key in (f"stage:{image['stage']}", image["state"]):
                 seen.setdefault(key, now)
-        if job["state"] in _ENDED:
+        if job["state"] not in JOB_ACTIVE:
             return job | {"timeline": timeline, "seconds": now}
         if now > timeout_s:
             raise TimeoutError(f"job {job_id} still {job['state']} after {now:.0f} s")
         sleep(poll_s)
 
 
-def check(
-    job: dict[str, Any], output: Path, truth: Path | None = None, target_m: float = 3.0
-) -> dict[str, Any]:
+def check(job: dict[str, Any], output: Path, truth: Path | None, target_m: float) -> dict[str, Any]:
     """What the gate asks of a finished ``job`` whose mission wrote to ``output`` (the
     mission's output folder): every image succeeded, with its QA JSON and corrected RPC.
     With ``truth`` (the make step's models), the 90th percentile over each image of its
@@ -336,18 +315,11 @@ def check(
         "seconds": job["seconds"],
         "first_export_s": exports[0] if exports else None,
         "last_export_s": exports[-1] if exports else None,
-        "grades": _count(r.get("grade") for r in images.values()),
+        "grades": dict(sorted(Counter(str(r.get("grade")) for r in images.values()).items())),
         "target_ce90_m": target_m,
         "worst_error_p90_m": max(errors, default=None),
         "per_image": {n: r | {"timeline": timeline.get(n, {})} for n, r in images.items()},
     }
-
-
-def _count(values: Iterator[Any]) -> dict[str, int]:
-    out: dict[str, int] = {}
-    for v in values:
-        out[str(v)] = out.get(str(v), 0) + 1
-    return dict(sorted(out.items()))
 
 
 def _error_p90(true: RpcModel, corrected: RpcModel) -> float:
@@ -359,3 +331,10 @@ def _error_p90(true: RpcModel, corrected: RpcModel) -> float:
     g = true.image_to_ground(line, samp, np.full(line.size, HEIGHT_M))
     cl, cs = corrected.ground_to_image(g.lon, g.lat, np.full(line.size, HEIGHT_M))
     return float(np.percentile(np.hypot(cl - line, cs - samp), 90))
+
+
+def summary(report: dict[str, Any]) -> str:
+    """The report's totals as a Markdown table (for a CI run's summary page)."""
+    keys = ("passed", "state", "images", "succeeded", "seconds", "first_export_s",
+            "last_export_s", "grades", "target_ce90_m", "worst_error_p90_m")  # fmt: skip
+    return "| gate | |\n|---|---|\n" + "".join(f"| {k} | {report[k]} |\n" for k in keys)

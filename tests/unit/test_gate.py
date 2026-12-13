@@ -100,11 +100,13 @@ def test_follow_times_each_image_until_the_job_ends() -> None:
     posted: list[tuple[str, dict[str, Any]]] = []
     ticks = iter(range(100))
 
-    def post(path: str, body: dict[str, Any]) -> dict[str, str]:
+    def api(path: str, body: dict[str, Any] | None = None) -> Any:
+        if body is None:
+            return next(script)
         posted.append((path, body))
         return {"job_id": "j1"}
 
-    job = gate.follow(lambda _: next(script), post, {"owner": "x"},
+    job = gate.follow(api, {"owner": "x"},
                       clock=lambda: float(next(ticks)), sleep=lambda _: None)  # fmt: skip
     assert posted == [("/missions", {"owner": "x"})]
     assert job["state"] == "done"
@@ -117,8 +119,8 @@ def test_follow_times_each_image_until_the_job_ends() -> None:
 def test_follow_gives_up_after_its_timeout() -> None:
     ticks = iter(range(100))
     with pytest.raises(TimeoutError, match="still running"):
-        gate.follow(lambda _: _status("running", []), lambda *_: {"job_id": "j1"}, {},
-                    timeout_s=2, clock=lambda: float(next(ticks)),
+        gate.follow(lambda _, body=None: {"job_id": "j1"} if body else _status("running", []),
+                    {}, timeout_s=2, clock=lambda: float(next(ticks)),
                     sleep=lambda _: None)  # fmt: skip
 
 
@@ -136,7 +138,7 @@ def _finished(made: Path, out: Path, *, fix: bool = True) -> dict[str, Any]:
 
 
 def test_check_passes_corrected_outputs(made: Path, tmp_path: Path) -> None:
-    report = gate.check(_finished(made, tmp_path), tmp_path, made / "truth")
+    report = gate.check(_finished(made, tmp_path), tmp_path, made / "truth", 3.0)
     assert report["passed"]
     assert (report["succeeded"], report["grades"]) == (2, {"A": 2})
     assert (report["first_export_s"], report["last_export_s"]) == (8.0, 9.0)
@@ -148,10 +150,10 @@ def test_check_passes_corrected_outputs(made: Path, tmp_path: Path) -> None:
 
 def test_check_fails_an_uncorrected_or_missing_output(made: Path, tmp_path: Path) -> None:
     job = _finished(made, tmp_path, fix=False)
-    assert not gate.check(job, tmp_path, made / "truth")["passed"]
-    assert gate.check(job, tmp_path)["passed"]  # without the truth, only the files count
+    assert not gate.check(job, tmp_path, made / "truth", 3.0)["passed"]
+    assert gate.check(job, tmp_path, None, 3.0)["passed"]  # without the truth, only the files count
     (tmp_path / "j1" / "img000" / "img000_qa.json").unlink()
-    report = gate.check(job, tmp_path)
+    report = gate.check(job, tmp_path, None, 3.0)
     assert not report["passed"]
     assert report["per_image"]["img000"]["qa"] is False
 
@@ -162,42 +164,47 @@ def test_follow_rides_out_a_coordinator_that_is_away_for_a_while(
     monkeypatch.setattr(gate, "MAX_FAILED_POLLS", 2)
     answers: list[Any] = [OSError("reset"), OSError("reset"), _status("done", [])]
 
-    def get(_: str) -> Any:
+    def api(_: str, body: Any = None) -> Any:
+        if body is not None:
+            return {"job_id": "j1"}
         a = answers.pop(0)
         if isinstance(a, Exception):
             raise a
         return a
 
     ticks = iter(range(100))
-    job = gate.follow(get, lambda *_: {"job_id": "j1"}, {},
+    job = gate.follow(api, {"x": 1},
                       clock=lambda: float(next(ticks)), sleep=lambda _: None)  # fmt: skip
     assert job["state"] == "done"
     answers[:] = [OSError("reset")] * 3
     with pytest.raises(OSError, match="reset"):
-        gate.follow(get, lambda *_: {"job_id": "j1"}, {},
+        gate.follow(api, {"x": 1},
                     clock=lambda: float(next(ticks)), sleep=lambda _: None)  # fmt: skip
 
 
-def test_the_apis_refusal_is_shown(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("code", "error"), [(422, ValueError), (503, OSError)])
+def test_the_apis_refusal_is_shown(
+    monkeypatch: pytest.MonkeyPatch, code: int, error: type[Exception]
+) -> None:
+    """A refusal ends the run with the API's reason; a server error is waited out."""
     import io  # noqa: PLC0415
     import urllib.error  # noqa: PLC0415
 
     def refuse(req: Any, timeout: float) -> Any:
         body = io.BytesIO(b'{"detail": ["inputs:img000.tif: no such file"]}')
-        raise urllib.error.HTTPError(req.full_url, 422, "Unprocessable", {}, body)  # type: ignore[arg-type]
+        raise urllib.error.HTTPError(req.full_url, code, "No", {}, body)  # type: ignore[arg-type]
 
     monkeypatch.setattr(gate.urllib.request, "urlopen", refuse)
-    _, post = gate.http("http://127.0.0.1:8000")
-    with pytest.raises(ValueError, match=r"POST /missions: 422 .*img000.tif: no such file"):
-        post("/missions", {})
+    api = gate.http("http://127.0.0.1:8000")
+    with pytest.raises(error, match=rf"POST /missions: {code} .*img000.tif: no such file"):
+        api("/missions", {})
 
 
 def test_http_takes_only_web_addresses() -> None:
     with pytest.raises(ValueError, match="http"):
         gate.http("file:///etc/passwd")
-    get, _ = gate.http("http://127.0.0.1:9/")
     with pytest.raises(OSError, match="refused"):
-        get("/health")
+        gate.http("http://127.0.0.1:9/")("/health")
 
 
 def test_the_cli(made: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -210,12 +217,15 @@ def test_the_cli(made: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert cli.main(both) == 1
     out = tmp_path / "out"
     job = _finished(made, out)
-    monkeypatch.setattr(gate, "http", lambda url: (None, None))
-    monkeypatch.setattr(gate, "follow", lambda get, post, body, poll_s: job)
-    report = tmp_path / "report.json"
+    monkeypatch.setattr(gate, "http", lambda url: None)
+    monkeypatch.setattr(gate, "follow", lambda api, body, poll_s: job)
+    report, summary = tmp_path / "report.json", tmp_path / "summary.md"
+    summary.write_text("earlier steps\n")
     argv = ["gate", "run", "--mission", str(made / "mission.json"), "--output", str(out)]
-    assert cli.main([*argv, "--report", str(report)]) == 0
+    assert cli.main([*argv, "--report", str(report), "--summary", str(summary)]) == 0
     assert json.loads(report.read_text())["passed"]
+    assert summary.read_text().startswith("earlier steps\n| gate | |")
+    assert "| passed | True |" in summary.read_text()
     (out / "j1" / "img001" / "img001.RPB").unlink()
     assert cli.main(argv) == 2
 
