@@ -67,7 +67,10 @@ export function App() {
                 owner={draft.owner}
                 sketch={sketch}
                 drawing={drawing}
-                onExtent={(extent) => setDraft((d) => ({ ...d, extent }))}
+                onExtent={(extent) => {
+                  setDraft((d) => ({ ...d, extent }));
+                  if (extent !== "aoi") setDrawing(false);
+                }}
                 onPick={pick}
                 onSketch={(s) => {
                   setSketch(s);
@@ -100,8 +103,8 @@ export function App() {
             ortho={draft.ortho}
             aois={draft.extent === "aoi" ? aois : []}
             aoiId={draft.aoiId}
-            sketch={sketch?.polygons ?? null}
-            drawing={drawing}
+            sketch={draft.extent === "aoi" ? (sketch?.polygons ?? null) : null}
+            drawing={draft.extent === "aoi" && drawing}
             onImageBoxes={setImageBoxes}
             onPickAoi={pick}
             onSketch={(polygons) => {

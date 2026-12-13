@@ -271,3 +271,34 @@ def list_folder(ctx: BenchContext) -> Workload:
         tmp.cleanup()
 
     return Workload(run, items=calls, unit="requests", close=done, params={"files": files})
+
+
+@register(
+    "coordinator.list_aois",
+    "GET /aois on a library of 200 AOIs of 500 corners each, through the HTTP app.",
+)
+def list_aois(ctx: BenchContext) -> Workload:
+    import math  # noqa: PLC0415
+
+    from fastapi.testclient import TestClient  # noqa: PLC0415 (server-side only)
+
+    from georeg.aoi_library import Aoi, MemoryAoiLibrary  # noqa: PLC0415
+    from georeg.coordinator.api import create_app  # noqa: PLC0415
+
+    n = 20 if ctx.quick else 200
+    calls = 5 if ctx.quick else 50
+    library = MemoryAoiLibrary()
+    for k in range(n):
+        ring = [(35 + k * 0.01 + 0.004 * math.cos(a / 80), 31.7 + 0.004 * math.sin(a / 80))
+                for a in range(500)]  # fmt: skip
+        library.add(Aoi(name=f"area {k}", polygons=[[[*ring, ring[0]]]]), "bench")
+    client = TestClient(
+        create_app(MemoryOrchestrator(), aois=library), base_url="http://127.0.0.1:8000"
+    )
+
+    def run() -> object:
+        for _ in range(calls):
+            client.get("/aois").raise_for_status()
+        return calls
+
+    return Workload(run, items=calls, unit="requests", close=client.close, params={"aois": n})

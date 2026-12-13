@@ -139,6 +139,7 @@ export function MapView(props: Props) {
     });
     m.getViewport()?.addEventListener("pointerleave", () => setCursor(null));
     m.on("singleclick", (e) => {
+      if (draw.current) return; // a click while drawing adds a corner, it picks nothing
       m.forEachFeatureAtPixel(e.pixel, (f) => {
         const id = f.get("aoi") as string | undefined;
         if (id) calls.current.onPickAoi(id);
@@ -185,6 +186,7 @@ export function MapView(props: Props) {
     const source = outlines.current;
     if (!paths.length) {
       source.clear();
+      calls.current.onImageBoxes([]);
       return;
     }
     let live = true;
@@ -220,14 +222,19 @@ export function MapView(props: Props) {
             .fit(extent, { padding: [48, 48, 48, 48], maxZoom: 16, duration: 300 });
         }
       },
-      (e: Error) => live && setLacking({ key, list: [["", e.message]] }),
+      (e: Error) => {
+        if (!live) return;
+        setLacking({ key, list: [["", e.message]] });
+        calls.current.onImageBoxes([]);
+      },
     );
     return () => {
       live = false;
     };
   }, [key, ortho]);
 
-  // The AOIs offered, and the one picked.
+  // The AOIs offered, and the one picked; the view goes to it when the pick changes.
+  const fitted = useRef<string | undefined>(undefined);
   useEffect(() => {
     const source = areas.current;
     source.clear();
@@ -241,19 +248,25 @@ export function MapView(props: Props) {
     );
     const picked = source.getFeatures().find((f) => f.get("aoi") === aoiId);
     const extent = picked?.getGeometry()?.getExtent();
-    if (extent && map.current) {
+    const fresh = fitted.current !== aoiId;
+    fitted.current = picked ? aoiId : undefined;
+    if (fresh && extent && map.current) {
       map.current.getView().fit(extent, { padding: [64, 64, 64, 64], maxZoom: 17, duration: 300 });
     }
   }, [aois, aoiId]);
 
-  // The AOI being drawn or imported, editable by its corners.
+  // The AOI being drawn or imported, editable by its corners; the view goes to it when it
+  // appears, not after each corner moved.
+  const hadSketch = useRef(false);
   useEffect(() => {
     const source = sketched.current;
     source.clear();
+    const fresh = !hadSketch.current;
+    hadSketch.current = !!sketch;
     if (!sketch) return;
     source.addFeature(new Feature(toMap(sketch)));
     const extent = source.getExtent();
-    if (extent && map.current) {
+    if (fresh && extent && map.current) {
       map.current.getView().fit(extent, { padding: [64, 64, 64, 64], maxZoom: 17, duration: 300 });
     }
   }, [sketch]);
@@ -268,6 +281,8 @@ export function MapView(props: Props) {
       if (g instanceof Polygon) calls.current.onSketch(toLonLatPolygons(g));
     });
     const keys = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (el?.closest?.("input, textarea, select, [contenteditable='true']")) return;
       if (e.key === "Escape") calls.current.onCancelDraw();
       if (e.key === "Backspace" || (e.key === "z" && (e.ctrlKey || e.metaKey))) d.removeLastPoint();
     };
@@ -311,6 +326,21 @@ export function MapView(props: Props) {
           <option value="none">{t("map.noBasemap")}</option>
         </select>
       </div>
+      {drawing && (
+        <div className="draw-bar" role="status">
+          <span>{t("area.drawing")}</span>
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => draw.current?.removeLastPoint()}
+          >
+            {t("area.undo")}
+          </button>
+          <button type="button" className="btn small" onClick={() => props.onCancelDraw()}>
+            {t("area.cancel")}
+          </button>
+        </div>
+      )}
       {!wanted.length && <p className="map-hint">{t("map.empty")}</p>}
       {missing.length > 0 && (
         <div className="map-missing" role="status">

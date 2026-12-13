@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 
 import pytest
@@ -33,10 +34,10 @@ def test_aois_are_kept_newest_first_and_removed(library: AoiLibrary) -> None:
     new = library.add(_aoi("port", SQUARE, SQUARE, source_crs="EPSG:2039"), "dana")
     kept = library.aois()
     assert [k.id for k in kept] == [new, old]
-    assert kept[1].aoi.description == "the walls"
-    assert kept[0].aoi.source_crs == "EPSG:2039"
+    assert json.loads(kept[1].json_text())["description"] == "the walls"
+    assert json.loads(kept[0].json_text())["source_crs"] == "EPSG:2039"
     assert (kept[0].created_by, kept[0].created_at) == ("dana", 1000.0)
-    assert kept[0].as_json()["box"] == (35.2, 31.7, 35.3, 31.8)
+    assert json.loads(kept[0].json_text())["box"] == [35.2, 31.7, 35.3, 31.8]
     assert library.remove(old)
     assert not library.remove(old)
     assert [k.id for k in library.aois()] == [new]

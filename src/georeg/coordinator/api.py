@@ -484,7 +484,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     @app.get("/aois")
     def aoi_list() -> Response:
-        return _json([k.as_json() for k in areas.aois()])
+        text = ",".join(k.json_text() for k in areas.aois())
+        return Response(f"[{text}]", media_type="application/json")
 
     @app.post("/aois", status_code=status.HTTP_201_CREATED)
     def aoi_add(body: AoiIn) -> dict[str, str]:

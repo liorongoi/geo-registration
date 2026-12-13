@@ -3,6 +3,7 @@
 import GeoJSON from "ol/format/GeoJSON";
 import KML from "ol/format/KML";
 import type Geometry from "ol/geom/Geometry";
+import GeometryCollection from "ol/geom/GeometryCollection";
 import MultiPolygon from "ol/geom/MultiPolygon";
 import Polygon from "ol/geom/Polygon";
 import { getArea } from "ol/sphere";
@@ -32,7 +33,11 @@ export function readAoiFile(name: string, text: string): Polygons {
     throw new Error("give a GeoJSON or KML file (KMZ and Shapefile come later)");
   }
   const polygons: Polygons = [];
-  for (const g of geometries) {
+  // KML MultiGeometry and GeoJSON GeometryCollection hold their polygons one level down.
+  const flat = geometries.flatMap((g) =>
+    g instanceof GeometryCollection ? g.getGeometriesArrayRecursive() : [g],
+  );
+  for (const g of flat) {
     if (g instanceof Polygon) polygons.push(g.getCoordinates() as Polygons[number]);
     else if (g instanceof MultiPolygon) polygons.push(...(g.getCoordinates() as Polygons));
   }

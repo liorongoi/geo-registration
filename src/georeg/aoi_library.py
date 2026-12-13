@@ -71,16 +71,25 @@ class Aoi(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class KeptAoi:
-    """An AOI in the library: ``created_at`` in seconds since the epoch."""
+    """An AOI in the library: ``body`` is the AOI and its ``box`` as JSON text, checked when
+    it was added and served as kept, so a later, stricter limit hides no saved AOI and a
+    listing neither re-validates nor re-encodes the polygons (coordinator.list_aois);
+    ``created_at`` in seconds since the epoch."""
 
     id: str
-    aoi: Aoi
+    body: str
     created_at: float
     created_by: str
 
-    def as_json(self) -> dict[str, object]:
-        return {"id": self.id, **self.aoi.model_dump(mode="json"), "box": self.aoi.box(),
-                "created_at": self.created_at, "created_by": self.created_by}  # fmt: skip
+    def json_text(self) -> str:
+        """The AOI as the API gives it: one JSON object."""
+        head = json.dumps({"id": self.id, "created_at": self.created_at,
+                           "created_by": self.created_by})  # fmt: skip
+        return f"{head[:-1]},{self.body[1:]}"
+
+
+def _body(aoi: Aoi) -> str:
+    return json.dumps({**aoi.model_dump(mode="json"), "box": aoi.box()}, separators=(",", ":"))
 
 
 class AoiLibrary(Protocol):
@@ -111,7 +120,7 @@ class MemoryAoiLibrary:
             if len(self._kept) >= MAX_AOIS:
                 raise ValueError(f"the library holds at most {MAX_AOIS} AOIs")
             i = uuid.uuid4().hex
-            self._kept[i] = KeptAoi(i, aoi, self._wall(), by)
+            self._kept[i] = KeptAoi(i, _body(aoi), self._wall(), by)
             return i
 
     def aois(self) -> list[KeptAoi]:
@@ -147,13 +156,12 @@ class PostgresAoiLibrary:
             [[n]] = run(_COUNT)
             if n >= MAX_AOIS:
                 raise ValueError(f"the library holds at most {MAX_AOIS} AOIs")
-            run(_INSERT, i=i, b=json.dumps(aoi.model_dump(mode="json")), t=self._wall(), by=by)
+            run(_INSERT, i=i, b=_body(aoi), t=self._wall(), by=by)
         return i
 
     def aois(self) -> list[KeptAoi]:
         """See :meth:`AoiLibrary.aois`."""
-        return [KeptAoi(i, Aoi.model_validate(json.loads(b) if isinstance(b, str) else b), t,
-                        by) for i, b, t, by in self._db.run(_ALL, read=True)]  # fmt: skip
+        return [KeptAoi(*row) for row in self._db.run(_ALL, read=True)]
 
     def remove(self, aoi_id: str) -> bool:
         """See :meth:`AoiLibrary.remove`."""
@@ -173,5 +181,5 @@ _COUNT = "SELECT count(*) FROM {t}"
 _INSERT = (
     "INSERT INTO {t} (id, body, created_at, created_by) VALUES (:i, CAST(:b AS jsonb), :t, :by)"
 )
-_ALL = "SELECT id, body, created_at, created_by FROM {t} ORDER BY seq DESC"
+_ALL = "SELECT id, body::text, created_at, created_by FROM {t} ORDER BY seq DESC"
 _DELETE = "DELETE FROM {t} WHERE id = :i RETURNING id"
