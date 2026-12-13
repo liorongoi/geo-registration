@@ -34,6 +34,7 @@ from typing import Any
 from rasterio.errors import RasterioError
 
 from georeg.aoi import Aoi, RpcScope
+from georeg.audit import AuditLog
 from georeg.geometry.ortho import Band
 from georeg.geometry.rpc import RpcModel
 from georeg.jobs.model import Resource, check_worker_resource
@@ -206,17 +207,21 @@ def _queue(args: argparse.Namespace) -> Orchestrator:
 
 
 def _start_workers(
-    orchestrator: Orchestrator, roots: StorageRoots, resources: Sequence[Resource], name: str
+    orchestrator: Orchestrator,
+    roots: StorageRoots,
+    resources: Sequence[Resource],
+    name: str,
+    audit: AuditLog,
 ) -> tuple[threading.Event, list[threading.Thread]]:
     """One worker thread per resource, running missions' tasks; set the event to stop."""
     from georeg.jobs import Worker  # noqa: PLC0415
     from georeg.jobs.registration import MissionTasks  # noqa: PLC0415 (loads the engine)
 
-    handlers = MissionTasks(orchestrator, roots).handlers()
+    handlers = MissionTasks(orchestrator, roots, audit).handlers()
     stop = threading.Event()
     threads = []
     for r in resources:
-        w = Worker(orchestrator, f"{name}/{r}", r, handlers)
+        w = Worker(orchestrator, f"{name}/{r}", r, handlers, audit=audit)
         threads.append(threading.Thread(target=w.run, args=(stop,), name=w.name, daemon=True))
         threads[-1].start()
     return stop, threads
@@ -245,6 +250,7 @@ def _queue_args(sp: argparse.ArgumentParser, *, dsn_help: str, dsn_required: boo
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    from georeg.audit import FileAuditLog, MemoryAuditLog, PostgresAuditLog  # noqa: PLC0415
     from georeg.coordinator.api import check_local, serve  # noqa: PLC0415 (server only)
     from georeg.gcp_library import (  # noqa: PLC0415
         GcpLibrary,
@@ -259,21 +265,25 @@ def cmd_serve(args: argparse.Namespace) -> int:
     orchestrator: Orchestrator
     settings: SettingsStore
     library: GcpLibrary
+    audit: AuditLog
     if args.dsn:
         orchestrator = _queue(args)
         settings = _pg_store(args, PostgresSettings, "settings")  # kept with the queue
         library = _pg_store(args, PostgresGcpLibrary, "GCP library")
+        audit = _pg_store(args, PostgresAuditLog, "audit log")
     else:
         print("warning: no --dsn: the queue, the settings and the GCP library are in memory "
               "and a restart empties them", file=sys.stderr)  # fmt: skip
         orchestrator, settings = MemoryOrchestrator(), MemorySettings()
         library = MemoryGcpLibrary()
+        audit = FileAuditLog(args.audit_file) if args.audit_file else MemoryAuditLog()
     stop = None
     if args.workers is not None:  # the engine loads into this process
         resources = args.workers or _local_resources()
-        stop, _ = _start_workers(orchestrator, roots, resources, socket.gethostname())
+        stop, _ = _start_workers(orchestrator, roots, resources, socket.gethostname(), audit)
     try:
-        serve(orchestrator, args.host, args.port, roots, settings=settings, library=library)
+        serve(orchestrator, args.host, args.port, roots, settings=settings, library=library,
+              audit=audit)  # fmt: skip
     finally:
         if stop is not None:
             stop.set()  # the threads are daemons: a running task ends with the process
@@ -294,7 +304,10 @@ def _local_resources() -> list[Resource]:
 def cmd_worker(args: argparse.Namespace) -> int:
     roots = StorageRoots.parse(args.root)
     resources = args.resource or _local_resources()
-    stop, threads = _start_workers(_queue(args), roots, resources, args.name)
+    from georeg.audit import PostgresAuditLog  # noqa: PLC0415
+
+    audit = _pg_store(args, PostgresAuditLog, "audit log")
+    stop, threads = _start_workers(_queue(args), roots, resources, args.name, audit)
     print(f"worker {args.name}: running {', '.join(resources)} tasks; Ctrl+C stops",
           file=sys.stderr)  # fmt: skip
     try:
@@ -389,6 +402,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="also run workers in this process: gpu, cpu, gpu,cpu, or auto for what "
         "this machine has",
     )
+    sp.add_argument("--audit-file", type=Path, metavar="PATH",
+                    help="without --dsn: keep the audit log in this JSON-lines file "
+                         "(default: in memory)")  # fmt: skip
     sp.set_defaults(fn=cmd_serve)
 
     sp = sub.add_parser("worker", help="run missions' tasks from the PostgreSQL queue")

@@ -21,6 +21,7 @@ from rasterio.errors import NotGeoreferencedWarning
 from rasterio.transform import from_origin
 
 from georeg import cli
+from georeg.audit import MemoryAuditLog
 from georeg.coordinator.api import create_app, missing_files
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
@@ -317,9 +318,16 @@ def _assert_model(model: RpcModel) -> None:
 def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path) -> None:
     q = MemoryOrchestrator()
     job_id = _submit(q, roots)
-    _run(q, MissionTasks(q, roots))
+    audit = MemoryAuditLog()
+    _run(q, MissionTasks(q, roots, audit))
     status = q.status(job_id)
     assert status.state is JobState.DONE
+    graded = {e.subject["image"]: e.detail for e in audit.entries(action="image.graded")}
+    assert graded["eo"]["grade"] == "A"
+    assert graded["eo"]["matcher"] == "sift"
+    exported = {e.subject["image"]: e.detail for e in audit.entries(action="image.exported")}
+    assert exported["eo"] == {"grade": "A", "rpc": True, "ortho": False}
+    assert {e.subject["job_id"] for e in audit.entries()} == {job_id}
     assert [i.state for i in status.images] == [ImageState.SUCCEEDED] * 2
     out = roots.resolve("outputs:runs") / job_id
     assert sorted(p.name for p in out.iterdir()) == ["eo", "side"]  # the work folder is gone
@@ -1003,6 +1011,7 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
         roots: StorageRoots,
         settings: SettingsStore,
         library: object,
+        audit: object,
     ) -> None:
         seen["settings"] = settings
         seen["roots"] = roots

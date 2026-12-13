@@ -24,6 +24,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 
+import georeg
+from georeg.audit import AuditLog, MemoryAuditLog, worker_actor
 from georeg.jobs.model import Lease, Resource, check_worker_resource
 from georeg.jobs.orchestrator import LeaseLostError, Orchestrator
 
@@ -82,6 +84,7 @@ class Worker:
         handlers: Mapping[str, Handler],
         *,
         poll_s: float = 1.0,
+        audit: AuditLog | None = None,
     ) -> None:
         if not name:
             raise ValueError("a worker needs a name")
@@ -92,6 +95,7 @@ class Worker:
         self.resource = check_worker_resource(resource)
         self.handlers = dict(handlers)
         self.poll_s = poll_s
+        self.audit: AuditLog = audit or MemoryAuditLog()
         self._cv = threading.Condition()
         self._ctx: TaskContext | None = None
         self._beat: threading.Thread | None = None
@@ -101,6 +105,9 @@ class Worker:
         """Work until ``stop`` is set; sleeps ``poll_s`` when there is nothing to do, or
         when the queue cannot be reached (a database restart must not end the worker). The
         task running when ``stop`` is set is finished first."""
+        actor = worker_actor(self.name)
+        started = {"resource": self.resource, "version": georeg.__version__}
+        self.audit.record(actor, "worker.start", detail=started)
         try:
             while not stop.is_set():
                 try:
@@ -113,6 +120,7 @@ class Worker:
                     stop.wait(self.poll_s)
         finally:
             self.close()
+            self.audit.record(actor, "worker.stop", detail={"resource": self.resource})
 
     def close(self) -> None:
         """End the heartbeat thread (:meth:`run` does this when it stops)."""
@@ -155,6 +163,12 @@ class Worker:
             log.info("task %s dropped: its lease was lost", lease.task_id)
         else:
             self._settle(ctx, outcome)
+        if isinstance(outcome, partial):  # failed (completions are the queue's own record)
+            self.audit.record(worker_actor(self.name), "task.failed", "failed",
+                              subject={"job_id": lease.job_id, "image": lease.image,
+                                       "stage": lease.kind},
+                              detail={"error": outcome.keywords["error"],
+                                      "retry": outcome.keywords.get("retry", True)})  # fmt: skip
         return True
 
     # One heartbeat thread per worker, for its whole life, not one per task: with

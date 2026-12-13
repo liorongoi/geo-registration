@@ -9,7 +9,7 @@ import pytest
 import uvicorn
 from fastapi.testclient import TestClient
 
-from georeg import gcp_library, settings
+from georeg import audit, gcp_library, settings
 from georeg.cli import main
 from georeg.coordinator import api
 from georeg.jobs import MemoryOrchestrator, Resource, TaskContext, Worker, model, postgres
@@ -183,7 +183,9 @@ def test_the_cli_serves_an_in_memory_queue_on_this_machine(
 ) -> None:
     served: list[tuple[object, str, int]] = []
     monkeypatch.setattr(
-        api, "serve", lambda q, host, port, roots, settings, library: served.append((q, host, port))
+        api,
+        "serve",
+        lambda q, host, port, roots, settings, library, audit: served.append((q, host, port)),
     )
     assert main(["serve", "--port", "8124"]) == 0
     assert isinstance(served[0][0], MemoryOrchestrator)
@@ -270,11 +272,22 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr(postgres, "PostgresOrchestrator", Fake)
     monkeypatch.setattr(settings, "PostgresSettings", FakeSettings)
+
+    class FakeAudit:
+        def __init__(self, connect: object, schema: str) -> None:
+            made.append(f"audit log in {schema}")
+
     monkeypatch.setattr(gcp_library, "PostgresGcpLibrary", FakeLibrary)
-    monkeypatch.setattr(api, "serve", lambda q, host, port, roots, settings, library: None)
+    monkeypatch.setattr(audit, "PostgresAuditLog", FakeAudit)
+    monkeypatch.setattr(api, "serve", lambda q, host, port, roots, settings, library, audit: None)
     monkeypatch.setenv("PGPASSWORD", "x")
     assert main(["serve", "--dsn", "u@h:1/d", "--schema", "s1"]) == 0
-    assert made == ["s1", "settings in s1", "GCP library in s1"]  # kept with the queue
+    assert made == [
+        "s1",
+        "settings in s1",
+        "GCP library in s1",
+        "audit log in s1",
+    ]  # with the queue
 
     def unreachable(connect: object, schema: str) -> None:
         raise pg8000.exceptions.InterfaceError("communication error")
