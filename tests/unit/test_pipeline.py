@@ -830,6 +830,27 @@ def test_steep_scenes_try_roma_after_a_poor_grade(
         assert (other.matcher, other.warnings) == ("cfog", ())
 
 
+def test_a_steep_scene_says_when_roma_cannot_run(
+    scene: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No RoMa weights on the machine: the result says the fallback was not run, and why."""
+    from georeg import pipeline  # noqa: PLC0415
+    from georeg.matching import route as route_mod  # noqa: PLC0415
+
+    monkeypatch.setattr(pipeline, "_register_with",
+                        lambda job, **_: _graded(Grade.B, 2.9, "cpu", job.matcher))  # fmt: skip
+    roma = route_mod.RouteMatcher("learned", lambda _: lambda *_: no_matches(), automatic=False,
+                                  missing=lambda: "the RoMa weights")  # fmt: skip
+    monkeypatch.setitem(route_mod.MATCHERS[Route.GPU], "roma", roma)
+    gpu = dataclasses.replace(select_device("cpu"), kind=DeviceKind.MPS)
+    img, ref = scene
+    steep = dataclasses.replace(PARAMS, steep_fallback_share=0.0)
+    r = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=steep, device=gpu)
+    assert r.matcher == "cfog"
+    assert r.warnings == ("0% of the DEM is steep and matcher cfog graded B; roma was not run: "
+                          "it needs the RoMa weights",)  # fmt: skip
+
+
 def test_roma_follows_a_failed_fallback_on_steep_scenes(
     scene: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:

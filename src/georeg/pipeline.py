@@ -693,11 +693,13 @@ def register(
         and result.grade.grade >= Grade.B
         and dev.is_gpu
         and not job.requested
-        and MATCHERS[Route.GPU][ROMA].missing() is None
     ):
         why = f"{steep:.0%} of the DEM is steep and matcher {result.matcher} graded "
         why += result.grade.grade.name
-        result = _also_run(result, run, choose_route(dev, Route.GPU.value, ROMA), why, notes)
+        if (lacks := MATCHERS[Route.GPU][ROMA].missing()) is None:
+            result = _also_run(result, run, choose_route(dev, Route.GPU.value, ROMA), why, notes)
+        else:  # said, not skipped silently: the operator may want the better matcher
+            notes.append(f"{why}; {ROMA} was not run: it needs {lacks}")
     return dataclasses.replace(result, warnings=(*result.warnings, *notes)) if notes else result
 
 
