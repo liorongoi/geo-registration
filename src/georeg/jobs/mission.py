@@ -121,6 +121,16 @@ class OrthoExport(MissionModel):
     format: OrthoFormat | None = None
 
 
+class GcpInput(MissionModel):
+    """The operator's ground control points (:mod:`georeg.gcp`): a CSV file."""
+
+    path: StoredPath
+    #: "with_auto": the control points join the automatic tie points (the default);
+    #: "only": the fit has the control points alone, in the images that have some (the
+    #: others are matched automatically).
+    mode: Literal["with_auto", "only"] = "with_auto"
+
+
 class Mission(MissionModel):
     owner: Name
     images: Annotated[tuple[MissionImage, ...], Field(min_length=1, max_length=MAX_IMAGES)]
@@ -148,6 +158,8 @@ class Mission(MissionModel):
     #: ("image"), or all together ("joint"), adding the tie points between overlapping
     #: images. None: joint when the mission has several images (SRS FR-ENG-003).
     adjustment: Literal["image", "joint"] | None = None
+    #: Ground control points measured by hand, if any.
+    gcps: GcpInput | None = None
 
     _by_name: dict[str, MissionImage] = PrivateAttr(default_factory=dict)
 
@@ -163,6 +175,9 @@ class Mission(MissionModel):
         if self.ortho is None and not (len(self.images) > 1 and self.adjustment != "image"):
             raise ValueError("a mission without an orthophoto needs two or more images, "
                              "adjusted jointly")  # fmt: skip
+        if self.ortho is None and self.gcps is not None:
+            raise ValueError("GCPs need an orthophoto for now: give one, or leave the GCPs "
+                             "out")  # fmt: skip
         self._by_name = {i.name: i for i in self.images}
         return self
 
@@ -183,8 +198,9 @@ class Mission(MissionModel):
     def inputs(self) -> list[str]:
         """Every file the mission reads, as stored paths."""
         files = [p for i in self.images for p in (i.path, i.rpc) if p]
+        extra = [p for p in (self.geoid, self.gcps.path if self.gcps else None) if p]
         ortho = [self.ortho] if self.ortho else []
-        return [*files, *ortho, *self.dem, *([self.geoid] if self.geoid else [])]
+        return [*files, *ortho, *self.dem, *extra]
 
     def image(self, name: str) -> MissionImage:
         found = self._by_name.get(name)

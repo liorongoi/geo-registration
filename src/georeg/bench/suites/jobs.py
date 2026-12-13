@@ -165,3 +165,33 @@ def joint_adjust(ctx: BenchContext) -> Workload:
 
     params: dict[str, object] = {"images": n, "control_per_image": 300, "ties_per_pair": 200}
     return Workload(run, items=n, unit="images", close=tmp.cleanup, params=params)
+
+
+@register(
+    "jobs.gcp_read",
+    "Read and check a GCP file: 50 images of 200 points each, half given in UTM (one PROJ "
+    "transform), as each register task of a mission with GCPs reads it once per job.",
+)
+def gcp_read(ctx: BenchContext) -> Workload:
+    import csv  # noqa: PLC0415
+    import io  # noqa: PLC0415
+
+    from georeg.gcp import parse_gcps  # noqa: PLC0415
+
+    images, per = (5, 50) if ctx.quick else (50, 200)
+    names = [f"i{i}" for i in range(images)]
+    lines = ["id,image,line,sample,lon,lat,x,y,epsg,height,source,accuracy_m,use"]
+    for i, name in enumerate(names):
+        for k in range(per):
+            at = f"{k * 3.5},{k * 2.25}"
+            where = (f"35.{i:02d}{k:03d},31.5,,," if k % 2 else
+                     f",,{600000 + 10 * k},{3500000 + 5 * i},32636")  # fmt: skip
+            use = "check" if k % 4 == 0 else "control"
+            lines.append(f"p{k},{name},{at},{where},,gnss,0.05,{use}")
+    text = "\n".join(lines) + "\n"
+
+    def run() -> object:
+        return parse_gcps(csv.DictReader(io.StringIO(text)), names)
+
+    return Workload(run, items=images * per / 1e3, unit="kpoints",
+                    params={"images": images, "points_per_image": per})  # fmt: skip

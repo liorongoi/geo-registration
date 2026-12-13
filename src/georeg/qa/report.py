@@ -102,6 +102,7 @@ def report(image: Path, result: RegisterResult, target_m: float) -> dict[str, An
         "terrain_error_m": finite(result.terrain_error_m),
         "dem_le90_m": finite(result.dem_le90_m),
         "warnings": list(result.warnings),
+        "gcps": result.gcps,
     }
 
 

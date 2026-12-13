@@ -34,6 +34,7 @@ from rasterio.windows import Window, from_bounds
 
 from georeg.aoi import Aoi, AoiRaster, RpcScope
 from georeg.compute.device import ComputeDevice, select_device
+from georeg.gcp import Gcps, check_gcps, report_gcps
 from georeg.geometry._kernels import F32, F64
 from georeg.geometry.bias import (
     OUTLIER_THRESHOLDS,
@@ -183,6 +184,12 @@ class TiePoints:
     def empty(cls) -> TiePoints:
         return cls(*(np.zeros(0) for _ in fields(cls)))
 
+    def plus(self, other: TiePoints) -> TiePoints:
+        if not other.count:  # the usual case, with no GCPs: no copy
+            return self
+        return TiePoints(*(np.concatenate([getattr(self, f.name), getattr(other, f.name)])
+                           for f in fields(self)))  # fmt: skip
+
 
 @dataclass(frozen=True, slots=True)
 class RegisterResult:
@@ -214,6 +221,9 @@ class RegisterResult:
     #: The tie points to the orthophoto the correction was fitted to (the check blocks'
     #: held out): the control of a joint adjustment.
     train: TiePoints | None = field(default=None, repr=False, compare=False)
+    #: The QA JSON's entry for the operator's GCPs (:func:`georeg.gcp.report_gcps`), when
+    #: the image has any.
+    gcps: dict[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -591,8 +601,15 @@ def register(
     route: str | None = None,
     matcher: str | None = None,
     aoi: Aoi | None = None,
+    gcps: Gcps | None = None,
+    gcp_only: bool = False,
 ) -> RegisterResult:
     """Register ``image`` (with RPC ``model``) against the orthophoto ``ortho``.
+
+    ``gcps`` are the operator's ground control points in the image (:mod:`georeg.gcp`):
+    its control points join the fit, its check points measure the result. ``gcp_only``:
+    the fit has the control points alone (no automatic matching; the orthophoto is still
+    the independent check).
 
     ``route`` is "auto" (the default), "cpu" or "gpu", and ``matcher`` one of the route's
     matchers (default: its first, and when that grades D or F the next ones too, keeping
@@ -604,14 +621,19 @@ def register(
     """
     if (aoi is None) != (params.scope is RpcScope.IMAGE):
         raise ValueError("an AOI goes with RPC scope 'aoi' or 'aoi-focus', and they need one")
+    if gcp_only and (gcps is None or not gcps.has_control):
+        raise ValueError("GCPs alone need at least one control point in the image")
     dev = device or select_device()
     steep = heights.grid.steep_share(params.steep_grade)
     le90 = scene_dem_le90_m(steep, params)
     run = functools.partial(_register_with, image=image, ortho=ortho, heights=heights,
                             model=model, vendor_ce90_m=vendor_ce90_m, eros_c=eros_c,
-                            params=params, dev=dev, aoi=aoi, le90=le90)  # fmt: skip
+                            params=params, dev=dev, aoi=aoi, le90=le90, gcps=gcps,
+                            gcp_only=gcp_only)  # fmt: skip
     job = choose_route(dev, route, matcher)
     result = run(job)
+    if gcp_only:  # no matching: another matcher would fit the same points
+        return result
     notes: list[str] = []  # how the result came to be, added to its own warnings
     while result.grade.grade >= Grade.D and (alt := fallback_route(job)) is not None:
         job = alt
@@ -678,6 +700,8 @@ class _Run:
     vendor_ce90_m: float
     eros_c: bool
     le90: float
+    #: The operator's GCPs, with every height filled in (the DEM's where they gave none).
+    gcps: Gcps | None = None
 
     @classmethod
     @contextlib.contextmanager
@@ -693,14 +717,18 @@ class _Run:
         vendor_ce90_m: float,
         eros_c: bool,
         le90: float,
+        gcps: Gcps | None = None,
     ) -> Iterator[_Run]:
         with open_image(image) as src, rasterio.open(ortho) as ref:
             sensor = read_metadata(src)
             params = dataclasses.replace(params, band=image_band(src.count, sensor, params.band))
             h0 = model.height_off
             grid = footprint_grid(src, model, ref, h0)
+            if gcps is not None:  # checked to lie in the image and on the DEM
+                h = gcps.heights_from(heights, (src.height, src.width))
+                gcps = dataclasses.replace(gcps, height=h)
             yield cls(*job, src, ref, model, heights, sensor, params, dev, grid,
-                      gsd_m(model, h0), vendor_ce90_m, eros_c, le90)  # fmt: skip
+                      gsd_m(model, h0), vendor_ce90_m, eros_c, le90, gcps)  # fmt: skip
 
     @property
     def band(self) -> Band:
@@ -728,6 +756,10 @@ class _Run:
         shift_only = False
         inputs = GradeInputs.unsolved(self.vendor_ce90_m, eros_c=self.eros_c)
         aoi_result = None
+        gcheck = None
+        if (g := self.gcps) is not None:
+            bias = fitted[0].bias if fitted is not None else None
+            gcheck = check_gcps(g, self.model, bias, g.height, self.gsd)
         if fitted is not None:
             fit, shift_only = fitted
             family = verifier_family([Family(self.family)])
@@ -750,14 +782,30 @@ class _Run:
                                         self.heights, ar)  # fmt: skip
                 aoi_result = AoiResult(scope, inside, outside, int(in_aoi.sum()), crop, frame)
                 graded = inside
+            checked = graded.ce90_m if graded is not None else None
+            if gcheck is not None and (chk := gcheck.ce90_m) is not None:
+                checked = chk if checked is None else max(checked, chk)  # the worse of both
             inputs = dataclasses.replace(
                 measured, shift_only=shift_only, vendor_ce90_m=self.vendor_ce90_m,
-                eros_c=self.eros_c, verifier_ce90_m=graded.ce90_m if graded is not None else None,
+                eros_c=self.eros_c, verifier_ce90_m=checked,
             )  # fmt: skip
+        gcp_entry = None if g is None or gcheck is None else report_gcps(g, gcheck)
         return RegisterResult(grade(inputs, params.grade), fit.bias if fit else None,
                               shift_only, train.count, held, ver, self.gsd,
                               self.route, self.matcher, aoi_result, self.sensor, self.band,
-                              *_notes(self.sensor, params, self.le90), train)  # fmt: skip
+                              *_notes(self.sensor, params, self.le90), train,
+                              gcp_entry)  # fmt: skip
+
+    def gcp_control(self) -> TiePoints:
+        """The GCPs' control points as tie points of the fit (none without GCPs)."""
+        g = self.gcps
+        if g is None or not g.has_control:
+            return TiePoints.empty()
+        c = g.control
+        lon, lat = g.lon[c], g.lat[c]
+        mx, my = rasterio.warp.transform(WGS84, self.grid.crs, lon, lat)
+        return TiePoints(lon, lat, g.height[c], g.line[c], g.samp[c], np.asarray(mx),
+                         np.asarray(my), g.weights(self.gsd)[c])  # fmt: skip
 
 
 def _register_with(
@@ -773,19 +821,23 @@ def _register_with(
     dev: ComputeDevice,
     aoi: Aoi | None,
     le90: float,
+    gcps: Gcps | None = None,
+    gcp_only: bool = False,
 ) -> RegisterResult:
     """:func:`register` with one matcher route."""
     scope = params.scope
     how = (job.route.value, job.matcher, job.family)
     with _Run.open(how, image, ortho, heights, model, params, dev, vendor_ce90_m,
-                   eros_c, le90) as run:  # fmt: skip
+                   eros_c, le90, gcps) as run:  # fmt: skip
         params, grid = run.params, run.grid
         ar = aoi.raster(grid) if aoi is not None else None
         if ar is not None and scope is RpcScope.AOI:
             grid = ar.sub_grid(margin=params.tile_overlap_px)  # match only around the AOI
-        tp = collect_tie_points(run.src, model, heights, run.ref, grid, job, params)
-        if scope is RpcScope.AOI:
-            tp = tp.subset(ar.contains(tp.map_x, tp.map_y))  # type: ignore[union-attr]
+        if gcp_only:
+            tp = TiePoints.empty()
+        else:
+            tp = collect_tie_points(run.src, model, heights, run.ref, grid, job, params)
+        tp = _in_aoi(tp, ar, scope)
         regular = run.regular_blocks()
         # Check blocks: the image's, and for an AOI denser ones over it; scope aoi has
         # only those.
@@ -795,12 +847,20 @@ def _register_with(
         held = np.logical_or.reduce(
             [b.held_out(tp.map_x, tp.map_y, buffer_m=params.buffer_m) for b in block_sets]
         )
-        train = tp.subset(~held)
+        # The control points are never held out: the GCPs' check points are theirs.
+        train = tp.subset(~held).plus(_in_aoi(run.gcp_control(), ar, scope))
         if scope is RpcScope.AOI_FOCUS:
             w = ar.weights(train.map_x, train.map_y, params.aoi_falloff)  # type: ignore[union-attr]
             train = dataclasses.replace(train, score=train.score * w)
         fitted = _fit(model, train, params.huber_px) if train.count else None
         return run.grade(fitted, train, int(held.sum()), block_sets, regular, ar, dense)
+
+
+def _in_aoi(tp: TiePoints, ar: AoiRaster | None, scope: RpcScope) -> TiePoints:
+    """``tp``, only those in the AOI for scope ``aoi``."""
+    if scope is RpcScope.AOI and ar is not None:
+        return tp.subset(ar.contains(tp.map_x, tp.map_y))
+    return tp
 
 
 def regrade(  # noqa: PLR0917 (the image and its fit)
@@ -819,20 +879,22 @@ def regrade(  # noqa: PLR0917 (the image and its fit)
     device: ComputeDevice | None = None,
     route: str = Route.CPU.value,
     matcher: str = "cfog",
+    gcps: Gcps | None = None,
 ) -> RegisterResult:
     """Check and grade a correction ``fit`` of ``image`` found elsewhere (the joint
     adjustment of a block) as :func:`register` grades its own: on the image's check
     blocks (``held`` tie points were held out for them), with ``train`` the tie points to
     the orthophoto it was fitted to and ``shift_only`` whether it is a shift alone;
     ``route`` and ``matcher`` those of the tie points (the check uses another matcher
-    family, on ``device``, which need not be the route's). Whole-image scope only."""
+    family, on ``device``, which need not be the route's); ``gcps`` the operator's GCPs
+    (their control points are in ``train``). Whole-image scope only."""
     if params.scope is not RpcScope.IMAGE:
         raise ValueError("a joint correction is graded over the whole image")
     dev = device or select_device()
     how = (route, matcher, MATCHERS[Route(route)][matcher].family)
     le90 = scene_dem_le90_m(heights.grid.steep_share(params.steep_grade), params)
     with _Run.open(how, image, ortho, heights, model, params, dev, vendor_ce90_m,
-                   eros_c, le90) as run:  # fmt: skip
+                   eros_c, le90, gcps) as run:  # fmt: skip
         regular = run.regular_blocks()
         return run.grade((fit, shift_only), train, held, [regular], regular)
 
