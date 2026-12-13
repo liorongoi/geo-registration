@@ -224,3 +224,73 @@ def test_tampering_with_the_files_breaks_the_chain(tmp_path: Path, tamper: str) 
     again = FileAuditLog(path, Clock(), max_bytes=1000)
     again.record("lior", "job.after")
     assert again.entries(limit=1)[0].prev == log.entries(limit=2)[1].hash
+
+
+def test_anchors_show_a_log_cut_short_or_written_again(log: AuditLog) -> None:
+    """The head noted outside the log must be in it: a rewritten log does not hold it."""
+    assert log.head() == GENESIS
+    _fill(log, 4)
+    anchored = log.head()
+    assert anchored == log.entries(limit=1)[0].hash
+    _fill(log, 2)
+    check = log.verify({anchored: "job j3", GENESIS: "job j0"})
+    assert (check.intact, check.anchors) == (True, 1)  # GENESIS: noted before any entry
+    forged = "f" * 64
+    check = log.verify({anchored: "job j3", forged: "eo_qa.json"})
+    assert (check.intact, check.entries, check.anchors) == (False, 6, 1)
+    assert check.broken_at == "eo_qa.json (anchor ffffffffffff)"
+    assert (
+        check.reason == "1 anchored entries are not in the log: it was cut short or written again"
+    )
+
+
+def test_the_newest_entries_cut_from_the_file_are_found_by_their_anchor(tmp_path: Path) -> None:
+    path = tmp_path / "audit.jsonl"
+    log = FileAuditLog(path, Clock())
+    _fill(log, 5)
+    anchors = {log.head(): "job j4"}
+    path.write_text("".join(path.read_text().splitlines(keepends=True)[:3]))
+    assert FileAuditLog(path).verify().intact  # whole, but shorter
+    check = FileAuditLog(path).verify(anchors)
+    assert (check.intact, check.entries, check.broken_at[:6]) == (False, 3, "job j4")
+
+
+def test_the_store_keeps_its_anchors(log: AuditLog) -> None:
+    """A store that keeps its entries for good also keeps the heads it noted; one in
+    memory notes none (it dies with the process)."""
+    assert log.anchor("job j0") is None  # no entries yet
+    _fill(log, 3)
+    head = log.anchor("job j2 eo")
+    if not log.durable:
+        assert (head, log.anchors()) == (None, {})
+        return
+    assert head == log.head() == log.entries(limit=1)[0].hash
+    assert log.anchors() == {head: "job j2 eo"}
+    assert log.verify().anchors == 1
+
+
+def test_the_command_checks_the_anchors_in_the_database(
+    pg_schema: tuple[Connect, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from georeg import cli  # noqa: PLC0415
+
+    connect, schema = pg_schema
+    monkeypatch.setattr(cli, "_connect", lambda args: connect)
+    log = PostgresAuditLog(connect, schema)
+    conn = connect()
+    try:
+        log.record("lior", "job.submit")
+        log.anchor("job j1 eo")
+        args = ["audit-verify", "--dsn", "u@h:1/d", "--schema", schema]
+        assert cli.main(args) == 0
+        assert "1 anchors found" in capsys.readouterr().out
+        # The log written again from the start: its old head is not in it.
+        conn.run(f'DELETE FROM "{schema}".audit_log')  # noqa: S608
+        log.record("lior", "job.submit")
+        assert cli.main(args) == 2
+        assert "job j1 eo (anchor" in capsys.readouterr().out
+    finally:
+        conn.close()
+        log.close()

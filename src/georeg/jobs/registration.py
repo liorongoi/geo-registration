@@ -476,6 +476,10 @@ class MissionTasks:
             "engine": f"georeg {georeg.__version__}",
             "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
+        # The audit log's head, kept outside it: a log later cut short or written again
+        # no longer holds it (Lior, 13 Dec).
+        if (head := self.audit.anchor(f"job {lease.job_id} {lease.image}")) is not None:
+            out["audit"] = {"head": head}
         ctx.check()
         atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
         self.audit.record(worker_actor(lease.worker), "image.exported",
