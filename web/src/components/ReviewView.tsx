@@ -19,9 +19,14 @@ import { fitTo } from "./MapView";
 import { t } from "../i18n";
 import { Seg } from "./Seg";
 
-export type Mode = "swipe" | "blend" | "flicker";
-const MODES: readonly Mode[] = ["swipe", "blend", "flicker"];
+export type Mode = "swipe" | "checker" | "blend" | "flicker";
+const MODES: readonly Mode[] = ["swipe", "checker", "blend", "flicker"];
 const FLICKER_MS = 700;
+/** Checkerboard square sides on the ground, metres (FR-CHK-004). */
+export const SQUARES = [10, 25, 50, 100, 250] as const;
+export type Square = (typeof SQUARES)[number];
+/** Squares smaller than this on screen, CSS pixels, would be noise: none are drawn. */
+const MIN_SQUARE_PX = 6;
 
 interface Props {
   jobId: string;
@@ -37,14 +42,68 @@ export function look(mode: Mode, value: number): { width: number; opacity: numbe
   return { width: 1, opacity: 1 };
 }
 
-/** One half: the orthophoto, and the image over it, clipped to ``width`` of the map. */
-function half(ortho: string | null, tiles: string, width: { current: number }) {
+/** The image's squares of a checkerboard on the map grid (FR-CHK-001), as canvas
+ *  rectangles [x, y, w, h] in render pixels: squares of ``side`` metres whose corners sit
+ *  on multiples of ``side`` in map coordinates, so both halves and every zoom share one
+ *  board; the image takes the squares whose column and row add up to an even number.
+ *  Null when the squares would be too small to see. */
+export function checker(
+  center: number[],
+  resolution: number,
+  size: number[],
+  pixelRatio: number,
+  side: number,
+): [number, number, number, number][] | null {
+  const px = side / resolution; // CSS pixels per square
+  if (px < MIN_SQUARE_PX) return null;
+  const [cx = 0, cy = 0] = center;
+  const [w = 0, h = 0] = size;
+  const west = cx - (w / 2) * resolution;
+  const north = cy + (h / 2) * resolution;
+  const out: [number, number, number, number][] = [];
+  const i0 = Math.floor(west / side);
+  const j0 = Math.floor((north - h * resolution) / side);
+  for (let i = i0; i * side < west + w * resolution; i++) {
+    for (let j = j0; j * side < north; j++) {
+      if ((((i + j) % 2) + 2) % 2) continue;
+      const x = (i * side - west) / resolution;
+      const y = (north - (j + 1) * side) / resolution;
+      out.push([x * pixelRatio, y * pixelRatio, px * pixelRatio, px * pixelRatio]);
+    }
+  }
+  return out;
+}
+
+/** How the image layer is cut: up to ``width`` of the map (swipe), or to the checkerboard's
+ *  squares of ``square`` metres on the ground; ``stretch`` turns ground metres into Web
+ *  Mercator metres at the image's latitude (1 / cos lat), fixed so the board never shifts. */
+interface Cut {
+  width: number;
+  square: number | null;
+  stretch: number;
+}
+
+/** One half: the orthophoto, and the image over it, cut as ``cut`` says. */
+function half(ortho: string | null, tiles: string, cut: { current: Cut }) {
   const image = new TileLayer({ source: new XYZ({ url: tiles, maxZoom: 22 }), zIndex: 1 });
   image.on("prerender", (e: RenderEvent) => {
     const ctx = e.context as CanvasRenderingContext2D;
     ctx.save();
     ctx.beginPath();
-    ctx.rect(0, 0, ctx.canvas.width * width.current, ctx.canvas.height);
+    const { square, width, stretch } = cut.current;
+    const f = e.frameState;
+    const squares =
+      square && f
+        ? checker(
+            f.viewState.center,
+            f.viewState.resolution,
+            f.size,
+            f.pixelRatio,
+            square * stretch,
+          )
+        : null;
+    if (squares) for (const [x, y, w, h] of squares) ctx.rect(x, y, w, h);
+    else ctx.rect(0, 0, ctx.canvas.width * width, ctx.canvas.height);
     ctx.clip();
   });
   image.on("postrender", (e: RenderEvent) => (e.context as CanvasRenderingContext2D).restore());
@@ -67,7 +126,8 @@ export function ReviewView({ jobId, unit, onClose }: Props) {
   const foot = useRef<HTMLParagraphElement>(null);
   const left = useRef<HTMLDivElement>(null);
   const right = useRef<HTMLDivElement>(null);
-  const width = useRef(0.5);
+  const [square, setSquare] = useState<Square>(50);
+  const cut = useRef<Cut>({ width: 0.5, square: null, stretch: 1 });
   const images = useRef<TileLayer[]>([]);
   const maps = useRef<OlMap[]>([]);
 
@@ -98,7 +158,7 @@ export function ReviewView({ jobId, unit, onClose }: Props) {
         : []),
     ];
     const made = halves.map(({ target, tiles }) => {
-      const { layers, image } = half(review.ortho, tiles, width);
+      const { layers, image } = half(review.ortho, tiles, cut);
       const cross = document.createElement("div");
       cross.className = "cross";
       const mark = new Overlay({ element: cross, positioning: "center-center", stopEvent: false });
@@ -130,6 +190,9 @@ export function ReviewView({ jobId, unit, onClose }: Props) {
       (f) => {
         const ring = f[review.before.image];
         if (!live || !ring || !("ring" in ring)) return;
+        const lats = ring.ring.map(([, lat]) => lat);
+        const mid = (Math.min(...lats) + Math.max(...lats)) / 2;
+        cut.current = { ...cut.current, stretch: 1 / Math.cos((mid * Math.PI) / 180) };
         fitTo(made[0]?.map ?? null, boundingExtent(ring.ring.map((c) => fromLonLat(c))), 20);
       },
       () => undefined, // the view stays where it is; the tiles still show the image
@@ -145,7 +208,7 @@ export function ReviewView({ jobId, unit, onClose }: Props) {
   // The mode and the slider: the image's width and opacity, or its flicker.
   useEffect(() => {
     const { width: w, opacity } = look(mode, value);
-    width.current = w;
+    cut.current = { ...cut.current, width: w, square: mode === "checker" ? square : null };
     for (const l of images.current) {
       l.setOpacity(opacity);
       l.setVisible(true);
@@ -158,7 +221,7 @@ export function ReviewView({ jobId, unit, onClose }: Props) {
       for (const l of images.current) l.setVisible(on);
     }, FLICKER_MS);
     return () => window.clearInterval(timer);
-  }, [mode, value, review]);
+  }, [mode, value, square, review]);
 
   const grade = review?.grade;
   // Swipe: the image left of the line, the orthophoto right of it.
@@ -180,7 +243,17 @@ export function ReviewView({ jobId, unit, onClose }: Props) {
           text={(m) => t(`review.mode.${m}`)}
           onChange={setMode}
         />
-        {mode !== "flicker" && (
+        {mode === "checker" && (
+          <Seg
+            name="review-square"
+            label={t("review.square")}
+            options={SQUARES}
+            value={square}
+            text={(m) => `${m} m`}
+            onChange={setSquare}
+          />
+        )}
+        {(mode === "swipe" || mode === "blend") && (
           <label className="slider">
             <span>{t(mode === "swipe" ? "review.swipe" : "review.blend")}</span>
             <input

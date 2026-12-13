@@ -19,7 +19,7 @@ import {
 } from "./points";
 import { track } from "./useJobs";
 import { imageTiles, type JobStatus, type Polygons } from "./api";
-import { look } from "./components/ReviewView";
+import { checker, look } from "./components/ReviewView";
 
 const complete: Draft = {
   ...emptyDraft("lior"),
@@ -355,6 +355,22 @@ describe("the before/after review", () => {
     expect(look("swipe", 0.3)).toEqual({ width: 0.3, opacity: 1 });
     expect(look("blend", 0.3)).toEqual({ width: 1, opacity: 0.3 });
     expect(look("flicker", 0.3)).toEqual({ width: 1, opacity: 1 });
+    expect(look("checker", 0.3)).toEqual({ width: 1, opacity: 1 });
+  });
+
+  it("lays the checkerboard on the map grid, the same in both halves at any pan", () => {
+    // A 400 x 200 px view at 1 m a pixel, its top-left corner at (1000, 2000) metres.
+    const at = (cx: number) => checker([cx, 1900], 1, [400, 200], 1, 100);
+    const squares = at(1200) ?? [];
+    expect(squares).toHaveLength(4); // 4 x 2 squares, half of them the image's
+    expect(squares).toContainEqual([0, 100, 100, 100]); // column 10, row 18: even
+    expect(squares).not.toContainEqual([0, 0, 100, 100]); // row 19: odd, the orthophoto's
+    // Panned 30 m east, the squares stay where they are on the ground.
+    expect(at(1230)).toContainEqual([-30, 100, 100, 100]);
+    // Twice the pixel ratio, twice the render pixels.
+    expect(checker([1200, 1900], 1, [400, 200], 2, 100)).toContainEqual([0, 200, 200, 200]);
+    // Zoomed out until a square is under 6 px: no board.
+    expect(checker([1200, 1900], 20, [400, 200], 1, 100)).toBeNull();
   });
 
   it("asks for an image's tiles through the corrected RPC over every DEM tile", () => {
