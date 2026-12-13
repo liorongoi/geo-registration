@@ -13,7 +13,7 @@ import { fromLonLat, toLonLat } from "ol/proj";
 import type RenderEvent from "ol/render/Event";
 import XYZ from "ol/source/XYZ";
 import { useEffect, useRef, useState } from "react";
-import { geoTiles, imageTiles, mapApi, reviewApi, why, type Review } from "../api";
+import { geoTiles, imageTiles, mapApi, reportUrl, reviewApi, why, type Review } from "../api";
 import { degrees, savedDms } from "../format";
 import { fitTo } from "./MapView";
 import { t } from "../i18n";
@@ -266,6 +266,9 @@ export function ReviewView({ jobId, unit, onClose }: Props) {
             />
           </label>
         )}
+        <a className="btn small" href={reportUrl(jobId, unit)} download>
+          {t("review.report")}
+        </a>
         <button
           type="button"
           className="tool"

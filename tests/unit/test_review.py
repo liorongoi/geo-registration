@@ -24,6 +24,7 @@ from georeg.jobs.memory import MemoryOrchestrator
 from georeg.jobs.storage import StorageRoots
 from georeg.parsers.rpc import rpc_to_text
 from georeg.parsers.rpc_write import parse_rpb, read_rpc_file, rpc_to_rpb
+from georeg.qa import pdf
 
 MODEL = scene_model(scene=SMALL_SCENE)
 #: The scene's centre as a zoom 17 tile (about 300 m: a third of the 1 km scene).
@@ -224,3 +225,32 @@ def test_tiles_asked_for_at_once_are_all_drawn(share: Path) -> None:
         together = list(pool.map(lambda u: client.get(u, params=query), urls * 3))
     assert all(r.status_code == 200 for r in together)
     assert [r.content for r in together] == alone * 3
+
+
+def test_a_finished_image_has_a_pdf_report(share: Path) -> None:
+    (share / "out").mkdir()
+    roots = StorageRoots({"in": share})
+    client = TestClient(api.create_app(MemoryOrchestrator(), roots),
+                        base_url="http://127.0.0.1:8000")  # fmt: skip
+    mission = {"owner": "lior", "images": [{"path": "in:raw.tif"}], "ortho": "in:ortho.tif",
+               "dem": ["in:dem.tif"], "output": "in:out", "vendor_ce90_m": 5}  # fmt: skip
+    job_id = client.post("/missions", json=mission).json()["job_id"]
+    url = f"/jobs/{job_id}/report"
+    assert client.get(url, params={"unit": "raw"}).status_code == 422  # no results yet
+    assert client.get(url, params={"unit": "other"}).status_code == 404
+    _qa(share, job_id, "raw", graded=True)
+    (share / "out" / job_id / "raw" / "raw.RPB").write_text(rpc_to_rpb(MODEL), encoding="ascii")
+    r = client.get(url, params={"unit": "raw"})
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"] == "application/pdf"
+    assert 'filename="raw_report.pdf"' in r.headers["content-disposition"]
+    assert r.content.startswith(b"%PDF")
+    assert r.content.count(b"/Type /Page\n") + r.content.count(b"/Type /Page ") >= 3
+    kept = share / "out" / job_id / "raw" / "raw_report.pdf"
+    assert kept.read_bytes() == r.content  # written beside the QA JSON, and served again
+    assert client.get(url, params={"unit": "raw"}).content == r.content
+
+
+@pytest.mark.parametrize(("width_m", "side"), [(300, 50), (800, 100), (12_000, 250), (60, 10)])
+def test_the_reports_squares_fit_the_area(width_m: float, side: int) -> None:
+    assert pdf.square_for(width_m) == side

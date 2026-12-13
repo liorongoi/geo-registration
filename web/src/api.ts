@@ -331,6 +331,10 @@ export function imageTiles(
 export const geoTiles = (path: string) =>
   `/tiles/geo/{z}/{x}/{y}.png?${new URLSearchParams({ path }).toString()}`;
 
+/** Where an image's PDF report is downloaded from (FR-OUT-007). */
+export const reportUrl = (jobId: string, unit: string) =>
+  `/jobs/${encodeURIComponent(jobId)}/report?${new URLSearchParams({ unit })}`;
+
 export const reviewApi = {
   get: (jobId: string, unit: string) =>
     call<Review>(`/jobs/${encodeURIComponent(jobId)}/review?${new URLSearchParams({ unit })}`),

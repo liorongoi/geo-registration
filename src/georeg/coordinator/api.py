@@ -38,6 +38,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from georeg.aoi import Aoi as GeoAoi
 from georeg.aoi_library import Aoi, AoiLibrary, MemoryAoiLibrary
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
 from georeg.coordinator import chips, gcp_files, review
@@ -72,6 +73,7 @@ from georeg.jobs.model import (
 )
 from georeg.jobs.orchestrator import JobStateError, Orchestrator, UnknownJobError
 from georeg.jobs.storage import MAX_STORED, StorageError, StorageRoots, split
+from georeg.qa import pdf
 from georeg.settings import ChangedBy, MemorySettings, Settings, SettingsStore
 
 #: Host names a request may carry (TrustedHostMiddleware compares them without the port).
@@ -576,6 +578,46 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         except OSError as exc:  # its message names this machine's folders
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 f"{unit}'s results cannot be read") from exc  # fmt: skip
+
+    @app.get("/jobs/{job_id}/report")
+    def job_report(job_id: str, unit: Annotated[str, Query(max_length=300)]) -> Response:
+        """One finished image's PDF report (FR-OUT-007): ``<image>_report.pdf`` beside its
+        QA JSON, made now when the run did not make it or its QA JSON is newer."""
+        try:
+            mission = Mission.model_validate_json(orchestrator.payload(job_id))
+        except ValueError as exc:
+            why = "the job is not a mission: it has no report"
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, why) from exc
+        try:
+            found = mission.unit(unit)
+        except KeyError:
+            raise HTTPException(status.HTTP_404_NOT_FOUND,
+                                f"the job has no image {unit}") from None  # fmt: skip
+        try:
+            qa = roots.resolve(mission.output) / job_id / unit / f"{unit}_qa.json"
+            if not qa.is_file():
+                raise ValueError("it has no results yet")
+            path = pdf.report_path(qa)
+            if not path.is_file() or path.stat().st_mtime_ns < qa.stat().st_mtime_ns:
+                area = [] if found.area is None else [
+                    ring for g in GeoAoi.from_geojson(found.area.geometry).geometries
+                    for ring in pdf.outer_rings(g)]  # fmt: skip
+                path = pdf.write_report(qa, roots.resolve, supplier_rpc=found.image.rpc,
+                                        area=area,
+                                        events=orchestrator.status(job_id).events)  # fmt: skip
+            data = path.read_bytes()
+        except (StorageError, ValueError, KeyError, UnicodeDecodeError) as exc:
+            readable = isinstance(exc, ValueError) and not isinstance(exc, StorageError)
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                f"{unit}: {exc}" if readable
+                                else f"{unit}'s report cannot be made") from exc  # fmt: skip
+        except OSError as exc:  # its message names this machine's folders
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                f"{unit}'s report cannot be made") from exc  # fmt: skip
+        name = path.name
+        return Response(data, media_type="application/pdf",
+                        headers={"content-disposition": f'attachment; filename="{name}"',
+                                 "cache-control": "private, no-cache"})  # fmt: skip
 
     @app.get("/tiles/image/{z}/{x}/{y}.png")
     def image_tile(z: TileZ, x: TileXY, y: TileXY, *, image: StoredQuery, dem: DemQuery,

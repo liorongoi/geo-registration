@@ -192,6 +192,7 @@
   "pts.remove": "Remove {id}",
   "need.points": "an orthophoto for the control points (or leave the points out)",
   "review.open": "Review",
+  "review.report": "PDF report",
   "queue.result": "Grade and CE90 of the corrected RPC",
   "review.title": "Review {unit}",
   "review.mode": "Compare",
