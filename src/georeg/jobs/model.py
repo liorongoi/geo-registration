@@ -167,6 +167,11 @@ class JobSpec:
         if len(set(names)) < len(names):
             raise ValueError("image names must be unique within a job")
 
+    def submitted(self) -> str:
+        """The job's first processing-log entry."""
+        n = len(self.images)
+        return f"submitted by {self.owner} with {n} image{'' if n == 1 else 's'}"
+
 
 @dataclass(frozen=True, slots=True)
 class Lease:

@@ -240,12 +240,28 @@ def test_a_finished_image_has_a_pdf_report(share: Path) -> None:
     assert client.get(url, params={"unit": "other"}).status_code == 404
     _qa(share, job_id, "raw", graded=True)
     (share / "out" / job_id / "raw" / "raw.RPB").write_text(rpc_to_rpb(MODEL), encoding="ascii")
+    # The check points and tie points the close-ups, arrows and statistics are drawn from.
+    qa_path = share / "out" / job_id / "raw" / "raw_qa.json"
+    qa = json.loads(qa_path.read_text(encoding="utf-8"))
+    at = [(MODEL.lon_off + dx, MODEL.lat_off + dy) for dx in (-0.002, 0, 0.002)
+          for dy in (-0.002, 0, 0.002)]  # fmt: skip
+    qa |= {"target_ce90_m": 3.0, "gsd_m": 1.0,
+           "check_blocks": [{"lon": x, "lat": y, "east_m": 0.3, "north_m": -0.2,
+                             "rejected": k == 0} for k, (x, y) in enumerate(at)],
+           "tie_sample": [[x, y, 0.1, True] for x, y in at],
+           "tie_stats": {"count": 9, "kept": 9, "cells": 4, "cells_total": 16,
+                         "hull_ratio": 0.2, "grid": [[1, 2, 0, 0]] * 4,
+                         "residual_m": {"mean": 0.1, "median": 0.1, "rmse": 0.1, "p90": 0.1,
+                                        "max": 0.1, "histogram": {"edges_m": [0, 0.1, 0.2],
+                                                                  "counts": [5, 4]}}}}  # fmt: skip
+    qa_path.write_text(json.dumps(qa), encoding="utf-8")
     r = client.get(url, params={"unit": "raw"})
     assert r.status_code == 200, r.text
     assert r.headers["content-type"] == "application/pdf"
     assert 'filename="raw_report.pdf"' in r.headers["content-disposition"]
     assert r.content.startswith(b"%PDF")
-    assert r.content.count(b"/Type /Page\n") + r.content.count(b"/Type /Page ") >= 3
+    # summary, overview, close-ups, arrows and predicted error, tie points, quality
+    assert r.content.count(b"/Type /Page\n") + r.content.count(b"/Type /Page ") >= 6
     kept = share / "out" / job_id / "raw" / "raw_report.pdf"
     assert kept.read_bytes() == r.content  # written beside the QA JSON
     # Made again while the job runs (its log grows), kept once it has ended.

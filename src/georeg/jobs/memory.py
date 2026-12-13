@@ -143,7 +143,7 @@ class MemoryOrchestrator:
                 job.images.append(image)
             self._jobs[job.id] = job
             self._active.append(job)
-            job.events.append(f"submitted by {spec.owner} with {len(spec.images)} images")
+            job.events.append(spec.submitted())
             self._admit()
             return job.id
 
