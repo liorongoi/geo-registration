@@ -5,6 +5,7 @@ import dataclasses
 import json
 import math
 import os
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -123,6 +124,47 @@ def test_register_recovers_the_bias(scene: tuple[Path, Path]) -> None:
     assert r.grade.verified
     assert r.grade.ce90_m < 1.0
     assert r.grade.grade == Grade.A, r.grade.reasons
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_ahead_keeps_order_and_overlaps_on_one_thread(overlap: bool) -> None:
+    names: set[str] = set()
+
+    def f(i: int) -> int:
+        names.add(threading.current_thread().name)
+        return i * i
+
+    assert list(pipeline._ahead(f, range(5), overlap)) == [0, 1, 4, 9, 16]
+    assert list(pipeline._ahead(f, [], overlap)) == []
+    (name,) = names  # one thread prepares every item
+    expected = "georeg-tile" if overlap else threading.current_thread().name
+    assert name.startswith(expected)
+
+
+def test_ahead_raises_an_item_error_and_can_be_left_early() -> None:
+    def f(i: int) -> int:
+        if i == 2:
+            raise ValueError("tile 2")
+        return i
+
+    with pytest.raises(ValueError, match="tile 2"):
+        list(pipeline._ahead(f, range(4), True))
+    it = pipeline._ahead(f, range(4), True)
+    assert next(it) == 0
+    it.close()  # the pool shuts down with the generator
+
+
+def test_overlapped_tiles_give_the_same_tie_points(
+    scene: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    img, ref = scene
+    plain = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS)
+    ahead = pipeline._ahead
+    monkeypatch.setattr(pipeline, "_ahead", lambda f, items, _: ahead(f, items, True))
+    over = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS)
+    assert over.tie_points == plain.tie_points
+    assert over.bias == plain.bias
+    assert over.grade.ce90_m == plain.grade.ce90_m
 
 
 #: Read at collection, before the autouse fixture hides it (see tests/conftest.py).
