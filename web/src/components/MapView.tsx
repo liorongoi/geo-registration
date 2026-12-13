@@ -33,11 +33,11 @@ function imageStyle(name: string): Style[] {
   return [
     new Style({ stroke: HALO }),
     new Style({
-      stroke: new Stroke({ color: "#5fd3b3", width: 2 }),
-      fill: new Fill({ color: "rgba(95, 211, 179, 0.14)" }),
+      stroke: new Stroke({ color: "#38bdf8", width: 2 }),
+      fill: new Fill({ color: "rgba(56, 189, 248, 0.12)" }),
       text: new Text({
         text: name,
-        font: "600 12px 'Inter Variable', system-ui, sans-serif",
+        font: "600 12px 'Geist Variable', system-ui, sans-serif",
         fill: new Fill({ color: "#ffffff" }),
         stroke: new Stroke({ color: "rgba(0, 0, 0, 0.7)", width: 3 }),
         overflow: true,
@@ -48,14 +48,14 @@ function imageStyle(name: string): Style[] {
 
 const ORTHO_STYLE = [
   new Style({ stroke: HALO }),
-  new Style({ stroke: new Stroke({ color: "#f2c060", width: 2, lineDash: [8, 6] }) }),
+  new Style({ stroke: new Stroke({ color: "#facc15", width: 2, lineDash: [8, 6] }) }),
 ];
 
 const AOI_PICKED = [
   new Style({ stroke: HALO }),
   new Style({
-    stroke: new Stroke({ color: "#ff6fae", width: 2.5 }),
-    fill: new Fill({ color: "rgba(255, 111, 174, 0.12)" }),
+    stroke: new Stroke({ color: "#ff4f00", width: 2.5 }),
+    fill: new Fill({ color: "rgba(255, 79, 0, 0.16)" }),
   }),
 ];
 
@@ -65,7 +65,7 @@ function aoiOffered(name: string): Style {
     fill: new Fill({ color: "rgba(255, 255, 255, 0.06)" }),
     text: new Text({
       text: name,
-      font: "600 12px 'Inter Variable', system-ui, sans-serif",
+      font: "600 12px 'Geist Variable', system-ui, sans-serif",
       fill: new Fill({ color: "#ffffff" }),
       stroke: new Stroke({ color: "rgba(0, 0, 0, 0.7)", width: 3 }),
     }),

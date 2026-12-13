@@ -25,7 +25,7 @@ air-gapped.
 - **No component library yet**: the design system is a small set of CSS tokens
   (`web/src/styles.css`) and native, accessible elements. It keeps the bundle small and the
   licence list short; a library can be added when a screen needs one.
-- **Nothing from the internet but the basemap**: the Inter font is bundled (OFL), and every
+- **Nothing from the internet but the basemap**: the Geist font is bundled (OFL), and every
   page goes out with a Content-Security-Policy that allows only the coordinator's own files,
   plus images from the online basemaps' tile servers (Esri World Imagery, OpenStreetMap),
   which Lior allowed for now (13 Dec). `georeg serve --no-basemap` removes them for an

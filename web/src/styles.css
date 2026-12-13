@@ -2,24 +2,29 @@
    properties (inline/block), so a right-to-left language needs no new CSS (NFR-UI-005). */
 :root {
   color-scheme: light dark;
-  --brand: #00463c;
+  /* A precision instrument: brushed-aluminium ground, white panels lifted off it, black
+     chrome, and one orange pointer colour for what is live, picked or next. */
+  --brand: light-dark(#0e0f11, #0a0b0c);
   --brand-ink: #ffffff;
-  --brand-soft: #e6f5c8;
-  --bg: light-dark(#f3f5f4, #0c1513);
-  --panel: light-dark(#ffffff, #13201d);
-  --sunk: light-dark(#eef2f0, #0f1a18);
-  --line: light-dark(#d9e0dd, #24342f);
-  --ink: light-dark(#14201d, #e8efec);
-  --muted: light-dark(#55635e, #9db0a9);
-  --accent: light-dark(#00755f, #5fd3b3);
-  --accent-ink: light-dark(#ffffff, #06201a);
-  --ok: light-dark(#1d7a3a, #6fd68c);
-  --warn: light-dark(#8a5a00, #f2c060);
-  --bad: light-dark(#c2381f, #ff8a73);
-  --bar: light-dark(#dfe7e3, #24342f);
-  --radius: 10px;
+  --brand-soft: #a9aeb6;
+  --bg: light-dark(#e3e5e8, #101113);
+  --panel: light-dark(#ffffff, #1b1c1f);
+  --sunk: light-dark(#f2f3f5, #232428);
+  --line: light-dark(#d6d9de, #2f3136);
+  --ink: light-dark(#0e0f11, #eef0f3);
+  --muted: light-dark(#5a6069, #9ba1aa);
+  --accent: light-dark(#c43c00, #ff7a3d); /* orange as text: links, marks */
+  --fill: #ff4f00; /* orange as a surface: primary button, progress, picked */
+  --fill-ink: #0e0f11;
+  --accent-ink: #0e0f11;
+  --ok: light-dark(#13803b, #5ad58a);
+  --warn: light-dark(#8f5600, #f5b94a);
+  --bad: light-dark(#c8281b, #ff8073);
+  --bar: light-dark(#e4e6ea, #2c2e33);
+  --radius: 12px;
   --gap: 16px;
-  --font: "Inter Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --lift: 0 1px 2px light-dark(#0e0f1114, #0006), 0 6px 20px light-dark(#0e0f110f, #0005);
+  --font: "Geist Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
 :root[data-theme="light"] {
   color-scheme: light;
@@ -51,7 +56,7 @@ select {
   color: inherit;
 }
 :focus-visible {
-  outline: 3px solid var(--accent);
+  outline: 3px solid var(--fill);
   outline-offset: 2px;
 }
 h1,
@@ -78,15 +83,29 @@ h3 {
   display: flex;
   align-items: center;
   gap: 16px;
-  padding-block: 8px;
+  padding-block: 10px;
   padding-inline: 20px;
   background: var(--brand);
   color: var(--brand-ink);
 }
 .top h1 {
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 19px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+.top h1::before {
+  /* the mark: a crosshair on the orange pointer */
+  content: "";
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background:
+    linear-gradient(var(--brand), var(--brand)) center / 2px 100% no-repeat,
+    linear-gradient(var(--brand), var(--brand)) center / 100% 2px no-repeat,
+    radial-gradient(circle, var(--brand) 0 3px, var(--fill) 3.5px);
 }
 .top p {
   margin: 0;
@@ -108,8 +127,8 @@ h3 {
   width: 180px;
   padding: 4px 10px;
   border-radius: 8px;
-  border: 1px solid #ffffff55;
-  background: #ffffff1a;
+  border: 1px solid #ffffff33;
+  background: #ffffff12;
   color: var(--brand-ink);
 }
 .top .owner input::placeholder {
@@ -118,12 +137,16 @@ h3 {
 
 .work {
   display: grid;
-  gap: 1px;
-  background: var(--line);
-  grid-template-columns: minmax(360px, 420px) minmax(0, 1fr) minmax(360px, 440px);
+  gap: 10px;
+  padding: 10px;
+  background: var(--bg);
+  grid-template-columns: minmax(350px, 380px) minmax(0, 1fr) minmax(340px, 370px);
 }
 .pane {
   background: var(--panel);
+  border-radius: var(--radius);
+  box-shadow: var(--lift);
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -132,12 +155,13 @@ h3 {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding-block: 12px 4px;
+  padding-block: 14px 6px;
   padding-inline: 20px;
 }
 .pane > header h2 {
-  font-size: 17px;
+  font-size: 19px;
   font-weight: 650;
+  letter-spacing: -0.02em;
 }
 .pane .body {
   overflow: auto;
@@ -170,8 +194,8 @@ h3 {
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 14px;
-  font-weight: 650;
+  font-size: 15px;
+  font-weight: 600;
   margin-block-end: 8px;
 }
 .num {
@@ -181,16 +205,16 @@ h3 {
   width: 24px;
   height: 24px;
   border-radius: 50%;
-  background: var(--sunk);
-  color: var(--muted);
-  font-size: 13px;
-  font-weight: 700;
-  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 650;
+  border: 1.5px solid var(--ink);
 }
 .num.done {
-  background: var(--accent);
-  color: var(--accent-ink);
-  border-color: var(--accent);
+  background: var(--fill);
+  color: var(--fill-ink);
+  border-color: var(--fill);
 }
 .field {
   display: grid;
@@ -201,7 +225,7 @@ h3 {
   margin-block-end: 0;
 }
 .field.inline {
-  grid-template-columns: 100px minmax(0, 1fr);
+  grid-template-columns: 92px minmax(0, 1fr);
   align-items: center;
   gap: 4px 8px;
 }
@@ -236,6 +260,7 @@ h3 {
   padding: 3px 4px 3px 10px;
   border-radius: 8px;
   background: var(--sunk);
+  border: 1px solid var(--line);
 }
 .chosen .path {
   flex: 1;
@@ -303,16 +328,27 @@ h3 {
   font-weight: 550;
 }
 .btn:hover:not(:disabled) {
-  border-color: var(--accent);
+  border-color: var(--ink);
 }
 .btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
 .btn.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-ink);
+  background: var(--fill);
+  border-color: var(--fill);
+  color: var(--fill-ink);
+  font-weight: 650;
+}
+.btn.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--fill) 88%, #000);
+  border-color: color-mix(in srgb, var(--fill) 88%, #000);
+}
+.btn.primary:disabled {
+  background: var(--sunk);
+  border-color: var(--line);
+  color: var(--muted);
+  opacity: 1;
 }
 .btn.big {
   width: 100%;
@@ -359,7 +395,7 @@ h3 {
 .seg span {
   display: block;
   white-space: nowrap;
-  padding: 6px 12px;
+  padding: 6px 10px;
   cursor: pointer;
   font-size: 14px;
 }
@@ -367,12 +403,12 @@ h3 {
   border-inline-start: 1px solid var(--line);
 }
 .seg input:checked + span {
-  background: var(--accent);
-  color: var(--accent-ink);
+  background: var(--ink);
+  color: var(--panel);
   font-weight: 600;
 }
 .seg input:focus-visible + span {
-  outline: 3px solid var(--accent);
+  outline: 3px solid var(--fill);
   outline-offset: -3px;
 }
 
@@ -402,13 +438,13 @@ select,
 .check input {
   width: 18px;
   height: 18px;
-  accent-color: var(--accent);
+  accent-color: var(--fill);
 }
 
 .submit {
   padding: 12px 20px 16px;
   border-block-start: 1px solid var(--line);
-  background: var(--panel);
+  background: var(--sunk);
 }
 .needs {
   margin: 0 0 10px;
@@ -454,7 +490,7 @@ select,
   inset-inline-end: 12px;
 }
 .map-tools select {
-  box-shadow: 0 2px 8px #0003;
+  box-shadow: var(--lift);
 }
 .map-hint,
 .map-missing,
@@ -463,7 +499,7 @@ select,
   margin: 0;
   background: var(--panel);
   border-radius: 8px;
-  box-shadow: 0 2px 8px #0003;
+  box-shadow: var(--lift);
   font-size: 13px;
 }
 .map-hint {
@@ -528,6 +564,7 @@ select,
 }
 .live.on::before {
   background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent);
 }
 .live.off::before {
   background: var(--bad);
@@ -546,12 +583,15 @@ select,
 }
 .job {
   border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border-radius: 10px;
   padding: 10px 12px;
+  background: var(--panel);
 }
 .job.running {
-  border-color: var(--accent);
-  box-shadow: inset 3px 0 0 var(--accent);
+  border-color: color-mix(in srgb, var(--fill) 55%, var(--line));
+  box-shadow:
+    inset 4px 0 0 var(--fill),
+    var(--lift);
 }
 .job .head {
   display: flex;
@@ -571,7 +611,9 @@ select,
 }
 .job .pct {
   margin-inline-start: auto;
-  font-size: 15px;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
 }
 .chip {
   flex: none;
@@ -583,7 +625,10 @@ select,
   background: var(--sunk);
   color: var(--muted);
 }
-.chip.running,
+.chip.running {
+  background: var(--fill);
+  color: var(--fill-ink);
+}
 .chip.succeeded {
   background: color-mix(in srgb, var(--ok) 16%, transparent);
   color: var(--ok);
@@ -612,7 +657,7 @@ select,
 .bar i {
   display: block;
   height: 100%;
-  background: var(--accent);
+  background: linear-gradient(90deg, #ff8a3d, var(--fill));
   border-radius: inherit;
   transition: width 0.4s ease;
 }
@@ -717,7 +762,7 @@ details.events ol {
   align-items: center;
   gap: 0 8px;
   font-size: 13px;
-  grid-template-columns: minmax(0, 1fr) 72px 74px 60px;
+  grid-template-columns: minmax(0, 1fr) 44px auto 52px;
   padding: 3px 4px 3px 8px;
   border-radius: 6px;
   background: var(--sunk);
@@ -895,9 +940,15 @@ dialog::backdrop {
   border-radius: 8px;
   background: var(--brand);
   color: var(--brand-ink);
-  box-shadow: 0 2px 8px #0003;
+  box-shadow: var(--lift);
   font-size: 13px;
 }
 .draw-bar .btn {
   min-height: 28px;
+}
+
+/* Finished work turns from the orange pointer to plain ink. */
+.job.done .bar i,
+.images li:has(.chip.succeeded) .bar i {
+  background: var(--ink);
 }
