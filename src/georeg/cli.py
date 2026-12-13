@@ -277,7 +277,8 @@ def _access(args: argparse.Namespace) -> Access | None:
         return None
     directory = None if args.ad_config is None else LdapDirectory(LdapSettings.read(args.ad_config))
     return Access(SignIn(directory, LocalAdmin(args.admin_password_file)), Sessions(),
-                  hosts=tuple(args.public_host or ()))  # fmt: skip
+                  hosts=tuple(args.public_host or ()),
+                  proxies=tuple(args.trusted_proxy or ()))  # fmt: skip
 
 
 def _sign_in_args(sp: argparse.ArgumentParser) -> None:
@@ -289,6 +290,10 @@ def _sign_in_args(sp: argparse.ArgumentParser) -> None:
                          "`georeg admin-password` wrote")  # fmt: skip
     sp.add_argument("--public-host", action="append", metavar="NAME",
                     help="a host name users reach the app by (the site's NGINX); "
+                         "repeatable")  # fmt: skip
+    sp.add_argument("--trusted-proxy", action="append", metavar="ADDRESS",
+                    help="the address or network (10.0.0.0/24) of an NGINX in front of the "
+                         "app; others are refused. Needed to listen beyond this machine; "
                          "repeatable")  # fmt: skip
 
 
@@ -328,7 +333,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from georeg.settings import MemorySettings, PostgresSettings, SettingsStore  # noqa: PLC0415
 
     access = _access(args)  # before connecting to anything
-    if access is None:
+    if access is None or not access.proxies:  # beyond this machine only behind NGINX
         check_local(args.host)
     roots = StorageRoots.parse(args.root)
     orchestrator: Orchestrator

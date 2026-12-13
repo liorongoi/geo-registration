@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import dataclasses
 import hashlib
+import ipaddress
 import json
 import os
 import time
@@ -215,12 +216,41 @@ def _status(s: JobStatus) -> dict[str, Any]:
 class Access:
     """Sign-in: ``sign_in`` checks a name and password, ``sessions`` keeps who is signed in,
     ``hosts`` are the names the server is reached by besides this machine's (the site's
-    NGINX), ``secure`` marks the cookie HTTPS-only (off only for a test on this machine)."""
+    NGINX), ``secure`` marks the cookie HTTPS-only (off only for a test on this machine),
+    ``proxies`` the addresses or networks of the NGINX servers in front of it: when given,
+    a connection from any other machine is refused, so nobody goes round the proxy."""
 
     sign_in: Callable[[str, str], User | None]
     sessions: Sessions
     hosts: tuple[str, ...] = ()
     secure: bool = True
+    proxies: tuple[str, ...] = ()
+
+
+class _FromProxies:
+    """Refuses a connection from neither this machine nor one of ``proxies`` (addresses or
+    networks, as ``10.0.0.5`` or ``10.0.0.0/24``). A plain ASGI layer, as
+    :class:`_LocalOrigin`."""
+
+    def __init__(self, app: ASGIApp, proxies: tuple[str, ...]) -> None:
+        self.app = app
+        self.networks = [ipaddress.ip_network(p, strict=False) for p in proxies]
+
+    def allowed(self, client: str) -> bool:
+        try:
+            address = ipaddress.ip_address(client)
+        except ValueError:  # not an address (a test client): no network holds it
+            return False
+        return address.is_loopback or any(address in n for n in self.networks)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in {"http", "websocket"}:
+            client = scope.get("client")
+            if client is None or not self.allowed(client[0]):
+                response = JSONResponse({"detail": "reach georeg through its proxy"}, 403)
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
 
 
 #: What answers without a session: the sign-in, the web app's files and what they need.
@@ -458,6 +488,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         app.add_middleware(_SignedIn, sessions=access.sessions)
     app.add_middleware(_LocalOrigin, hosts=hosts)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(hosts))
+    if access is not None and access.proxies:
+        app.add_middleware(_FromProxies, proxies=access.proxies)
     app.add_middleware(_AuditRefusals, log=log)  # outermost: it sees the others' refusals
 
     @app.exception_handler(UnknownJobError)
@@ -1036,13 +1068,13 @@ def _box(text: str) -> Box:
 
 
 def check_local(host: str) -> None:
-    """Refuse any address but the machine's own (the API has no sign-in until Phase 3):
-    one of the host names a request may carry (:data:`LOCAL_HOSTS`), so that every request
-    to the address it listens on is accepted."""
+    """Refuse any address but the machine's own unless sign-in is on and the NGINX in
+    front is named: one of the host names a request may carry (:data:`LOCAL_HOSTS`), so
+    that every request to the address it listens on is accepted."""
     if host not in LOCAL_HOSTS or host == "[::1]":
         raise ValueError(
-            f"the job API has no sign-in until Phase 3, so it listens only on this machine "
-            f"(127.0.0.1, ::1 or localhost), not on {host!r}"
+            f"the job API listens only on this machine (127.0.0.1, ::1 or localhost), not "
+            f"on {host!r}, unless sign-in is on and --trusted-proxy names the NGINX in front"
         )
 
 

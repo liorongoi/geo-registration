@@ -230,3 +230,28 @@ def test_signed_in_users_see_and_answer_only_their_own_questions(served: tuple) 
 
     _sign_in(client, "root", "root-pw")  # an administrator sees everyone's
     assert len(client.get("/questions", params={"include_closed": True}).json()) == 1
+
+
+def test_only_the_named_proxies_and_this_machine_may_connect(tmp_path: Path) -> None:
+    path = tmp_path / "admin.hash"
+    set_admin_password(path, ADMIN_PASSWORD)
+    access = api.Access(SignIn(Directory(), LocalAdmin(path)), Sessions(),
+                        hosts=("georeg.example.test",),
+                        proxies=("10.1.2.0/24", "10.9.9.9"))  # fmt: skip
+    app = api.create_app(MemoryOrchestrator(), access=access)
+
+    def health(client_ip: str) -> int:
+        client = TestClient(app, base_url="https://georeg.example.test", client=(client_ip, 5000))
+        return client.get("/health").status_code
+
+    assert health("10.1.2.40") == 200  # an NGINX node in the named network
+    assert health("10.9.9.9") == 200
+    assert health("127.0.0.1") == 200  # this machine
+    assert health("10.1.3.40") == 403  # a user's machine going round the proxy
+    assert health("testclient") == 403  # not an address at all
+
+
+def test_listening_beyond_this_machine_needs_a_named_proxy() -> None:
+    with pytest.raises(ValueError, match="trusted-proxy"):
+        api.check_local("0.0.0.0")  # noqa: S104
+    api.check_local("127.0.0.1")
