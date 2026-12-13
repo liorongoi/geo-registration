@@ -30,7 +30,9 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus import (
+    BaseDocTemplate,
     Flowable,
     KeepTogether,
     PageBreak,
@@ -57,6 +59,8 @@ AOI_MARGIN: Final = 0.2
 #: The processing log's last entries the report lists.
 LOG_LINES: Final = 40
 _MAX_ZOOM: Final = 20
+#: The highest a picture is drawn on the page, points (an A4 frame is about 750).
+PICTURE_MAX_H: Final = 150 * mm
 #: What a missing value shows as.
 NONE: Final = "\N{EN DASH}"
 _HALF: Final = 20037508.342789244
@@ -151,16 +155,18 @@ def _over(top: np.ndarray, base: np.ndarray, where: np.ndarray | None = None) ->
 
 
 class _Picture(Flowable):
-    """A picture with outlines drawn over it (rings in its pixels), ``width`` wide."""
+    """A picture with outlines drawn over it (rings in its pixels), ``width`` wide at most
+    and :data:`PICTURE_MAX_H` high at most: a tall footprint fits the page."""
 
-    def __init__(self, rgb: np.ndarray, width: float, rings: Sequence[tuple[Ring, Any]] = (),
+    def __init__(self, rgb: np.ndarray, width: float,
+                 rings: Sequence[tuple[Ring, colors.Color]] = (),
                  caption: str = "") -> None:  # fmt: skip
         super().__init__()
         buf = io.BytesIO()
         PilImage.fromarray(rgb).save(buf, format="PNG", compress_level=1)
         self.image = ImageReader(buf)
-        self.w = width
-        self.scale = width / rgb.shape[1]
+        self.scale = min(width / rgb.shape[1], PICTURE_MAX_H / rgb.shape[0])
+        self.w = rgb.shape[1] * self.scale
         self.h = rgb.shape[0] * self.scale
         self.rings = rings
         self.caption = caption
@@ -277,7 +283,9 @@ def _num(v: object, unit: str = "", digits: int = 2) -> str:
 def _table(
     rows: Sequence[tuple[str, object]], widths: tuple[float, float] = (45 * mm, 125 * mm)
 ) -> Table:
-    t = Table([[Paragraph(_esc(k), _SMALL), Paragraph(_esc(v), _SMALL)] for k, v in rows],
+    # A Paragraph takes a newline for a space: a value's lines break with <br/>.
+    t = Table([[Paragraph(_esc(k), _SMALL), Paragraph(_esc(v).replace("\n", "<br/>"), _SMALL)]
+               for k, v in rows],
               colWidths=widths, hAlign="LEFT")  # fmt: skip
     t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"),
                            ("TEXTCOLOR", (0, 0), (0, -1), colors.HexColor("#555555")),
@@ -331,7 +339,7 @@ def _summary(qa: dict[str, Any], unit: str, grade: str) -> list[Flowable]:
                              Spacer(1, 4)]  # fmt: skip
     if qa.get("reasons"):
         story.append(Paragraph("Reasons: " + _esc("; ".join(qa["reasons"])), _BODY))
-    if grade == "F":
+    if grade in {"D", "F"}:
         story.append(Paragraph("<b>Not registered:</b> no refined RPC was exported "
                                "(FR-OUT-010).", _BODY))  # fmt: skip
     sensor = qa.get("sensor") or {}
@@ -382,7 +390,7 @@ def _pictures(f: Inputs, area: Sequence[Ring]) -> list[Flowable]:
     before = image_tile(f.image, f.supplier_rpc)
     v = _View.around(whole)
     base = v.draw(ortho_tile if f.ortho is not None else before)
-    rings: list[tuple[Ring, Any]] = [([v.pixel(*p) for p in footprint], _ORANGE)]
+    rings: list[tuple[Ring, colors.Color]] = [([v.pixel(*p) for p in footprint], _ORANGE)]
     caption = "The image's outline (orange)"
     if area:
         rings += [([v.pixel(*p) for p in ring], _BLUE) for ring in area]
@@ -438,7 +446,7 @@ def _quality(qa: dict[str, Any], grade: str) -> list[Flowable]:
         rows.append(("AOI scope", aoi.get("scope", NONE)))
         rows += _check_rows("Check inside the AOI", aoi.get("inside"))
         rows += _check_rows("Check outside the AOI", aoi.get("outside"))
-    if isinstance(adj := qa.get("adjustment"), dict):
+    if isinstance(adj := qa.get("adjustment"), dict) and adj.get("mode") != "image":
         rows.append(("Adjustment", f"{adj.get('mode')} over {adj.get('images')} images, "
                                    f"{adj.get('tie_points')} tie points"))  # fmt: skip
     if qa.get("warnings"):
@@ -473,18 +481,25 @@ def _audit_and_log(qa: dict[str, Any], events: Sequence[str]) -> list[Flowable]:
     return story
 
 
-def build(qa: dict[str, Any], f: Inputs, *, area: Sequence[Ring] = (),
+def build(qa: dict[str, Any], f: Inputs, *, unit: str | None = None, area: Sequence[Ring] = (),
           events: Sequence[str] = ()) -> bytes:  # fmt: skip
-    """The PDF of one image's run: ``qa`` its QA JSON, ``f`` its files, ``area`` the AOI's
-    outer rings (lon/lat) for an AOI job, ``events`` the job's processing log."""
-    unit = str(qa.get("image") or f.image.stem)
+    """The PDF of one image's run: ``qa`` its QA JSON, ``f`` its files, ``unit`` its queue
+    entry (``<image>`` or ``<image>@<area>``), ``area`` the AOI's outer rings (lon/lat) for
+    an AOI job, ``events`` the job's processing log."""
+    unit = unit or str(qa.get("image") or f.image.stem)
     job = qa.get("job") or {}
     grade = str(qa.get("grade") or "?")
-    story = [*_summary(qa, unit, grade), PageBreak(), *_pictures(f, area), PageBreak(),
+    try:
+        pictures = _pictures(f, area)
+    except ValueError as exc:  # an RPC that does not project, an orthophoto with no CRS
+        pictures = [Paragraph(f"The pictures cannot be drawn: {_esc(exc)}", _BODY)]
+    except OSError:  # its message names this machine's folders
+        pictures = [Paragraph("The pictures cannot be drawn: a file cannot be read.", _BODY)]
+    story = [*_summary(qa, unit, grade), PageBreak(), *pictures, PageBreak(),
              *_quality(qa, grade), *_audit_and_log(qa, events)]  # fmt: skip
     made = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
 
-    def footer(canvas: Any, doc: Any) -> None:
+    def footer(canvas: Canvas, doc: BaseDocTemplate) -> None:
         canvas.saveState()
         canvas.setFont("Helvetica", 7)
         canvas.setFillColor(colors.HexColor("#666666"))
@@ -513,7 +528,8 @@ def write_report(qa_path: Path, resolve: Callable[[str], Path], *,
     path. ``resolve`` turns a stored path into this machine's; ``supplier_rpc`` is the
     supplier's RPC sidecar (stored) when the mission gave one apart."""
     qa = review.load_qa(qa_path)
-    pdf = build(qa, inputs(qa, resolve, supplier_rpc), area=area, events=events)
+    unit = qa_path.name.removesuffix("_qa.json")
+    pdf = build(qa, inputs(qa, resolve, supplier_rpc), unit=unit, area=area, events=events)
     path = report_path(qa_path)
     atomic_write(path, lambda p: p.write_bytes(pdf))
     return path

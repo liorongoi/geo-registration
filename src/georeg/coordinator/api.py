@@ -26,7 +26,7 @@ from collections.abc import AsyncIterator, Callable
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Concatenate, Final, Literal
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi import Path as PathParam
@@ -67,6 +67,7 @@ from georeg.jobs.model import (
     MAX_STAGES,
     ImageSpec,
     JobSpec,
+    JobState,
     JobStatus,
     Resource,
     StageSpec,
@@ -598,13 +599,16 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             if not qa.is_file():
                 raise ValueError("it has no results yet")
             path = pdf.report_path(qa)
-            if not path.is_file() or path.stat().st_mtime_ns < qa.stat().st_mtime_ns:
+            job = orchestrator.status(job_id)
+            # Made again while the job still runs, so its log is the latest; kept after.
+            ended = job.state in {JobState.DONE, JobState.STOPPED}
+            if not (ended and path.is_file() and path.stat().st_mtime_ns >= qa.stat().st_mtime_ns):
                 area = [] if found.area is None else [
                     ring for g in GeoAoi.from_geojson(found.area.geometry).geometries
                     for ring in pdf.outer_rings(g)]  # fmt: skip
                 path = pdf.write_report(qa, roots.resolve, supplier_rpc=found.image.rpc,
                                         area=area,
-                                        events=orchestrator.status(job_id).events)  # fmt: skip
+                                        events=job.events)  # fmt: skip
             data = path.read_bytes()
         except (StorageError, ValueError, KeyError, UnicodeDecodeError) as exc:
             readable = isinstance(exc, ValueError) and not isinstance(exc, StorageError)
@@ -614,9 +618,12 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         except OSError as exc:  # its message names this machine's folders
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 f"{unit}'s report cannot be made") from exc  # fmt: skip
+        # A header is Latin-1: a name in another script goes in filename* (RFC 6266).
         name = path.name
+        plain = name.encode("ascii", "replace").decode("ascii").replace('"', "_")
+        disposition = f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name)}"
         return Response(data, media_type="application/pdf",
-                        headers={"content-disposition": f'attachment; filename="{name}"',
+                        headers={"content-disposition": disposition,
                                  "cache-control": "private, no-cache"})  # fmt: skip
 
     @app.get("/tiles/image/{z}/{x}/{y}.png")

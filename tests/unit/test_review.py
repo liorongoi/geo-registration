@@ -247,8 +247,11 @@ def test_a_finished_image_has_a_pdf_report(share: Path) -> None:
     assert r.content.startswith(b"%PDF")
     assert r.content.count(b"/Type /Page\n") + r.content.count(b"/Type /Page ") >= 3
     kept = share / "out" / job_id / "raw" / "raw_report.pdf"
-    assert kept.read_bytes() == r.content  # written beside the QA JSON, and served again
-    assert client.get(url, params={"unit": "raw"}).content == r.content
+    assert kept.read_bytes() == r.content  # written beside the QA JSON
+    # Made again while the job runs (its log grows), kept once it has ended.
+    assert client.post(f"/jobs/{job_id}/stop").status_code == 204
+    last = client.get(url, params={"unit": "raw"}).content
+    assert client.get(url, params={"unit": "raw"}).content == last
 
 
 @pytest.mark.parametrize(("width_m", "side"), [(300, 50), (800, 100), (12_000, 250), (60, 10)])
