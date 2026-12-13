@@ -199,8 +199,8 @@ def gcp_read(ctx: BenchContext) -> Workload:
 
 @register(
     "jobs.export_provisional",
-    "A joint mission's provisional exports: 50 images' corrected RPC files (.RPB) and QA "
-    "JSON written from their own fits, as each image is graded.",
+    "A joint mission's provisional exports, at the end of each register task: 50 images' "
+    "corrected RPC files (.RPB) and QA JSON written from their own fits.",
 )
 def export_provisional(ctx: BenchContext) -> Workload:
     import tempfile  # noqa: PLC0415
@@ -241,14 +241,14 @@ def export_provisional(ctx: BenchContext) -> Workload:
         work.mkdir(parents=True)
         (work / "report.json").write_text(report)
         (work / "corrected_rpc.txt").write_text(corrected)
-    contexts = [SimpleNamespace(lease=Lease(f"t{k}", job_id, name, 1, "provisional", 0,
+    contexts = [SimpleNamespace(lease=Lease(f"t{k}", job_id, name, 0, "register", 0,
                                             Resource.CPU, "w", 0.0, 1, 60.0),
                                 report=lambda *_: None, check=lambda: None)
                 for k, name in enumerate(names)]  # fmt: skip
 
     def run() -> object:
         for c in contexts:
-            tasks.provisional(c)  # type: ignore[arg-type]
+            tasks.provisional(c, mission)  # type: ignore[arg-type]
         return n
 
     return Workload(run, items=n, unit="images", close=tmp.cleanup, params={"images": n})

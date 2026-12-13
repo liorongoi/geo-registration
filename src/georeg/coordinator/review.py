@@ -224,6 +224,8 @@ def review(
         "qa": store(qa_path),
         "grade": grade.get("grade") if isinstance(grade, dict) else grade,
         "ce90_m": qa.get("ce90_m"),
+        # A joint mission's early result, which its final export replaces.
+        "provisional": qa.get("provisional") is True,
         "before": {"image": job.get("image"), "rpc": rpc},
         "after": after,
         "ortho": job.get("ortho"),

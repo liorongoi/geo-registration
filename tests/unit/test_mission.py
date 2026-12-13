@@ -8,6 +8,7 @@ import shutil
 import threading
 import warnings
 from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -47,7 +48,8 @@ from georeg.jobs import (
     registration,
 )
 from georeg.jobs import mission as mission_mod
-from georeg.jobs.mission import ADJUST, EXPORT, PROVISIONAL, REGISTER, Mission
+from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission
+from georeg.jobs.model import Lease
 from georeg.jobs.registration import MissionTasks, _device, bands_question, native_rpc
 from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
 from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc, rpc_to_text
@@ -168,8 +170,7 @@ def test_a_mission_becomes_a_job() -> None:
     assert [i.name for i in spec.images] == ["eo1", "eo1-b", "eo2"]
     stages = [(s.kind, s.resource, s.whole_job) for s in spec.images[0].stages]
     # Several images: adjusted together by default (SRS FR-ENG-003).
-    assert stages == [(REGISTER, Resource.GPU_PREFERRED, False),
-                      (PROVISIONAL, Resource.CPU, False), (ADJUST, Resource.CPU, True),
+    assert stages == [(REGISTER, Resource.GPU_PREFERRED, False), (ADJUST, Resource.CPU, True),
                       (EXPORT, Resource.CPU, True)]  # fmt: skip
     assert m.joint
     assert Mission.model_validate_json(spec.payload) == m
@@ -423,12 +424,51 @@ def test_a_final_export_without_an_rpc_removes_the_provisional_ones(
     entry = {"path": roots.store(rpb), "format": "RPB", "format_error_px": 0.0}
     qa.write_text(json.dumps({"provisional": True, "rpc_out": {"rpb": entry, "native": None}}))
     tasks = MissionTasks(MemoryOrchestrator(), roots)
-    tasks._drop_provisional(qa)
+    folder = roots.folder("outputs")
+    tasks._drop_provisional(qa, folder)
     assert not rpb.exists()
     rpb.write_text("final")
     qa.write_text(json.dumps({"provisional": False, "rpc_out": {"rpb": entry}}))
-    tasks._drop_provisional(qa)  # a final export's files are never removed
+    tasks._drop_provisional(qa, folder)  # a final export's files are never removed
     assert rpb.exists()
+    qa.write_text(json.dumps({"provisional": True, "rpc_out": {"rpb": entry}}))
+    tasks._drop_provisional(qa, tmp_path)  # nor a file outside the image's folder
+    assert rpb.exists()
+
+
+def test_a_late_provisional_export_never_replaces_the_final_one(
+    roots: StorageRoots, share: Path
+) -> None:
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, adjustment="joint")
+    tasks = MissionTasks(q, roots)
+    _run(q, tasks)
+    out = roots.resolve("outputs:runs") / job_id / "eo"
+    final = (out / "eo_qa.json").read_text(), (out / "eo.RPB").read_text()
+    lease = Lease("t", job_id, "eo", 0, "register", 0, Resource.CPU, "w", 0.0, 1, 60.0)
+    ctx = SimpleNamespace(lease=lease, report=lambda *_: None, check=lambda: None)
+    tasks.provisional(ctx, tasks.mission(job_id))  # type: ignore[arg-type]
+    assert ((out / "eo_qa.json").read_text(), (out / "eo.RPB").read_text()) == final
+
+
+def test_a_failed_provisional_export_is_only_logged(
+    roots: StorageRoots, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_: Any, **__: Any) -> None:
+        raise OSError("the share is away")
+
+    q = MemoryOrchestrator()
+    tasks = MissionTasks(q, roots)
+    job_id = _submit(q, roots, adjustment="joint")
+    real = tasks._export
+    monkeypatch.setattr(tasks, "_export", lambda ctx, *, final: (real if final else fail)(
+        ctx, final=final))  # fmt: skip
+    _run(q, tasks)
+    status = q.status(job_id)
+    assert [i.state for i in status.images] == [ImageState.SUCCEEDED] * 2
+    assert any("eo: no provisional export (the share is away)" in e for e in status.events)
+    qa = roots.resolve("outputs:runs") / job_id / "eo" / "eo_qa.json"
+    assert json.loads(qa.read_text())["provisional"] is False
 
 
 def test_a_mission_with_no_orthophoto(roots: StorageRoots) -> None:
