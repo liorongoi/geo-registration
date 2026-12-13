@@ -15,10 +15,9 @@ keeps its report and, for grades A to C, the corrected RPC in the job's work fol
   the job's provenance.
 
 In a joint mission ``register`` also exports the image as soon as its own fit is graded
-(Lior, 13 Dec): the RPC files and the QA JSON, with ``"provisional": true``; the final
-``export`` after the joint adjustment writes them again (``"provisional": false``), with
-the image copy and the orthophoto, and removes the early RPC files when the final result
-grants none.
+(Lior, 13 Dec), to ``<image>/provisional/``: the corrected RPC files and the QA JSON (with
+``"provisional": true``), not the image copy or the orthophoto. The final ``export``,
+after the joint adjustment, removes that folder once its own outputs are written.
 
 Every file is written through a temporary file and renamed, so a stopped or failed task
 never leaves a half-written output. An image copy or orthophoto that cannot be made is
@@ -63,14 +62,7 @@ from georeg.jobs.joint import (
     member,
     solve_once,
 )
-from georeg.jobs.mission import (
-    ADJUST,
-    EXPORT,
-    REGISTER,
-    Mission,
-    MissionImage,
-    OrthoExport,
-)
+from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission, MissionImage, OrthoExport
 from georeg.jobs.model import MAX_OPTIONS, Ask, Lease, Resource
 from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
@@ -118,6 +110,8 @@ _CACHED_MISSIONS: Final = 16
 #: The ends of sidecar names GDAL reads an RPC from: .RPB, _RPC.TXT, KOMPSAT and EROS .RPC
 #: (other .txt files, such as Maxar's README, are not RPCs).
 _SIDECAR_ENDS: Final = (".rpb", "_rpc.txt", ".rpc")
+#: An image's provisional export, inside its output folder.
+PROVISIONAL: Final = "provisional"
 _WORK: Final = ".work"
 #: Where the job's joint adjustment is kept, in the work folder (no image is named so: an
 #: image's name starts with a letter, a digit or "_").
@@ -215,14 +209,6 @@ def _worse(joint: RegisterResult, own: dict[str, Any]) -> bool:
 
 def _write(model: RpcModel, image: Path, fmt: RpcFormat, out: Path) -> float:
     return write_rpc(model, out, image, fmt)
-
-
-def _final(qa: Path) -> bool:
-    """Whether ``qa`` is a final export's QA JSON (not missing, not provisional)."""
-    try:
-        return json.loads(qa.read_text()).get("provisional") is not True
-    except (OSError, ValueError):
-        return False
 
 
 class MissionTasks:
@@ -541,70 +527,46 @@ class MissionTasks:
 
     def provisional(self, ctx: TaskContext, m: Mission) -> None:
         """A joint mission's image, exported from its own fit as soon as that is graded,
-        at the end of its register task: the corrected RPC files (graded A to C) and the
-        QA JSON, marked provisional. Not the image copy or the orthophoto, which only the
-        final export writes, and nothing for an area's clip (its RPC is the clip's). Best
-        effort: a failure is logged, and the final export still comes."""
-        name = ctx.lease.image
-        if not m.joint:  # exported once, right after this task
+        at the end of its register task, to ``<image>/provisional/``: the corrected RPC
+        files (graded A to C) and the QA JSON. Not for an area's clip (its RPC is the
+        clip's), nor once the final export is out (a late task). Best effort: a failure is
+        logged, and the final export still comes."""
+        if not m.joint or (m.aoi is not None and m.aoi.scope == "aoi"):
             return
-        if (m.unit(name).area is not None and m.aoi is not None
-                and RpcScope(m.aoi.scope) is RpcScope.AOI):  # fmt: skip
-            return
-        try:
-            self._export(ctx, final=False)
-        except (OSError, ValueError, PermanentTaskError) as exc:
-            self.orchestrator.log(ctx.lease.job_id, f"{name}: no provisional export ({exc})")
-
-    def export(self, ctx: TaskContext) -> None:
-        self._export(ctx, final=True)
-
-    def _export(self, ctx: TaskContext, *, final: bool) -> None:
         lease = ctx.lease
-        m = self.mission(lease.job_id)
-        unit = m.unit(lease.image)
-        img = unit.image
         folder, work = self._folders(m, lease.job_id, lease.image)
-        qa = folder / f"{lease.image}_qa.json"
-        if not final and _final(qa):  # never over the final export (a late, stale task)
+        if (folder / f"{lease.image}_qa.json").exists():
             return
         try:
             out: dict[str, Any] = json.loads((work / "report.json").read_text())
-        except FileNotFoundError as exc:
-            if _final(qa):  # an earlier try exported and cleaned up, then lost its lease
-                return
-            raise PermanentTaskError("the register stage left no report") from exc
-        folder.mkdir(parents=True, exist_ok=True)
-        corrected = work / "corrected_rpc.txt"
-        ctx.report(0.0, "writing the corrected RPC and the QA report")
-        out["provisional"] = not final
-        out["rpc_out"] = out["ortho_out"] = None
-        if corrected.exists():  # graded A to C (D and F are not exported: FR-OUT-010)
-            model = read_rpc_text(corrected)
-            ctx.check()
-            if not final and _final(qa):
-                return
-            source = self.roots.resolve(img.path)
-            crop = (out.get("aoi") or {}).get("crop")
-            if crop is None:
-                # An area of the whole image (aoi-focus): the RPC files only, not a copy of
-                # the whole image for every area.
-                out["rpc_out"] = self._write_rpcs(ctx, img, lease.image, model, folder,
-                                                  copy_image=final and m.aoi is None)  # fmt: skip
-            else:  # scope aoi: the RPC is the area's clip's (pixel (0, 0) at its corner)
-                out["rpc_out"] = self._write_clip(ctx, source, lease.image, model, folder,
-                                                  crop)  # fmt: skip
-                source = self.roots.resolve(out["rpc_out"]["clip"]["path"])
-            if final and (spec := m.ortho_export) is not None:
-                out["ortho_out"] = self._write_ortho(ctx, m, source, lease.image, spec=spec,
-                                                     model=model, folder=folder,
-                                                     work=work)  # fmt: skip
-        elif final:
-            self._drop_provisional(qa, folder)
-        out["job"] = {
+            early = folder / PROVISIONAL
+            early.mkdir(parents=True, exist_ok=True)
+            out["provisional"] = True
+            out["rpc_out"] = out["ortho_out"] = None
+            corrected = work / "corrected_rpc.txt"
+            if corrected.exists():
+                model = read_rpc_text(corrected)
+                ctx.check()
+                out["rpc_out"] = self._write_rpcs(ctx, m.unit(lease.image).image, lease.image,
+                                                  model, early, copy_image=False)  # fmt: skip
+            out["job"] = self._provenance(lease, m)
+            qa = early / f"{lease.image}_qa.json"
+            atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
+        except (OSError, ValueError, PermanentTaskError) as exc:
+            self.orchestrator.log(lease.job_id, f"{lease.image}: no provisional export ({exc})")
+            return
+        self.audit.record(worker_actor(lease.worker), "image.exported",
+                          subject={"job_id": lease.job_id, "image": lease.image},
+                          detail={"grade": out.get("grade"), "rpc": out["rpc_out"] is not None,
+                                  "ortho": False, "provisional": True})  # fmt: skip
+
+    def _provenance(self, lease: Lease, m: Mission) -> dict[str, Any]:
+        """The QA JSON's ``job`` entry: where the export came from."""
+        unit = m.unit(lease.image)
+        return {
             "job_id": lease.job_id,
             "owner": m.owner,
-            "image": img.path,
+            "image": unit.image.path,
             "area": None if unit.area is None else unit.area.name,
             "ortho": m.ortho,
             "dem": list(m.dem),
@@ -612,6 +574,42 @@ class MissionTasks:
             "engine": f"georeg {georeg.__version__}",
             "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
+
+    def export(self, ctx: TaskContext) -> None:
+        lease = ctx.lease
+        m = self.mission(lease.job_id)
+        unit = m.unit(lease.image)
+        img = unit.image
+        folder, work = self._folders(m, lease.job_id, lease.image)
+        qa = folder / f"{lease.image}_qa.json"
+        try:
+            out: dict[str, Any] = json.loads((work / "report.json").read_text())
+        except FileNotFoundError as exc:
+            if qa.exists():  # an earlier try exported and cleaned up, then lost its lease
+                return
+            raise PermanentTaskError("the register stage left no report") from exc
+        folder.mkdir(parents=True, exist_ok=True)
+        corrected = work / "corrected_rpc.txt"
+        ctx.report(0.0, "writing the corrected RPC and the QA report")
+        out["rpc_out"] = out["ortho_out"] = None
+        if corrected.exists():  # graded A to C (D and F are not exported: FR-OUT-010)
+            model = read_rpc_text(corrected)
+            source = self.roots.resolve(img.path)
+            crop = (out.get("aoi") or {}).get("crop")
+            if crop is None:
+                # An area of the whole image (aoi-focus): the RPC files only, not a copy of
+                # the whole image for every area.
+                out["rpc_out"] = self._write_rpcs(ctx, img, lease.image, model, folder,
+                                                  copy_image=m.aoi is None)  # fmt: skip
+            else:  # scope aoi: the RPC is the area's clip's (pixel (0, 0) at its corner)
+                out["rpc_out"] = self._write_clip(ctx, source, lease.image, model, folder,
+                                                  crop)  # fmt: skip
+                source = self.roots.resolve(out["rpc_out"]["clip"]["path"])
+            if (spec := m.ortho_export) is not None:
+                out["ortho_out"] = self._write_ortho(ctx, m, source, lease.image, spec=spec,
+                                                     model=model, folder=folder,
+                                                     work=work)  # fmt: skip
+        out["job"] = self._provenance(lease, m)
         # The audit log's head, kept outside it: a log later cut short or written again
         # no longer holds it (Lior, 13 Dec).
         if (head := self.audit.anchor(f"job {lease.job_id} {lease.image}")) is not None:
@@ -621,37 +619,17 @@ class MissionTasks:
         self.audit.record(worker_actor(lease.worker), "image.exported",
                           subject={"job_id": lease.job_id, "image": lease.image},
                           detail={"grade": out.get("grade"), "rpc": out["rpc_out"] is not None,
-                                  "ortho": out["ortho_out"] is not None,
-                                  "provisional": not final})  # fmt: skip
-        if not final:
-            return
+                                  "ortho": out["ortho_out"] is not None})  # fmt: skip
+        shutil.rmtree(folder / PROVISIONAL, ignore_errors=True)  # superseded
         shutil.rmtree(work, ignore_errors=True)
         ties = self._ties(m, lease.job_id, img.name)
         if ties is not None and all(  # the image's last area is out
-            _final(folder.parent / u.name / f"{u.name}_qa.json")
+            (folder.parent / u.name / f"{u.name}_qa.json").exists()
             for u in m.units() if u.image.name == img.name
         ):  # fmt: skip
             shutil.rmtree(ties.parent, ignore_errors=True)
         with contextlib.suppress(OSError):  # other images' work is still there
             work.parent.rmdir()
-
-    def _drop_provisional(self, qa: Path, folder: Path) -> None:
-        """Remove the RPC files a provisional export wrote, when the final one has none
-        (no corrected RPC is delivered beside a QA JSON that grants none): only files of
-        the image's own output ``folder``."""
-        try:
-            earlier = json.loads(qa.read_text())
-        except (OSError, ValueError):
-            return
-        if not earlier.get("provisional") or not isinstance(earlier.get("rpc_out"), dict):
-            return
-        for entry in earlier["rpc_out"].values():
-            if not (isinstance(entry, dict) and isinstance(entry.get("path"), str)):
-                continue
-            with contextlib.suppress(OSError, ValueError):
-                path = self.roots.resolve(entry["path"])
-                if path.parent.resolve() == folder.resolve():
-                    path.unlink(missing_ok=True)
 
     def _write_rpcs(
         self,

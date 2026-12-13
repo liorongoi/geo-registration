@@ -8,7 +8,6 @@ import shutil
 import threading
 import warnings
 from pathlib import Path, PureWindowsPath
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -329,7 +328,7 @@ def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path, tmp_path: P
     assert graded["eo"]["grade"] == "A"
     assert graded["eo"]["matcher"] == "sift"
     exported = {e.subject["image"]: e.detail for e in audit.entries(action="image.exported")}
-    assert exported["eo"] == {"grade": "A", "rpc": True, "ortho": False, "provisional": False}
+    assert exported["eo"] == {"grade": "A", "rpc": True, "ortho": False}
     assert {e.subject["job_id"] for e in audit.entries()} == {job_id}
     assert [i.state for i in status.images] == [ImageState.SUCCEEDED] * 2
     out = roots.resolve("outputs:runs") / job_id
@@ -389,86 +388,64 @@ def test_a_joint_mission(roots: StorageRoots, share: Path) -> None:
 def test_a_joint_missions_images_are_exported_before_the_block_is_solved(
     roots: StorageRoots, share: Path
 ) -> None:
-    """Each image's own fit is exported, marked provisional, as soon as it is graded
-    (Lior, 13 Dec); the final export replaces it once the block is solved."""
+    """Each image's own fit is exported to its provisional folder as soon as it is graded
+    (Lior, 13 Dec); the final export, once the block is solved, removes that folder."""
     q = MemoryOrchestrator()
     job_id = _submit(q, roots, adjustment="joint")
     out = roots.resolve("outputs:runs") / job_id
     worker = Worker(q, "w-cpu", Resource.CPU, MissionTasks(q, roots).handlers())
-    seen: dict[str, bool] = {}
+    seen: set[str] = set()
     while worker.run_once():
         for name in ("eo", "side"):
-            qa = out / name / f"{name}_qa.json"
-            if name not in seen and qa.exists():
-                first = json.loads(qa.read_text())
-                seen[name] = first["provisional"]
-                assert first["adjustment"]["mode"] == "image"
-                assert (out / name / f"{name}.RPB").exists()
-                assert not (out / name / f"{name}.tif").exists()  # the copy: final only
+            early = out / name / "provisional"
+            if (early / f"{name}_qa.json").exists():
+                qa = json.loads((early / f"{name}_qa.json").read_text())
+                assert (qa["provisional"], qa["adjustment"]["mode"]) == (True, "image")
+                assert (early / f"{name}.RPB").exists()
+                assert not (early / f"{name}.tif").exists()  # the copy: final only
+                assert not (out / name / f"{name}_qa.json").exists()
+                seen.add(name)
     worker.close()
-    assert seen == {"eo": True, "side": True}
+    assert seen == {"eo", "side"}
     for name in ("eo", "side"):
-        final = json.loads((out / name / f"{name}_qa.json").read_text())
-        assert (final["provisional"], final["adjustment"]["mode"]) == (False, "joint")
+        assert not (out / name / "provisional").exists()
+        qa = json.loads((out / name / f"{name}_qa.json").read_text())
+        assert "provisional" not in qa
+        assert qa["adjustment"]["mode"] == "joint"
     assert (out / "eo" / "eo.tif").exists()
     _assert_corrected(out / "side" / "side.RPB", share)
 
 
-def test_a_final_export_without_an_rpc_removes_the_provisional_ones(
-    roots: StorageRoots, tmp_path: Path
-) -> None:
-    roots.folder("outputs").mkdir(exist_ok=True)
-    rpb = roots.folder("outputs") / "x.RPB"
-    rpb.write_text("old")
-    qa = tmp_path / "x_qa.json"
-    entry = {"path": roots.store(rpb), "format": "RPB", "format_error_px": 0.0}
-    qa.write_text(json.dumps({"provisional": True, "rpc_out": {"rpb": entry, "native": None}}))
-    tasks = MissionTasks(MemoryOrchestrator(), roots)
-    folder = roots.folder("outputs")
-    tasks._drop_provisional(qa, folder)
-    assert not rpb.exists()
-    rpb.write_text("final")
-    qa.write_text(json.dumps({"provisional": False, "rpc_out": {"rpb": entry}}))
-    tasks._drop_provisional(qa, folder)  # a final export's files are never removed
-    assert rpb.exists()
-    qa.write_text(json.dumps({"provisional": True, "rpc_out": {"rpb": entry}}))
-    tasks._drop_provisional(qa, tmp_path)  # nor a file outside the image's folder
-    assert rpb.exists()
-
-
-def test_a_late_provisional_export_never_replaces_the_final_one(
-    roots: StorageRoots, share: Path
-) -> None:
+def test_a_late_provisional_export_is_skipped(roots: StorageRoots) -> None:
     q = MemoryOrchestrator()
     job_id = _submit(q, roots, adjustment="joint")
     tasks = MissionTasks(q, roots)
     _run(q, tasks)
     out = roots.resolve("outputs:runs") / job_id / "eo"
-    final = (out / "eo_qa.json").read_text(), (out / "eo.RPB").read_text()
     lease = Lease("t", job_id, "eo", 0, "register", 0, Resource.CPU, "w", 0.0, 1, 60.0)
-    ctx = SimpleNamespace(lease=lease, report=lambda *_: None, check=lambda: None)
-    tasks.provisional(ctx, tasks.mission(job_id))  # type: ignore[arg-type]
-    assert ((out / "eo_qa.json").read_text(), (out / "eo.RPB").read_text()) == final
+    tasks.provisional(TaskContext(lease, Resource.CPU), tasks.mission(job_id))
+    assert not (out / "provisional").exists()  # the final export is out
 
 
 def test_a_failed_provisional_export_is_only_logged(
     roots: StorageRoots, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def fail(*_: Any, **__: Any) -> None:
-        raise OSError("the share is away")
-
     q = MemoryOrchestrator()
     tasks = MissionTasks(q, roots)
     job_id = _submit(q, roots, adjustment="joint")
-    real = tasks._export
-    monkeypatch.setattr(tasks, "_export", lambda ctx, *, final: (real if final else fail)(
-        ctx, final=final))  # fmt: skip
+    real = tasks._write_rpcs
+
+    def away(ctx: TaskContext, *args: Any, **kw: Any) -> dict[str, Any]:
+        if ctx.lease.kind == "register":
+            raise OSError("the share is away")
+        return real(ctx, *args, **kw)
+
+    monkeypatch.setattr(tasks, "_write_rpcs", away)
     _run(q, tasks)
     status = q.status(job_id)
     assert [i.state for i in status.images] == [ImageState.SUCCEEDED] * 2
     assert any("eo: no provisional export (the share is away)" in e for e in status.events)
-    qa = roots.resolve("outputs:runs") / job_id / "eo" / "eo_qa.json"
-    assert json.loads(qa.read_text())["provisional"] is False
+    assert (roots.resolve("outputs:runs") / job_id / "eo" / "eo.RPB").exists()
 
 
 def test_a_mission_with_no_orthophoto(roots: StorageRoots) -> None:

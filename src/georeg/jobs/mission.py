@@ -10,8 +10,8 @@ image runs two or three stages,
    worker otherwise; only on a GPU or only on a CPU when the mission names that route;
    in a joint mission, also match the image with about half the others that overlap it
    (each pair once), and export it provisionally from its own fit (its RPC files and QA
-   JSON, marked provisional), so a user has it before the whole block is solved (Lior,
-   13 Dec); the final export replaces it;
+   JSON, in ``<image>/provisional/``), so a user has it before the whole block is solved
+   (Lior, 13 Dec); the final export removes it;
 2. ``adjust``, joint missions only (one task, CPU), once every image has registered or
    failed: the joint adjustment of the images (:mod:`georeg.jobs.joint`), whose
    correction of the image is then checked and graded as its own fit was;
