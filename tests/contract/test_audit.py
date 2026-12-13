@@ -11,7 +11,6 @@ import pg8000.native
 import pytest
 
 from georeg.audit import (
-    ANCHOR_EVENT,
     GENESIS,
     AuditLog,
     ChainCheck,
@@ -256,28 +255,42 @@ def test_the_newest_entries_cut_from_the_file_are_found_by_their_anchor(tmp_path
     assert (check.intact, check.entries, check.broken_at[:6]) == (False, 3, "job j4")
 
 
-def test_the_command_finds_the_anchors_in_the_queues_job_events(
+def test_the_store_keeps_its_anchors(log: AuditLog) -> None:
+    """A store that keeps its entries for good also keeps the heads it noted; one in
+    memory notes none (it dies with the process)."""
+    assert log.anchor("job j0") is None  # no entries yet
+    _fill(log, 3)
+    head = log.anchor("job j2 eo")
+    if not log.durable:
+        assert (head, log.anchors()) == (None, {})
+        return
+    assert head == log.head() == log.entries(limit=1)[0].hash
+    assert log.anchors() == {head: "job j2 eo"}
+    assert log.verify().anchors == 1
+
+
+def test_the_command_checks_the_anchors_in_the_database(
     pg_schema: tuple[Connect, str],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from georeg import cli  # noqa: PLC0415
-    from georeg.jobs import ImageSpec, JobSpec, Resource, StageSpec  # noqa: PLC0415
-    from georeg.jobs.postgres import PostgresOrchestrator  # noqa: PLC0415
 
     connect, schema = pg_schema
     monkeypatch.setattr(cli, "_connect", lambda args: connect)
-    log, queue = PostgresAuditLog(connect, schema), PostgresOrchestrator(connect, schema=schema)
+    log = PostgresAuditLog(connect, schema)
+    conn = connect()
     try:
         log.record("lior", "job.submit")
-        job_id = queue.submit(JobSpec("ana", (ImageSpec("a", (StageSpec("s", Resource.CPU),)),)))
-        queue.log(job_id, f"{ANCHOR_EVENT}{log.head()}")
+        log.anchor("job j1 eo")
         args = ["audit-verify", "--dsn", "u@h:1/d", "--schema", schema]
         assert cli.main(args) == 0
         assert "1 anchors found" in capsys.readouterr().out
-        queue.log(job_id, f"{ANCHOR_EVENT}{'e' * 64}")  # a head the log no longer holds
+        # The log written again from the start: its old head is not in it.
+        conn.run(f'DELETE FROM "{schema}".audit_log')  # noqa: S608
+        log.record("lior", "job.submit")
         assert cli.main(args) == 2
-        assert f"job {job_id} (anchor eeeeeeeeeeee)" in capsys.readouterr().out
+        assert "job j1 eo (anchor" in capsys.readouterr().out
     finally:
+        conn.close()
         log.close()
-        queue.close()

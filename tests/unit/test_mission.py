@@ -21,7 +21,7 @@ from rasterio.errors import NotGeoreferencedWarning
 from rasterio.transform import from_origin
 
 from georeg import cli
-from georeg.audit import ANCHOR_EVENT, AuditLog, FileAuditLog, MemoryAuditLog, anchors_in_events
+from georeg.audit import AuditLog, FileAuditLog, MemoryAuditLog
 from georeg.coordinator.api import create_app, missing_files
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
@@ -336,8 +336,8 @@ def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path, tmp_path: P
     qa = json.loads((out / "eo" / "eo_qa.json").read_text())
     assert (qa["grade"], qa["verified"], qa["matcher"]) == ("A", True, "sift")
     # The audit log's head is anchored in the report and in the job's events, and found.
-    assert f"audit head {qa['audit']['head']}" in status.events
-    assert audit.verify(anchors_in_events(q.events(ANCHOR_EVENT))).anchors == 2
+    assert audit.anchors()[qa["audit"]["head"]] == f"job {job_id} eo"
+    assert audit.verify().anchors == 2
     assert qa["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
     assert qa["rpc_out"]["native"] is None
     assert qa["rpc_out"]["rpb"]["path"] == f"outputs:runs/{job_id}/eo/eo.RPB"
@@ -1136,7 +1136,7 @@ def test_an_aoi_mission_registers_each_area_of_each_image(roots: StorageRoots, s
 
 
 class _Unreadable(FileAuditLog):
-    def head(self) -> str:
+    def _anchor(self, where: str, at: float) -> str | None:
         raise OSError("the log's disk is gone")
 
 
@@ -1153,7 +1153,7 @@ def test_an_export_is_not_anchored_to_a_log_lost_or_unread(
     assert q.status(job_id).state is JobState.DONE
     qa = json.loads((roots.resolve("outputs:runs") / job_id / "eo" / "eo_qa.json").read_text())
     assert "audit" not in qa
-    assert q.events(ANCHOR_EVENT) == []
+    assert audit.anchors() == {}
 
 
 def test_an_aoi_focus_mission_writes_the_rpc_files_only(roots: StorageRoots, share: Path) -> None:

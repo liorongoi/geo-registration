@@ -27,7 +27,6 @@ import contextlib
 import dataclasses
 import functools
 import json
-import logging
 import shutil
 import threading
 import time
@@ -40,7 +39,7 @@ import numpy as np
 
 import georeg
 from georeg.aoi import Aoi, RpcScope
-from georeg.audit import ANCHOR_EVENT, GENESIS, AuditLog, NullAuditLog, worker_actor
+from georeg.audit import AuditLog, NullAuditLog, worker_actor
 from georeg.compute import ComputeDevice, select_device
 from georeg.gcp import Gcps, read_gcps
 from georeg.geometry.height import HeightService
@@ -50,7 +49,7 @@ from georeg.geometry.rpc import RpcModel
 from georeg.jobs.joint import OWN_REPORT, clear_member, keep_member, keep_pair, member, solve_once
 from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission, MissionImage, OrthoExport
 from georeg.jobs.model import Lease, Resource
-from georeg.jobs.orchestrator import Orchestrator, UnknownJobError
+from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
 from georeg.jobs.worker import Handler, PermanentTaskError, TaskContext
 from georeg.matching.route import JobRoute, choose_route
@@ -83,8 +82,6 @@ from georeg.qa.grade import Grade, GradeParams
 from georeg.qa.report import atomic_write, report, writable_rpc
 from georeg.qa.verify import VerifyParams
 from georeg.settings import OrthoDefaults
-
-log = logging.getLogger(__name__)
 
 #: Missions kept parsed per worker (a worker runs one or two jobs at a time).
 _CACHED_MISSIONS: Final = 16
@@ -481,14 +478,10 @@ class MissionTasks:
         }
         # The audit log's head, kept outside it: a log later cut short or written again
         # no longer holds it (Lior, 13 Dec).
-        head = self._audit_head()
-        if head is not None:
+        if (head := self.audit.anchor(f"job {lease.job_id} {lease.image}")) is not None:
             out["audit"] = {"head": head}
         ctx.check()
         atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
-        if head is not None:
-            with contextlib.suppress(UnknownJobError):  # deleted meanwhile: nothing to note
-                self.orchestrator.log(lease.job_id, f"{ANCHOR_EVENT}{head}")
         self.audit.record(worker_actor(lease.worker), "image.exported",
                           subject={"job_id": lease.job_id, "image": lease.image},
                           detail={"grade": out.get("grade"), "rpc": out["rpc_out"] is not None,
@@ -496,18 +489,6 @@ class MissionTasks:
         shutil.rmtree(work, ignore_errors=True)
         with contextlib.suppress(OSError):  # other images' work is still there
             work.parent.rmdir()
-
-    def _audit_head(self) -> str | None:
-        """The audit log's head to anchor, if it keeps its entries and has any. Never
-        raises: an export is not failed because the log could not be read."""
-        if not self.audit.durable:
-            return None
-        try:
-            head = self.audit.head()
-        except Exception:  # the log must never fail an action
-            log.warning("audit head not read", exc_info=True)
-            return None
-        return None if head == GENESIS else head
 
     def _write_rpcs(
         self,

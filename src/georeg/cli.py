@@ -329,37 +329,17 @@ def cmd_worker(args: argparse.Namespace) -> int:
     return 0
 
 
-def _anchor_events(connect: Callable[[], Any], schema: str) -> list[tuple[str, str]]:
-    """The audit anchors in the queue's job events."""
-    from georeg.audit import ANCHOR_EVENT  # noqa: PLC0415
-    from georeg.jobs.postgres import PostgresOrchestrator  # noqa: PLC0415
-
-    queue = PostgresOrchestrator(connect, schema=schema)
-    try:
-        return queue.events(ANCHOR_EVENT)
-    finally:
-        queue.close()
-
-
 def cmd_audit_verify(args: argparse.Namespace) -> int:
     """Check the audit log's hash chain: 0 when whole, 2 at a break."""
-    from georeg.audit import (  # noqa: PLC0415
-        FileAuditLog,
-        PostgresAuditLog,
-        anchors_in_events,
-        anchors_in_reports,
-    )
+    from georeg.audit import FileAuditLog, PostgresAuditLog, anchors_in_reports  # noqa: PLC0415
 
     if (args.dsn is None) == (args.audit_file is None):
         raise ValueError("name the audit log: --dsn or --audit-file")
-    # The anchors: the QA reports named, and the queue's job events.
-    anchors = anchors_in_reports(args.reports)
-    if args.dsn:
-        anchors |= anchors_in_events(_pg_store(args, _anchor_events, "queue's job events"))
+    reports = anchors_in_reports(args.reports)  # beside those the store keeps
     audit: AuditLog = (_pg_store(args, PostgresAuditLog, "audit log") if args.dsn
                        else FileAuditLog(args.audit_file))  # fmt: skip
     try:
-        check = audit.verify(anchors)
+        check = audit.verify(reports)
     finally:
         audit.close()
     print(f"{check.entries} entries; head {check.head}; {check.anchors} anchors found")

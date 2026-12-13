@@ -35,14 +35,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from georeg.audit import (
-    ANCHOR_EVENT,
-    MAX_READ,
-    AuditLog,
-    MemoryAuditLog,
-    Outcome,
-    anchors_in_events,
-)
+from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
 from georeg.gcp_library import (
     AREA_PATTERN,
     MAX_ADD,
@@ -414,7 +407,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     @app.get("/audit/verify")
     def audit_verify() -> dict[str, object]:
         """Whether the log's hash chain is whole, and where it first breaks if not."""
-        check = log.verify(anchors_in_events(orchestrator.events(ANCHOR_EVENT)))
+        check = log.verify()
         log.record(ANYONE, "audit.verify", "ok" if check.intact else "failed",
                    detail={"entries": check.entries, "intact": check.intact,
                            "broken_at": check.broken_at,

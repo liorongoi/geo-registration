@@ -700,13 +700,6 @@ class PostgresOrchestrator:
                 position = int(t.one(_POSITION, seq=rows[0][4]))
             return _status(t, rows[0], position)
 
-    def events(self, prefix: str) -> list[tuple[str, str]]:
-        like = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        with self._txn(write=False) as t:
-            rows = t.run("SELECT job_id, event FROM {s}.job_events WHERE event LIKE :p ORDER BY n",
-                         p=like)  # fmt: skip
-        return [(str(j), str(e)) for j, e in rows]
-
     def jobs(self) -> list[JobStatus]:
         with self._txn(write=False) as t:
             rows = t.run("SELECT id, owner, state, submitted_at, seq FROM {s}.jobs ORDER BY seq")

@@ -13,11 +13,9 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from georeg.audit import (
-    ANCHOR_EVENT,
     REDACTED,
     FileAuditLog,
     MemoryAuditLog,
-    anchors_in_events,
     anchors_in_reports,
     scrub,
     scrub_text,
@@ -283,11 +281,8 @@ def test_nothing_classified_reaches_the_log(client: TestClient, log: MemoryAudit
         assert host not in dump
 
 
-def test_anchors_are_read_from_events_and_reports(tmp_path: Path) -> None:
-    h1, h2 = "a" * 64, "b" * 64
-    events = [("j1", f"{ANCHOR_EVENT}{h1}"), ("j1", f"{ANCHOR_EVENT}not-a-hash"),
-              ("j2", "queued")]  # fmt: skip
-    assert anchors_in_events(events) == {h1: "job j1"}
+def test_anchors_are_read_from_reports(tmp_path: Path) -> None:
+    h2 = "b" * 64
     runs = tmp_path / "runs" / "j1" / "eo"
     runs.mkdir(parents=True)
     (runs / "eo_qa.json").write_text(json.dumps({"audit": {"head": h2}}))
@@ -316,14 +311,17 @@ def test_the_command_checks_the_reports_anchors(
     assert "eo_qa.json (anchor" in capsys.readouterr().out
 
 
-def test_the_api_checks_the_anchors_in_the_job_events(log: MemoryAuditLog) -> None:
-    q = MemoryOrchestrator()
-    client = TestClient(api.create_app(q, audit=log), base_url="http://127.0.0.1:8000")
-    job_id = client.post("/jobs", json=_job()).json()["job_id"]
-    q.log(job_id, f"{ANCHOR_EVENT}{log.head()}")
+def test_the_api_checks_the_anchors_the_store_keeps(tmp_path: Path) -> None:
+    log = FileAuditLog(tmp_path / "audit.jsonl")
+    client = TestClient(api.create_app(MemoryOrchestrator(), audit=log),
+                        base_url="http://127.0.0.1:8000")  # fmt: skip
+    client.post("/jobs", json=_job()).raise_for_status()
+    assert log.anchor("job j1 eo") == log.head()
     check = client.get("/audit/verify").json()
     assert (check["intact"], check["anchors"]) == (True, 1)
-    q.log(job_id, f"{ANCHOR_EVENT}{'c' * 64}")  # a head this log never held
+    anchors = tmp_path / "audit_anchors.jsonl"  # a head this log never held
+    with anchors.open("a") as f:
+        f.write(json.dumps({"hash": "c" * 64, "where": "job j2 eo", "at": 0}) + "\n")
     check = client.get("/audit/verify").json()
-    assert (check["intact"], check["broken_at"]) == (False, f"job {job_id} (anchor cccccccccccc)")
+    assert (check["intact"], check["broken_at"]) == (False, "job j2 eo (anchor cccccccccccc)")
     assert log.entries()[0].outcome == "failed"

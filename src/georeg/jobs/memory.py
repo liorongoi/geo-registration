@@ -419,11 +419,6 @@ class MemoryOrchestrator:
 
     # -------------------------------------------------------------------------- status
 
-    def events(self, prefix: str) -> list[tuple[str, str]]:
-        with self._lock:
-            return [(j.id, e) for j in self._jobs.values() for e in j.events
-                    if e.startswith(prefix)]  # fmt: skip
-
     def payload(self, job_id: str) -> str:
         with self._lock:
             return self._job(job_id).spec.payload

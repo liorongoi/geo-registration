@@ -26,13 +26,15 @@ edited, removed or put out of order, or a file taken away, breaks the chain wher
 
 The newest entries taken away, or the whole log written again from the start, leave a chain
 that is whole. So the head (the newest entry's hash) is also kept outside the log, as an
-anchor (Lior, 13 Dec): in each image's QA report and in its job's events in the queue's
-database. :meth:`AuditLog.verify` given the anchors reports any it does not find in the chain.
+anchor (Lior, 13 Dec): in each image's QA report, and by the store beside the log (in the
+queue's database: ``audit_log_anchor``). :meth:`AuditLog.verify` reports any anchor it
+does not find in the chain.
 """
 
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import datetime as dt
 import functools
@@ -189,6 +191,7 @@ class AuditLog:
     """Where entries are kept. Every store scrubs and stamps them here; a store gives
     ``_write`` and ``_read``."""
 
+    #: The newest entry's hash, for the stores that keep it at hand.
     _head: str = GENESIS
     #: Whether the store keeps every entry for good, so that its head is worth anchoring.
     durable: bool = True
@@ -226,15 +229,30 @@ class AuditLog:
         """The newest entry's hash (:data:`GENESIS` when there is none)."""
         return self._head
 
+    def anchor(self, where: str) -> str | None:
+        """Note the head outside the log, as noted at ``where`` (a job's image, say), and
+        return it to be noted there too; None for a store that does not keep its entries
+        for good, or has none. Never raises, as :meth:`record`."""
+        if not self.durable:
+            return None
+        try:
+            return self._anchor(where[:200], self._wall())
+        except Exception:  # the log must never fail an action
+            log.warning("audit head not anchored", exc_info=True)
+            return None
+
+    def anchors(self) -> dict[str, str]:
+        """The heads noted by :meth:`anchor`: each hash, and where it was noted."""
+        return {}
+
     def verify(self, anchors: Mapping[str, str] | None = None) -> ChainCheck:
         """Walk the chain from its first entry; the first entry that does not follow from
         the one before it, or whose content does not match its hash, is the break. Then any
-        of ``anchors`` (an entry's hash: where it was noted) not in the chain is one: the log
-        was cut short or written again."""
-        missing = dict(anchors or {})
+        anchor, kept by the store or given (an entry's hash: where it was noted), that the
+        chain does not hold is one: the log was cut short or written again."""
+        missing = self.anchors() | dict(anchors or {})
         missing.pop(GENESIS, None)  # noted before the first entry
-        expected = len(missing)
-        prev, n = None, 0
+        found, prev, n = 0, None, 0
         for where, e in self._chain():
             if e is None:
                 return ChainCheck(False, n, prev or GENESIS, where, "the entry cannot be read")
@@ -244,14 +262,18 @@ class AuditLog:
             if e.digest() != e.hash:
                 return ChainCheck(False, n, prev or GENESIS, where, "the entry was changed")
             prev, n = e.hash, n + 1
-            missing.pop(e.hash, None)
+            found += missing.pop(e.hash, None) is not None
         head = prev or GENESIS
         if missing:
             hash_, where = next(iter(missing.items()))
             return ChainCheck(False, n, head, f"{where} (anchor {hash_[:12]})",
                               f"{len(missing)} anchored entries are not in the log: it was cut "
-                              "short or written again", expected - len(missing))  # fmt: skip
-        return ChainCheck(True, n, head, anchors=expected)
+                              "short or written again", found)  # fmt: skip
+        return ChainCheck(True, n, head, anchors=found)
+
+    def _anchor(self, where: str, at: float) -> str | None:
+        """Keep the head as noted at ``where``; the head, or None if there are no entries."""
+        raise NotImplementedError
 
     def _first_prev(self, first: Entry) -> str:
         """What the first entry kept must follow (memory drops its oldest)."""
@@ -336,6 +358,8 @@ class FileAuditLog(AuditLog):
         self._lock = threading.Lock()
         path.parent.mkdir(parents=True, exist_ok=True)
         self._closed = max((n for n, _ in self._numbered()), default=0)
+        #: The anchors, beside the entries (not numbered: never rotated).
+        self._anchors = path.with_name(f"{path.stem}_anchors{path.suffix}")
         self._head = GENESIS
         for p in [self.path, *(p for _, p in reversed(self._numbered()))]:  # the newest entry
             if (last := _last_entry(p)) is not None:
@@ -365,6 +389,24 @@ class FileAuditLog(AuditLog):
             with self.path.open("a", encoding="utf-8") as f:
                 f.write(line)
             self._head = entry.hash
+
+    def _anchor(self, where: str, at: float) -> str | None:
+        with self._lock:
+            if self._head == GENESIS:
+                return None
+            line = json.dumps({"hash": self._head, "where": where, "at": at}) + "\n"
+            with self._anchors.open("a", encoding="utf-8") as f:
+                f.write(line)
+            return self._head
+
+    def anchors(self) -> dict[str, str]:
+        found = {}
+        with contextlib.suppress(FileNotFoundError), self._anchors.open(encoding="utf-8") as f:
+            for line in f:
+                with contextlib.suppress(ValueError, KeyError, TypeError):
+                    a = json.loads(line)
+                    found[str(a["hash"])] = str(a["where"])
+        return found
 
     def _chain(self) -> Iterator[tuple[str, Entry | None]]:
         with self._lock:
@@ -423,6 +465,11 @@ _DDL = (
         body jsonb NOT NULL)""",
     "CREATE INDEX IF NOT EXISTS audit_log_at ON {t} (at)",
     "CREATE INDEX IF NOT EXISTS audit_log_action ON {t} (action text_pattern_ops, seq)",
+    # The heads noted outside the log (beside it: anchors also go into the QA reports).
+    """CREATE TABLE IF NOT EXISTS {t}_anchor (
+        hash text NOT NULL,
+        place text NOT NULL,
+        at double precision NOT NULL)""",
 )
 
 
@@ -454,6 +501,19 @@ class PostgresAuditLog(AuditLog):
     def head(self) -> str:
         last = self._db.run("SELECT body->>'hash' FROM {t} ORDER BY seq DESC LIMIT 1", read=True)
         return str(last[0][0]) if last else GENESIS
+
+    def _anchor(self, where: str, at: float) -> str | None:
+        rows = self._db.run(  # the head read and kept in one statement
+            "INSERT INTO {t}_anchor (hash, place, at) SELECT body->>'hash', :w, :at FROM {t}"
+            " ORDER BY seq DESC LIMIT 1 RETURNING hash",
+            w=where,
+            at=at,
+        )
+        return str(rows[0][0]) if rows else None
+
+    def anchors(self) -> dict[str, str]:
+        return {str(h): str(w) for h, w in self._db.run(
+            "SELECT hash, place FROM {t}_anchor ORDER BY at", read=True)}  # fmt: skip
 
     def _chain(self) -> Iterator[tuple[str, Entry | None]]:
         after, page = 0, 5000  # in pages, by the row number
@@ -496,19 +556,7 @@ def worker_actor(name: str) -> str:
     return "worker/" + name.rsplit("/", 1)[-1]
 
 
-#: How a job's event log notes the audit log's head (the hash follows).
-ANCHOR_EVENT: Final = "audit head "
 _HASH = re.compile(r"[0-9a-f]{64}")
-
-
-def anchors_in_events(events: Iterable[tuple[str, str]]) -> dict[str, str]:
-    """The anchors noted in jobs' event logs: ``(job id, event)`` pairs, as
-    ``Orchestrator.events(ANCHOR_EVENT)`` gives them."""
-    found = {}
-    for job_id, ev in events:
-        if ev.startswith(ANCHOR_EVENT) and _HASH.fullmatch(h := ev[len(ANCHOR_EVENT) :]):
-            found[h] = f"job {job_id}"
-    return found
 
 
 def anchors_in_reports(paths: Iterable[Path]) -> dict[str, str]:
@@ -519,7 +567,7 @@ def anchors_in_reports(paths: Iterable[Path]) -> dict[str, str]:
     for p in paths:
         if not p.exists():
             raise ValueError(f"no such report or folder: {p.name}")
-        for qa in sorted(p.rglob("*_qa.json")) if p.is_dir() else [p]:
+        for qa in p.rglob("*_qa.json") if p.is_dir() else [p]:
             try:
                 h = json.loads(qa.read_text(encoding="utf-8"))["audit"]["head"]
             except (OSError, ValueError, KeyError, TypeError):
