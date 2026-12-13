@@ -92,14 +92,18 @@ def _register_scene(
                               params=params, device=ctx.device, aoi=aoi,
                               ties=ties)  # fmt: skip
 
-    if ties is not None:
-        run()
-
     def close() -> None:
         rasterio.shutil.delete(img)
         rasterio.shutil.delete(ref)
         if ties is not None:
             shutil.rmtree(ties, ignore_errors=True)
+
+    if ties is not None:
+        try:
+            run()  # the first area: matches and keeps its tie points
+        except BaseException:
+            close()
+            raise
 
     return Workload(
         run, items=1.0, unit="images", close=close, params={"mpx": n * n / 1e6, "tile": tile}

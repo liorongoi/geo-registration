@@ -495,6 +495,12 @@ class MissionTasks:
                           detail={"grade": out.get("grade"), "rpc": out["rpc_out"] is not None,
                                   "ortho": out["ortho_out"] is not None})  # fmt: skip
         shutil.rmtree(work, ignore_errors=True)
+        ties = self._ties(m, lease.job_id, img.name)
+        if ties is not None and all(  # the image's last area is out
+            (folder.parent / u.name / f"{u.name}_qa.json").exists()
+            for u in m.units() if u.image.name == img.name
+        ):  # fmt: skip
+            shutil.rmtree(ties.parent, ignore_errors=True)
         with contextlib.suppress(OSError):  # other images' work is still there
             work.parent.rmdir()
 

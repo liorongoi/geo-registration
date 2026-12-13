@@ -18,9 +18,13 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import itertools
 import math
+import os
+import time
 import warnings
+import zipfile
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
@@ -892,7 +896,8 @@ def _register_with(
         else:
             # Scope aoi matches only around its area, so its tie points are its own.
             keep = None if scope is RpcScope.AOI else ties
-            tp = _kept_ties(keep, job, lambda: collect_tie_points(
+            key = "" if keep is None else _ties_key(ortho, model, heights, params)
+            tp = _kept_ties(keep, job, key, lambda: collect_tie_points(
                 run.src, model, heights, run.ref, grid, job, params))  # fmt: skip
         tp = _in_aoi(tp, ar, scope)
         regular = run.regular_blocks()
@@ -924,26 +929,67 @@ def _register_with(
         return dataclasses.replace(result, gcp_only=True, warnings=notes)
 
 
-def _kept_ties(folder: Path | None, job: JobRoute, collect: Callable[[], TiePoints]) -> TiePoints:
-    """``collect()``, kept in ``folder`` by route and matcher and read back from it next
-    time (see ``ties`` in :func:`register`)."""
-    if folder is None:
-        return collect()
-    path = folder / f"ties-{job.route.value}-{job.matcher}.npz"
-    names = [f.name for f in fields(TiePoints)]
+#: A kept-tie-points lock older than this is a dead worker's: the next area takes over.
+TIES_LOCK_STALE_S: Final = 3600.0
+_TIE_FIELDS: Final = tuple(f.name for f in fields(TiePoints))
+
+
+def _ties_key(ortho: str | Path, model: RpcModel, heights: HeightService, p: RegisterParams) -> str:
+    """What the kept tie points were matched from: the orthophoto file (path, size, time),
+    the RPC, the heights and the parameters. Read back only when it is the same."""
+    h = hashlib.sha256(repr((str(ortho), model, p)).encode())
+    with contextlib.suppress(OSError):  # a GDAL virtual path has no stat
+        st = os.stat(ortho)
+        h.update(f"{st.st_size} {st.st_mtime_ns}".encode())
+    g = heights.grid
+    h.update(repr((g.values.shape, g.transform)).encode())
+    h.update(np.ascontiguousarray(g.values).tobytes())
+    return h.hexdigest()
+
+
+def _read_ties(path: Path, key: str) -> TiePoints | None:
+    """The tie points kept at ``path`` for ``key``; None if missing, unreadable (a damaged
+    file, another version's) or matched from other inputs."""
     try:
         with np.load(path, allow_pickle=False) as z:
-            return TiePoints(*(z[n] for n in names))
-    except FileNotFoundError:
-        pass
-    tp = collect()
+            if str(z["key"]) != key:
+                return None
+            return TiePoints(*(z[n] for n in _TIE_FIELDS))
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        return None
+
+
+def _kept_ties(
+    folder: Path | None, job: JobRoute, key: str, collect: Callable[[], TiePoints]
+) -> TiePoints:
+    """``collect()``, kept in ``folder`` by route and matcher for ``key`` and read back
+    from it next time (see ``ties`` in :func:`register`). Areas of one image that run at
+    once on several workers wait for the one that matches (a lock file beside it)."""
+    if folder is None:
+        return collect()
     folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"ties-{job.route.value}-{job.matcher}.npz"
+    lock = path.with_suffix(".lock")
+    while (tp := _read_ties(path, key)) is None:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            with contextlib.suppress(FileNotFoundError):
+                if time.time() - lock.stat().st_mtime > TIES_LOCK_STALE_S:
+                    lock.unlink(missing_ok=True)  # its worker died
+            time.sleep(0.5)
+            continue
+        try:
+            tp = collect()
 
-    def write(p: Path) -> None:
-        with p.open("wb") as f:
-            np.savez(f, **{n: getattr(tp, n) for n in names})
+            def write(p: Path, tp: TiePoints = tp) -> None:
+                with p.open("wb") as f:
+                    np.savez(f, key=np.array(key), **{n: getattr(tp, n) for n in _TIE_FIELDS})
 
-    atomic_write(path, write)
+            atomic_write(path, write)
+            return tp
+        finally:
+            lock.unlink(missing_ok=True)
     return tp
 
 
