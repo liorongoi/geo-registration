@@ -53,6 +53,10 @@ export interface MissionBody {
   adjustment?: "image" | "joint";
   ortho_export?: { crs: string };
   gcps?: { path: string; mode?: "with_auto" | "only" };
+  aoi?: {
+    areas: { name: string; geometry: { type: "MultiPolygon"; coordinates: Polygons } }[];
+    scope: "aoi" | "aoi-focus";
+  };
 }
 
 export class ApiError extends Error {

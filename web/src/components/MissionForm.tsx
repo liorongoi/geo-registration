@@ -1,7 +1,7 @@
 // The submission workflow, every step on screen at once: images, reference, accuracy,
 // output, and what is still missing before it can run.
 import { useState, type ReactNode } from "react";
-import { api, ApiError } from "../api";
+import { api, ApiError, type Polygons } from "../api";
 import { t } from "../i18n";
 import { base, missing, parent, toMission, type Draft } from "../mission";
 import { Seg } from "./Seg";
@@ -18,6 +18,7 @@ interface Props {
   area: ReactNode; // the Area step's body (AreaStep), which shares the map with the app
   points: ReactNode; // the Control points step's body, which opens the point editor
   draft: Draft;
+  aoi: { name: string; polygons: Polygons } | undefined; // the picked AOI
   setDraft: (update: (d: Draft) => Draft) => void;
   onSubmitted: (jobId: string) => void;
 }
@@ -68,7 +69,7 @@ function Chosen(props: {
   );
 }
 
-export function MissionForm({ area, points, draft: d, setDraft, onSubmitted }: Props) {
+export function MissionForm({ area, points, draft: d, aoi, setDraft, onSubmitted }: Props) {
   const [browsing, setBrowsing] = useState<Purpose | null>(null);
   const [state, setState] = useState<
     { s: "idle" } | { s: "sending" } | { s: "sent" } | { s: "refused"; why: string[] }
@@ -101,7 +102,7 @@ export function MissionForm({ area, points, draft: d, setDraft, onSubmitted }: P
   const submit = async () => {
     setState({ s: "sending" });
     try {
-      const { job_id } = await api.submit(toMission(d));
+      const { job_id } = await api.submit(toMission(d, aoi));
       setState({ s: "sent" });
       onSubmitted(job_id);
     } catch (e) {

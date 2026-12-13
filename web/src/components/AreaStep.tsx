@@ -4,9 +4,11 @@ import { useMemo, useRef, useState } from "react";
 import { aoiApi, why, type Polygons, type SavedAoi } from "../api";
 import { overlaps, readAoiFile, size, type Box } from "../aoi";
 import { t } from "../i18n";
+import { Seg } from "./Seg";
 
 interface Props {
   extent: "image" | "aoi";
+  scope: "aoi" | "aoi-focus";
   aoiId: string | undefined;
   aois: SavedAoi[];
   imageBoxes: Box[]; // the picked images' outlines, to offer only AOIs over them
@@ -14,6 +16,7 @@ interface Props {
   sketch: Polygons | null; // drawn or imported, not saved yet
   drawing: boolean;
   onExtent: (e: "image" | "aoi") => void;
+  onScope: (s: "aoi" | "aoi-focus") => void;
   onPick: (id: string | undefined) => void;
   onSketch: (s: Polygons | null) => void;
   onDraw: (on: boolean) => void;
@@ -77,23 +80,14 @@ export function AreaStep(p: Props) {
 
   return (
     <>
-      <div className="field inline">
-        <span id="extent-label">{t("area.label")}</span>
-        <div className="seg" role="radiogroup" aria-labelledby="extent-label">
-          {(["image", "aoi"] as const).map((v) => (
-            <label key={v}>
-              <input
-                type="radio"
-                name="extent"
-                id={`extent-${v}`}
-                checked={p.extent === v}
-                onChange={() => p.onExtent(v)}
-              />
-              <span>{t(`area.${v}`)}</span>
-            </label>
-          ))}
-        </div>
-      </div>
+      <Seg
+        name="extent"
+        label={t("area.label")}
+        options={["image", "aoi"] as const}
+        value={p.extent}
+        text={(v) => t(`area.${v}`)}
+        onChange={p.onExtent}
+      />
       {p.extent === "aoi" && (
         <>
           {!p.sketch && (
@@ -199,6 +193,16 @@ export function AreaStep(p: Props) {
                 />
               </div>
             </div>
+          )}
+          {p.aoiId && !p.sketch && (
+            <Seg
+              name="aoi-scope"
+              label={t("area.scope")}
+              options={["aoi", "aoi-focus"] as const}
+              value={p.scope}
+              text={(v) => t(`area.scope.${v}`)}
+              onChange={p.onScope}
+            />
           )}
           {error && (
             <p className="msg bad" role="alert">

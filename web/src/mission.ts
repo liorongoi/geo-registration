@@ -1,6 +1,6 @@
 // The submission form's state, what it still needs, and the mission it sends
 // (georeg.jobs.mission.Mission).
-import type { MissionBody } from "./api";
+import type { MissionBody, Polygons } from "./api";
 import type { Key } from "./i18n";
 
 export type Adjustment = "auto" | "image" | "joint";
@@ -18,6 +18,7 @@ export interface Draft {
   exportCrs: string | undefined; // set: also write orthorectified copies
   extent: "image" | "aoi"; // the whole images, or an AOI (FR-AOI-001)
   aoiId: string | undefined; // the saved AOI picked
+  aoiScope: "aoi" | "aoi-focus"; // an RPC for the area only, or for the image favouring it
   gcps: { path: string; mode: "with_auto" | "only" } | undefined; // the GCP file (georeg.gcp)
 }
 
@@ -34,6 +35,7 @@ export const emptyDraft = (owner = ""): Draft => ({
   exportCrs: undefined,
   extent: "image",
   aoiId: undefined,
+  aoiScope: "aoi",
   gcps: undefined,
 });
 
@@ -51,7 +53,11 @@ export function missing(d: Draft): Key[] {
   else if (d.ortho === null && (d.images.length < 2 || d.adjustment === "image"))
     out.push("need.ortho.none");
   if (d.gcps && d.ortho === null) out.push("need.points");
-  if (d.extent === "aoi") out.push(d.aoiId ? "need.aoi.later" : "need.aoi");
+  if (d.extent === "aoi") {
+    if (!d.aoiId) out.push("need.aoi");
+    if (d.ortho === null) out.push("need.aoi.ortho");
+    if (d.adjustment === "joint") out.push("need.aoi.joint");
+  }
   if (!d.dem.length) out.push("need.dem");
   const ce90 = Number(d.vendorCe90);
   if (!d.vendorCe90.trim() || !(ce90 > 0)) out.push("need.vendor");
@@ -60,8 +66,20 @@ export function missing(d: Draft): Key[] {
   return out;
 }
 
-/** The mission for a complete draft. */
-export function toMission(d: Draft): MissionBody {
+/** A saved AOI's name as a mission area's (georeg.jobs.mission.MissionArea): word
+ *  characters and . + -, up to 64, starting with a word character; the rest become _. */
+export function areaName(name: string): string {
+  const out = name
+    .trim()
+    .replace(new RegExp(`[^${W}.+-]`, "gu"), "_")
+    .slice(0, 64);
+  const word = new RegExp(`^[${W}]`, "u");
+  const fixed = word.test(out) ? out : `area_${out}`.slice(0, 64);
+  return fixed.endsWith(".") ? `${fixed.slice(0, -1)}_` : fixed;
+}
+
+/** The mission for a complete draft; ``aoi``, the picked AOI, when its extent is an AOI. */
+export function toMission(d: Draft, aoi?: { name: string; polygons: Polygons }): MissionBody {
   const body: MissionBody = {
     owner: d.owner.trim(),
     images: d.images.map((path) => ({ path })),
@@ -74,6 +92,10 @@ export function toMission(d: Draft): MissionBody {
   if (d.geoid) body.geoid = d.geoid;
   if (d.adjustment !== "auto") body.adjustment = d.adjustment;
   if (d.exportCrs) body.ortho_export = { crs: d.exportCrs };
+  if (d.extent === "aoi" && aoi) {
+    const geometry = { type: "MultiPolygon" as const, coordinates: aoi.polygons };
+    body.aoi = { areas: [{ name: areaName(aoi.name), geometry }], scope: d.aoiScope };
+  }
   if (d.gcps) body.gcps = d.gcps.mode === "only" ? d.gcps : { path: d.gcps.path };
   return body;
 }

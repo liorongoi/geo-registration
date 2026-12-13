@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { degrees, duration, percent, remaining, size } from "./format";
 import { t } from "./i18n";
 import en from "./i18n/en.json";
-import { base, emptyDraft, missing, parent, toMission, type Draft } from "./mission";
+import { areaName, base, emptyDraft, missing, parent, toMission, type Draft } from "./mission";
 import { actions } from "./components/Queue";
 import { overlaps, readAoiFile, size as aoiSize } from "./aoi";
 import {
@@ -18,7 +18,7 @@ import {
   withResults,
 } from "./points";
 import { track } from "./useJobs";
-import type { JobStatus } from "./api";
+import type { JobStatus, Polygons } from "./api";
 
 const complete: Draft = {
   ...emptyDraft("lior"),
@@ -212,7 +212,38 @@ describe("areas of interest", () => {
 
   it("blocks AOI missions until they can be run", () => {
     expect(missing({ ...complete, extent: "aoi" })).toEqual(["need.aoi"]);
-    expect(missing({ ...complete, extent: "aoi", aoiId: "a" })).toEqual(["need.aoi.later"]);
+    expect(missing({ ...complete, extent: "aoi", aoiId: "a" })).toEqual([]);
+    expect(missing({ ...complete, extent: "aoi", aoiId: "a", adjustment: "joint" })).toEqual([
+      "need.aoi.joint",
+    ]);
+  });
+
+  it("sends the picked AOI as the mission's area, named as a mission area must be", () => {
+    expect(areaName("North field 2")).toBe("North_field_2");
+    expect(areaName("-edge.")).toBe("area_-edge_");
+    expect(areaName("שדה")).toBe("שדה");
+    const polygons: Polygons = [
+      [
+        [
+          [34, 31],
+          [34.1, 31],
+          [34.1, 31.1],
+          [34, 31],
+        ],
+      ],
+    ];
+    const body = toMission(
+      { ...complete, extent: "aoi", aoiId: "a", aoiScope: "aoi-focus" },
+      {
+        name: "North field",
+        polygons,
+      },
+    );
+    expect(body.aoi).toEqual({
+      areas: [{ name: "North_field", geometry: { type: "MultiPolygon", coordinates: polygons } }],
+      scope: "aoi-focus",
+    });
+    expect(toMission(complete, { name: "x", polygons }).aoi).toBeUndefined();
   });
 });
 

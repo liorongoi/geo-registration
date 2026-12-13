@@ -98,9 +98,11 @@ export function App() {
             <h2 id="mission-title">{t("mission.title")}</h2>
           </header>
           <MissionForm
+            aoi={draft.extent === "aoi" ? aois.find((a) => a.id === draft.aoiId) : undefined}
             area={
               <AreaStep
                 extent={draft.extent}
+                scope={draft.aoiScope}
                 aoiId={draft.aoiId}
                 aois={aois}
                 imageBoxes={imageBoxes}
@@ -111,6 +113,7 @@ export function App() {
                   setDraft((d) => ({ ...d, extent }));
                   if (extent !== "aoi") setDrawing(false);
                 }}
+                onScope={(aoiScope) => setDraft((d) => ({ ...d, aoiScope }))}
                 onPick={pick}
                 onSketch={takeSketch}
                 onDraw={setDrawing}
