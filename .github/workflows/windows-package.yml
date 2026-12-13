@@ -68,10 +68,10 @@ jobs:
       - name: Downloads (cached; each is checked against its pinned SHA-256 anyway)
         uses: actions/cache@v4
         with:
-          path: |
-            build/windows/downloads
-            build/windows/uv-python
-          key: windows-bundle-${{ hashFiles('packaging/windows/downloads.toml', 'src/georeg/matching/weights.toml') }}
+          # Not uv's Python folder: its cpython-3.12-... link (a junction) comes back from
+          # the cache as a broken folder that uv cannot replace.
+          path: build/windows/downloads
+          key: windows-downloads-${{ hashFiles('packaging/windows/downloads.toml', 'src/georeg/matching/weights.toml') }}
       - name: Signing certificate
         id: cert
         env:
