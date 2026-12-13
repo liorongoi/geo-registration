@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -11,7 +12,15 @@ from fastapi.testclient import TestClient
 from hypothesis import given
 from hypothesis import strategies as st
 
-from georeg.audit import REDACTED, MemoryAuditLog, scrub, scrub_text, worker_actor
+from georeg.audit import (
+    REDACTED,
+    FileAuditLog,
+    MemoryAuditLog,
+    scrub,
+    scrub_text,
+    worker_actor,
+)
+from georeg.cli import main
 from georeg.coordinator import api
 from georeg.jobs import MemoryOrchestrator, Resource, TaskContext, Worker
 from georeg.jobs.worker import PermanentTaskError
@@ -185,6 +194,26 @@ def test_the_log_is_read_through_the_api(client: TestClient, log: MemoryAuditLog
         "job.submit"]  # fmt: skip
     assert client.get("/audit", params={"since": every[0]["at"] + 1}).json() == []
     assert client.get("/audit", params={"limit": 0}).status_code == 422
+
+
+def test_the_chain_is_checked_through_the_api_and_the_command(
+    client: TestClient, log: MemoryAuditLog, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client.post("/jobs", json=_job()).raise_for_status()
+    check = client.get("/audit/verify").json()
+    assert (check["intact"], check["entries"], check["broken_at"]) == (True, 1, None)
+    assert check["head"] == log.entries()[1].hash  # the check itself is the newest entry
+    assert log.entries()[0].action == "audit.verify"
+    assert log.verify().intact
+
+    path = tmp_path / "audit.jsonl"
+    FileAuditLog(path).record("lior", "job.submit")
+    assert main(["audit-verify", "--audit-file", str(path)]) == 0
+    assert "1 entries" in capsys.readouterr().out
+    path.write_text(path.read_text().replace("lior", "dana"))
+    assert main(["audit-verify", "--audit-file", str(path)]) == 2
+    assert "broken at audit.jsonl line 1: the entry was changed" in capsys.readouterr().out
+    assert main(["audit-verify"]) == 1  # neither store named
 
 
 def test_workers_record_their_life_and_failed_tasks(log: MemoryAuditLog) -> None:

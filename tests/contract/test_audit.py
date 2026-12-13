@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import itertools
+import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pg8000.native
 import pytest
 
-from georeg.audit import AuditLog, FileAuditLog, MemoryAuditLog, PostgresAuditLog
+from georeg.audit import (
+    GENESIS,
+    AuditLog,
+    ChainCheck,
+    FileAuditLog,
+    MemoryAuditLog,
+    PostgresAuditLog,
+)
 
 Connect = Callable[[], pg8000.native.Connection]
 
@@ -126,3 +135,92 @@ def test_postgres_entries_outlive_the_process(pg_schema: tuple[Connect, str]) ->
     again = PostgresAuditLog(connect, schema)
     assert [e.subject for e in again.entries()] == [{"job_id": "j1"}]
     again.close()
+
+
+def _fill(log: AuditLog, n: int = 6) -> None:
+    for k in range(n):
+        log.record("lior", f"job.n{k}", subject={"job_id": f"j{k}", "image": "שדה ב"},
+                   detail={"ce90_m": 2.1 + k / 3, "n": k}, duration_ms=12.345)  # fmt: skip
+
+
+def test_the_chain_is_whole_from_the_first_entry(log: AuditLog) -> None:
+    assert log.verify() == ChainCheck(True, 0, GENESIS)
+    _fill(log)
+    every = list(reversed(log.entries()))
+    assert every[0].prev == GENESIS
+    assert all(b.prev == a.hash for a, b in itertools.pairwise(every))
+    check = log.verify()
+    assert (check.intact, check.entries, check.head) == (True, 6, every[-1].hash)
+
+
+def test_an_entry_changed_in_the_database_breaks_the_chain(
+    pg_schema: tuple[Connect, str],
+) -> None:
+    connect, schema = pg_schema
+    log = PostgresAuditLog(connect, schema, Clock())
+    _fill(log)
+    conn = connect()
+    try:
+        t = f'"{schema}".audit_log'
+        seqs = [r[0] for r in conn.run(f"SELECT seq FROM {t} ORDER BY seq")]  # noqa: S608
+        conn.run(f"UPDATE {t} SET body = jsonb_set(body, '{{detail,n}}', '9') "  # noqa: S608
+                 "WHERE seq = :s", s=seqs[2])  # fmt: skip
+        check = log.verify()
+        assert (check.intact, check.entries, check.broken_at) == (False, 2, f"row {seqs[2]}")
+        assert check.reason == "the entry was changed"
+        conn.run(f"DELETE FROM {t} WHERE seq = :s", s=seqs[2])  # noqa: S608
+        check = log.verify()
+        assert (check.broken_at, check.reason) == (
+            f"row {seqs[3]}", "an entry before it was removed, changed or moved")  # fmt: skip
+    finally:
+        conn.close()
+        log.close()
+
+
+def test_writers_in_turn_keep_one_chain(pg_schema: tuple[Connect, str]) -> None:
+    """The coordinator and the workers each have their own store over one table."""
+    connect, schema = pg_schema
+    stores = [PostgresAuditLog(connect, schema) for _ in range(3)]
+    threads = [threading.Thread(target=_fill, args=(s, 10)) for s in stores]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert stores[0].verify().entries == 30
+    assert stores[0].verify().intact
+    for s in stores:
+        s.close()
+
+
+@pytest.mark.parametrize("tamper", ["edit", "remove a line", "swap", "remove a file", "cut"])
+def test_tampering_with_the_files_breaks_the_chain(tmp_path: Path, tamper: str) -> None:
+    path = tmp_path / "audit.jsonl"
+    log = FileAuditLog(path, Clock(), max_bytes=1000)
+    _fill(log, 12)
+    assert log.verify().intact
+    first = tmp_path / "audit_1.jsonl"
+    lines = first.read_text(encoding="utf-8").splitlines(keepends=True)
+    if tamper == "edit":
+        lines[1] = lines[1].replace('"n":1', '"n":7')
+        first.write_text("".join(lines), encoding="utf-8")
+        where = "audit_1.jsonl line 2"
+    elif tamper == "remove a line":
+        first.write_text("".join(lines[:1] + lines[2:]), encoding="utf-8")
+        where = "audit_1.jsonl line 2"
+    elif tamper == "swap":
+        first.write_text("".join([lines[1], lines[0], *lines[2:]]), encoding="utf-8")
+        where = "audit_1.jsonl line 1"
+    elif tamper == "remove a file":
+        first.unlink()
+        where = "audit_2.jsonl line 1"
+    else:
+        lines[1] = lines[1][:20] + "\n"
+        first.write_text("".join(lines), encoding="utf-8")
+        where = "audit_1.jsonl line 2"
+    check = log.verify()
+    assert not check.intact
+    assert check.broken_at == where
+    # A coordinator started again goes on from the newest entry.
+    again = FileAuditLog(path, Clock(), max_bytes=1000)
+    again.record("lior", "job.after")
+    assert again.entries(limit=1)[0].prev == log.entries(limit=2)[1].hash

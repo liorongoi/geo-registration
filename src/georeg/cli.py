@@ -329,6 +329,26 @@ def cmd_worker(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit_verify(args: argparse.Namespace) -> int:
+    """Check the audit log's hash chain: 0 when whole, 2 at a break."""
+    from georeg.audit import FileAuditLog, PostgresAuditLog  # noqa: PLC0415
+
+    if (args.dsn is None) == (args.audit_file is None):
+        raise ValueError("name the audit log: --dsn or --audit-file")
+    audit: AuditLog = (_pg_store(args, PostgresAuditLog, "audit log") if args.dsn
+                       else FileAuditLog(args.audit_file))  # fmt: skip
+    try:
+        check = audit.verify()
+    finally:
+        audit.close()
+    print(f"{check.entries} entries; head {check.head}")
+    if not check.intact:
+        print(f"broken at {check.broken_at}: {check.reason}")
+        return 2
+    print("intact")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="georeg", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -433,6 +453,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="this worker's name, unique among the queue's workers",
     )
     sp.set_defaults(fn=cmd_worker)
+
+    sp = sub.add_parser("audit-verify", help="check the audit log's hash chain")
+    sp.add_argument("--dsn", metavar="USER@HOST:PORT/DB",
+                    help="the queue's database (password from PGPASSWORD)")  # fmt: skip
+    sp.add_argument("--schema", default="georeg_jobs", help="the queue's schema")
+    sp.add_argument("--audit-file", type=Path, metavar="PATH",
+                    help="or the coordinator's audit file (and its numbered files)")  # fmt: skip
+    sp.set_defaults(fn=cmd_audit_verify)
     return p
 
 
