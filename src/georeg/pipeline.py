@@ -22,6 +22,7 @@ import itertools
 import math
 import warnings
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Final
@@ -517,18 +518,45 @@ def match_tiles[R](  # noqa: PLR0917 (the pipeline's inputs)
     """Orthorectify ``band`` of the image onto each tile of ``grid``, harmonise it with the
     tile's reference and match them. ``reference(tile)`` gives the reference's values,
     their weight and anything to keep with them, or None to skip the tile."""
-    for t in _tiles(grid.width, grid.height, params.tile_px, params.tile_overlap_px):
+
+    def prepare(t: _Tile) -> tuple[_Tile, TargetGrid, OrthoResult, F32, F32, F32, F32, R] | None:
         tile = grid.window(t.window)
         eo = orthorectify(src, model, heights, tile, nodata=params.nodata, band=band)
         if eo.valid.mean() < MIN_VALID_SHARE or (r := reference(tile)) is None:
-            continue
+            return None
         values, weight, kept = r
         ew = eo.valid.astype(np.float32)
         e, o = harmonise(eo.values, values, ew, weight)
+        return t, tile, eo, e, o, ew, weight, kept
+
+    tiles = _tiles(grid.width, grid.height, params.tile_px, params.tile_overlap_px)
+    for p in _ahead(prepare, tiles, route.device.is_gpu):
+        if p is None:
+            continue
+        t, tile, eo, e, o, ew, weight, kept = p
         m = route.match_tile(e, o, ew, weight)
         own = t.owns(m.ref_xy[:, 0], m.ref_xy[:, 1])
         if own.any():
             yield TileMatch(tile, eo, kept, m.eo_xy[own], m.ref_xy[own], m.score[own])
+
+
+def _ahead[T, U](f: Callable[[T], U], items: Sequence[T], overlap: bool) -> Iterator[U]:
+    """``f`` of each item in order. With ``overlap``, one thread computes the next item's
+    while the caller works on this one: on a GPU route the CPU prepares the next tile
+    while the GPU matches this one. Only that thread calls ``f``, so what ``f`` reads (the
+    image, the reference, the heights) is never read from two threads at once."""
+    if not overlap or len(items) < 2:
+        yield from map(f, items)
+        return
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="georeg-tile") as pool:
+        nxt = pool.submit(f, items[0])
+        try:
+            for item in items[1:]:
+                cur, nxt = nxt.result(), pool.submit(f, item)
+                yield cur
+            yield nxt.result()
+        finally:
+            nxt.cancel()
 
 
 def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
