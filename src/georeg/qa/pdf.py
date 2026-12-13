@@ -44,6 +44,7 @@ from reportlab.platypus import (
 )
 
 from georeg.coordinator import review
+from georeg.geometry.height import M_PER_DEG
 from georeg.geometry.rpc import corners_to_ground
 from georeg.parsers.rpc import open_image
 from georeg.qa.report import atomic_write
@@ -246,7 +247,7 @@ def _box(ring: Ring, margin: float) -> tuple[float, float, float, float]:
 
 def _width_m(box: tuple[float, float, float, float]) -> float:
     mid = math.radians((box[1] + box[3]) / 2)
-    return max((box[2] - box[0]) * 111_320 * math.cos(mid), (box[3] - box[1]) * 110_540)
+    return max((box[2] - box[0]) * M_PER_DEG * math.cos(mid), (box[3] - box[1]) * M_PER_DEG)
 
 
 # ------------------------------------------------------------------------------ text
@@ -403,8 +404,10 @@ def _pictures(f: Inputs, area: Sequence[Ring]) -> list[Flowable]:
     ]
     if f.ortho is None:
         return story
-    v = _View.around(shown)
-    ortho = v.draw(ortho_tile)
+    if shown != whole:  # an AOI: its own, closer view
+        v = _View.around(shown)
+        base = v.draw(ortho_tile)
+    ortho = base  # the whole image: the footprint's orthophoto, drawn once
     board = v.checker(side, (shown[1] + shown[3]) / 2)
     halves: list[Flowable] = [_Picture(_over(v.draw(before), ortho, board), 82 * mm,
                                        caption="Before: the supplier's RPC")]  # fmt: skip
