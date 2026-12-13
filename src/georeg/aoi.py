@@ -82,6 +82,14 @@ class Aoi:
         return cls.read(Path(text))
 
     @classmethod
+    def from_geojson(cls, obj: Any) -> Aoi:
+        """From a GeoJSON object (a geometry, a Feature or a FeatureCollection)."""
+        geoms = _polygons(obj)
+        if not geoms:
+            raise ValueError("AOI: no polygon")
+        return cls(tuple(geoms))
+
+    @classmethod
     def box(cls, lon0: float, lat0: float, lon1: float, lat1: float) -> Aoi:
         if not all(map(math.isfinite, (lon0, lat0, lon1, lat1))):
             raise ValueError("AOI box: values must be finite")
@@ -103,10 +111,10 @@ class Aoi:
             obj = json.loads(data)
         except (UnicodeDecodeError, json.JSONDecodeError) as e:
             raise ValueError(f"AOI: {path.name} is not GeoJSON ({e})") from None
-        geoms = _polygons(obj)
-        if not geoms:
-            raise ValueError(f"AOI: {path.name} has no polygon")
-        return cls(tuple(geoms))
+        try:
+            return cls.from_geojson(obj)
+        except ValueError as e:
+            raise ValueError(f"AOI: {path.name}: {str(e).removeprefix('AOI: ')}") from None
 
     def bounds(self) -> tuple[float, float, float, float]:
         """(lon0, lat0, lon1, lat1)."""
@@ -118,6 +126,9 @@ class Aoi:
             xy = np.zeros(0)
         if xy.ndim != 2 or xy.shape[1] < 2 or not np.isfinite(xy[:, :2]).all():
             raise ValueError("AOI: coordinates must be finite (lon, lat) pairs")
+        lon, lat = xy[:, 0], xy[:, 1]
+        if (np.abs(lon) > 180).any() or (np.abs(lat) > 90).any():
+            raise ValueError("AOI: coordinates must be (lon, lat) in degrees (WGS 84)")
         return (
             float(xy[:, 0].min()),
             float(xy[:, 1].min()),

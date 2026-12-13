@@ -252,6 +252,10 @@ class AoiResult:
     frame: RpcModel | None = None
 
 
+#: Rows :func:`write_crop` copies at a time (a multiple of the 256-row tile).
+CROP_STRIP: Final = 512
+
+
 def write_crop(
     image: str | Path,
     out: str | Path,
@@ -269,15 +273,20 @@ def write_crop(
 
     r0, c0, rows, cols = crop
     with open_image(image) as src:
-        data = src.read(window=Window(c0, r0, cols, rows))
         profile = {"driver": "GTiff", "width": cols, "height": rows, "count": src.count,
                    "dtype": src.dtypes[0], "compress": "deflate", "tiled": True,
                    "nodata": nodata if src.nodata is None else src.nodata,
                    "rpcs": RPC.from_gdal(rpc_to_gdal_metadata(rpc))}  # fmt: skip
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        with rasterio.open(out, "w", **profile) as dst:
-            dst.write(data)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", NotGeoreferencedWarning)
+            with rasterio.open(out, "w", **profile) as dst:
+                # In strips, so a large crop never sits in memory whole.
+                for r in range(0, rows, CROP_STRIP):
+                    n = min(CROP_STRIP, rows - r)
+                    dst.write(
+                        src.read(window=Window(c0, r0 + r, cols, n)),
+                        window=Window(0, r, cols, n),
+                    )
 
 
 def _corners(src: DatasetReader, model: RpcModel, heights: list[float]) -> tuple[F64, F64]:
