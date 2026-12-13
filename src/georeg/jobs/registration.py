@@ -51,7 +51,7 @@ from georeg.jobs.model import Lease, Resource
 from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
 from georeg.jobs.worker import Handler, PermanentTaskError, TaskContext
-from georeg.matching.route import JobRoute, choose_route
+from georeg.matching.route import MATCHERS, JobRoute, Route, choose_route
 from georeg.pairs import PairImage, match_pair, pair_grid
 from georeg.parsers.metadata import image_band, read_metadata
 from georeg.parsers.rpc import (
@@ -66,6 +66,7 @@ from georeg.parsers.rpc_dimap import RPC_XML_NAME
 from georeg.parsers.rpc_write import IMAGE_COPY, RpcFormat, check_image_copy, format_for, write_rpc
 from georeg.pipeline import (
     GCP_ONLY,
+    NO_REDUNDANCY,
     RegisterParams,
     RegisterResult,
     TiePoints,
@@ -200,17 +201,15 @@ class MissionTasks:
         return self._per_job(self._missions, job_id, load)
 
     def gcps(self, m: Mission, job_id: str) -> dict[str, Gcps]:
-        """The mission's GCPs, by image (none when it has no GCP file); read once per job
-        and file version: a rerun after the operator edits the file (switching a point off,
-        say) refits with the edit."""
+        """The mission's GCPs, by image (none when it has no GCP file); read once per job,
+        so every image and stage of it sees one version of the file (an edit, a point
+        switched off say, is refitted by submitting the mission again)."""
         spec = m.gcps
         if spec is None:
             return {}
         names = [i.name for i in m.images]
-        path = self.roots.resolve(spec.path)
-        st = path.stat()
-        return self._per_job(self._gcps, f"{job_id}/{st.st_mtime_ns}/{st.st_size}",
-                             lambda: read_gcps(path, names))  # fmt: skip
+        return self._per_job(self._gcps, job_id,
+                             lambda: read_gcps(self.roots.resolve(spec.path), names))  # fmt: skip
 
     def _folders(self, m: Mission, job_id: str, image: str) -> tuple[Path, Path]:
         """The image's output folder and work folder."""
@@ -326,9 +325,7 @@ class MissionTasks:
         resolve = self.roots.resolve
         partners = _pairs_of(m.images, img)
         if route is None:
-            fitted_by = None if result.matcher == GCP_ONLY else result.matcher
-            route = choose_route(_device(ctx.resource) or select_device(), result.route,
-                                 fitted_by)  # fmt: skip
+            route = _route_of(result.route, result.matcher, m, _device(ctx.resource))
         with open_image(resolve(img.path)) as src:
             me = PairImage(src, model, result.band)
             for n, other in enumerate(partners):
@@ -403,6 +400,7 @@ class MissionTasks:
                                  shift_only=me.shift_only, eros_c=img.eros_c,
                                  params=params, device=_device(ctx.resource),
                                  route=own["route"], matcher=own["matcher"],
+                                 family=_gcp_family(own["route"], own["matcher"], m),
                                  gcps=self.gcps(m, lease.job_id).get(img.name))  # fmt: skip
         except ValueError as exc:
             log(f"{img.name}: the joint correction could not be checked ({exc}); {stands}")
@@ -413,7 +411,9 @@ class MissionTasks:
                 f"fit {own['grade']}; its own fit stands")  # fmt: skip
             return
         # How the image's own result came to be (a fallback matcher, say) still holds.
-        notes = tuple(w for w in own["warnings"] if w not in result.warnings)
+        # (Not "no redundancy": the joint fit has the other images' tie points too.)
+        notes = tuple(w for w in own["warnings"]
+                      if w not in result.warnings and not w.startswith(NO_REDUNDANCY))  # fmt: skip
         result = dataclasses.replace(result, warnings=(*result.warnings, *notes))
         f = joint.fit
         # With no orthophoto the CE90 is the images' agreement; the vendor's is their accuracy.
@@ -550,3 +550,20 @@ class MissionTasks:
                 "coverage": made.coverage, "resampling": "cubic",
                 "outside": "mask" if nodata is None else "nodata", "nodata": nodata,
                 "format": layout}  # fmt: skip
+
+
+def _route_of(route: str, matcher: str, m: Mission, dev: ComputeDevice | None) -> JobRoute:
+    """The route (and matcher) an image's result came from; for a fit to GCPs alone, the
+    mission's own choice, as its run took it."""
+    asked = m.matcher if matcher == GCP_ONLY else matcher
+    return choose_route(dev or select_device(), route, asked)
+
+
+def _gcp_family(route: str, matcher: str, m: Mission) -> str | None:
+    """For a fit to GCPs alone, the family of the matcher the mission chose (the one its
+    run checked with); None otherwise (the matcher names it). By the table, not the
+    device: a GPU-route image may be checked on a CPU worker."""
+    if matcher != GCP_ONLY:
+        return None
+    offered = MATCHERS[Route(route)]
+    return offered[m.matcher if m.matcher in offered else next(iter(offered))].family

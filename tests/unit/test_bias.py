@@ -172,10 +172,11 @@ def test_an_exact_fit_takes_as_few_points_as_fix_the_model(seed: int) -> None:
     """Three points not on a line fix the affine exactly, one point the shift; without
     ``exact`` they are too few."""
     lon, lat, h, line, samp = _observed(3, seed=seed)
-    pl, ps = MODEL.ground_to_image(lon, lat, h)
-    spread = abs((pl[1] - pl[0]) * (ps[2] - ps[0]) - (ps[1] - ps[0]) * (pl[2] - pl[0]))
-    if spread > 1e3:  # well away from one line
+    try:
         fit = fit_bias(MODEL, lon, lat, h, line, samp, exact=True)
+    except ValueError as e:  # three random points may lie nearly on one line
+        assert "nearly on one line" in str(e)  # noqa: PT017
+    else:
         np.testing.assert_allclose(fit.bias.line, TRUE.line, atol=1e-5)
         np.testing.assert_allclose(fit.bias.samp, TRUE.samp, atol=1e-5)
     with pytest.raises(ValueError, match="at least 4"):
@@ -187,3 +188,15 @@ def test_an_exact_fit_takes_as_few_points_as_fix_the_model(seed: int) -> None:
     assert fit.bias.samp[0] == pytest.approx(-1.5)
     with pytest.raises(ValueError, match="at least 2"):
         fit_bias(MODEL, *one, order="shift")
+
+
+def test_three_points_nearly_on_a_line_do_not_fix_the_drift() -> None:
+    lon, lat, h, line, samp = _observed(20)
+    k = [0, 1]
+    # a third point almost halfway between the first two: nearly one line
+    mid = [(a[0] + a[1]) / 2 for a in (lon, lat, h)]
+    pl, ps = AdjustedRpc(MODEL, TRUE).ground_to_image(*mid)
+    pts = [np.r_[a[k], m] for a, m in zip((lon, lat, h, line, samp), (*mid, pl, ps), strict=True)]
+    with pytest.raises(ValueError, match="nearly on one line"):
+        fit_bias(MODEL, *pts, exact=True)
+    assert fit_bias(MODEL, *pts, order="shift", exact=True).bias.line[1:] == (0.0, 0.0)

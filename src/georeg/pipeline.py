@@ -328,6 +328,8 @@ class _Tile:
 MIN_VALID_SHARE = 0.1
 #: The matcher a result names when it was fitted to the operator's GCPs alone.
 GCP_ONLY: Final = "gcp"
+#: How the warning on a fit with no point to spare begins.
+NO_REDUNDANCY: Final = "no redundancy"
 
 
 def _tiles(width: int, height: int, size: int, overlap: int = 0) -> list[_Tile]:
@@ -855,14 +857,15 @@ def _register_with(
         if scope is RpcScope.AOI_FOCUS:
             w = ar.weights(train.map_x, train.map_y, params.aoi_falloff)  # type: ignore[union-attr]
             train = dataclasses.replace(train, score=train.score * w)
-        # Only the operator's points: as few as fix the model will do, flagged.
-        exact = tp.count == 0
+        # GCPs alone: as few as fix the model will do, flagged. (With automatic matching an
+        # empty match falls back to the next matcher instead.)
+        exact = gcp_only
         fitted = _fit(model, train, params.huber_px, exact=exact) if train.count else None
         result = run.grade(fitted, train, int(held.sum()), block_sets, regular, ar, dense)
         if exact and fitted is not None:
             order = BiasOrder.SHIFT if fitted[1] else BiasOrder.AFFINE
             if train.count < MIN_POINTS[order]:
-                note = (f"no redundancy: {train.count} control point(s) fix the "
+                note = (f"{NO_REDUNDANCY}: {train.count} control point(s) fix the "
                         f"{order.value} model exactly, so the fit cannot show a mis-click; "
                         "check points or the orthophoto check are its only test")  # fmt: skip
                 result = dataclasses.replace(result, warnings=(*result.warnings, note))
@@ -892,6 +895,7 @@ def regrade(  # noqa: PLR0917 (the image and its fit)
     device: ComputeDevice | None = None,
     route: str = Route.CPU.value,
     matcher: str = "cfog",
+    family: str | None = None,
     gcps: Gcps | None = None,
 ) -> RegisterResult:
     """Check and grade a correction ``fit`` of ``image`` found elsewhere (the joint
@@ -904,9 +908,7 @@ def regrade(  # noqa: PLR0917 (the image and its fit)
     if params.scope is not RpcScope.IMAGE:
         raise ValueError("a joint correction is graded over the whole image")
     dev = device or select_device()
-    offered = MATCHERS[Route(route)]
-    family = offered[matcher if matcher in offered else next(iter(offered))].family  # GCP_ONLY
-    how = (route, matcher, family)
+    how = (route, matcher, family or MATCHERS[Route(route)][matcher].family)
     le90 = scene_dem_le90_m(heights.grid.steep_share(params.steep_grade), params)
     with _Run.open(how, image, ortho, heights, model, params, dev, vendor_ce90_m,
                    eros_c, le90, gcps) as run:  # fmt: skip

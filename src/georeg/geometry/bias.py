@@ -44,6 +44,9 @@ MIN_POINTS: dict[BiasOrder, int] = {BiasOrder.SHIFT: 2, BiasOrder.AFFINE: 4}
 #: Fewest points that fix each order exactly (no residual left to show a bad point): one
 #: point gives a shift, three not on one line the affine. For the operator's GCPs alone.
 EXACT_POINTS: dict[BiasOrder, int] = {BiasOrder.SHIFT: 1, BiasOrder.AFFINE: 3}
+#: With no point to spare nothing shows a badly placed set, so the layout itself must be
+#: sound: the design's condition number (normalised image coordinates) at most this.
+MAX_EXACT_COND: Final = 50.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,6 +191,11 @@ def fit_bias(  # noqa: PLR0917 (a tie point is five coordinates)
         raise ValueError(
             "tie points are degenerate (collinear or coincident in the image) and cannot fix "
             "the bias; spread them over the image or fit order='shift'"
+        )
+    if ok.sum() < MIN_POINTS[order] and np.linalg.cond(design) > MAX_EXACT_COND:
+        raise ValueError(
+            "too few points, nearly on one line, to fix the drift terms; "
+            "add points away from the line or fit order='shift'"
         )
     obs = np.stack([li[ok] - pl[ok], sa[ok] - ps[ok]], axis=1)
     wk = w0[ok]

@@ -19,7 +19,8 @@ accuracy_m      Its ground position's error, one sigma per axis, in metres: the
 use             ``control`` (the fit uses it; the default), ``check`` (held out, to
                 measure the corrected RPC; surveyed points make the best check points)
                 or ``off`` (kept in the file, used for neither: a point the operator
-                switched off, say one the report flags; rerun the job to refit).
+                switched off, say one the report flags; submit the mission again to
+                refit). An ``off`` row is still read and checked like the others.
 source_name     Optional: which orthophoto or survey it came from.
 ==============  ==========================================================================
 
