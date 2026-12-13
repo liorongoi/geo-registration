@@ -9,6 +9,7 @@ import { PointEditor, type Spot } from "./components/PointEditor";
 import { PointsStep } from "./components/PointsStep";
 import type { EditPoint } from "./points";
 import { Queue } from "./components/Queue";
+import { ReviewView } from "./components/ReviewView";
 import { t } from "./i18n";
 import { emptyDraft, type Draft } from "./mission";
 import { applyTheme, savedTheme, THEMES, type Theme } from "./theme";
@@ -32,6 +33,11 @@ export function App() {
   const [points, setPoints] = useState<EditPoint[]>([]);
   const [selected, setSelected] = useState<string | undefined>(undefined);
   const [spot, setSpot] = useState<Spot | null>(null);
+  const [reviewing, setReviewing] = useState<{ jobId: string; unit: string } | null>(null);
+  const openReview = useCallback(
+    (jobId: string, unit: string) => setReviewing({ jobId, unit }),
+    [],
+  );
   const marks = useMemo(
     () =>
       editing
@@ -172,6 +178,13 @@ export function App() {
               editing ? (lon, lat) => setSpot((s) => ({ lon, lat, n: (s?.n ?? 0) + 1 })) : undefined
             }
           />
+          {reviewing && (
+            <ReviewView
+              jobId={reviewing.jobId}
+              unit={reviewing.unit}
+              onClose={() => setReviewing(null)}
+            />
+          )}
           {editing && (
             <PointEditor
               images={draft.images}
@@ -193,7 +206,7 @@ export function App() {
           )}
         </section>
         <section className="pane" aria-label={t("queue.title")}>
-          <Queue jobs={jobs} first={first} feed={feed} />
+          <Queue jobs={jobs} first={first} feed={feed} onReview={openReview} />
         </section>
       </main>
     </div>

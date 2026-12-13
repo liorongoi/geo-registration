@@ -18,7 +18,8 @@ import {
   withResults,
 } from "./points";
 import { track } from "./useJobs";
-import type { JobStatus, Polygons } from "./api";
+import { imageTiles, type JobStatus, type Polygons } from "./api";
+import { look } from "./components/ReviewView";
 
 const complete: Draft = {
   ...emptyDraft("lior"),
@@ -341,5 +342,27 @@ describe("the point editor", () => {
     };
     expect(withResults(points, qa)[0]?.result).toEqual({ outlier: true, line: 3, sample: 4 });
     expect(toRows([a!])[0]).not.toHaveProperty("key"); // eslint-disable-line @typescript-eslint/no-non-null-assertion
+  });
+});
+
+describe("the before/after review", () => {
+  it("shows the image by mode: a share of the width, its opacity, or all of it", () => {
+    expect(look("swipe", 0.3)).toEqual({ width: 0.3, opacity: 1 });
+    expect(look("blend", 0.3)).toEqual({ width: 1, opacity: 0.3 });
+    expect(look("flicker", 0.3)).toEqual({ width: 1, opacity: 1 });
+  });
+
+  it("asks for an image's tiles through the corrected RPC over every DEM tile", () => {
+    const url = imageTiles("in:a.tif", "out:a.RPB", { dem: ["h:1.tif", "h:2.tif"], geoid: null });
+    const q = new URLSearchParams(url.split("?")[1]);
+    expect(url.startsWith("/tiles/image/{z}/{x}/{y}.png?")).toBe(true);
+    expect(q.getAll("dem")).toEqual(["h:1.tif", "h:2.tif"]);
+    expect(q.get("rpc")).toBe("out:a.RPB");
+    expect(q.has("whole")).toBe(false);
+    expect(
+      new URLSearchParams(
+        imageTiles("o:c.tif", "o:c.RPB", { dem: [], geoid: "g:x.tif" }, "in:a.tif").split("?")[1],
+      ).get("whole"),
+    ).toBe("in:a.tif");
   });
 });

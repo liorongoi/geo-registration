@@ -190,5 +190,19 @@
   "pts.residual": "Last run",
   "pts.outlier": "outlier",
   "pts.remove": "Remove {id}",
-  "need.points": "an orthophoto for the control points (or leave the points out)"
+  "need.points": "an orthophoto for the control points (or leave the points out)",
+  "review.open": "Review",
+  "review.title": "Review {unit}",
+  "review.mode": "Compare",
+  "review.mode.swipe": "Swipe",
+  "review.mode.blend": "Blend",
+  "review.mode.flicker": "Flicker",
+  "review.swipe": "Divide",
+  "review.blend": "Opacity",
+  "review.close": "Close the review",
+  "review.before": "Before: the supplier's RPC",
+  "review.after": "After: the corrected RPC",
+  "review.noAfter": "Graded {grade}: no corrected RPC was exported",
+  "review.noOrtho": "This mission ran without an orthophoto: the halves show the image alone",
+  "review.hover": "Point at either half: the same ground point is marked in both"
 }

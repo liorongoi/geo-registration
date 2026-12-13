@@ -86,9 +86,10 @@ interface JobProps {
   job: JobStatus;
   first: Sample | undefined;
   onError: (m: string | null) => void;
+  onReview: (jobId: string, unit: string) => void;
 }
 
-const Job = memo(function Job({ job, first, onError }: JobProps) {
+const Job = memo(function Job({ job, first, onError, onReview }: JobProps) {
   const [open, setOpen] = useState<boolean | null>(null);
   const showImages = open ?? (job.state === "running" || job.state === "paused");
   const done = job.images.filter((i) => i.state === "succeeded").length;
@@ -160,7 +161,17 @@ const Job = memo(function Job({ job, first, onError }: JobProps) {
                 <i style={{ width: percent(i.progress) }} />
               </span>
               <span className={`chip ${i.state}`}>{t(`state.${i.state}` as Key)}</span>
-              <Controls job={job} image={i} onError={onError} />
+              {i.state === "succeeded" ? (
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => onReview(job.job_id, i.name)}
+                >
+                  {t("review.open")}
+                </button>
+              ) : (
+                <Controls job={job} image={i} onError={onError} />
+              )}
               {i.message && (i.state === "running" || i.state === "failed") && (
                 <span className="stage" title={i.message}>
                   {i.message}
@@ -178,9 +189,10 @@ interface QueueProps {
   jobs: JobStatus[];
   first: ReadonlyMap<string, Sample>;
   feed: Feed;
+  onReview: (jobId: string, unit: string) => void;
 }
 
-export function Queue({ jobs, first, feed }: QueueProps) {
+export function Queue({ jobs, first, feed, onReview }: QueueProps) {
   const [error, setError] = useState<string | null>(null);
   const [cls, label] =
     feed === "live"
@@ -212,7 +224,13 @@ export function Queue({ jobs, first, feed }: QueueProps) {
         {ordered.length ? (
           <ul className="jobs">
             {ordered.map((j) => (
-              <Job key={j.job_id} job={j} first={first.get(j.job_id)} onError={setError} />
+              <Job
+                key={j.job_id}
+                job={j}
+                first={first.get(j.job_id)}
+                onError={setError}
+                onReview={onReview}
+              />
             ))}
           </ul>
         ) : (

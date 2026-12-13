@@ -297,3 +297,40 @@ export const pointApi = {
         dem.map((d) => `&dem=${encodeURIComponent(d)}`).join(""),
     ),
 };
+
+/** What the review of a finished image shows (georeg.coordinator.review). */
+export interface Review {
+  unit: string; // the image, or <image>@<area>
+  qa: string; // its QA JSON, stored
+  grade: string | null;
+  before: { image: string; rpc: null };
+  after: { image: string; rpc: string } | null; // null: graded D or F, nothing exported
+  ortho: string | null;
+  dem: string[];
+  geoid: string | null;
+  area: string | null;
+}
+
+/** A web-map tile URL template ({z}/{x}/{y}) for an image through an RPC over the DEM. */
+export function imageTiles(
+  image: string,
+  rpc: string | null,
+  r: Pick<Review, "dem" | "geoid">,
+  whole?: string,
+) {
+  const p = new URLSearchParams({ image });
+  if (rpc) p.set("rpc", rpc);
+  for (const d of r.dem) p.append("dem", d);
+  if (r.geoid) p.set("geoid", r.geoid);
+  if (whole && whole !== image) p.set("whole", whole);
+  return `/tiles/image/{z}/{x}/{y}.png?${p.toString()}`;
+}
+
+/** A web-map tile URL template for a georeferenced file: the orthophoto. */
+export const geoTiles = (path: string) =>
+  `/tiles/geo/{z}/{x}/{y}.png?${new URLSearchParams({ path }).toString()}`;
+
+export const reviewApi = {
+  get: (jobId: string, unit: string) =>
+    call<Review>(`/jobs/${encodeURIComponent(jobId)}/review?${new URLSearchParams({ unit })}`),
+};

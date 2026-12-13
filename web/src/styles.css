@@ -1185,3 +1185,144 @@ dialog::backdrop {
   color: var(--bad);
   font-weight: 650;
 }
+
+/* The before/after review: it covers the map pane, two linked halves side by side. */
+.review {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+}
+.review-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 10px 14px;
+  border-block-end: 1px solid var(--line);
+}
+.review-bar h3 {
+  margin: 0;
+  font-size: 1rem;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-inline-end: auto;
+}
+.review-bar .field.inline {
+  margin: 0;
+  grid-template-columns: auto auto;
+}
+.review-bar .tool {
+  font-size: 1.1rem;
+}
+.slider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.slider input {
+  accent-color: var(--fill);
+  width: 140px;
+}
+.grade {
+  display: inline-grid;
+  place-items: center;
+  min-width: 26px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  background: var(--ink);
+  color: var(--panel);
+}
+.grade.gA,
+.grade.gB {
+  background: var(--ok);
+}
+.grade.gC {
+  background: var(--warn);
+}
+.grade.gD,
+.grade.gF {
+  background: var(--bad);
+}
+.halves {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 6px;
+  min-height: 0;
+}
+.half {
+  position: relative;
+  margin: 0;
+  min-height: 0;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--sunk);
+}
+.half figcaption {
+  position: absolute;
+  z-index: 2;
+  inset-block-start: 8px;
+  inset-inline-start: 50%;
+  transform: translateX(-50%);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--brand);
+  color: var(--brand-ink);
+  font-size: 0.8rem;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.half-map {
+  position: absolute;
+  inset: 0;
+}
+.half-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  padding: 24px;
+  text-align: center;
+}
+.cross {
+  width: 26px;
+  height: 26px;
+  pointer-events: none;
+  background:
+    linear-gradient(var(--fill), var(--fill)) center / 2px 100% no-repeat,
+    linear-gradient(var(--fill), var(--fill)) center / 100% 2px no-repeat;
+  filter: drop-shadow(0 0 1px #000) drop-shadow(0 0 1px #000);
+}
+.review > .hint,
+.review > .msg {
+  margin: 6px 14px 0;
+}
+.review-foot {
+  margin: 0;
+  padding: 6px 14px 8px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.divide {
+  position: absolute;
+  z-index: 1;
+  inset-block: 0;
+  width: 2px;
+  margin-inline-start: -1px;
+  background: var(--fill);
+  box-shadow: 0 0 0 1px #0008;
+  pointer-events: none;
+}

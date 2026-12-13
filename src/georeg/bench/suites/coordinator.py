@@ -383,3 +383,45 @@ def locate(ctx: BenchContext) -> Workload:
     requests = [("/locate", {"path": "inputs:scene.tif", "lon": str(lon), "lat": str(lat)})
                 for lon, lat in spots]  # fmt: skip
     return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"calls": calls}, tmp.cleanup)
+
+
+@register(
+    "coordinator.image_tile",
+    "GET /tiles/image: a 256 px map tile of an image orthorectified through its RPC over "
+    "a DEM (the before/after review), through the HTTP app.",
+)
+def image_tile(ctx: BenchContext) -> Workload:
+    import math  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+    import rasterio  # noqa: PLC0415
+
+    from georeg.geometry.synthetic import (  # noqa: PLC0415
+        SMALL_SCENE,
+        flat_heights,
+        open_rpc_image,
+        scene_model,
+    )
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+
+    calls = 4 if ctx.quick else 32
+    model = scene_model(scene=SMALL_SCENE)
+    tmp = tempfile.TemporaryDirectory()
+    pixels = np.random.default_rng(7).integers(0, 2048, (1, 1000, 1000), dtype=np.uint16)
+    open_rpc_image(Path(tmp.name) / "scene.tif", model, pixels).close()
+    dem = flat_heights(model).grid
+    rows, cols = dem.values.shape
+    with rasterio.open(Path(tmp.name) / "dem.tif", "w", driver="GTiff", width=cols,
+                       height=rows, count=1, dtype="float32", crs="EPSG:4326",
+                       transform=dem.transform) as dst:  # fmt: skip
+        dst.write(dem.values, 1)
+    z, n = 18, 1 << 18
+    x0 = int((model.lon_off + 180) / 360 * n)
+    lat = math.radians(model.lat_off)
+    y0 = int((1 - math.asinh(math.tan(lat)) / math.pi) / 2 * n)
+    query = {"image": "inputs:scene.tif", "dem": "inputs:dem.tif"}
+    requests = [(f"/tiles/image/{z}/{x0 + k % 2}/{y0 + k // 2 % 2}.png", query)
+                for k in range(calls)]  # fmt: skip
+    return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"zoom": z}, tmp.cleanup)

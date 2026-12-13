@@ -27,6 +27,7 @@ moves the image by up to half a pixel.
 from __future__ import annotations
 
 import math
+import re
 import shutil
 import uuid
 from enum import StrEnum
@@ -39,9 +40,12 @@ import rasterio.shutil
 
 from georeg.geometry.rpc import N_TERMS, RpcModel, max_image_difference
 from georeg.parsers.rpc import (
+    MAX_TEXT_BYTES,
     RpcFormatError,
     open_image,
     quiet_georef,
+    read_rpc_text,
+    rpc_from_gdal_metadata,
     rpc_to_gdal_metadata,
     rpc_to_text,
 )
@@ -108,6 +112,35 @@ def rpc_to_rpb(model: RpcModel) -> str:
         else:
             lines.append(f"\t{name} = {md[key]};")
     return "\n".join([*lines, "END_GROUP = IMAGE", "END;"]) + "\n"
+
+
+_RPB_VALUE = re.compile(r"^\s*(\w+)\s*=\s*([^;]*);", re.MULTILINE)
+
+
+def parse_rpb(text: str) -> RpcModel:
+    """A Maxar ``.RPB`` file's model, as :func:`rpc_to_rpb` writes it and GDAL reads it."""
+    if len(text) > MAX_TEXT_BYTES:
+        raise RpcFormatError(f"RPC text is {len(text)} characters, over {MAX_TEXT_BYTES}")
+    found = {m.group(1): m.group(2) for m in _RPB_VALUE.finditer(text)}
+    md = {key: found[name].strip().strip("()").replace(",", " ")
+          for key, name in _RPB_NAMES if name in found}  # fmt: skip
+    return rpc_from_gdal_metadata(md)
+
+
+def read_rpc_file(path: Path) -> RpcModel:
+    """The model in an RPC sidecar: an ``.RPB``, or ``_RPC.TXT``-style text."""
+    if path.suffix.lower() != ".rpb":
+        return read_rpc_text(path)
+    if not path.is_file():
+        raise RpcFormatError(f"{path.name}: not a regular file")
+    with path.open("rb") as f:
+        data = f.read(MAX_TEXT_BYTES + 1)
+    try:
+        return parse_rpb(data.decode("ascii"))
+    except UnicodeDecodeError:
+        raise RpcFormatError(f"{path.name}: not a plain-text RPC file") from None
+    except RpcFormatError as e:
+        raise RpcFormatError(f"{path.name}: {e}") from None
 
 
 # --------------------------------------------------------------------------- RPC00B

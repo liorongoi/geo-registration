@@ -40,7 +40,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from georeg.aoi_library import Aoi, AoiLibrary, MemoryAoiLibrary
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
-from georeg.coordinator import chips, gcp_files
+from georeg.coordinator import chips, gcp_files, review
 from georeg.coordinator.browse import list_folder
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
 from georeg.coordinator.web import mount_web
@@ -136,6 +136,12 @@ class GcpFileIn(_Model):
 
 
 StoredQuery = Annotated[str, Query(description="a file, as root:path", max_length=MAX_STORED)]
+OptionalStored = Annotated[str | None, Query(max_length=MAX_STORED)]
+DemQuery = Annotated[list[str], Query(max_length=MAX_DEM_TILES)]
+TileZ = Annotated[int, PathParam(ge=0, le=review.MAX_ZOOM)]
+TileXY = Annotated[int, PathParam(ge=0)]
+#: Tiles are drawn from files a re-run may write again: a browser keeps them a short while.
+_TILE_HEADERS: Final = {"cache-control": "private, max-age=300"}
 Coord = Annotated[float, Query(ge=-1e7, le=1e7, allow_inf_nan=False)]
 Lon = Annotated[float, Query(ge=-180, le=180, allow_inf_nan=False)]
 Lat = Annotated[float, Query(ge=-90, le=90, allow_inf_nan=False)]
@@ -542,6 +548,50 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         residuals and outlier flags, for the point editor."""
         return _json(_read_file(roots, path, _qa_summary))
 
+    # The before/after review (FR-REV-002): a finished image through the supplier's RPC
+    # and through the corrected one, over the orthophoto, as web-map tiles.
+
+    @app.get("/jobs/{job_id}/review")
+    def job_review(job_id: str, unit: Annotated[str, Query(max_length=300)]) -> Response:
+        """What the review of one image (or ``<image>@<area>``) of the job shows."""
+        try:
+            mission = Mission.model_validate_json(orchestrator.payload(job_id))
+        except ValueError as exc:  # a job submitted as tasks, not as a mission
+            why = "the job is not a mission: it has nothing to review"
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, why) from exc
+        if unit not in {u.name for u in mission.units()}:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"the job has no image {unit}")
+        try:
+            output = roots.resolve(mission.output)
+            return _json(review.review(output, job_id, unit, roots.store))
+        except (StorageError, ValueError, UnicodeDecodeError) as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                f"{unit}: {exc}" if isinstance(exc, ValueError)
+                                else f"{unit}'s results cannot be read") from exc  # fmt: skip
+        except OSError as exc:  # its message names this machine's folders
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                f"{unit}'s results cannot be read") from exc  # fmt: skip
+
+    @app.get("/tiles/image/{z}/{x}/{y}.png")
+    def image_tile(z: TileZ, x: TileXY, y: TileXY, *, image: StoredQuery, dem: DemQuery,
+                   rpc: OptionalStored = None, geoid: OptionalStored = None,
+                   whole: OptionalStored = None) -> Response:  # fmt: skip
+        """A tile of ``image`` orthorectified through ``rpc`` (its own RPC if not given) over
+        the DEM; ``whole``, the image a clip was cut from, sets its stretch."""
+        if not dem:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "give the DEM tiles")
+        files = {"rpc": rpc, "geoid": geoid, "whole": whole}
+        found = {k: _file(roots, v) if v else None for k, v in files.items()}
+        tiles = [_file(roots, d) for d in dem]
+        png = _read_file(roots, image, review.image_tile, z, x, y, rpc=found["rpc"], dem=tiles,
+                         geoid=found["geoid"], whole=found["whole"])  # fmt: skip
+        return _tile(png)
+
+    @app.get("/tiles/geo/{z}/{x}/{y}.png")
+    def geo_tile(z: TileZ, x: TileXY, y: TileXY, path: StoredQuery) -> Response:
+        """A tile of a georeferenced file: the orthophoto."""
+        return _tile(_read_file(roots, path, review.geo_tile, z, x, y))
+
     # The AOI library (FR-AOI-013): areas of interest saved for anyone to pick again.
 
     @app.get("/aois")
@@ -640,6 +690,12 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     mount_web(app, basemaps=basemaps)
     return app
+
+
+def _tile(png: bytes | None) -> Response:
+    """A tile; a clear one where the file has nothing to show (a map takes an empty answer
+    as a failed tile and keeps drawing the coarser one under it)."""
+    return Response(png or review.EMPTY_TILE, media_type="image/png", headers=_TILE_HEADERS)
 
 
 def _file(roots: StorageRoots, stored: str) -> Path:
