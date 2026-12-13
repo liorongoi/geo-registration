@@ -61,6 +61,9 @@ MAX_SIDE: Final = 30_000
 MAX_ROW_DEG: Final = 4.0
 #: Polls of the job that may fail in a row (the coordinator restarting, a busy moment)
 #: before ``follow`` gives up: ten minutes at one a second.
+#: How long after an image's register task ends its provisional export may first be seen
+#: (it is written at the end of that task; the polls are a second apart).
+EARLY_SLACK_S: Final = 5.0
 MAX_FAILED_POLLS: Final = 600
 
 
@@ -242,12 +245,15 @@ def follow(
     *,
     poll_s: float = 1.0,
     timeout_s: float = 24 * 3600.0,
+    output: Path | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Submit ``mission``, follow its job to its end; the job's last status, with
     ``timeline``: for each image, the seconds from submission when it was first seen at
-    each stage (``stage:0`` for the first ...) and in each state (``succeeded`` ...)."""
+    each stage (``stage:0`` for the first ...) and in each state (``succeeded`` ...), and,
+    with the mission's ``output`` folder, when its provisional export was first seen
+    (``provisional``: a joint mission's early result, until its final export)."""
     t0 = clock()
     job_id: str = api("/missions", mission)["job_id"]
     timeline: dict[str, dict[str, float]] = {}
@@ -264,9 +270,17 @@ def follow(
         failed = 0
         now = round(clock() - t0, 1)
         for image in job["images"]:
-            seen = timeline.setdefault(image["name"], {})
+            name = image["name"]
+            seen = timeline.setdefault(name, {})
             for key in (f"stage:{image['stage']}", image["state"]):
                 seen.setdefault(key, now)
+            early = None if output is None else output / job_id / name / "provisional"
+            if (
+                early is not None
+                and "provisional" not in seen
+                and (early / f"{name}_qa.json").exists()
+            ):
+                seen["provisional"] = now
         if job["state"] not in JOB_ACTIVE:
             return job | {"timeline": timeline, "seconds": now}
         if now > timeout_s:
@@ -274,13 +288,22 @@ def follow(
         sleep(poll_s)
 
 
-def check(job: dict[str, Any], output: Path, truth: Path | None, target_m: float) -> dict[str, Any]:
+def check(  # noqa: PLR0917 (the job, and what it is held to)
+    job: dict[str, Any],
+    output: Path,
+    truth: Path | None,
+    target_m: float,
+    joint: bool = False,
+    slack_s: float = EARLY_SLACK_S,
+) -> dict[str, Any]:
     """What the gate asks of a finished ``job`` whose mission wrote to ``output`` (the
     mission's output folder): every image succeeded, with its QA JSON and corrected RPC.
     With ``truth`` (the make step's models), the 90th percentile over each image of its
     delivered and its corrected RPC's distance from the truth (pixels of 1 m, so metres:
     the image's CE90), and the gate also asks that every corrected one be within the
-    mission's accuracy target, ``target_m``."""
+    mission's accuracy target, ``target_m``. In a ``joint`` mission each image must also
+    have been exported as it passed (Lior, 13 Dec): its provisional export seen no later
+    than ``slack_s`` after its register task ended, before the block was solved."""
     folder = output / job["job_id"]
     images: dict[str, dict[str, Any]] = {}
     for image in job["images"]:
@@ -301,8 +324,11 @@ def check(job: dict[str, Any], output: Path, truth: Path | None, target_m: float
     timeline = job["timeline"]
     exports = sorted(t["succeeded"] for t in timeline.values() if "succeeded" in t)
     errors = [r["error_p90_m"] for r in images.values() if "error_p90_m" in r]
+    early = sorted(t["provisional"] for t in timeline.values() if "provisional" in t)
+    late = [n for n in images if joint and not _early(timeline.get(n, {}), slack_s)]
     passed = (
-        job["state"] == "done"
+        not late
+        and job["state"] == "done"
         and all(r["state"] == "succeeded" and r["qa"] and r["rpc"] for r in images.values())
         and all(e <= target_m for e in errors)
     )
@@ -315,11 +341,21 @@ def check(job: dict[str, Any], output: Path, truth: Path | None, target_m: float
         "seconds": job["seconds"],
         "first_export_s": exports[0] if exports else None,
         "last_export_s": exports[-1] if exports else None,
+        "first_provisional_s": early[0] if early else None,
+        "last_provisional_s": early[-1] if early else None,
+        "not_early": late,
         "grades": dict(sorted(Counter(str(r.get("grade")) for r in images.values()).items())),
         "target_ce90_m": target_m,
         "worst_error_p90_m": max(errors, default=None),
         "per_image": {n: r | {"timeline": timeline.get(n, {})} for n, r in images.items()},
     }
+
+
+def _early(seen: dict[str, float], slack_s: float) -> bool:
+    """Whether an image's provisional export was seen within ``slack_s`` of its register
+    task's end (when it was first seen past its first stage)."""
+    ended = seen.get("stage:1")
+    return "provisional" in seen and ended is not None and seen["provisional"] <= ended + slack_s
 
 
 def _error_p90(true: RpcModel, corrected: RpcModel) -> float:
@@ -335,6 +371,7 @@ def _error_p90(true: RpcModel, corrected: RpcModel) -> float:
 
 def summary(report: dict[str, Any]) -> str:
     """The report's totals as a Markdown table (for a CI run's summary page)."""
-    keys = ("passed", "state", "images", "succeeded", "seconds", "first_export_s",
-            "last_export_s", "grades", "target_ce90_m", "worst_error_p90_m")  # fmt: skip
+    keys = ("passed", "state", "images", "succeeded", "seconds", "first_provisional_s",
+            "last_provisional_s", "first_export_s", "last_export_s", "grades",
+            "target_ce90_m", "worst_error_p90_m")  # fmt: skip
     return "| gate | |\n|---|---|\n" + "".join(f"| {k} | {report[k]} |\n" for k in keys)

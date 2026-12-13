@@ -116,6 +116,26 @@ def test_follow_times_each_image_until_the_job_ends() -> None:
     assert job["timeline"]["b"]["waiting"] == 1.0
 
 
+def test_follow_sees_each_early_export(tmp_path: Path) -> None:
+    early = tmp_path / "j1" / "a" / "provisional"
+    statuses = [_status("running", [("a", 0, "running")]),
+                _status("running", [("a", 1, "running")]),
+                _status("done", [("a", 3, "succeeded")])]  # fmt: skip
+
+    def api(path: str, body: dict[str, Any] | None = None) -> Any:
+        if body is not None:
+            return {"job_id": "j1"}
+        if len(statuses) == 2:  # the register task wrote it, as it ended
+            early.mkdir(parents=True)
+            (early / "a_qa.json").write_text("{}")
+        return statuses.pop(0)
+
+    ticks = iter(range(100))
+    job = gate.follow(api, {}, output=tmp_path, clock=lambda: float(next(ticks)),
+                      sleep=lambda _: None)  # fmt: skip
+    assert job["timeline"]["a"]["provisional"] == 2.0
+
+
 def test_follow_gives_up_after_its_timeout() -> None:
     ticks = iter(range(100))
     with pytest.raises(TimeoutError, match="still running"):
@@ -146,6 +166,21 @@ def test_check_passes_corrected_outputs(made: Path, tmp_path: Path) -> None:
     row = report["per_image"]["img001"]
     assert row["before_p90_m"] > 1.0
     assert row["timeline"] == {"succeeded": 9.0}
+
+
+def test_a_joint_mission_passes_only_with_early_exports(made: Path, tmp_path: Path) -> None:
+    job = _finished(made, tmp_path)
+    job["timeline"] = {"img000": {"stage:1": 4.0, "provisional": 4.0, "succeeded": 8.0},
+                       "img001": {"stage:1": 6.0, "succeeded": 9.0}}  # fmt: skip
+    report = gate.check(job, tmp_path, made / "truth", 3.0, joint=True)
+    assert (report["passed"], report["not_early"]) == (False, ["img001"])
+    job["timeline"]["img001"]["provisional"] = 12.0  # after the block was solved
+    assert not gate.check(job, tmp_path, made / "truth", 3.0, joint=True)["passed"]
+    job["timeline"]["img001"]["provisional"] = 7.0
+    report = gate.check(job, tmp_path, made / "truth", 3.0, joint=True)
+    assert report["passed"]
+    assert (report["first_provisional_s"], report["last_provisional_s"]) == (4.0, 7.0)
+    assert "| first_provisional_s | 4.0 |" in gate.summary(report)
 
 
 def test_check_fails_an_uncorrected_or_missing_output(made: Path, tmp_path: Path) -> None:
@@ -217,8 +252,10 @@ def test_the_cli(made: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert cli.main(both) == 1
     out = tmp_path / "out"
     job = _finished(made, out)
+    for seen in job["timeline"].values():  # a joint mission: exported early
+        seen |= {"stage:1": 1.0, "provisional": 1.0}
     monkeypatch.setattr(gate, "http", lambda url: None)
-    monkeypatch.setattr(gate, "follow", lambda api, body, poll_s: job)
+    monkeypatch.setattr(gate, "follow", lambda api, body, poll_s, output: job)
     report, summary = tmp_path / "report.json", tmp_path / "summary.md"
     summary.write_text("earlier steps\n")
     argv = ["gate", "run", "--mission", str(made / "mission.json"), "--output", str(out)]

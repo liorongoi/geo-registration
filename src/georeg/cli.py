@@ -535,15 +535,18 @@ def cmd_gate_run(args: argparse.Namespace) -> int:
             raise ValueError("give a folder 'gate make' wrote, or --mission and --output")
         mission, output, truth = args.mission, args.output, None
     body = json.loads(mission.read_text())
-    target = Mission.model_validate(body).target_ce90_m
-    report = check(follow(http(args.url), body, poll_s=args.poll), output, truth, target)
+    m = Mission.model_validate(body)
+    job = follow(http(args.url), body, poll_s=args.poll, output=output)
+    report = check(job, output, truth, m.target_ce90_m, joint=m.joint)
     text = json.dumps(report, indent=1)
-    if args.report is not None:
-        args.report.write_text(text)
     if args.summary is not None:  # appended: a CI summary page gathers several steps
         with args.summary.open("a", encoding="utf-8") as f:
             f.write(summary(report))
-    print(text)
+    if args.report is not None:  # the whole report there, its totals here
+        args.report.write_text(text)
+        print(summary(report))
+    else:
+        print(text)
     return 0 if report["passed"] else 2
 
 
