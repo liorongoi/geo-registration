@@ -1,8 +1,8 @@
 """Dataset manifests.
 
 A manifest lists every file of a benchmark dataset by URL, with its SHA-256, size,
-licence and source (also the matcher weights and the programs the Windows MSI bundles:
-build inputs pinned the same way). Imagery is never committed to the repository: the manifest is, and
+licence and source; the matcher weights and the programs the Windows MSI bundles are
+build inputs pinned the same way. Imagery is never committed to the repository: the manifest is, and
 ``georeg-data fetch`` rebuilds the dataset from it bit for bit. A *frozen* manifest
 must carry a checksum and size for every file, and its version must change whenever
 its contents do, so a benchmark result always names exactly the data it ran on.
