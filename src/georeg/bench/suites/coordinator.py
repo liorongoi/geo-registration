@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import os
 import uuid
+from typing import TYPE_CHECKING
 
 from georeg.bench.registry import BenchContext, Workload, register
 from georeg.bench.suites.jobs import full_load
 from georeg.jobs import MemoryOrchestrator, Orchestrator
+
+if TYPE_CHECKING:
+    from georeg.gcp_library import GcpLibrary
 
 
 def _list_jobs(q: Orchestrator, ctx: BenchContext, close: object = None) -> Workload:
@@ -112,3 +116,70 @@ def submit_mission(ctx: BenchContext) -> Workload:
 
     return Workload(run, items=calls * images, unit="images", close=done,
                     params={"images": images, "calls": calls})  # fmt: skip
+
+
+def _gcp_box(library: GcpLibrary, ctx: BenchContext, close: object = None) -> Workload:
+    from fastapi.testclient import TestClient  # noqa: PLC0415 (server-side only)
+
+    from georeg.coordinator.api import create_app  # noqa: PLC0415
+    from georeg.gcp import Source  # noqa: PLC0415
+    from georeg.gcp_library import LibraryPoint  # noqa: PLC0415
+
+    points, calls = (1_000, 5) if ctx.quick else (20_000, 20)
+    side = int(points**0.5)
+    grid = [LibraryPoint(name=f"p{k}", lon=35.0 + (k % side) * 1e-3,
+                         lat=31.0 + (k // side) * 1e-3, source=Source.GNSS, accuracy_m=0.05)
+            for k in range(points)]  # fmt: skip
+    library.add("bench", grid, "bench")
+    client = TestClient(create_app(MemoryOrchestrator(), library=library),
+                        base_url="http://127.0.0.1:8000")  # fmt: skip
+    # An image's footprint: about a tenth of the area's width, 1% of its points.
+    span = side * 1e-3 / 10
+
+    def run() -> object:
+        for c in range(calls):
+            w = 35.0 + (c % 9) * span
+            box = f"{w},31.0,{w + span},{31.0 + span}"
+            client.get("/gcp-library/bench", params={"box": box}).raise_for_status()
+        return calls
+
+    def done() -> None:
+        client.close()
+        if callable(close):
+            close()
+
+    return Workload(run, items=calls, unit="requests", close=done,
+                    params={"points": points})  # fmt: skip
+
+
+@register(
+    "coordinator.gcp_library_box",
+    "GET /gcp-library/{area}?box=... for an image's footprint in an area of 20 000 points "
+    "(in memory), through the HTTP app.",
+)
+def gcp_library_box(ctx: BenchContext) -> Workload:
+    from georeg.gcp_library import MemoryGcpLibrary  # noqa: PLC0415
+
+    return _gcp_box(MemoryGcpLibrary(), ctx)
+
+
+@register(
+    "coordinator.pg_gcp_library_box",
+    "As coordinator.gcp_library_box, with the library in PostgreSQL.",
+    missing=_pg_missing,
+)
+def pg_gcp_library_box(ctx: BenchContext) -> Workload:
+    from georeg.gcp_library import PostgresGcpLibrary  # noqa: PLC0415
+    from georeg.jobs.postgres import connect_from_dsn  # noqa: PLC0415
+
+    connect = connect_from_dsn(os.environ["GEOREG_BENCH_PG"])
+    schema = f"georeg_bench_{uuid.uuid4().hex[:12]}"
+    library = PostgresGcpLibrary(connect, schema)
+
+    def drop() -> None:
+        conn = connect()
+        conn.run(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        conn.close()
+        library.close()
+
+    return _gcp_box(library, ctx, drop)

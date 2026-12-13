@@ -65,9 +65,11 @@ def test_a_broken_connection_is_replaced(pg_schema: tuple[Connect, str]) -> None
     connect, schema = pg_schema
     s = PostgresSettings(connect, schema)
     s.put(_nodata(3), "lior")
-    s._local.conn.close()  # as a restart leaves it
+    for conn in s._db._free:  # as a restart leaves them
+        conn.close()
     assert s.get() == _nodata(3)
-    s._local.conn.close()
+    for conn in s._db._free:  # as a restart leaves them
+        conn.close()
     with pytest.raises(pg8000.exceptions.InterfaceError):
         s.put(_nodata(4), "lior")
     s.put(_nodata(4), "lior")  # on a new connection

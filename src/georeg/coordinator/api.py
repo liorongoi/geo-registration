@@ -24,12 +24,21 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
+from fastapi import Path as PathParam
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import Field
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from georeg.gcp_library import (
+    AREA_PATTERN,
+    MAX_ADD,
+    Box,
+    GcpLibrary,
+    LibraryPoint,
+    MemoryGcpLibrary,
+)
 from georeg.jobs.mission import NAME_PATTERN, Mission, MissionModel
 from georeg.jobs.model import (
     MAX_IMAGES,
@@ -70,6 +79,17 @@ class ImageIn(_Model):
 
 class SettingsIn(_Model):
     settings: Settings
+    by: ChangedBy = "local"
+
+
+AreaPath = PathParam(pattern=AREA_PATTERN)
+
+
+PointId = PathParam(pattern=r"^[0-9a-f]{32}$")
+
+
+class PointsIn(_Model):
+    points: Annotated[list[LibraryPoint], Field(min_length=1, max_length=MAX_ADD)]
     by: ChangedBy = "local"
 
 
@@ -154,11 +174,15 @@ def create_app(
     orchestrator: Orchestrator,
     roots: StorageRoots | None = None,
     settings: SettingsStore | None = None,
+    *,
+    library: GcpLibrary | None = None,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
-    machine's storage roots, and take the system's ``settings`` where they set nothing."""
+    machine's storage roots, and take the system's ``settings`` where they set nothing;
+    ``library`` keeps the GCPs of each area."""
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
+    gcps: GcpLibrary = library or MemoryGcpLibrary()
     app = FastAPI(title="georeg coordinator", version="1", docs_url=None, redoc_url=None)
     app.add_middleware(_LocalOrigin)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(LOCAL_HOSTS))
@@ -239,7 +263,46 @@ def create_app(
         return _json([{"at": c.at, "by": c.by, "settings": c.settings.model_dump()}
                       for c in store.history(limit)])  # fmt: skip
 
+    # The GCP library: each area's points, kept for later images (Lior, 12 Dec).
+
+    @app.get("/gcp-library")
+    def gcp_areas() -> dict[str, int]:
+        return gcps.areas()
+
+    @app.get("/gcp-library/{area}")
+    def gcp_points(
+        area: Annotated[str, AreaPath],
+        box: Annotated[str | None, Query(description="west,south,east,north")] = None,
+    ) -> Response:
+        kept = gcps.points(area, _box(box) if box else None)
+        return _json([{"id": k.id, **k.point.model_dump(mode="json"), "added_at": k.added_at,
+                       "added_by": k.added_by} for k in kept])  # fmt: skip
+
+    @app.post("/gcp-library/{area}", status_code=status.HTTP_201_CREATED)
+    def gcp_add(area: Annotated[str, AreaPath], body: PointsIn) -> dict[str, list[str]]:
+        try:
+            return {"ids": gcps.add(area, body.points, body.by)}
+        except ValueError as exc:  # the area is full
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+
+    @app.delete("/gcp-library/{area}/{point_id}", status_code=status.HTTP_204_NO_CONTENT)
+    def gcp_remove(area: Annotated[str, AreaPath], point_id: Annotated[str, PointId]) -> None:
+        if not gcps.remove(area, point_id):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"no point {point_id} in {area}")
+
     return app
+
+
+def _box(text: str) -> Box:
+    """``west,south,east,north`` in degrees."""
+    try:
+        w, s, e, n = (float(v) for v in text.split(","))
+        if not (-180 <= w <= e <= 180 and -90 <= s <= n <= 90):
+            raise ValueError
+    except ValueError:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            "box is west,south,east,north in degrees") from None  # fmt: skip
+    return w, s, e, n
 
 
 def check_local(host: str) -> None:
@@ -258,11 +321,13 @@ def serve(
     host: str = "127.0.0.1",
     port: int = 8000,
     roots: StorageRoots | None = None,
+    *,
     settings: SettingsStore | None = None,
+    library: GcpLibrary | None = None,
 ) -> None:
     """Run the API until interrupted."""
     check_local(host)
     import uvicorn  # noqa: PLC0415 (only the server needs it)
 
-    app = create_app(orchestrator, roots, settings)
+    app = create_app(orchestrator, roots, settings, library=library)
     uvicorn.run(app, host=host, port=port, log_level="info")

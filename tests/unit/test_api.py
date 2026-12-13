@@ -9,7 +9,7 @@ import pytest
 import uvicorn
 from fastapi.testclient import TestClient
 
-from georeg import settings
+from georeg import gcp_library, settings
 from georeg.cli import main
 from georeg.coordinator import api
 from georeg.jobs import MemoryOrchestrator, Resource, TaskContext, Worker, model, postgres
@@ -183,12 +183,69 @@ def test_the_cli_serves_an_in_memory_queue_on_this_machine(
 ) -> None:
     served: list[tuple[object, str, int]] = []
     monkeypatch.setattr(
-        api, "serve", lambda q, host, port, roots, settings: served.append((q, host, port))
+        api, "serve", lambda q, host, port, roots, settings, library: served.append((q, host, port))
     )
     assert main(["serve", "--port", "8124"]) == 0
     assert isinstance(served[0][0], MemoryOrchestrator)
     assert served[0][1:] == ("127.0.0.1", 8124)
     assert "in memory" in capsys.readouterr().err
+
+
+def test_the_gcp_library_through_the_api(client: TestClient) -> None:
+    point = {
+        "name": "bm1",
+        "lon": 35.21,
+        "lat": 31.77,
+        "height": 412.5,
+        "source": "gnss",
+        "accuracy_m": 0.05,
+        "source_name": "survey",
+        "measured_on": "2026-03-04",
+    }
+    r = client.post("/gcp-library/jerusalem", json={"points": [point], "by": "lior"})
+    assert r.status_code == 201
+    [pid] = r.json()["ids"]
+    far = point | {"name": "far", "lon": 34.0}
+    client.post("/gcp-library/jerusalem", json={"points": [far]})
+    assert client.get("/gcp-library").json() == {"jerusalem": 2}
+    [got] = client.get("/gcp-library/jerusalem", params={"box": "35,31,36,32"}).json()
+    assert got == point | {"id": pid, "description": "", "added_by": "lior",
+                           "added_at": got["added_at"]}  # fmt: skip
+    assert client.delete(f"/gcp-library/jerusalem/{pid}").status_code == 204
+    assert client.delete(f"/gcp-library/jerusalem/{pid}").status_code == 404
+    assert len(client.get("/gcp-library/jerusalem").json()) == 1
+
+
+@pytest.mark.parametrize(
+    ("method", "url", "payload", "code"),
+    [
+        ("get", "/gcp-library/a?box=1,2,3", None, 422),
+        ("get", "/gcp-library/a?box=3,0,1,1", None, 422),  # west past east
+        ("get", "/gcp-library/a?box=0,0,nan,1", None, 422),
+        ("get", "/gcp-library/a%20", None, 422),  # "a " would be another area than "a"
+        ("get", "/gcp-library/..%2Fx", None, 405),  # no such route (only the DELETE one)
+        ("delete", "/gcp-library/a/not-an-id", None, 422),
+        ("post", "/gcp-library/a", {"points": []}, 422),
+        ("post", "/gcp-library/a", {"points": [{"name": "p", "lon": 200, "lat": 0,
+                                                "source": "gnss", "accuracy_m": 1}]}, 422),
+        ("post", "/gcp-library/a", {"points": [{"name": "p", "lon": 0, "lat": 0,
+                                                "source": "lidar", "accuracy_m": 1}]}, 422),
+    ],
+)  # fmt: skip
+def test_bad_gcp_library_requests_are_refused(
+    client: TestClient, method: str, url: str, payload: dict[str, Any] | None, code: int
+) -> None:
+    r = getattr(client, method)(url, **({"json": payload} if payload is not None else {}))
+    assert r.status_code == code
+
+
+def test_a_full_area_is_refused(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gcp_library, "MAX_PER_AREA", 1)
+    point = {"name": "p", "lon": 0, "lat": 0, "source": "gnss", "accuracy_m": 1}
+    assert client.post("/gcp-library/a", json={"points": [point]}).status_code == 201
+    r = client.post("/gcp-library/a", json={"points": [point]})
+    assert r.status_code == 422
+    assert "at most 1 points" in r.json()["detail"]
 
 
 def test_the_cli_refuses_a_network_address(capsys: pytest.CaptureFixture[str]) -> None:
@@ -207,12 +264,17 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> N
         def __init__(self, connect: object, schema: str) -> None:
             made.append(f"settings in {schema}")
 
+    class FakeLibrary:
+        def __init__(self, connect: object, schema: str) -> None:
+            made.append(f"GCP library in {schema}")
+
     monkeypatch.setattr(postgres, "PostgresOrchestrator", Fake)
     monkeypatch.setattr(settings, "PostgresSettings", FakeSettings)
-    monkeypatch.setattr(api, "serve", lambda q, host, port, roots, settings: None)
+    monkeypatch.setattr(gcp_library, "PostgresGcpLibrary", FakeLibrary)
+    monkeypatch.setattr(api, "serve", lambda q, host, port, roots, settings, library: None)
     monkeypatch.setenv("PGPASSWORD", "x")
     assert main(["serve", "--dsn", "u@h:1/d", "--schema", "s1"]) == 0
-    assert made == ["s1", "settings in s1"]  # kept with the queue
+    assert made == ["s1", "settings in s1", "GCP library in s1"]  # kept with the queue
 
     def unreachable(connect: object, schema: str) -> None:
         raise pg8000.exceptions.InterfaceError("communication error")

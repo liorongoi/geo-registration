@@ -230,7 +230,7 @@ class PostgresOrchestrator:
                     if owner.is_alive():
                         kept.append((owner, other))
                     else:
-                        _close_quietly(other)
+                        close_quietly(other)
                 self._opened = [*kept, (threading.current_thread(), conn)]
         return conn
 
@@ -239,7 +239,7 @@ class PostgresOrchestrator:
         self._local.conn = None
         with self._opened_lock:
             self._opened = [(o, c) for o, c in self._opened if c is not conn]
-        _close_quietly(conn)
+        close_quietly(conn)
 
     def close(self) -> None:
         """Close every connection this orchestrator opened (one per thread that used it).
@@ -708,7 +708,7 @@ class PostgresOrchestrator:
             return [_status(t, row, places.get(row[0])) for row in rows]
 
 
-def _close_quietly(conn: pg8000.native.Connection) -> None:
+def close_quietly(conn: pg8000.native.Connection) -> None:
     with suppress(Exception):  # a broken connection is closed as far as it goes
         conn.close()
 

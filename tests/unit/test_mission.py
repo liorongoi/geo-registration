@@ -968,7 +968,7 @@ def test_serve_finds_the_machines_workers(
 ) -> None:
     seen: list[str] = []
     before = set(threading.enumerate())  # a worker an earlier test started may still be ending
-    monkeypatch.setattr("georeg.coordinator.api.serve", lambda *a: seen.extend(
+    monkeypatch.setattr("georeg.coordinator.api.serve", lambda *a, **kw: seen.extend(
         t.name for t in set(threading.enumerate()) - before if "/" in t.name))  # fmt: skip
     monkeypatch.setattr("socket.gethostname", lambda: "node1")
     monkeypatch.setattr("georeg.compute.select_device",
@@ -988,7 +988,7 @@ def test_detection_fails_cleanly_on_a_missing_device(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("GEOREG_DEVICE", "cuda:7")
-    monkeypatch.setattr("georeg.coordinator.api.serve", lambda *a: None)
+    monkeypatch.setattr("georeg.coordinator.api.serve", lambda *a, **kw: None)
     assert cli.main(["serve", "--root", f"inputs={tmp_path}", "--workers", "auto"]) == 1
     assert "or pass --resource" in capsys.readouterr().err
 
@@ -996,8 +996,13 @@ def test_detection_fails_cleanly_on_a_missing_device(
 def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     seen: dict[str, Any] = {}
 
-    def fake_serve(
-        q: Orchestrator, host: str, port: int, roots: StorageRoots, settings: SettingsStore
+    def fake_serve(  # noqa: PLR0917 (serve's arguments)
+        q: Orchestrator,
+        host: str,
+        port: int,
+        roots: StorageRoots,
+        settings: SettingsStore,
+        library: object,
     ) -> None:
         seen["settings"] = settings
         seen["roots"] = roots
