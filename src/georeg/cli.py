@@ -276,7 +276,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
               "and a restart empties them", file=sys.stderr)  # fmt: skip
         orchestrator, settings = MemoryOrchestrator(), MemorySettings()
         library = MemoryGcpLibrary()
-        audit = FileAuditLog(args.audit_file) if args.audit_file else MemoryAuditLog()
+        audit = (
+            FileAuditLog(args.audit_file, max_bytes=int(args.audit_file_mb * 1e6))
+            if args.audit_file
+            else MemoryAuditLog()
+        )
     stop = None
     if args.workers is not None:  # the engine loads into this process
         resources = args.workers or _local_resources()
@@ -408,6 +412,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--audit-file", type=Path, metavar="PATH",
                     help="without --dsn: keep the audit log in this JSON-lines file "
                          "(default: in memory)")  # fmt: skip
+    sp.add_argument("--audit-file-mb", type=float, default=10.0, metavar="MB",
+                    help="a full audit file is renamed _1, _2... and a new one begun; none "
+                         "is deleted (default: 10 MB)")  # fmt: skip
     sp.set_defaults(fn=cmd_serve)
 
     sp = sub.add_parser("worker", help="run missions' tasks from the PostgreSQL queue")

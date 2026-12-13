@@ -16,7 +16,8 @@ before it is stored, whoever recorded it:
   text, runs of decimal numbers and numbers with four decimals or more (names are kept).
 
 Entries are kept in the queue's PostgreSQL database (``audit_log``), or, for a coordinator
-without one, in a JSON-lines file, or in memory. They are not hash-chained (Lior, 13 Dec).
+without one, in JSON-lines files (numbered when full, never deleted), or in memory. Nothing is
+removed (Lior, 13 Dec), and entries are not hash-chained (Lior, 13 Dec).
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from __future__ import annotations
 import collections
 import datetime as dt
 import functools
+import glob
 import json
 import logging
 import os
@@ -211,48 +213,62 @@ class MemoryAuditLog(AuditLog):
 
 
 class FileAuditLog(AuditLog):
-    """JSON lines in ``path``; past ``max_bytes`` the file moves to ``path.1`` (and that one
-    to ``path.2``...), ``backups`` of them kept."""
+    """JSON lines in ``path``. Nothing is deleted (Lior, 13 Dec): a file that reaches
+    ``max_bytes`` is renamed with the next number (``audit.jsonl`` to ``audit_1.jsonl``,
+    then ``audit_2.jsonl``...) and a new ``path`` begins."""
 
     def __init__(self, path: Path, wall: Callable[[], float] = time.time, *,
-                 max_bytes: int = 10_000_000, backups: int = 5) -> None:  # fmt: skip
+                 max_bytes: int = 10_000_000) -> None:  # fmt: skip
         super().__init__(wall)
-        self.path = path
-        self._max, self._backups = max_bytes, backups
+        if max_bytes < 1:
+            raise ValueError("an audit file's quota must be positive")
+        self.path, self._max = path, max_bytes
         self._lock = threading.Lock()
         path.parent.mkdir(parents=True, exist_ok=True)
+        self._closed = max((n for n, _ in self._numbered()), default=0)
+
+    def _name(self, n: int) -> Path:
+        return self.path.with_name(f"{self.path.stem}_{n}{self.path.suffix}")
+
+    def _numbered(self) -> list[tuple[int, Path]]:
+        """The full files kept so far, by their number."""
+        stem, suffix = self.path.stem + "_", self.path.suffix
+        found = []
+        for p in self.path.parent.glob(f"{glob.escape(stem)}*{glob.escape(suffix)}"):
+            n = p.name[len(stem) : len(p.name) - len(suffix)]
+            if n.isdigit():
+                found.append((int(n), p))
+        return sorted(found)
 
     def _write(self, entry: Entry) -> None:
         line = json.dumps(asdict(entry), separators=(",", ":")) + "\n"
         with self._lock:
             if self.path.exists() and self.path.stat().st_size + len(line) > self._max:
-                for n in range(self._backups - 1, 0, -1):
-                    older = self.path.with_name(f"{self.path.name}.{n}")
-                    if older.exists():
-                        os.replace(older, self.path.with_name(f"{self.path.name}.{n + 1}"))
-                if self._backups:
-                    os.replace(self.path, self.path.with_name(f"{self.path.name}.1"))
-                else:
-                    self.path.unlink()
+                self._closed += 1
+                os.replace(self.path, self._name(self._closed))
             with self.path.open("a", encoding="utf-8") as f:
                 f.write(line)
 
     def _read(self, limit: int, action: str | None, since: float | None) -> list[Entry]:
-        # the current file only
-        if not limit:
-            return []
-        with self._lock:
-            lines = self.path.read_text(encoding="utf-8").splitlines() if self.path.exists() else []
         found: list[Entry] = []
-        for line in reversed(lines):
-            try:
-                e = Entry(**json.loads(line))
-            except (ValueError, TypeError):  # a line cut short (the process killed mid-write)
-                continue
-            if _matches(e, action, since):
-                found.append(e)
-                if len(found) >= limit:
-                    break
+        if not limit:
+            return found
+        with self._lock:  # the current file, then the full ones, newest first
+            files = [self.path, *(p for _, p in reversed(self._numbered()))]
+            for path in files:
+                if not path.exists():
+                    continue
+                for line in reversed(path.read_text(encoding="utf-8").splitlines()):
+                    try:
+                        e = Entry(**json.loads(line))
+                    except (ValueError, TypeError):  # a line cut short (a process killed)
+                        continue
+                    if since is not None and e.at < since:
+                        return found  # older files hold older entries still
+                    if _matches(e, action, None):
+                        found.append(e)
+                        if len(found) >= limit:
+                            return found
         return found
 
 

@@ -70,15 +70,35 @@ def test_a_store_that_fails_does_not_fail_the_action(caplog: pytest.LogCaptureFi
     assert "audit entry job.submit not kept" in caplog.text
 
 
-def test_the_file_rolls_over(tmp_path: Path) -> None:
+def test_full_files_are_numbered_and_kept(tmp_path: Path) -> None:
     path = tmp_path / "audit.jsonl"
-    log = FileAuditLog(path, max_bytes=400, backups=2)
+    log = FileAuditLog(path, max_bytes=400)
     for n in range(20):
         log.record("lior", f"job.n{n}")
-    assert path.with_name("audit.jsonl.1").exists()
-    assert path.with_name("audit.jsonl.2").exists()
-    assert not path.with_name("audit.jsonl.3").exists()
-    assert log.entries(limit=1)[0].action == "job.n19"
+    names = sorted(p.name for p in tmp_path.iterdir())
+    assert names[0] == "audit.jsonl"
+    assert len(names) > 3
+    assert set(names[1:]) == {f"audit_{n}.jsonl" for n in range(1, len(names))}
+    # every entry is still there, newest first, across the files
+    assert [e.action for e in log.entries()] == [f"job.n{n}" for n in reversed(range(20))]
+    assert [e.action for e in log.entries(action="job.n1")][-1] == "job.n1"
+    # a coordinator started again goes on with the next number
+    again = FileAuditLog(path, max_bytes=400)
+    for n in range(20, 30):
+        again.record("lior", f"job.n{n}")
+    assert len(again.entries(limit=1000)) == 30
+    numbers = sorted(int(p.stem.split("_")[1]) for p in tmp_path.glob("audit_*.jsonl"))
+    assert numbers == list(range(1, len(numbers) + 1))
+
+
+def test_since_stops_at_older_files(tmp_path: Path) -> None:
+    clock = iter(range(100))
+    log = FileAuditLog(tmp_path / "audit.jsonl", lambda: float(next(clock)), max_bytes=300)
+    for n in range(12):
+        log.record("lior", f"job.n{n}")
+    assert [e.at for e in log.entries(since=9)] == [11.0, 10.0, 9.0]
+    with pytest.raises(ValueError, match="quota"):
+        FileAuditLog(tmp_path / "x.jsonl", max_bytes=0)
 
 
 def test_a_line_cut_short_is_skipped(tmp_path: Path) -> None:
@@ -88,10 +108,7 @@ def test_a_line_cut_short_is_skipped(tmp_path: Path) -> None:
     with path.open("a") as f:
         f.write('{"at": 1734.5, "act')
     assert [e.action for e in log.entries()] == ["job.submit"]
-    without = FileAuditLog(tmp_path / "b.jsonl", max_bytes=200, backups=0)
-    for n in range(5):
-        without.record("lior", f"job.n{n}")
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["audit.jsonl", "b.jsonl"]
+    assert log.entries(limit=0) == []
 
 
 def test_actions_are_found_by_their_start_only(log: AuditLog) -> None:
