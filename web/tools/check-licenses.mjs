@@ -12,11 +12,12 @@ for (const [path, pkg] of Object.entries(lock.packages)) {
   if (!path || pkg.dev) continue;
   checked += 1;
   const licence = pkg.license ?? "";
-  // An SPDX expression: one of the OR choices must be allowed in all its AND parts.
-  const ok = licence
-    .replace(/[()]/g, "")
-    .split(/ OR /)
-    .some((choice) => choice.split(/ AND /).every((l) => ALLOWED.test(l.trim())));
+  // An SPDX expression: one of the OR choices must be allowed in all its AND parts. One
+  // that groups an OR inside an AND is not read here: it fails, for a person to check.
+  const flat = licence.replace(/^\((.*)\)$/, "$1");
+  const ok =
+    !/[()]/.test(flat) &&
+    flat.split(/ OR /).some((choice) => choice.split(/ AND /).every((l) => ALLOWED.test(l.trim())));
   if (!ok) failures.push(`${path.replace(/^.*node_modules\//, "")}: ${licence || "no licence"}`);
 }
 if (failures.length) {

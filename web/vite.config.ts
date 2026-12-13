@@ -4,7 +4,17 @@ import { defineConfig } from "vitest/config";
 // The coordinator serves the built app under /app/ (src/georeg/coordinator/web.py).
 // `npm run dev` proxies the API to a coordinator on this machine.
 const api = "http://127.0.0.1:8000";
-const routes = ["/jobs", "/missions", "/storage", "/settings", "/gcp-library", "/audit", "/health"];
+const routes = [
+  "/jobs",
+  "/missions",
+  "/storage",
+  "/settings",
+  "/gcp-library",
+  "/audit",
+  "/health",
+  "/footprints",
+  "/web-config",
+];
 
 export default defineConfig({
   base: "/app/",

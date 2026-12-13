@@ -59,7 +59,9 @@ def test_without_basemaps_nothing_comes_from_the_internet(built: Path) -> None:
     app = FastAPI()
     web.mount_web(app, built, basemaps=False)
     client = _client(app)
-    assert "http" not in client.get("/app/").headers["content-security-policy"]
+    page = client.get("/app/")
+    assert "http" not in page.headers["content-security-policy"]
+    assert page.headers["referrer-policy"] == "no-referrer"
     assert client.get("/web-config").json() == {"basemaps": []}
 
 

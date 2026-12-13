@@ -37,7 +37,7 @@ export function remaining(
 /** A latitude or longitude as the user chose to see it (SRS FR-CRS-001, Q24): decimal
  * degrees to 7 places (about 1 cm), or degrees, minutes and seconds to 4 places. */
 export function degrees(value: number, axis: "lat" | "lon", dms: boolean): string {
-  if (!dms) return value.toFixed(7);
+  if (!dms) return value.toFixed(7).replace(/^-(0\.0+)$/, "$1"); // no "-0.0000000"
   const hemi = axis === "lat" ? (value < 0 ? "S" : "N") : value < 0 ? "W" : "E";
   // Rounded once, in ten-thousandths of a second, so 59.99999" never shows as 60".
   const total = Math.round(Math.abs(value) * 3600 * 1e4);

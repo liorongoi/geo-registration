@@ -57,8 +57,6 @@ def csp(basemaps: tuple[Basemap, ...] = ()) -> str:
     )
 
 
-CSP: Final = csp()
-
 _NOT_BUILT: Final = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>georeg</title></head>
 <body><h1>The web app is not built</h1>
@@ -70,13 +68,12 @@ class _Secured:
     """Adds the security headers to every response of the wrapped app. A plain ASGI
     layer, as the API's own (georeg.coordinator.api)."""
 
-    def __init__(self, app: ASGIApp, policy: str) -> None:
+    def __init__(self, app: ASGIApp, policy: str, referrer: bytes = b"no-referrer") -> None:
         self.app = app
-        # The origin only, which tile services ask for (OpenStreetMap refuses none).
         self.headers = [
             (b"content-security-policy", policy.encode()),
             (b"x-content-type-options", b"nosniff"),
-            (b"referrer-policy", b"strict-origin"),
+            (b"referrer-policy", referrer),
         ]
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -105,4 +102,7 @@ def mount_web(app: FastAPI, folder: Path = STATIC, *, basemaps: bool = True) -> 
         files: ASGIApp = StaticFiles(directory=folder, html=True)
     else:
         files = HTMLResponse(_NOT_BUILT, status_code=503)
-    app.mount("/app", _Secured(files, csp(offered)), name="app")
+    # With basemaps, the origin only, which tile services ask for (OpenStreetMap refuses
+    # none); without, nothing.
+    referrer = b"strict-origin" if offered else b"no-referrer"
+    app.mount("/app", _Secured(files, csp(offered), referrer), name="app")

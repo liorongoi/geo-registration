@@ -31,6 +31,10 @@ def share(tmp_path: Path) -> Path:
     with quiet_georef(), rasterio.open(tmp_path / "plain.tif", "w", driver="GTiff", width=4,
                                        height=4, count=1, dtype="uint8") as dst:  # fmt: skip
         dst.write(np.zeros((1, 4, 4), np.uint8))
+    with rasterio.open(tmp_path / "local.tif", "w", driver="GTiff", width=4, height=4,
+                       count=1, dtype="uint8", crs='LOCAL_CS["site grid"]',
+                       transform=from_origin(0.0, 4.0, 1.0, 1.0)) as dst:  # fmt: skip
+        dst.write(np.zeros((1, 4, 4), np.uint8))
     (tmp_path / "broken.tif").write_bytes(b"not an image")
     return tmp_path
 
@@ -51,7 +55,8 @@ def test_footprints_through_the_api(share: Path) -> None:
     client = TestClient(api.create_app(MemoryOrchestrator(), StorageRoots({"in": share})),
                         base_url="http://127.0.0.1:8000")  # fmt: skip
     r = client.get("/footprints", params={"path": [
-        "in:raw.tif", "in:ortho.tif", "in:plain.tif", "in:broken.tif", "in:gone.tif"]})  # fmt: skip
+        "in:raw.tif", "in:ortho.tif", "in:plain.tif", "in:broken.tif", "in:gone.tif",
+        "in:local.tif"]})  # fmt: skip
     assert r.status_code == 200
     found = r.json()
     assert len(found["in:raw.tif"]["ring"]) == 4
@@ -59,6 +64,7 @@ def test_footprints_through_the_api(share: Path) -> None:
     assert "RPC" in found["in:plain.tif"]["error"]
     assert found["in:broken.tif"] == {"error": "cannot be read"}
     assert found["in:gone.tif"] == {"error": "cannot be read"}
+    assert found["in:local.tif"] == {"error": "cannot be read"}  # no way to WGS 84
     assert str(share) not in r.text
     assert client.get("/footprints", params={"path": "in:../x.tif"}).status_code == 422
     too_many = {"path": [f"in:{i}.tif" for i in range(201)]}

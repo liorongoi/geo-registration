@@ -191,8 +191,8 @@ export function MapView({ images, ortho }: Props) {
         <div className="map-missing" role="status">
           <strong>{t("map.noFootprint", { n: missing.length })}</strong>
           <ul>
-            {missing.map(([name, why]) => (
-              <li key={name + why}>
+            {missing.map(([name, why], i) => (
+              <li key={i}>
                 {name && <b>{name}: </b>}
                 {why}
               </li>

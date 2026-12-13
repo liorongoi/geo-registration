@@ -121,10 +121,38 @@ export interface Basemap {
 
 export type Footprint = { ring: [number, number][] } | { error: string };
 
+// The server takes 200 paths a request (MAX_FOOTPRINTS), and a URL stays well under the
+// 16 KiB a request line may hold: a mission of up to 10 000 images goes in several.
+const FOOTPRINTS_PER_CALL = 200;
+const QUERY_CHARS = 8000;
+
+function footprintQueries(paths: string[]): string[] {
+  const out: string[] = [];
+  let parts: string[] = [];
+  let chars = 0;
+  for (const p of paths) {
+    const part = `path=${encodeURIComponent(p)}`;
+    if (
+      parts.length &&
+      (parts.length >= FOOTPRINTS_PER_CALL || chars + part.length > QUERY_CHARS)
+    ) {
+      out.push(parts.join("&"));
+      parts = [];
+      chars = 0;
+    }
+    parts.push(part);
+    chars += part.length + 1;
+  }
+  if (parts.length) out.push(parts.join("&"));
+  return out;
+}
+
 export const mapApi = {
   config: () => call<{ basemaps: Basemap[] }>("/web-config"),
-  footprints: (paths: string[]) =>
-    call<Record<string, Footprint>>(
-      `/footprints?${paths.map((p) => `path=${encodeURIComponent(p)}`).join("&")}`,
-    ),
+  footprints: async (paths: string[]) => {
+    const found = await Promise.all(
+      footprintQueries(paths).map((q) => call<Record<string, Footprint>>(`/footprints?${q}`)),
+    );
+    return Object.assign({}, ...found) as Record<string, Footprint>;
+  },
 };

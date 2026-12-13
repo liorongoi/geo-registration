@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Final
 
 import rasterio.warp
+from rasterio._err import CPLE_BaseError
 from rasterio.errors import RasterioError
 
 from georeg.geometry.rpc import corners_to_ground
@@ -30,6 +31,8 @@ def footprint(path: Path) -> Ring:
     with open_image(path) as src:
         if src.crs is not None and not src.transform.is_identity:
             w, s, e, n = rasterio.warp.transform_bounds(src.crs, "EPSG:4326", *src.bounds)
+            if e < w:  # across the antimeridian: east past 180, so the ring stays whole
+                e += 360.0
             return [(w, n), (e, n), (e, s), (w, s)]
         model, size = read_rpc(path, src), (src.height, src.width)
     lon, lat = corners_to_ground(model, size, [model.height_off], edges=True)
@@ -45,6 +48,6 @@ def footprints(paths: dict[str, Path]) -> dict[str, Ring | str]:
             out[stored] = footprint(path)
         except ValueError as exc:  # no CRS and no usable RPC, or corners off the ground
             out[stored] = str(exc).replace(str(path.parent), "").lstrip("/\\")
-        except (RasterioError, OSError):  # their messages carry this machine's folders
-            out[stored] = "cannot be read"
+        except (RasterioError, CPLE_BaseError, OSError):  # messages carry this machine's
+            out[stored] = "cannot be read"  # folders; GDAL's own (a CRS with no way to WGS 84)
     return out
