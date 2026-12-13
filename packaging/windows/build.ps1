@@ -55,6 +55,11 @@ try {
   & $Python -I -c "import georeg.cli, georeg.coordinator.api; print('georeg imports')"
 
   Write-Host "4/6 Matcher weights and the bundled programs, checked against their SHA-256"
+  foreach ($m in "src/georeg/matching/weights.toml", "packaging/windows/downloads.toml") {
+    if (-not (Select-String -Path $m -Pattern '^frozen = true' -Quiet)) {
+      throw "$m is not frozen: its downloads would not be checked (run georeg-data freeze)"
+    }
+  }
   uv run georeg-data fetch src/georeg/matching/weights.toml --root $Cache
   uv run georeg-data fetch packaging/windows/downloads.toml --root $Cache
   # GEOREG_WEIGHTS names a fetch root: <root>\weights\<item>\<file>.
@@ -80,12 +85,17 @@ try {
 
   Write-Host "6/6 Signing"
   if ($CertFile) {
+    if (-not $env:GEOREG_SIGN_PASSWORD) { throw "set GEOREG_SIGN_PASSWORD for $CertFile" }
+    # signtool is in the Windows SDK, not on PATH: take the newest x64 one.
+    $SignTool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+      Sort-Object FullName -Descending | Select-Object -First 1
+    if (-not $SignTool) { throw "signtool.exe not found: install the Windows SDK" }
     # Into this user's store first, so the password never sits on a command line.
     $Secure = ConvertTo-SecureString $env:GEOREG_SIGN_PASSWORD -AsPlainText -Force
     $Cert = Import-PfxCertificate -FilePath $CertFile -CertStoreLocation Cert:\CurrentUser\My -Password $Secure
     try {
-      signtool sign /fd SHA256 /td SHA256 /tr $TimestampUrl /sha1 $Cert.Thumbprint $Msi
-      signtool verify /pa $Msi
+      & $SignTool.FullName sign /fd SHA256 /td SHA256 /tr $TimestampUrl /sha1 $Cert.Thumbprint $Msi
+      & $SignTool.FullName verify /pa $Msi
     } finally {
       Remove-Item -Force "Cert:\CurrentUser\My\$($Cert.Thumbprint)"
     }

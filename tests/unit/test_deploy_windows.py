@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -102,12 +103,14 @@ def test_running_it_again_keeps_the_database_and_its_password(layout: Layout) ->
 def test_a_worker_uses_the_coordinators_database(layout: Layout) -> None:
     options = Options(role="worker", dsn="georeg@coord.example:55433/postgres",
                       account=ACCOUNT)  # fmt: skip
-    with pytest.raises(ValueError, match="copy the coordinator's"):
+    with pytest.raises(ValueError, match="DBPASSWORDFILE"):
         setup(layout, options, Recorder(), lambda _: None)
-    layout.password_file.parent.mkdir(parents=True)
-    layout.password_file.write_text("s3cret\n")
+    copied = layout.data.parent / "admin-only" / "db.txt"
+    copied.parent.mkdir()
+    copied.write_bytes("\ufeffs3cret\r\n".encode())  # as Notepad saves it
     run = Recorder()
-    (xml,) = setup(layout, options, run, lambda _: None)
+    (xml,) = setup(layout, replace(options, password_source=copied), run, lambda _: None)
+    assert read_password(layout.password_file) == "s3cret"
     assert xml.name == f"{WORKER}.xml"
     args = _arguments(xml)
     assert args.startswith("-I -m georeg.cli worker --dsn georeg@coord.example:55433/postgres")
@@ -147,6 +150,30 @@ def test_an_empty_password_file_is_refused(tmp_path: Path) -> None:
     (tmp_path / "db.txt").write_text("\n")
     with pytest.raises(ValueError, match="no password"):
         read_password(tmp_path / "db.txt")
+    (tmp_path / "db.txt").write_bytes("pw\r\n".encode("utf-16"))  # Windows PowerShell 5.1's >
+    assert read_password(tmp_path / "db.txt") == "pw"
+
+
+def test_the_data_folder_is_closed_before_anything_is_written_in_it(layout: Layout) -> None:
+    run = Recorder()
+    setup(layout, Options(account=".\\georegsvc"), run, lambda _: None)
+    assert run.calls[0][:3] == ["icacls", str(layout.data), "/setowner"]
+    first_grant = run.calls[1]
+    assert first_grant[1] == str(layout.data)
+    assert first_grant[-1].endswith(":(OI)(CI)RX")  # the services' account reads only
+    assert not first_grant[-1].startswith(".")  # .\\user named by this computer
+    restricted = [c[1] for c in run.calls if "/grant:r" in c]
+    assert restricted.index(str(layout.password_file.parent)) < restricted.index(str(layout.pgdata))
+
+
+@pytest.mark.parametrize(
+    ("account", "sid"),
+    [("LocalSystem", "*S-1-5-18"), ("NT AUTHORITY\\Network Service", "*S-1-5-20")],
+)
+def test_built_in_accounts_are_named_by_sid(layout: Layout, account: str, sid: str) -> None:
+    run = Recorder()
+    setup(layout, Options(account=account), run, _refuse)
+    assert all(c[-1].startswith(sid) for c in run.calls if "/grant:r" in c)
 
 
 def test_the_cli_reads_the_password_file() -> None:

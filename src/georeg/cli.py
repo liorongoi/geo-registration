@@ -504,6 +504,8 @@ def _setup_windows_parser(sub: Any) -> None:
     sp.add_argument("--roots", default="",
                     help="storage roots, NAME=FOLDER separated by ';'")  # fmt: skip
     sp.add_argument("--no-basemap", action="store_true")
+    sp.add_argument("--password-source", default="",
+                    help="worker: where the coordinator's db.txt was copied")  # fmt: skip
     sp.set_defaults(fn=cmd_setup_windows)
 
 
@@ -511,8 +513,10 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
     from georeg.deploy.windows import Layout, Options, setup  # noqa: PLC0415
 
     roots = tuple(r.strip() for r in args.roots.split(";") if r.strip())
+    source = Path(args.password_source) if args.password_source.strip() else None
     options = Options(args.role, args.account.strip() or DEFAULT_ACCOUNT, args.port,
-                      args.pg_port, roots, args.dsn, not args.no_basemap)  # fmt: skip
+                      args.pg_port, roots, args.dsn.strip(), not args.no_basemap,
+                      source)  # fmt: skip
     for path in setup(Layout(args.home, args.data), options):
         print(f"wrote {path}")
     return 0

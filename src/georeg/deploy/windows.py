@@ -22,12 +22,14 @@ from __future__ import annotations
 
 import os
 import secrets
+import shutil
+import socket
 import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from html import escape  # XML-safe: & < > " ' (writing only; nothing is parsed)
 from pathlib import Path
 from typing import Final
-from xml.sax.saxutils import escape, quoteattr
 
 #: The services the MSI registers; their WinSW configurations are written here.
 COORDINATOR: Final = "georeg-coordinator"
@@ -44,8 +46,18 @@ DEFAULT_ACCOUNT: Final = r"NT AUTHORITY\NetworkService"
 #: Accounts Windows gives the right to log on as a service already.
 _BUILT_IN: Final = ("NT AUTHORITY\\", "NT SERVICE\\", "LOCALSYSTEM")
 
+
+def local_account(account: str) -> str:
+    """``account`` with a local ``.\\user`` named by this computer, as Windows' account
+    lookups want it."""
+    if account.startswith(".\\"):
+        return f"{socket.gethostname()}\\{account[2:]}"
+    return account
+
+
 #: Well-known accounts by SID, for icacls.
-_WELL_KNOWN: Final = {"NT AUTHORITY\\NETWORKSERVICE": "*S-1-5-20",
+_WELL_KNOWN: Final = {"LOCALSYSTEM": "*S-1-5-18", "NT AUTHORITY\\SYSTEM": "*S-1-5-18",
+                      "NT AUTHORITY\\NETWORKSERVICE": "*S-1-5-20",
                       "NT AUTHORITY\\NETWORK SERVICE": "*S-1-5-20",
                       "NT AUTHORITY\\LOCALSERVICE": "*S-1-5-19",
                       "NT AUTHORITY\\LOCAL SERVICE": "*S-1-5-19"}  # fmt: skip
@@ -82,6 +94,10 @@ class Layout:
     def logs(self) -> Path:
         return self.data / "logs"
 
+    @property
+    def numba(self) -> Path:
+        return self.data / "numba"
+
 
 @dataclass(frozen=True, slots=True)
 class Options:
@@ -95,6 +111,9 @@ class Options:
     roots: tuple[str, ...] = ()
     dsn: str = ""
     basemap: bool = True
+    #: Worker only: where the coordinator's password file was copied (an admin-only place);
+    #: it is copied into the closed secrets folder. None: it is there already.
+    password_source: Path | None = None
 
     def __post_init__(self) -> None:
         if self.role not in {"coordinator", "worker"}:
@@ -115,40 +134,50 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
     written. ``run`` runs a command (``subprocess.run(check=True)`` by default); ``grant``
     gives an account the right to log on as a service (the Windows LSA by default)."""
     run = run or _run
-    if not options.account.upper().startswith(_BUILT_IN):
-        (grant or grant_service_logon)(options.account)
-    for d in (layout.services, layout.logs):
+    account = local_account(options.account)
+    if not account.upper().startswith(_BUILT_IN):
+        (grant or grant_service_logon)(account)
+    # The data folder first: owned by Administrators and closed to other users, so that
+    # nothing under it can be planted or read before its own rights are set.
+    layout.data.mkdir(parents=True, exist_ok=True)
+    run(["icacls", str(layout.data), "/setowner", "*S-1-5-32-544", "/T", "/C", "/Q"])
+    _restrict(layout.data, account, run, write=False)
+    for d in (layout.logs, layout.numba):
         d.mkdir(parents=True, exist_ok=True)
-    written: list[Path] = []
+        _restrict(d, account, run, write=True)
+    layout.password_file.parent.mkdir(parents=True, exist_ok=True)
+    _restrict(layout.password_file.parent, account, run, write=False)
     if options.role == "coordinator":
         if not layout.password_file.exists():
             _new_password(layout.password_file)
-        _restrict(layout.password_file.parent, options.account, run, write=False)
+        layout.pgdata.mkdir(exist_ok=True)
+        _restrict(layout.pgdata, account, run, write=True)
         if not (layout.pgdata / "PG_VERSION").exists():
             run([str(layout.home / "pgsql" / "bin" / "initdb.exe"), "-D", str(layout.pgdata),
                  "-U", DB_USER, "--auth=scram-sha-256", f"--pwfile={layout.password_file}",
                  "-E", "UTF8", "--locale=C"])  # fmt: skip
-        _restrict(layout.pgdata, options.account, run, write=True)
         dsn = f"{DB_USER}@{PG_HOST}:{options.pg_port}/{DB_NAME}"
         argv = ["serve", "--host", "127.0.0.1", "--port", str(options.port),
                 "--workers", "auto"] + ([] if options.basemap else ["--no-basemap"])  # fmt: skip
         service, title = COORDINATOR, "georeg coordinator"
     else:
+        source = options.password_source or layout.password_file
+        if source != layout.password_file:  # into the closed folder, then checked
+            shutil.copyfile(source, layout.password_file)
         if not layout.password_file.exists():
-            raise ValueError(f"copy the coordinator's {layout.password_file.name} to "
-                             f"{layout.password_file} first")  # fmt: skip
-        _restrict(layout.password_file.parent, options.account, run, write=False)
+            raise ValueError(f"give the coordinator's {layout.password_file.name} "
+                             "(DBPASSWORDFILE)")  # fmt: skip
+        read_password(layout.password_file)
         dsn, argv, service, title = options.dsn, ["worker"], WORKER, "georeg worker"
     argv += ["--dsn", dsn, "--password-file", str(layout.password_file)]
     for r in options.roots:
         argv += ["--root", r]
-    _restrict(layout.logs, options.account, run, write=True)
+    layout.services.mkdir(exist_ok=True)  # the MSI's, with its WinSW copies
     xml = layout.services / f"{service}.xml"
     xml.write_text(service_xml(layout, service, title, argv,
                                POSTGRES if options.role == "coordinator" else None),
                    encoding="utf-8")  # fmt: skip
-    written.append(xml)
-    return written
+    return [xml]
 
 
 def service_xml(layout: Layout, service: str, title: str, argv: Sequence[str],
@@ -166,8 +195,8 @@ def service_xml(layout: Layout, service: str, title: str, argv: Sequence[str],
         f"  <executable>{escape(str(layout.python))}</executable>\n"
         f"  <arguments>{escape(args)}</arguments>\n"
         f"  <workingdirectory>{escape(str(layout.data))}</workingdirectory>\n"
-        f'  <env name="GEOREG_WEIGHTS" value={quoteattr(str(layout.home / "weights"))}/>\n'
-        f'  <env name="NUMBA_CACHE_DIR" value={quoteattr(str(layout.data / "numba"))}/>\n'
+        f'  <env name="GEOREG_WEIGHTS" value="{escape(str(layout.home / "weights"))}"/>\n'
+        f'  <env name="NUMBA_CACHE_DIR" value="{escape(str(layout.numba))}"/>\n'
         f"{dep}"
         "  <stoptimeout>60 sec</stoptimeout>\n"
         '  <onfailure action="restart" delay="10 sec"/>\n'
@@ -220,8 +249,11 @@ def _run(argv: Sequence[str]) -> None:
 
 
 def read_password(path: Path) -> str:
-    """The database password kept in ``path`` (its first line)."""
-    text = path.read_text(encoding="ascii").splitlines()
+    """The database password kept in ``path`` (its first line; UTF-8, with or without a
+    byte-order mark, or UTF-16 as Windows PowerShell 5.1 writes it)."""
+    raw = path.read_bytes()
+    text = (raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff")
+            else raw.decode("utf-8-sig")).splitlines()  # fmt: skip
     if not text or not text[0].strip():
         raise ValueError(f"{path} holds no password")
     return text[0].strip()

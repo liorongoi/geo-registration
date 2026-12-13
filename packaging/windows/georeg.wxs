@@ -9,35 +9,59 @@
     msiexec /i georeg.msi /qn ROOTS="work=\\server\share\work;dem=D:\dem"
             SERVICEACCOUNT=EXAMPLE\svc-georeg SERVICEPASSWORD=...
 
-  or on a processing node (after copying the coordinator's secrets\db.txt to
-  %ProgramData%\georeg\secrets\):
+  or on a processing node, with the coordinator's secrets\db.txt copied to a folder only
+  administrators can read:
 
-    msiexec /i georeg.msi /qn ROLE=worker DSN=georeg@coordinator:55433/postgres ...
+    msiexec /i georeg.msi /qn ROLE=worker DSN=georeg@coordinator:55433/postgres
+            DBPASSWORDFILE=C:\Users\admin\db.txt ...
 
   With no SERVICEACCOUNT the services run as Network Service. The account's password
   goes to Windows only (it is a hidden property: never logged, never written to a file).
+  The other choices are kept in HKLM\Software\georeg, so an upgrade (msiexec /i of a
+  newer MSI) keeps them; an AD account's SERVICEPASSWORD must be given again, because
+  the services are registered again.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package Name="georeg" Manufacturer="georeg" Version="$(Version)" Scope="perMachine"
            UpgradeCode="319e5ef6-31ae-4b7d-8a15-0666e755a339" Compressed="yes">
-    <MajorUpgrade DowngradeErrorMessage="A newer georeg is already installed." />
+    <MajorUpgrade DowngradeErrorMessage="A newer georeg is already installed."
+                  AllowSameVersionUpgrades="yes" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
-    <Property Id="ROLE" Value="coordinator" Secure="yes" />
+    <Property Id="ROLE" Secure="yes" />
     <Property Id="SERVICEACCOUNT" Secure="yes" />
     <Property Id="SERVICEPASSWORD" Hidden="yes" Secure="yes" />
     <Property Id="ROOTS" Secure="yes" />
-    <Property Id="PORT" Value="8000" Secure="yes" />
-    <Property Id="PGPORT" Value="55433" Secure="yes" />
+    <Property Id="PORT" Secure="yes" />
+    <Property Id="PGPORT" Secure="yes" />
     <Property Id="DSN" Secure="yes" />
-    <SetProperty Id="SERVICEACCOUNT" Value="NT AUTHORITY\NetworkService"
-                 Before="CostFinalize" Sequence="both" Condition="NOT SERVICEACCOUNT" />
+    <Property Id="DBPASSWORDFILE" Secure="yes" />
+    <!-- The last install's choices, used where this one gives none. -->
+    <Property Id="SAVED_ROLE"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Role" Type="raw" /></Property>
+    <Property Id="SAVED_ACCOUNT"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="ServiceAccount" Type="raw" /></Property>
+    <Property Id="SAVED_ROOTS"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Roots" Type="raw" /></Property>
+    <Property Id="SAVED_PORT"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Port" Type="raw" /></Property>
+    <Property Id="SAVED_PGPORT"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="PgPort" Type="raw" /></Property>
+    <Property Id="SAVED_DSN"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Dsn" Type="raw" /></Property>
+    <SetProperty Id="ROLE" Action="RestoreROLE" Value="[SAVED_ROLE]" After="AppSearch" Sequence="both" Condition="NOT ROLE AND SAVED_ROLE" />
+    <SetProperty Id="SERVICEACCOUNT" Action="RestoreSERVICEACCOUNT" Value="[SAVED_ACCOUNT]" After="AppSearch" Sequence="both" Condition="NOT SERVICEACCOUNT AND SAVED_ACCOUNT" />
+    <SetProperty Id="ROOTS" Action="RestoreROOTS" Value="[SAVED_ROOTS]" After="AppSearch" Sequence="both" Condition="NOT ROOTS AND SAVED_ROOTS" />
+    <SetProperty Id="PORT" Action="RestorePORT" Value="[SAVED_PORT]" After="AppSearch" Sequence="both" Condition="NOT PORT AND SAVED_PORT" />
+    <SetProperty Id="PGPORT" Action="RestorePGPORT" Value="[SAVED_PGPORT]" After="AppSearch" Sequence="both" Condition="NOT PGPORT AND SAVED_PGPORT" />
+    <SetProperty Id="DSN" Action="RestoreDSN" Value="[SAVED_DSN]" After="AppSearch" Sequence="both" Condition="NOT DSN AND SAVED_DSN" />
+    <!-- Then the defaults. -->
+    <SetProperty Id="ROLE" Action="DefaultROLE" Value="coordinator" Before="LaunchConditions" Sequence="both" Condition="NOT ROLE" />
+    <SetProperty Id="SERVICEACCOUNT" Action="DefaultSERVICEACCOUNT" Value="NT AUTHORITY\NetworkService" Before="LaunchConditions" Sequence="both" Condition="NOT SERVICEACCOUNT" />
+    <SetProperty Id="PORT" Action="DefaultPORT" Value="8000" Before="LaunchConditions" Sequence="both" Condition="NOT PORT" />
+    <SetProperty Id="PGPORT" Action="DefaultPGPORT" Value="55433" Before="LaunchConditions" Sequence="both" Condition="NOT PGPORT" />
 
     <Launch Condition="ROLE = &quot;coordinator&quot; OR ROLE = &quot;worker&quot;"
             Message="ROLE must be coordinator or worker." />
     <Launch Condition="Installed OR ROLE = &quot;coordinator&quot; OR DSN"
             Message="A worker needs DSN, the coordinator's database (user@host:port/database)." />
+    <Launch Condition="Installed OR SERVICEPASSWORD OR SERVICEACCOUNT ~&lt;&lt; &quot;NT AUTHORITY\&quot; OR SERVICEACCOUNT ~= &quot;LocalSystem&quot;"
+            Message="SERVICEACCOUNT needs SERVICEPASSWORD (an upgrade too: the services are registered again)." />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="georeg" />
@@ -95,7 +119,20 @@
                       Stop="both" Remove="uninstall" Wait="yes" />
     </Component>
 
+    <!-- The choices, for the next upgrade (not the password). -->
+    <Component Id="Settings" Directory="INSTALLFOLDER" Guid="6a2f4f0e-5b0c-4b8e-9c2d-8f1d6f2b7a41">
+      <RegistryKey Root="HKLM" Key="Software\georeg">
+        <RegistryValue Name="Role" Type="string" Value="[ROLE]" KeyPath="yes" />
+        <RegistryValue Name="ServiceAccount" Type="string" Value="[SERVICEACCOUNT]" />
+        <RegistryValue Name="Roots" Type="string" Value="[ROOTS]" />
+        <RegistryValue Name="Port" Type="string" Value="[PORT]" />
+        <RegistryValue Name="PgPort" Type="string" Value="[PGPORT]" />
+        <RegistryValue Name="Dsn" Type="string" Value="[DSN]" />
+      </RegistryKey>
+    </Component>
+
     <Feature Id="Main" Title="georeg">
+      <ComponentRef Id="Settings" />
       <ComponentGroupRef Id="Bundle" />
       <ComponentRef Id="Postgres" />
       <ComponentRef Id="Coordinator" />
@@ -104,9 +141,11 @@
 
     <!-- The set-up step (georeg.deploy.windows): the database, the folders' access and
          the services' configuration, after the files are in and before the services
-         start. It runs as SYSTEM; the password is not passed to it. -->
+         start. It runs as SYSTEM; the password is not passed to it. A value never ends
+         in a backslash before its closing quote (";" or " " follows, which the step
+         ignores), so a root such as D:\dem\ cannot swallow the arguments after it. -->
     <SetProperty Id="GeoregSetup" Sequence="execute" Before="GeoregSetup"
-                 Value="&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli setup-windows --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot; --role [ROLE] --account &quot;[SERVICEACCOUNT]&quot; --port [PORT] --pg-port [PGPORT] --dsn &quot;[DSN]&quot; --roots &quot;[ROOTS]&quot;" />
+                 Value="&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli setup-windows --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot; --role [ROLE] --account &quot;[SERVICEACCOUNT]&quot; --port [PORT] --pg-port [PGPORT] --dsn &quot;[DSN] &quot; --roots &quot;[ROOTS];&quot; --password-source &quot;[DBPASSWORDFILE] &quot;" />
     <CustomAction Id="GeoregSetup" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
                   Execute="deferred" Impersonate="no" Return="check" />
     <InstallExecuteSequence>

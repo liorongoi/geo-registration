@@ -78,16 +78,19 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "msiexec /i failed with $($p.ExitCode)" }
       - name: The services and the API are up
         run: |
-          foreach ($s in "georeg-postgres", "georeg-coordinator") {
-            $svc = Get-Service $s
-            "$s $($svc.Status)" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-          }
           $ok = $false
           foreach ($i in 1..60) {
             try {
               $h = Invoke-RestMethod http://127.0.0.1:8000/health
               if ($h.status -eq "ok") { $ok = $true; break }
-            } catch { Start-Sleep -Seconds 5 }
+            } catch { }
+            Start-Sleep -Seconds 5
+          }
+          foreach ($s in "georeg-postgres", "georeg-coordinator") {
+            $svc = Get-Service $s
+            "$s $($svc.Status) as $((Get-CimInstance Win32_Service -Filter "Name='$s'").StartName)" |
+              Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+            if ($svc.Status -ne "Running") { throw "$s is $($svc.Status)" }
           }
           if (-not $ok) { throw "the API did not answer in 5 minutes" }
           $jobs = Invoke-RestMethod http://127.0.0.1:8000/jobs
@@ -97,10 +100,14 @@ jobs:
             --dsn georeg@127.0.0.1:55433/postgres `
             --password-file "C:\ProgramData\georeg\secrets\db.txt"
           if ($LASTEXITCODE -ne 0) { throw "audit-verify failed" }
-          # Only SYSTEM, Administrators and the services' account may read the password.
-          icacls C:\ProgramData\georeg\secrets | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-          if ((icacls C:\ProgramData\georeg\secrets) -match "BUILTIN\\Users|Everyone") {
-            throw "the secrets folder is open to all users"
+          # Only SYSTEM, Administrators and the services' account may open the data folder
+          # (the password, the database, the services' configuration).
+          foreach ($d in "", "secrets", "services", "pgdata") {
+            $acl = icacls "C:\ProgramData\georeg\$d"
+            $acl | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+            if ($acl -match "BUILTIN\\Users|Everyone|Authenticated Users|CREATOR OWNER") {
+              throw "C:\ProgramData\georeg\$d is open to other users"
+            }
           }
       - name: Uninstall
         run: |
