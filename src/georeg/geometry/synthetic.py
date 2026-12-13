@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -130,16 +131,34 @@ class SyntheticBlock:
     vendor: list[RpcModel]
 
 
-def synthetic_block(images: int, *, bias_px: float = 4.0, seed: int = 0) -> SyntheticBlock:
-    """``images`` small scenes (1000 x 1000 px, about 1 m) in a row, each overlapping the
-    next by half; each views the ground from its own angle (its own height parallax), so
-    tie points between them fix their ground heights only weakly, as in real blocks."""
+def square_scene(side: int, gsd_m: float = 1.0) -> dict[str, float]:
+    """A ``side`` x ``side`` pixel scene of ``gsd_m`` pixels, centred where :data:`SCENE` is
+    (:data:`SMALL_SCENE` is ``square_scene(1000)``, to rounding)."""
+    half = side / 2.0
+    east = M_PER_DEG * math.cos(math.radians(SCENE["lat_off"]))
+    return SCENE | {"line_off": half, "samp_off": half, "line_scale": half,
+                    "samp_scale": half, "lat_scale": half * gsd_m / M_PER_DEG,
+                    "lon_scale": half * gsd_m / east}  # fmt: skip
+
+
+def synthetic_block(
+    images: int,
+    *,
+    bias_px: float = 4.0,
+    seed: int = 0,
+    scene: dict[str, float] | None = None,
+) -> SyntheticBlock:
+    """``images`` scenes (``scene``, by default :data:`SMALL_SCENE`: 1000 x 1000 px of
+    about 1 m) in a row, each overlapping the next by half; each views the ground from its
+    own angle (its own height parallax), so tie points between them fix their ground
+    heights only weakly, as in real blocks."""
     rng = np.random.default_rng(seed)
+    base = SMALL_SCENE if scene is None else scene
     true: list[RpcModel] = []
     vendor: list[RpcModel] = []
     for i in range(images):
-        scene = SMALL_SCENE | {"lon_off": SMALL_SCENE["lon_off"] + i * SMALL_SCENE["lon_scale"]}
-        model = scene_model(seed=100 + i, scene=scene)
+        lon = base["lon_off"] + i * base["lon_scale"]
+        model = scene_model(seed=100 + i, scene=base | {"lon_off": lon})
         c = model.coeffs.copy()
         c[3, 0] += rng.uniform(-0.05, 0.05)  # line parallax: an along-track view angle
         model = model.with_coeffs(c)
@@ -238,15 +257,22 @@ def photograph(models: Sequence[RpcModel], height: float, seed: int = 0) -> list
     lon0 = min(float(g.lon.min()) for g in grounds)
     lat0 = max(float(g.lat.max()) for g in grounds)
     east = M_PER_DEG * np.cos(np.radians(lat0))  # metres per degree east; 1 m ground pixels
-    px = np.arange(float(side))
-
-    def upsample(v: F64) -> F32:  # bilinear, from the nodes to every pixel, in float64
-        across = np.stack([np.interp(px, nodes, row) for row in v.reshape(k, k)])
-        return np.stack([np.interp(px, nodes, col) for col in across.T], axis=1).astype(np.float32)
-
-    cols = [upsample((g.lon - lon0) * east) for g in grounds]
-    rows = [upsample((lat0 - g.lat) * M_PER_DEG) for g in grounds]
+    cols = [upsample_nodes((g.lon - lon0) * east, nodes, side) for g in grounds]
+    rows = [upsample_nodes((lat0 - g.lat) * M_PER_DEG, nodes, side) for g in grounds]
     size = (int(max(r.max() for r in rows)) + 2, int(max(c.max() for c in cols)) + 2)
     ground = (1000.0 + 400.0 * texture(size, seed)).astype(np.float32)
     return [np.asarray(cv2.remap(ground, c, r, cv2.INTER_LINEAR), np.float32)
             for c, r in zip(cols, rows, strict=True)]  # fmt: skip
+
+
+def upsample_nodes(values: F64, nodes: F64, side: int) -> F32:
+    """Bilinear interpolation of ``values`` (``nodes`` x ``nodes``, at those pixel
+    positions on both axes, flattened) to every pixel of a ``side`` x ``side`` image."""
+    k = nodes.size
+    px = np.arange(float(side))
+    i = np.clip(np.searchsorted(nodes, px, "right") - 1, 0, k - 2)
+    f = (px - nodes[i]) / (nodes[i + 1] - nodes[i])
+    v = values.reshape(k, k)
+    across = v[:, i] * (1.0 - f) + v[:, i + 1] * f  # (k, side): along each node row
+    out = across[i] * (1.0 - f)[:, np.newaxis] + across[i + 1] * f[:, np.newaxis]
+    return out.astype(np.float32)
