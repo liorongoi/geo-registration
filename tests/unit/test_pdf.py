@@ -4,6 +4,7 @@ go, the predicted error, and the tie-point numbers the QA JSON keeps for it."""
 from __future__ import annotations
 
 import math
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
@@ -205,7 +206,11 @@ def test_close_ups_prefer_straight_edges_that_correlate(monkeypatch: pytest.Monk
             return ortho if tile == "ortho" else image
 
     monkeypatch.setattr(pdf, "_View", View)
-    scene = SimpleNamespace(side=10.0, ortho_tile="ortho", before="image", drawn={})
+    scene = SimpleNamespace(
+        side=10.0, ortho_tile="ortho", before="image", drawn={}, shift=None, after=None, qa={}
+    )
+    scene._agrees = partial(pdf._Scene._agrees, scene)
+    scene._check_near = partial(pdf._Scene._check_near, scene)
     monkeypatch.setattr(pdf, "CLOSE_UPS", 1)
     assert pdf._Scene._detailed(scene, list(pictures)) == [(2.0, 0.0)]  # type: ignore[arg-type]
     monkeypatch.setattr(pdf, "CLOSE_UPS", 2)  # in their order, spread as given
@@ -263,3 +268,25 @@ def test_a_sharp_image_is_softened_to_the_orthophoto_and_still_measures() -> Non
     off = pdf._offset(image, soft, 0.25)
     assert off is not None
     assert off == pytest.approx((-0.5, 1.0), abs=0.25)
+
+
+def test_a_close_up_whose_offsets_disagree_with_the_run_is_a_false_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    measured: dict[str, tuple[float, float] | None] = {}
+    monkeypatch.setattr(pdf, "_offset", lambda image, ortho, gp: measured[image])
+    view = SimpleNamespace(ground_px=lambda: 0.5, draw=lambda tile: tile)
+    shift = SimpleNamespace(at=lambda lon, lat: (8.4, 0.0))  # the supplier's error: 8.4 m west
+    qa = {"check_blocks": [{"lon": 0.0, "lat": 0.0, "east_m": 0.5, "north_m": 0.6}]}
+    scene = SimpleNamespace(shift=shift, after="after", qa=qa, side=100.0)
+    scene._check_near = partial(pdf._Scene._check_near, scene)
+
+    def agrees(before: tuple[float, float] | None, after: tuple[float, float] | None) -> bool:
+        measured.update(before=before, after=after)
+        return pdf._Scene._agrees(scene, (0.0, 0.0), view, None, "before")  # type: ignore[arg-type]
+
+    assert agrees((-8.0, 0.5), (0.7, 0.2))
+    assert not agrees((-8.0, -7.8), (0.0, -7.8))  # a grass field: south before and after
+    assert not agrees((-8.0, 0.5), (0.0, -7.8))  # after, far from the check point
+    assert not agrees(None, (0.7, 0.2))
+    assert not agrees((-8.0, 0.5), None)

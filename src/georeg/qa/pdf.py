@@ -330,6 +330,13 @@ _SMOOTH_M: Final = 1.5
 #: counts as found.
 _SEARCH_M: Final = 25.0
 _MIN_NCC: Final = 0.25
+#: An offset over _CLEAR_M metres counts only if its peak is _CLEAR_NCC over no offset.
+_CLEAR_M: Final = 3.0
+_CLEAR_NCC: Final = 0.1
+#: How far, metres, a close-up's measured offsets may stray from what the run says (the
+#: supplier's error before, the nearest check point's after) before the place is
+#: taken for a false match; before, also half the supplier's error.
+_AGREE_M: Final = 3.0
 
 
 def _offset(image: np.ndarray, ortho: np.ndarray, gp: float) -> tuple[float, float] | None:
@@ -356,7 +363,12 @@ def _offset(image: np.ndarray, ortho: np.ndarray, gp: float) -> tuple[float, flo
     fx, fy = x + _vertex(found[y, x - 1 : x + 2]), y + _vertex(found[y - 1 : y + 2, x])
     # the image's (reach, reach) shows the orthophoto's (fx, fy): the image sits that far
     # the other way
-    return ((reach - fx) * m_px, (fy - reach) * m_px)
+    east, north = (reach - fx) * m_px, (fy - reach) * m_px
+    # an offset only where its peak stands clear of no offset at all: a grass field or
+    # repeated rows correlate almost as well anywhere
+    if math.hypot(east, north) > _CLEAR_M and peak - float(found[reach, reach]) < _CLEAR_NCC:
+        return None
+    return east, north
 
 
 def _smoothed(rgba: np.ndarray, size: tuple[int, int], sigma: float,
@@ -1195,12 +1207,40 @@ class _Scene:
             ortho, before = v.draw(self.ortho_tile), v.draw(self.before)
             self.drawn[spot] = (v, ortho, before)
             share = min(_edge_share(_edges(ortho), ortho), _edge_share(_edges(before), before))
-            if share >= MIN_EDGES and _offset(before, ortho, v.ground_px()) is not None:
+            if share >= MIN_EDGES and self._agrees(spot, v, ortho, before):
                 good.append((_lines_m(ortho, v.ground_px()), spot))
             elif share > most:
                 best, most = [spot], share
         top = {spot for _, spot in sorted(good, reverse=True)[:CLOSE_UPS]}
         return [spot for _, spot in good if spot in top] or best
+
+    def _agrees(self, spot: tuple[float, float], v: _View, ortho: np.ndarray,
+                before: np.ndarray) -> bool:  # fmt: skip
+        """Whether the offsets measured at ``spot`` are real: found, before near the
+        supplier's error there and after near the nearest check point's error."""
+        gp = v.ground_px()
+        off = _offset(before, ortho, gp)
+        move = self.shift.at(*spot) if self.shift is not None else (math.nan, math.nan)
+        if off is None or (all(map(math.isfinite, move)) and math.dist(off, (-move[0], -move[1]))
+                           > max(_AGREE_M, math.hypot(*move) / 2)):  # fmt: skip
+            return False
+        if self.after is None:
+            return True
+        after = _offset(v.draw(self.after), ortho, gp)
+        check = self._check_near(spot)
+        return after is not None and (check is None or math.dist(after, check) <= _AGREE_M)
+
+    def _check_near(self, spot: tuple[float, float]) -> tuple[float, float] | None:
+        """The error (east, north) of the kept check point nearest ``spot`` within the
+        close-up, if any."""
+        blocks = _blocks(self.qa, kept=True)
+        if not blocks:
+            return None
+        x, y = _east_north(*spot, [b["lon"] for b in blocks], [b["lat"] for b in blocks])
+        near = int(np.argmin(np.hypot(x, y)))
+        b = blocks[near]
+        return ((b["east_m"], b["north_m"]) if math.hypot(x[near], y[near]) <= self.side / 2
+                else None)  # fmt: skip
 
     def marks(self, v: _View, **more: Any) -> _Marks:
         """Marks with the image's outline and the AOI, a scale bar and a north arrow."""
