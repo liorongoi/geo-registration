@@ -755,18 +755,8 @@ def _read_file[**P, T](roots: StorageRoots, stored: str, read: Callable[Concaten
                             f"{name} cannot be read") from exc  # fmt: skip
 
 
-#: The largest QA JSON the point editor opens.
-MAX_QA_BYTES: Final = 5_000_000
-
-
 def _qa_summary(path: Path) -> dict[str, object]:
-    if not path.name.endswith("_qa.json"):
-        raise ValueError("a run's QA file is named <image>_qa.json")
-    if path.stat().st_size > MAX_QA_BYTES:
-        raise ValueError(f"{path.name} is too large")
-    qa = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(qa, dict):
-        raise ValueError(f"{path.name} is not a QA report")
+    qa = review.load_qa(path)
     return {k: qa.get(k) for k in ("image", "grade", "reasons", "review", "gcps")}
 
 

@@ -46,3 +46,7 @@ export function degrees(value: number, axis: "lat" | "lon", dms: boolean): strin
   const s = (total % 60e4) / 1e4;
   return `${d}° ${String(m).padStart(2, "0")}′ ${s.toFixed(4).padStart(7, "0")}″ ${hemi}`;
 }
+
+/** Where each user's choice of degrees-minutes-seconds is kept (FR-CRS-001). */
+export const DMS_KEY = "georeg.dms";
+export const savedDms = () => localStorage.getItem(DMS_KEY) === "1";

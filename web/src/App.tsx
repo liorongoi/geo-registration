@@ -104,7 +104,7 @@ export function App() {
             <h2 id="mission-title">{t("mission.title")}</h2>
           </header>
           <MissionForm
-            aoi={draft.extent === "aoi" ? aois.find((a) => a.id === draft.aoiId) : undefined}
+            aoi={aois.find((a) => a.id === draft.aoiId)}
             area={
               <AreaStep
                 extent={draft.extent}
@@ -180,6 +180,7 @@ export function App() {
           />
           {reviewing && (
             <ReviewView
+              key={`${reviewing.jobId}|${reviewing.unit}`}
               jobId={reviewing.jobId}
               unit={reviewing.unit}
               onClose={() => setReviewing(null)}

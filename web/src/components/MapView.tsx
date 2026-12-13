@@ -19,12 +19,11 @@ import MultiPolygon from "ol/geom/MultiPolygon";
 import { useEffect, useRef, useState } from "react";
 import { mapApi, type Basemap, type Footprint, type Polygons, type SavedAoi } from "../api";
 import { boxOf, type Box } from "../aoi";
-import { degrees } from "../format";
+import { degrees, DMS_KEY, savedDms } from "../format";
 import { t } from "../i18n";
 import { base } from "../mission";
 
 const BASEMAP_KEY = "georeg.basemap";
-const DMS_KEY = "georeg.dms";
 
 // Fixed colours with a dark halo: they read on satellite imagery and on a street map alike,
 // in either theme.
@@ -118,7 +117,7 @@ const toMap = (polygons: Polygons) =>
   new MultiPolygon(polygons.map((p) => p.map((r) => r.map((c) => fromLonLat(c)))));
 
 /** Moves the view to show ``extent``, with room around it. */
-function fitTo(m: OlMap | null, extent: number[] | null | undefined, maxZoom = 17) {
+export function fitTo(m: OlMap | null, extent: number[] | null | undefined, maxZoom = 17) {
   if (extent) m?.getView().fit(extent, { padding: [64, 64, 64, 64], maxZoom, duration: 300 });
 }
 
@@ -160,7 +159,7 @@ export function MapView(props: Props) {
   const outlines = useRef(new VectorSource());
   const [basemaps, setBasemaps] = useState<Basemap[]>([]);
   const [chosen, setChosen] = useState(() => localStorage.getItem(BASEMAP_KEY));
-  const [dms, setDms] = useState(() => localStorage.getItem(DMS_KEY) === "1");
+  const [dms, setDms] = useState(savedDms);
   const [cursor, setCursor] = useState<[number, number] | null>(null);
   // Files without an outline, for the request they answer (stale answers are not shown).
   const [lacking, setLacking] = useState<{ key: string; list: [string, string][] }>({

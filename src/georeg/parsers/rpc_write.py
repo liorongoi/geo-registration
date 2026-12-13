@@ -43,8 +43,9 @@ from georeg.parsers.rpc import (
     MAX_TEXT_BYTES,
     RpcFormatError,
     open_image,
+    parse_rpc_text,
     quiet_georef,
-    read_rpc_text,
+    read_sidecar,
     rpc_from_gdal_metadata,
     rpc_to_gdal_metadata,
     rpc_to_text,
@@ -131,18 +132,7 @@ def parse_rpb(text: str) -> RpcModel:
 
 def read_rpc_file(path: Path) -> RpcModel:
     """The model in an RPC sidecar: an ``.RPB``, or ``_RPC.TXT``-style text."""
-    if path.suffix.lower() != ".rpb":
-        return read_rpc_text(path)
-    if not path.is_file():
-        raise RpcFormatError(f"{path.name}: not a regular file")
-    with path.open("rb") as f:
-        data = f.read(MAX_TEXT_BYTES + 1)
-    try:
-        return parse_rpb(data.decode("ascii"))
-    except UnicodeDecodeError:
-        raise RpcFormatError(f"{path.name}: not a plain-text RPC file") from None
-    except RpcFormatError as e:
-        raise RpcFormatError(f"{path.name}: {e}") from None
+    return read_sidecar(path, parse_rpb if path.suffix.lower() == ".rpb" else parse_rpc_text)
 
 
 # --------------------------------------------------------------------------- RPC00B

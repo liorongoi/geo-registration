@@ -17,6 +17,7 @@ from __future__ import annotations
 import functools
 import io
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
@@ -30,9 +31,10 @@ from rasterio.enums import Resampling as RioResampling
 from rasterio.transform import from_origin
 from rasterio.vrt import WarpedVRT
 
+from georeg.coordinator.chips import percentiles, png, to_8bit
 from georeg.geometry.height import HeightService
-from georeg.geometry.ortho import TargetGrid, ground_coordinates, orthorectify
-from georeg.geometry.rpc import corners_to_ground
+from georeg.geometry.ortho import TargetGrid, orthorectify
+from georeg.geometry.rpc import RpcModel, corners_to_ground
 from georeg.parsers.rpc import open_image, read_rpc
 from georeg.parsers.rpc_write import read_rpc_file
 
@@ -68,82 +70,58 @@ def tile_bounds(z: int, x: int, y: int) -> tuple[float, float, float, float]:
     return west, north - size, west + size, north
 
 
-def _lon_lat_bounds(z: int, x: int, y: int) -> tuple[float, float, float, float]:
-    w, s, e, n = tile_bounds(z, x, y)
-    lw, ls, le, ln = rasterio.warp.transform_bounds(_MERCATOR, "EPSG:4326", w, s, e, n)
-    return float(lw), float(ls), float(le), float(ln)
-
-
 @functools.lru_cache(maxsize=64)
-def _levels(path: Path, mtime_ns: int, bands: tuple[int, ...]) -> np.ndarray:
-    """Each band's 2nd and 98th percentiles over the file, (k, 2); ``mtime_ns`` keys the
-    cache, so a file written again is read again."""
+def _levels(path: Path, mtime_ns: int, bands: tuple[int, ...]) -> tuple[tuple[float, float], ...]:
+    """Each band's 2nd and 98th percentiles over the file; ``mtime_ns`` keys the cache, so
+    a file written again is read again."""
     del mtime_ns
     with open_image(path) as src:
-        scale = max(src.width, src.height) / _SAMPLE
-        shape = (len(bands), max(1, round(src.height / max(scale, 1))),
-                 max(1, round(src.width / max(scale, 1))))  # fmt: skip
+        scale = max(1.0, max(src.width, src.height) / _SAMPLE)
+        shape = (len(bands), max(1, round(src.height / scale)), max(1, round(src.width / scale)))
         data = src.read(list(bands), out_shape=shape, resampling=RioResampling.average)
         valid = src.read_masks(bands[0], out_shape=shape[1:]) > 0
-    out = np.zeros((len(bands), 2))
-    for k, band in enumerate(data):
-        good = band[valid & np.isfinite(band)]
-        if good.size:
-            out[k] = np.percentile(good, (2, 98))
-    return out
+    return tuple(percentiles(band, valid) for band in data)
 
 
-def levels(path: Path, bands: tuple[int, ...]) -> np.ndarray:
+def levels(path: Path, bands: tuple[int, ...]) -> tuple[tuple[float, float], ...]:
     return _levels(path, path.stat().st_mtime_ns, bands)
 
 
-def _png(values: np.ndarray, valid: np.ndarray, lv: np.ndarray) -> bytes:
-    """``values`` (k, h, w) stretched by ``lv`` (k, 2), transparent where not ``valid``."""
-    lo, hi = lv[:, 0, None, None], lv[:, 1, None, None]
-    span = np.where(hi > lo, hi - lo, 1.0)
-    with np.errstate(invalid="ignore"):
-        rgb = np.clip((values - lo) * (255 / span), 0, 255)
-    rgb = np.nan_to_num(rgb).astype(np.uint8)
-    if len(rgb) == 1:
-        rgb = np.repeat(rgb, 3, axis=0)
-    rgba = np.concatenate([rgb, (valid * 255).astype(np.uint8)[None]])
-    buf = io.BytesIO()
-    Image.fromarray(np.moveaxis(rgba, 0, -1), "RGBA").save(buf, format="PNG", compress_level=1)
-    return buf.getvalue()
+def _png(values: np.ndarray, valid: np.ndarray, lv: tuple[tuple[float, float], ...]) -> bytes:
+    """``values`` (k, h, w) stretched by ``lv``, transparent where not ``valid``."""
+    out = np.stack([to_8bit(band, lo, hi) for band, (lo, hi) in zip(values, lv, strict=True)])
+    return png(out, (valid * 255).astype(np.uint8))
 
 
-@functools.lru_cache(maxsize=64)
-def _outline(
-    path: Path, mtime_ns: int, rpc: Path | None, rpc_mtime_ns: int
-) -> tuple[float, float, float, float]:
-    """The image's ground box (W, S, E, N degrees) through ``rpc`` (None: its own RPC) over
-    the whole height range the RPC models, so terrain anywhere in it stays inside; the
-    mtimes key the cache."""
-    del mtime_ns, rpc_mtime_ns
-    with open_image(path) as src:
+@dataclass(frozen=True, slots=True)
+class _Drawn:
+    """An image as its tiles draw it: its model, its ground box over the whole height
+    range the model covers (with a little slack, for an edge that bows between corners),
+    and its heights over that box."""
+
+    model: RpcModel
+    box: tuple[float, float, float, float]
+    heights: HeightService
+
+
+#: Slack around the box, a ten-thousandth of a degree: about 10 m.
+_SLACK: Final = 1e-4
+
+
+@functools.lru_cache(maxsize=16)
+def _drawn(image: Path, rpc: Path | None, dem: tuple[Path, ...], geoid: Path | None,
+           stamp: tuple[int, ...]) -> _Drawn:  # fmt: skip
+    """Read once per image, RPC and heights; ``stamp``, their mtimes, keys the cache."""
+    del stamp
+    with open_image(image) as src:
         size = (src.height, src.width)
-        model = read_rpc(path, src) if rpc is None else read_rpc_file(rpc)
+        model = read_rpc(image, src) if rpc is None else read_rpc_file(rpc)
     heights = [model.height_off - model.height_scale, model.height_off,
                model.height_off + model.height_scale]  # fmt: skip
     lon, lat = corners_to_ground(model, size, heights, edges=True)
-    return float(np.min(lon)), float(np.min(lat)), float(np.max(lon)), float(np.max(lat))
-
-
-#: Slack around that box, for an image edge that bows between its corners: a ten-thousandth
-#: of a degree, about 10 m.
-_MARGIN: Final = 1e-4
-
-
-def _near(path: Path, rpc: Path | None) -> tuple[float, float, float, float]:
-    """The image's ground box through ``rpc`` with the margin: where a tile may show it."""
-    rpc_mtime = rpc.stat().st_mtime_ns if rpc is not None else 0
-    w, s, e, n = _outline(path, path.stat().st_mtime_ns, rpc, rpc_mtime)
-    return w - _MARGIN, s - _MARGIN, e + _MARGIN, n + _MARGIN
-
-
-def _misses(path: Path, rpc: Path | None, box: tuple[float, float, float, float]) -> bool:
-    w, s, e, n = _near(path, rpc)
-    return box[2] < w or box[0] > e or box[3] < s or box[1] > n
+    box = (float(lon.min()) - _SLACK, float(lat.min()) - _SLACK,
+           float(lon.max()) + _SLACK, float(lat.max()) + _SLACK)  # fmt: skip
+    return _Drawn(model, box, HeightService.from_files(list(dem), geoid, box))
 
 
 def image_tile(
@@ -159,24 +137,24 @@ def image_tile(
 ) -> bytes | None:
     """The tile of ``image`` orthorectified through ``rpc`` (a sidecar; None: the image's
     own RPC) over the DEM; None where the image is not. ``whole``: the image a clip was
-    cut from, whose stretch it keeps so the two halves match (the clip's outline is its own,
-    through ``rpc``, so ``whole`` needs no RPC of its own here)."""
-    box = _lon_lat_bounds(z, x, y)
-    if _misses(image, rpc, box):
+    cut from, whose stretch it keeps so the two halves match."""
+    files = (image, rpc, *dem, geoid)
+    stamp = tuple(f.stat().st_mtime_ns for f in files if f is not None)
+    drawn = _drawn(image, rpc, tuple(dem), geoid, stamp)
+    w, _, e, n = tile_bounds(z, x, y)
+    # Only ground inside the image's box shows it: far from the image an RPC's
+    # polynomials fold back into it. In Web Mercator the box is a rectangle of pixels.
+    bw, bs, be, bn = rasterio.warp.transform_bounds("EPSG:4326", _MERCATOR, *drawn.box)
+    px = (e - w) / TILE
+    c0, c1 = max(0, int((bw - w) / px)), min(TILE, int(np.ceil((be - w) / px)))
+    r0, r1 = max(0, int((n - bn) / px)), min(TILE, int(np.ceil((n - bs) / px)))
+    if c0 >= c1 or r0 >= r1:
         return None
-    w, s, e, n = tile_bounds(z, x, y)
-    grid = TargetGrid(_MERCATOR, from_origin(w, n, (e - w) / TILE, (n - s) / TILE), TILE, TILE)
-    margin = (box[2] - box[0]) / 8
-    bounds = (box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin)
-    heights = HeightService.from_files(dem, geoid, bounds)
+    grid = TargetGrid(_MERCATOR, from_origin(w, n, px, px), TILE, TILE)
     with open_image(image) as src:
-        model = read_rpc(image, src) if rpc is None else read_rpc_file(rpc)
-        made = orthorectify(src, model, heights, grid)
-    # Far from the image an RPC's polynomials fold back into it: only ground inside the
-    # image's outline over its RPC's height range shows it.
-    lon, lat = ground_coordinates(grid)
-    w, s, e, n = _near(image, rpc)
-    valid = made.valid & (lon >= w) & (lon <= e) & (lat >= s) & (lat <= n)
+        made = orthorectify(src, drawn.model, drawn.heights, grid)
+    valid = np.zeros_like(made.valid)
+    valid[r0:r1, c0:c1] = made.valid[r0:r1, c0:c1]
     if not valid.any():
         return None
     return _png(made.values[None], valid, levels(whole or image, (1,)))
@@ -206,7 +184,20 @@ def geo_tile(path: Path, z: int, x: int, y: int) -> bytes | None:
     valid = data[-1] > 0
     if not valid.any():
         return None
-    return _png(data[:-1].astype(np.float64), valid, levels(path, bands))
+    return _png(data[:-1], valid, levels(path, bands))
+
+
+def load_qa(path: Path) -> dict[str, Any]:
+    """A run's QA JSON (``<image>_qa.json``). ValueError naming the file when it is not
+    one."""
+    if not path.name.endswith("_qa.json"):
+        raise ValueError("a run's QA file is named <image>_qa.json")
+    if path.stat().st_size > MAX_QA_BYTES:
+        raise ValueError(f"{path.name} is too large")
+    qa = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(qa, dict):
+        raise ValueError(f"{path.name} is not a QA report")
+    return qa
 
 
 def review(
@@ -220,9 +211,7 @@ def review(
     qa_path = output / job_id / unit / f"{unit}_qa.json"
     if not qa_path.is_file():
         raise ValueError(f"{unit} has no results yet")
-    if qa_path.stat().st_size > MAX_QA_BYTES:
-        raise ValueError(f"{qa_path.name} is too large")
-    qa = json.loads(qa_path.read_text(encoding="utf-8"))
+    qa = load_qa(qa_path)
     job = qa.get("job") or {}
     out = qa.get("rpc_out") or {}
     after = None

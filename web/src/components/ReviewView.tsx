@@ -14,14 +14,14 @@ import type RenderEvent from "ol/render/Event";
 import XYZ from "ol/source/XYZ";
 import { useEffect, useRef, useState } from "react";
 import { geoTiles, imageTiles, mapApi, reviewApi, why, type Review } from "../api";
-import { degrees } from "../format";
+import { degrees, savedDms } from "../format";
+import { fitTo } from "./MapView";
 import { t } from "../i18n";
 import { Seg } from "./Seg";
 
 export type Mode = "swipe" | "blend" | "flicker";
 const MODES: readonly Mode[] = ["swipe", "blend", "flicker"];
 const FLICKER_MS = 700;
-const DMS_KEY = "georeg.dms"; // shared with the map
 
 interface Props {
   jobId: string;
@@ -53,16 +53,18 @@ function half(ortho: string | null, tiles: string, width: { current: number }) {
   return { layers, image };
 }
 
+const where = (lat: number, lon: number) => {
+  const dms = savedDms();
+  return `${degrees(lat, "lat", dms)}, ${degrees(lon, "lon", dms)}`;
+};
+
 export function ReviewView({ jobId, unit, onClose }: Props) {
-  const [found, setFound] = useState<{ key: string; review: Review } | null>(null);
-  const [error, setError] = useState<{ key: string; text: string } | null>(null);
-  const key = `${jobId}|${unit}`;
-  const review = found?.key === key ? found.review : null;
-  const failed = error?.key === key ? error.text : null;
+  // The parent keys this view by job and image, so these start afresh for each.
+  const [review, setReview] = useState<Review | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
   const [mode, setMode] = useState<Mode>("swipe");
   const [value, setValue] = useState(0.5);
-  const [cursor, setCursor] = useState<[number, number] | null>(null);
-  const [dms] = useState(() => localStorage.getItem(DMS_KEY) === "1");
+  const foot = useRef<HTMLParagraphElement>(null);
   const left = useRef<HTMLDivElement>(null);
   const right = useRef<HTMLDivElement>(null);
   const width = useRef(0.5);
@@ -72,8 +74,8 @@ export function ReviewView({ jobId, unit, onClose }: Props) {
   useEffect(() => {
     let live = true;
     reviewApi.get(jobId, unit).then(
-      (r) => live && setFound({ key: `${jobId}|${unit}`, review: r }),
-      (e: unknown) => live && setError({ key: `${jobId}|${unit}`, text: why(e) }),
+      (r) => live && setReview(r),
+      (e: unknown) => live && setFailed(why(e)),
     );
     return () => {
       live = false;
@@ -113,11 +115,12 @@ export function ReviewView({ jobId, unit, onClose }: Props) {
       map.on("pointermove", (e) => {
         for (const m of made) m.mark.setPosition(e.coordinate);
         const [lon, lat] = toLonLat(e.coordinate);
-        setCursor([lon ?? 0, lat ?? 0]);
+        // Written straight to the footer: a render per mouse move would redraw the bar.
+        if (foot.current) foot.current.textContent = where(lat ?? 0, lon ?? 0);
       });
       map.getViewport()?.addEventListener("pointerleave", () => {
         for (const m of made) m.mark.setPosition(undefined);
-        setCursor(null);
+        if (foot.current) foot.current.textContent = t("review.hover");
       });
     }
     images.current = made.map((m) => m.image);
@@ -127,9 +130,7 @@ export function ReviewView({ jobId, unit, onClose }: Props) {
       (f) => {
         const ring = f[review.before.image];
         if (!live || !ring || !("ring" in ring)) return;
-        view.fit(boundingExtent(ring.ring.map((c) => fromLonLat(c))), {
-          padding: [24, 24, 24, 24],
-        });
+        fitTo(made[0]?.map ?? null, boundingExtent(ring.ring.map((c) => fromLonLat(c))), 20);
       },
       () => undefined, // the view stays where it is; the tiles still show the image
     );
@@ -226,10 +227,8 @@ export function ReviewView({ jobId, unit, onClose }: Props) {
           )}
         </figure>
       </div>
-      <p className="review-foot">
-        {cursor
-          ? `${degrees(cursor[1], "lat", dms)}, ${degrees(cursor[0], "lon", dms)}`
-          : t("review.hover")}
+      <p className="review-foot" ref={foot}>
+        {t("review.hover")}
       </p>
     </section>
   );

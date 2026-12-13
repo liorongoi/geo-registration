@@ -385,13 +385,24 @@ def locate(ctx: BenchContext) -> Workload:
     return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"calls": calls}, tmp.cleanup)
 
 
+def _tiles_around(kind: str, lon: float, lat: float, z: int, *, calls: int,
+                  query: dict[str, str]) -> list[tuple[str, dict[str, str]]]:  # fmt: skip
+    """``calls`` requests for the four zoom-``z`` tiles at (lon, lat), in turn."""
+    import math  # noqa: PLC0415
+
+    n = 1 << z
+    x0 = int((lon + 180) / 360 * n)
+    y0 = int((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * n)
+    return [(f"/tiles/{kind}/{z}/{x0 + k % 2}/{y0 + k // 2 % 2}.png", query)
+            for k in range(calls)]  # fmt: skip
+
+
 @register(
     "coordinator.image_tile",
     "GET /tiles/image: a 256 px map tile of an image orthorectified through its RPC over "
     "a DEM (the before/after review), through the HTTP app.",
 )
 def image_tile(ctx: BenchContext) -> Workload:
-    import math  # noqa: PLC0415
     import tempfile  # noqa: PLC0415
     from pathlib import Path  # noqa: PLC0415
 
@@ -417,14 +428,9 @@ def image_tile(ctx: BenchContext) -> Workload:
                        height=rows, count=1, dtype="float32", crs="EPSG:4326",
                        transform=dem.transform) as dst:  # fmt: skip
         dst.write(dem.values, 1)
-    z, n = 18, 1 << 18
-    x0 = int((model.lon_off + 180) / 360 * n)
-    lat = math.radians(model.lat_off)
-    y0 = int((1 - math.asinh(math.tan(lat)) / math.pi) / 2 * n)
     query = {"image": "inputs:scene.tif", "dem": "inputs:dem.tif"}
-    requests = [(f"/tiles/image/{z}/{x0 + k % 2}/{y0 + k // 2 % 2}.png", query)
-                for k in range(calls)]  # fmt: skip
-    return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"zoom": z}, tmp.cleanup)
+    requests = _tiles_around("image", model.lon_off, model.lat_off, 18, calls=calls, query=query)
+    return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"zoom": 18}, tmp.cleanup)
 
 
 @register(
@@ -433,7 +439,6 @@ def image_tile(ctx: BenchContext) -> Workload:
     "Mercator (the before/after review's background), through the HTTP app.",
 )
 def geo_tile(ctx: BenchContext) -> Workload:
-    import math  # noqa: PLC0415
     import tempfile  # noqa: PLC0415
     from pathlib import Path  # noqa: PLC0415
 
@@ -452,10 +457,5 @@ def geo_tile(ctx: BenchContext) -> Workload:
                        height=2000, count=3, dtype="uint8", crs="EPSG:4326", tiled=True,
                        transform=origin) as dst:  # fmt: skip
         dst.write(pixels)
-    z, n = 17, 1 << 17
-    x0 = int((lon + 180) / 360 * n)
-    y0 = int((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * n)
-    query = {"path": "inputs:ortho.tif"}
-    requests = [(f"/tiles/geo/{z}/{x0 + k % 2}/{y0 + k // 2 % 2}.png", query)
-                for k in range(calls)]  # fmt: skip
-    return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"zoom": z}, tmp.cleanup)
+    requests = _tiles_around("geo", lon, lat, 17, calls=calls, query={"path": "inputs:ortho.tif"})
+    return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"zoom": 17}, tmp.cleanup)

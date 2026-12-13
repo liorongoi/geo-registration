@@ -21,7 +21,7 @@ import contextlib
 import math
 import re
 import warnings
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Final
 
@@ -142,8 +142,9 @@ def parse_rpc_text(text: str) -> RpcModel:
     return rpc_from_gdal_metadata(md)
 
 
-def read_rpc_text(path: Path) -> RpcModel:
-    """Read and parse an ``_RPC.TXT``-style sidecar."""
+def read_sidecar(path: Path, parse: Callable[[str], RpcModel]) -> RpcModel:
+    """Read a plain-text RPC sidecar of at most :data:`MAX_TEXT_BYTES` and ``parse`` it;
+    errors name the file."""
     if not path.is_file():
         raise RpcFormatError(f"{path.name}: not a regular file")
     size = path.stat().st_size
@@ -153,11 +154,16 @@ def read_rpc_text(path: Path) -> RpcModel:
     with path.open("rb") as f:
         data = f.read(MAX_TEXT_BYTES + 1)
     try:
-        return parse_rpc_text(data.decode("ascii"))
+        return parse(data.decode("ascii"))
     except UnicodeDecodeError:
         raise RpcFormatError(f"{path.name}: not a plain-text RPC file") from None
     except RpcFormatError as e:
         raise RpcFormatError(f"{path.name}: {e}") from None
+
+
+def read_rpc_text(path: Path) -> RpcModel:
+    """Read and parse an ``_RPC.TXT``-style sidecar."""
+    return read_sidecar(path, parse_rpc_text)
 
 
 def find_sidecar(image: Path) -> Path | None:

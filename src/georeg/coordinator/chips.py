@@ -48,35 +48,54 @@ class Chip:
     corners: tuple[tuple[float, float], ...] | None = None
 
 
-def _stretch(band: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """``band`` to 8 bits between its valid pixels' 2nd and 98th percentiles; through a
-    histogram and a lookup table for 8- and 16-bit data, the usual case and 5x faster."""
+def to_8bit(band: np.ndarray, lo: float, hi: float) -> np.ndarray:
+    """``band`` stretched to 8 bits between ``lo`` and ``hi``; through a lookup table for
+    8- and 16-bit data, the usual case and 5x faster; NaN becomes 0."""
+    scale = 255 / (hi - lo) if hi > lo else 255.0
+    if band.dtype in (np.uint8, np.uint16):
+        levels = np.arange(np.iinfo(band.dtype).max + 1, dtype=np.float32)
+        lut = np.clip((levels - lo) * scale, 0, 255).astype(np.uint8)
+        out: np.ndarray = lut[band]
+        return out
+    with np.errstate(invalid="ignore"):
+        scaled = np.clip((band.astype(np.float32) - lo) * scale, 0, 255)
+    done: np.ndarray = np.nan_to_num(scaled).astype(np.uint8)
+    return done
+
+
+def percentiles(band: np.ndarray, valid: np.ndarray) -> tuple[float, float]:
+    """The valid pixels' 2nd and 98th percentiles (0, 0 when none); from a histogram for
+    8- and 16-bit data."""
     if band.dtype in (np.uint8, np.uint16):
         counts = np.cumsum(np.bincount(band[valid].ravel(), minlength=2))
         if not counts[-1]:
-            return np.zeros(band.shape, np.uint8)
+            return 0.0, 0.0
         lo, hi = np.searchsorted(counts, (0.02 * counts[-1], 0.98 * counts[-1]))
-        levels = np.arange(np.iinfo(band.dtype).max + 1, dtype=np.float32)
-        lut = np.clip((levels - lo) * (255 / max(int(hi) - int(lo), 1)), 0, 255)
-        out: np.ndarray = lut.astype(np.uint8)[band]
-        return out
-    good = band[valid].astype(np.float64)
+        return float(lo), float(hi)
+    good = band[valid & np.isfinite(band)]
     if not good.size:
-        return np.zeros(band.shape, np.uint8)
+        return 0.0, 0.0
     lo, hi = np.percentile(good, (2, 98))
-    span = hi - lo if hi > lo else 1.0
-    scaled: np.ndarray = np.clip((band.astype(np.float64) - lo) * (255 / span), 0, 255)
-    return scaled.astype(np.uint8)
+    return float(lo), float(hi)
+
+
+def png(bands: np.ndarray, alpha: np.ndarray | None = None) -> bytes:
+    """8-bit ``bands`` (k, h, w), k 1 or 3, as a PNG; with ``alpha`` (h, w), RGBA."""
+    if alpha is not None:
+        rgb = np.repeat(bands, 3, axis=0) if len(bands) == 1 else bands
+        image = Image.fromarray(np.moveaxis(np.concatenate([rgb, alpha[None]]), 0, -1), "RGBA")
+    else:
+        image = Image.fromarray(bands[0] if len(bands) == 1 else np.moveaxis(bands, 0, -1))
+    buf = io.BytesIO()
+    image.save(buf, format="PNG", optimize=False, compress_level=1)
+    return buf.getvalue()
 
 
 def _png(bands: np.ndarray, valid: np.ndarray) -> bytes:
     """``bands`` (k, h, w), k 1 or 3, stretched to 8 bits on the valid pixels."""
-    out = np.stack([_stretch(band, valid) for band in bands])
+    out = np.stack([to_8bit(band, *percentiles(band, valid)) for band in bands])
     out[:, ~valid] = 0
-    image = Image.fromarray(out[0] if len(out) == 1 else np.moveaxis(out, 0, -1))
-    buf = io.BytesIO()
-    image.save(buf, format="PNG", optimize=False, compress_level=1)
-    return buf.getvalue()
+    return png(out)
 
 
 def _read(src: rasterio.DatasetReader, bands: list[int], row: float, col: float, *,
