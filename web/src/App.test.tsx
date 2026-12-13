@@ -4,6 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import type { JobStatus, Listing } from "./api";
 
+// OpenLayers needs a real canvas; the map is checked in the browser, not here.
+vi.mock("./components/MapView", () => ({ MapView: () => null }));
+
 class FakeSource {
   static OPEN = 1;
   readyState = 1;

@@ -10,7 +10,7 @@ map-first screen that holds the map, the images and the jobs at once (NFR-UI-002
 AA, text in resource files (NFR-UI-005) and live progress that is pushed, not polled by
 reloading (FR-PRG-002). Lior asked (13 Dec) for a simple, modern screen with a clear
 workflow where everything important is visible and fits on one screen. Sites may be
-air-gapped, and the app must not use online basemaps.
+air-gapped.
 
 ## Decision
 
@@ -25,8 +25,13 @@ air-gapped, and the app must not use online basemaps.
 - **No component library yet**: the design system is a small set of CSS tokens
   (`web/src/styles.css`) and native, accessible elements. It keeps the bundle small and the
   licence list short; a library can be added when a screen needs one.
-- **Nothing from the internet**: the Inter font is bundled (OFL), and every page goes out
-  with a Content-Security-Policy that allows only the coordinator's own files.
+- **Nothing from the internet but the basemap**: the Inter font is bundled (OFL), and every
+  page goes out with a Content-Security-Policy that allows only the coordinator's own files,
+  plus images from the online basemaps' tile servers (Esri World Imagery, OpenStreetMap),
+  which Lior allowed for now (13 Dec). `georeg serve --no-basemap` removes them for an
+  air-gapped site; a local WMS/WMTS basemap replaces them later.
+- **The map** is OpenLayers in Web Mercator for display only; every coordinate the user sees
+  is WGS 84 latitude and longitude, to 7 decimals or in DMS (FR-CRS-001).
 - **Live progress by server-sent events** (`/jobs/stream`): one task reads the queue once a
   second while any screen listens and pushes the list when it changes, so ten open screens
   cost the queue what one does. SSE passes through NGINX as plain HTTP.

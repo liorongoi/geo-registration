@@ -14,6 +14,8 @@ export default defineConfig({
     emptyOutDir: true,
     // No inline scripts or styles: the page's policy allows only its own files.
     assetsInlineLimit: 0,
+    // OpenLayers is most of the bundle; the app is served on the local network.
+    chunkSizeWarningLimit: 1000,
   },
   server: {
     port: 5173,

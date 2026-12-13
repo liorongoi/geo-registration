@@ -185,7 +185,9 @@ def test_the_cli_serves_an_in_memory_queue_on_this_machine(
     monkeypatch.setattr(
         api,
         "serve",
-        lambda q, host, port, roots, settings, library, audit: served.append((q, host, port)),
+        lambda q, host, port, roots, settings, library, audit, basemaps: served.append(
+            (q, host, port)
+        ),
     )
     assert main(["serve", "--port", "8124"]) == 0
     assert isinstance(served[0][0], MemoryOrchestrator)
@@ -282,7 +284,9 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr(gcp_library, "PostgresGcpLibrary", FakeLibrary)
     monkeypatch.setattr(audit, "PostgresAuditLog", FakeAudit)
-    monkeypatch.setattr(api, "serve", lambda q, host, port, roots, settings, library, audit: None)
+    monkeypatch.setattr(
+        api, "serve", lambda q, host, port, roots, settings, library, audit, basemaps: None
+    )
     monkeypatch.setenv("PGPASSWORD", "x")
     assert main(["serve", "--dsn", "u@h:1/d", "--schema", "s1"]) == 0
     assert made == [

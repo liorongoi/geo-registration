@@ -40,6 +40,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
 from georeg.coordinator.browse import list_folder
+from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
 from georeg.coordinator.web import mount_web
 from georeg.gcp_library import (
     AREA_PATTERN,
@@ -318,11 +319,12 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     *,
     library: GcpLibrary | None = None,
     audit: AuditLog | None = None,
+    basemaps: bool = True,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
     ``library`` keeps the GCPs of each area; ``audit`` records every change made through
-    the API and every request it refuses."""
+    the API and every request it refuses; ``basemaps`` lets the map use online basemaps."""
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()
@@ -450,6 +452,22 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             raise HTTPException(status.HTTP_404_NOT_FOUND,
                                 f"no folder {root}:{path}") from exc  # fmt: skip
 
+    @app.get("/footprints")
+    def file_footprints(
+        path: Annotated[list[str], Query(max_length=MAX_FOOTPRINTS)],
+    ) -> Response:
+        """Where each file (root:path) lies, for the map: its outline in WGS 84, or why it
+        has none."""
+        files: dict[str, Path] = {}
+        for stored in path:
+            try:
+                files[stored] = roots.resolve(stored)
+            except StorageError as exc:
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        found = footprints(files)
+        return _json({k: {"ring": v} if isinstance(v, list) else {"error": v}
+                      for k, v in found.items()})  # fmt: skip
+
     # The GCP library: each area's points, kept for later images (Lior, 12 Dec).
 
     @app.get("/gcp-library")
@@ -522,7 +540,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                            "broken_at": check.broken_at})  # fmt: skip
         return dataclasses.asdict(check)
 
-    mount_web(app)
+    mount_web(app, basemaps=basemaps)
     return app
 
 
@@ -595,10 +613,12 @@ def serve(
     settings: SettingsStore | None = None,
     library: GcpLibrary | None = None,
     audit: AuditLog | None = None,
+    basemaps: bool = True,
 ) -> None:
     """Run the API until interrupted."""
     check_local(host)
     import uvicorn  # noqa: PLC0415 (only the server needs it)
 
-    app = create_app(orchestrator, roots, settings, library=library, audit=audit)
+    app = create_app(orchestrator, roots, settings, library=library, audit=audit,
+                     basemaps=basemaps)  # fmt: skip
     uvicorn.run(app, host=host, port=port, log_level="info")

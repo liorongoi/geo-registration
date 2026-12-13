@@ -111,3 +111,20 @@ export const api = {
   remove: (jobId: string) =>
     call<undefined>(`/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE" }),
 };
+
+export interface Basemap {
+  id: string;
+  name: string;
+  url: string;
+  attribution: string;
+}
+
+export type Footprint = { ring: [number, number][] } | { error: string };
+
+export const mapApi = {
+  config: () => call<{ basemaps: Basemap[] }>("/web-config"),
+  footprints: (paths: string[]) =>
+    call<Record<string, Footprint>>(
+      `/footprints?${paths.map((p) => `path=${encodeURIComponent(p)}`).join("&")}`,
+    ),
+};

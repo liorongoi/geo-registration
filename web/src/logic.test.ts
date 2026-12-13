@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { duration, percent, remaining, size } from "./format";
+import { degrees, duration, percent, remaining, size } from "./format";
 import { t } from "./i18n";
 import en from "./i18n/en.json";
 import { base, emptyDraft, missing, parent, toMission, type Draft } from "./mission";
@@ -100,6 +100,14 @@ describe("formats", () => {
     expect(size(512)).toBe("512 B");
     expect(size(2_500_000)).toBe("2.5 MB");
     expect(percent(0.999)).toBe("99%");
+  });
+
+  it("shows coordinates to 7 decimals or as DMS to 4 decimal seconds", () => {
+    expect(degrees(31.7821469123, "lat", false)).toBe("31.7821469");
+    expect(degrees(35.5, "lon", true)).toBe("35° 30′ 00.0000″ E");
+    expect(degrees(-33.8688, "lat", true)).toBe("33° 52′ 07.6800″ S");
+    expect(degrees(-0.0000001, "lon", true)).toBe("0° 00′ 00.0004″ W");
+    expect(degrees(31.99999999999, "lat", true)).toBe("32° 00′ 00.0000″ N");
   });
 
   it("estimates the time left only once progress has moved", () => {

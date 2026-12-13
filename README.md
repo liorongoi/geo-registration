@@ -30,8 +30,8 @@ npm run dev        # or: a live-reloading copy on :5173, using the coordinator o
 npm test && npm run lint && npm run typecheck && npm run format:check
 ```
 
-It loads nothing from the internet (no web fonts, no online basemaps): the page's policy
-allows only the coordinator's own files.
+It loads nothing from the internet but the map's online basemap tiles (for now);
+`georeg serve --no-basemap` turns those off for an air-gapped site.
 
 ## Performance benchmark and speed gate
 

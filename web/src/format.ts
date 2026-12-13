@@ -33,3 +33,16 @@ export function remaining(
   if (gained <= 0.005 || now.at <= first.at) return null;
   return ((now.at - first.at) / gained) * (1 - now.progress);
 }
+
+/** A latitude or longitude as the user chose to see it (SRS FR-CRS-001, Q24): decimal
+ * degrees to 7 places (about 1 cm), or degrees, minutes and seconds to 4 places. */
+export function degrees(value: number, axis: "lat" | "lon", dms: boolean): string {
+  if (!dms) return value.toFixed(7);
+  const hemi = axis === "lat" ? (value < 0 ? "S" : "N") : value < 0 ? "W" : "E";
+  // Rounded once, in ten-thousandths of a second, so 59.99999" never shows as 60".
+  const total = Math.round(Math.abs(value) * 3600 * 1e4);
+  const d = Math.floor(total / 3600e4);
+  const m = Math.floor((total % 3600e4) / 60e4);
+  const s = (total % 60e4) / 1e4;
+  return `${d}° ${String(m).padStart(2, "0")}′ ${s.toFixed(4).padStart(7, "0")}″ ${hemi}`;
+}

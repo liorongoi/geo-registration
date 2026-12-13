@@ -1,6 +1,7 @@
 // The one screen (SRS NFR-UI-002): the mission on the left, the map in the middle, the
 // queue with live progress on the right; nothing important behind a menu or a tab.
 import { useEffect, useState } from "react";
+import { MapView } from "./components/MapView";
 import { MissionForm } from "./components/MissionForm";
 import { Queue } from "./components/Queue";
 import { t } from "./i18n";
@@ -53,11 +54,7 @@ export function App() {
           />
         </section>
         <section className="pane map" aria-label={t("map.title")}>
-          <div className="grid" aria-hidden="true" />
-          <div className="empty">
-            <strong>{t("map.empty")}</strong>
-            {t("map.soon")}
-          </div>
+          <MapView images={draft.images} ortho={draft.ortho} />
         </section>
         <section className="pane" aria-label={t("queue.title")}>
           <Queue jobs={jobs} first={first} feed={feed} />

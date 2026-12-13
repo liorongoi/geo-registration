@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 
 const ALLOWED =
-  /^(MIT|ISC|BSD-2-Clause|BSD-3-Clause|0BSD|Apache-2\.0|OFL-1\.1|CC0-1\.0|Unlicense)$/;
+  /^(MIT|ISC|BSD-2-Clause|BSD-3-Clause|0BSD|Apache-2\.0|OFL-1\.1|CC0-1\.0|Unlicense|Zlib)$/;
 const lock = JSON.parse(readFileSync(new URL("../package-lock.json", import.meta.url)));
 const failures = [];
 let checked = 0;
@@ -12,10 +12,11 @@ for (const [path, pkg] of Object.entries(lock.packages)) {
   if (!path || pkg.dev) continue;
   checked += 1;
   const licence = pkg.license ?? "";
+  // An SPDX expression: one of the OR choices must be allowed in all its AND parts.
   const ok = licence
     .replace(/[()]/g, "")
     .split(/ OR /)
-    .some((l) => ALLOWED.test(l.trim()));
+    .some((choice) => choice.split(/ AND /).every((l) => ALLOWED.test(l.trim())));
   if (!ok) failures.push(`${path.replace(/^.*node_modules\//, "")}: ${licence || "no licence"}`);
 }
 if (failures.length) {

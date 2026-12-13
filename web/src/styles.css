@@ -436,32 +436,68 @@ select,
 .map {
   position: relative;
   background: var(--sunk);
-  display: grid;
-  place-items: center;
 }
-.map .empty {
-  text-align: center;
-  max-width: 360px;
-  color: var(--muted);
-  padding: 24px;
-}
-.map .empty strong {
-  display: block;
-  color: var(--ink);
-  font-size: 17px;
-  margin-block-end: 6px;
-}
-.map .grid {
+.mapview,
+.olmap {
   position: absolute;
   inset: 0;
-  opacity: 0.6;
-  background-image:
-    linear-gradient(var(--line) 1px, transparent 1px),
-    linear-gradient(90deg, var(--line) 1px, transparent 1px);
-  background-size: 64px 64px;
 }
-.map .empty {
-  position: relative;
+.map-tools {
+  position: absolute;
+  inset-block-start: 12px;
+  inset-inline-end: 12px;
+}
+.map-tools select {
+  box-shadow: 0 2px 8px #0003;
+}
+.map-hint,
+.map-missing,
+.coords {
+  position: absolute;
+  margin: 0;
+  background: var(--panel);
+  border-radius: 8px;
+  box-shadow: 0 2px 8px #0003;
+  font-size: 13px;
+}
+.map-hint {
+  inset-block-start: 12px;
+  inset-inline-start: 50%;
+  translate: -50% 0;
+  padding: 8px 14px;
+  color: var(--muted);
+}
+.map-missing {
+  inset-block-start: 60px;
+  inset-inline-end: 12px;
+  max-width: 320px;
+  padding: 8px 12px;
+  color: var(--warn);
+}
+.map-missing ul {
+  margin: 4px 0 0;
+  padding-inline-start: 16px;
+  color: var(--ink);
+}
+.coords {
+  inset-block-end: 12px;
+  inset-inline-start: 12px;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 6px 12px;
+  font-variant-numeric: tabular-nums;
+}
+.olmap .ol-scale-line {
+  left: 12px;
+  bottom: 60px;
+}
+.olmap .ol-attribution {
+  font-size: 11px;
+}
+.olmap .ol-zoom {
+  top: 12px;
+  left: 12px;
 }
 
 /* ---------------------------------------------------------------- queue */

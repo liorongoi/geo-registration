@@ -70,8 +70,14 @@
   "browser.loading": "Loading…",
 
   "map.title": "Map",
-  "map.empty": "Orthophoto, image footprints and the AOI appear here.",
-  "map.soon": "The map view is the next part of this build.",
+  "map.empty": "Add images or an orthophoto to see where they lie.",
+  "map.basemap": "Basemap",
+  "map.noBasemap": "No basemap",
+  "map.noFootprint": "{n} files not on the map",
+  "map.noFootprint.one": "1 file not on the map",
+  "map.pointHint": "Point at the map for latitude, longitude (WGS 84)",
+  "map.dms": "Show DMS",
+  "map.decimal": "Show decimal",
 
   "queue.title": "Queue",
   "queue.empty": "No jobs yet. Missions you run appear here with live progress.",

@@ -287,7 +287,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         stop, _ = _start_workers(orchestrator, roots, resources, socket.gethostname(), audit)
     try:
         serve(orchestrator, args.host, args.port, roots, settings=settings, library=library,
-              audit=audit)  # fmt: skip
+              audit=audit, basemaps=not args.no_basemap)  # fmt: skip
     finally:
         if stop is not None:
             stop.set()  # the threads are daemons: a running task ends with the process
@@ -429,6 +429,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="also run workers in this process: gpu, cpu, gpu,cpu, or auto for what "
         "this machine has",
     )
+    sp.add_argument("--no-basemap", action="store_true",
+                    help="the map uses no online basemap (an air-gapped site)")  # fmt: skip
     sp.add_argument("--audit-file", type=Path, metavar="PATH",
                     help="without --dsn: keep the audit log in this JSON-lines file "
                          "(default: in memory)")  # fmt: skip

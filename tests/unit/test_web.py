@@ -47,9 +47,26 @@ def test_the_built_app_is_served_with_a_strict_policy(built: Path) -> None:
         csp = r.headers["content-security-policy"]
         assert "default-src 'self'" in csp
         assert "frame-ancestors 'none'" in csp
-        assert "http" not in csp  # nothing from the internet: no basemaps, no fonts
+        # nothing from the internet but the basemaps' tiles, as images
+        assert "connect-src 'self';" in csp
+        assert "script-src 'self';" in csp
+        assert "https://tile.openstreetmap.org" in csp
         assert r.headers["x-content-type-options"] == "nosniff"
     assert client.get("/app/../pyproject.toml").status_code == 404
+
+
+def test_without_basemaps_nothing_comes_from_the_internet(built: Path) -> None:
+    app = FastAPI()
+    web.mount_web(app, built, basemaps=False)
+    client = _client(app)
+    assert "http" not in client.get("/app/").headers["content-security-policy"]
+    assert client.get("/web-config").json() == {"basemaps": []}
+
+
+def test_the_basemaps_are_offered_with_their_attribution() -> None:
+    config = _client(api.create_app(MemoryOrchestrator())).get("/web-config").json()
+    assert [b["id"] for b in config["basemaps"]] == ["satellite", "streets"]
+    assert all(b["url"].startswith("https://") and b["attribution"] for b in config["basemaps"])
 
 
 def test_an_unbuilt_app_says_how_to_build_it(tmp_path: Path) -> None:
