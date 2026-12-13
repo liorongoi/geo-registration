@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 from pathlib import Path
 from typing import Any
@@ -272,10 +273,16 @@ def test_nothing_classified_reaches_the_log(client: TestClient, log: MemoryAudit
                        "password": "hunter2", "token": "s3cr3t-token",
                        "from": "fe80::1ff:fe23:4567:890a", "dir": "/srv/imagery/secret-site/",
                        "aoi": {"lon": 35.21234, "lat": 31.77788}})  # fmt: skip
-    dump = _dump(log)
+    # The chain's hashes, the job ids and the times are random hex and digits: a port
+    # number may turn up inside them by chance. It is looked for as a number of its own.
+    dump = json.dumps([{k: v for k, v in e.as_json().items() if k not in {"prev", "hash"}}
+                       for e in log.entries(limit=10_000)])  # fmt: skip
     assert len(log.entries()) == 5
     for secret in SECRETS:
-        assert secret not in dump, secret
+        if secret.isdigit():
+            assert not re.search(rf"(?<![0-9a-fA-F.]){secret}(?![0-9a-fA-F.])", dump), secret
+        else:
+            assert secret not in dump, secret
     host = socket.gethostname()
     if len(host) >= 3 and host != "localhost":
         assert host not in dump
