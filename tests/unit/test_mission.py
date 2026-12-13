@@ -964,7 +964,7 @@ def test_serve_finds_the_machines_workers(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, gpu: bool, expected: list[str]
 ) -> None:
     seen: list[str] = []
-    monkeypatch.setattr("georeg.coordinator.api.serve", lambda *a: seen.extend(
+    monkeypatch.setattr("georeg.coordinator.api.serve", lambda *a, **kw: seen.extend(
         t.name for t in threading.enumerate() if "/" in t.name))  # fmt: skip
     monkeypatch.setattr("socket.gethostname", lambda: "node1")
     monkeypatch.setattr("georeg.compute.select_device",
@@ -984,7 +984,7 @@ def test_detection_fails_cleanly_on_a_missing_device(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("GEOREG_DEVICE", "cuda:7")
-    monkeypatch.setattr("georeg.coordinator.api.serve", lambda *a: None)
+    monkeypatch.setattr("georeg.coordinator.api.serve", lambda *a, **kw: None)
     assert cli.main(["serve", "--root", f"inputs={tmp_path}", "--workers", "auto"]) == 1
     assert "or pass --resource" in capsys.readouterr().err
 

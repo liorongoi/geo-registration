@@ -32,8 +32,8 @@ from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from georeg.gcp_library import (
+    AREA_PATTERN,
     MAX_ADD,
-    Author,
     Box,
     GcpLibrary,
     LibraryPoint,
@@ -82,8 +82,7 @@ class SettingsIn(_Model):
     by: ChangedBy = "local"
 
 
-#: An area's name in a path: as :data:`georeg.gcp_library.AreaName` allows.
-AreaPath = PathParam(pattern=r"^[\w][\w .-]{0,79}$")
+AreaPath = PathParam(pattern=AREA_PATTERN)
 
 
 PointId = PathParam(pattern=r"^[0-9a-f]{32}$")
@@ -91,7 +90,7 @@ PointId = PathParam(pattern=r"^[0-9a-f]{32}$")
 
 class PointsIn(_Model):
     points: Annotated[list[LibraryPoint], Field(min_length=1, max_length=MAX_ADD)]
-    by: Author = "local"
+    by: ChangedBy = "local"
 
 
 class JobIn(_Model):
@@ -175,6 +174,7 @@ def create_app(
     orchestrator: Orchestrator,
     roots: StorageRoots | None = None,
     settings: SettingsStore | None = None,
+    *,
     library: GcpLibrary | None = None,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
@@ -297,10 +297,9 @@ def _box(text: str) -> Box:
     """``west,south,east,north`` in degrees."""
     try:
         w, s, e, n = (float(v) for v in text.split(","))
+        if not (-180 <= w <= e <= 180 and -90 <= s <= n <= 90):
+            raise ValueError
     except ValueError:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
-                            "box is west,south,east,north in degrees") from None  # fmt: skip
-    if not (-180 <= w <= e <= 180 and -90 <= s <= n <= 90):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                             "box is west,south,east,north in degrees") from None  # fmt: skip
     return w, s, e, n
@@ -317,11 +316,12 @@ def check_local(host: str) -> None:
         )
 
 
-def serve(  # noqa: PLR0917 (the server and what it serves)
+def serve(
     orchestrator: Orchestrator,
     host: str = "127.0.0.1",
     port: int = 8000,
     roots: StorageRoots | None = None,
+    *,
     settings: SettingsStore | None = None,
     library: GcpLibrary | None = None,
 ) -> None:
@@ -329,5 +329,5 @@ def serve(  # noqa: PLR0917 (the server and what it serves)
     check_local(host)
     import uvicorn  # noqa: PLC0415 (only the server needs it)
 
-    app = create_app(orchestrator, roots, settings, library)
+    app = create_app(orchestrator, roots, settings, library=library)
     uvicorn.run(app, host=host, port=port, log_level="info")

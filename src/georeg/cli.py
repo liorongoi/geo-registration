@@ -183,14 +183,14 @@ def _connect(args: argparse.Namespace) -> Callable[[], Any]:
     return connect_from_dsn(args.dsn, os.environ.get("PGPASSWORD"))
 
 
-def _settings[T](args: argparse.Namespace, store: Callable[..., T]) -> T:
-    """The settings (or GCP library) ``store`` kept in the database ``--dsn`` names."""
+def _pg_store[T](args: argparse.Namespace, store: Callable[..., T], what: str) -> T:
+    """``store`` (``what`` it holds) kept in the database ``--dsn`` names."""
     import pg8000.exceptions  # noqa: PLC0415 (the queue's commands only)
 
     try:
         return store(_connect(args), args.schema)
     except pg8000.exceptions.Error as exc:
-        raise ValueError(f"cannot open the settings at {args.dsn}: {exc}") from exc
+        raise ValueError(f"cannot open the {what} at {args.dsn}: {exc}") from exc
 
 
 def _queue(args: argparse.Namespace) -> Orchestrator:
@@ -261,8 +261,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     library: GcpLibrary
     if args.dsn:
         orchestrator = _queue(args)
-        settings = _settings(args, PostgresSettings)  # kept with the queue
-        library = _settings(args, PostgresGcpLibrary)
+        settings = _pg_store(args, PostgresSettings, "settings")  # kept with the queue
+        library = _pg_store(args, PostgresGcpLibrary, "GCP library")
     else:
         print("warning: no --dsn: the queue, the settings and the GCP library are in memory "
               "and a restart empties them", file=sys.stderr)  # fmt: skip
@@ -273,7 +273,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         resources = args.workers or _local_resources()
         stop, _ = _start_workers(orchestrator, roots, resources, socket.gethostname())
     try:
-        serve(orchestrator, args.host, args.port, roots, settings, library)
+        serve(orchestrator, args.host, args.port, roots, settings=settings, library=library)
     finally:
         if stop is not None:
             stop.set()  # the threads are daemons: a running task ends with the process

@@ -42,7 +42,7 @@ def test_points_are_kept_per_area_and_found_in_a_box(library: GcpLibrary) -> Non
     kept = library.points("jerusalem")
     assert [k.id for k in kept] == ids
     assert kept[0].point == survey
-    assert (kept[0].area, kept[0].added_by, kept[0].added_at) == ("jerusalem", "lior", 1000.0)
+    assert (kept[0].added_by, kept[0].added_at) == ("lior", 1000.0)
     inside = library.points("jerusalem", (35.2, 31.7, 35.25, 31.78))
     assert [k.point.name for k in inside] == ["bm1"]
     assert library.points("nowhere") == []

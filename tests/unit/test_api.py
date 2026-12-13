@@ -217,30 +217,26 @@ def test_the_gcp_library_through_the_api(client: TestClient) -> None:
 
 
 @pytest.mark.parametrize(
-    ("method", "url", "payload"),
+    ("method", "url", "payload", "code"),
     [
-        ("get", "/gcp-library/a?box=1,2,3", None),
-        ("get", "/gcp-library/a?box=3,0,1,1", None),  # west past east
-        ("get", "/gcp-library/..%2Fx", None),
-        ("delete", "/gcp-library/a/not-an-id", None),
-        ("post", "/gcp-library/a", {"points": []}),
-        (
-            "post",
-            "/gcp-library/a",
-            {"points": [{"name": "p", "lon": 200, "lat": 0, "source": "gnss", "accuracy_m": 1}]},
-        ),
-        (
-            "post",
-            "/gcp-library/a",
-            {"points": [{"name": "p", "lon": 0, "lat": 0, "source": "lidar", "accuracy_m": 1}]},
-        ),
+        ("get", "/gcp-library/a?box=1,2,3", None, 422),
+        ("get", "/gcp-library/a?box=3,0,1,1", None, 422),  # west past east
+        ("get", "/gcp-library/a?box=0,0,nan,1", None, 422),
+        ("get", "/gcp-library/a%20", None, 422),  # "a " would be another area than "a"
+        ("get", "/gcp-library/..%2Fx", None, 405),  # no such route (only the DELETE one)
+        ("delete", "/gcp-library/a/not-an-id", None, 422),
+        ("post", "/gcp-library/a", {"points": []}, 422),
+        ("post", "/gcp-library/a", {"points": [{"name": "p", "lon": 200, "lat": 0,
+                                                "source": "gnss", "accuracy_m": 1}]}, 422),
+        ("post", "/gcp-library/a", {"points": [{"name": "p", "lon": 0, "lat": 0,
+                                                "source": "lidar", "accuracy_m": 1}]}, 422),
     ],
-)
+)  # fmt: skip
 def test_bad_gcp_library_requests_are_refused(
-    client: TestClient, method: str, url: str, payload: dict[str, Any] | None
+    client: TestClient, method: str, url: str, payload: dict[str, Any] | None, code: int
 ) -> None:
     r = getattr(client, method)(url, **({"json": payload} if payload is not None else {}))
-    assert r.status_code in {404, 405, 422}  # no such route, or refused
+    assert r.status_code == code
 
 
 def test_a_full_area_is_refused(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
