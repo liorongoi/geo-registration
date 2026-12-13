@@ -85,7 +85,8 @@ function Chosen(props: {
           {base(props.value)} <small>{parent(props.value).replace(/:$/, "")}</small>
         </span>
       ) : (
-        <span className="unset">{props.unset ?? t("not.set")}</span>
+        // With a second way to fill it (extra), the two buttons say it all: no "Not set".
+        <span className="unset">{props.extra ? "" : (props.unset ?? t("not.set"))}</span>
       )}
       {props.extra}
       <button type="button" className="btn small" onClick={props.onChange} aria-label={props.label}>

@@ -139,6 +139,16 @@ describe("the workspace", () => {
     ]);
   });
 
+  it("lets each user choose light, dark or the system's colours, and keeps the choice", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByRole("radio", { name: "Dark" }));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(localStorage.getItem("georeg.theme")).toBe("dark");
+    await user.click(screen.getByRole("radio", { name: "Auto" }));
+    expect(document.documentElement.dataset.theme).toBeUndefined();
+  });
+
   it("shows live jobs with their progress and controls", () => {
     render(<App />);
     const job: JobStatus = {

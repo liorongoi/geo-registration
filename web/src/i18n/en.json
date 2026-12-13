@@ -1,6 +1,10 @@
 {
   "app.title": "Geo-registration",
   "app.subtitle": "Correct satellite image RPCs against the orthophoto",
+  "theme.label": "Colours",
+  "theme.auto": "Auto",
+  "theme.light": "Light",
+  "theme.dark": "Dark",
   "owner.label": "Your name",
   "owner.hint": "Shown on your jobs until sign-in arrives",
 

@@ -113,8 +113,23 @@ h3 {
   font-size: 13px;
   padding-block-start: 3px;
 }
-.top .owner {
+.top .theme {
   margin-inline-start: auto;
+  border-color: #ffffff33;
+}
+.top .theme span {
+  padding: 3px 10px;
+  font-size: 13px;
+  color: var(--brand-soft);
+}
+.top .theme label + label span {
+  border-inline-start-color: #ffffff33;
+}
+.top .theme input:checked + span {
+  background: #ffffff;
+  color: #0e0f11;
+}
+.top .owner {
   display: flex;
   align-items: center;
   gap: 8px;
