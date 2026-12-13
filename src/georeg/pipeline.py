@@ -229,6 +229,16 @@ class RegisterResult:
     #: Fitted to the operator's GCPs alone (``matcher`` still names the route's matcher,
     #: whose family chose the verifier).
     gcp_only: bool = False
+    #: (n_blocks, 2) lon, lat of the check blocks' centres, row for row with
+    #: ``verify.residuals_m`` (the report's residual vectors); None without a check.
+    check_at: F64 | None = field(default=None, repr=False, compare=False)
+    #: (n, 2) the fit's residuals (line, sample) in pixels, row for row with ``train``,
+    #: and their final weights (0: left out as an outlier); the report's tie point
+    #: statistics. None without a fit.
+    tie_residuals_px: F64 | None = field(default=None, repr=False, compare=False)
+    tie_weights: F64 | None = field(default=None, repr=False, compare=False)
+    #: The image's (lines, samples).
+    size: tuple[int, int] | None = None
 
     @property
     def fitted_by(self) -> str:
@@ -838,11 +848,19 @@ class _Run:
                 eros_c=self.eros_c, verifier_ce90_m=checked,
             )  # fmt: skip
         gcp_entry = None if g is None or gcheck is None else report_gcps(g, gcheck)
+        check_at = None
+        if ver is not None:
+            x, y = block_sets[0].centres()
+            lon, lat = rasterio.warp.transform(self.grid.crs, WGS84, x, y)
+            check_at = np.column_stack([lon, lat]).astype(np.float64)
         return RegisterResult(grade(inputs, params.grade), fit.bias if fit else None,
                               shift_only, train.count, held, ver, self.gsd,
                               self.route, self.matcher, aoi_result, self.sensor, self.band,
                               *_notes(self.sensor, params, self.le90), train,
-                              gcp_entry)  # fmt: skip
+                              gcp_entry, check_at=check_at,
+                              tie_residuals_px=None if fit is None else fit.residuals,
+                              tie_weights=None if fit is None else fit.weights,
+                              size=(self.src.height, self.src.width))  # fmt: skip
 
     def gcp_control(self) -> TiePoints:
         """The GCPs' control points as tie points of the fit (none without GCPs)."""

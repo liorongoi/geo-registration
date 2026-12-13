@@ -27,6 +27,7 @@ import contextlib
 import dataclasses
 import functools
 import json
+import logging
 import shutil
 import threading
 import time
@@ -47,7 +48,15 @@ from georeg.geometry.ortho import Band
 from georeg.geometry.ortho_export import OrthoOutput, target_crs, write_ortho
 from georeg.geometry.rpc import RpcModel
 from georeg.jobs.joint import OWN_REPORT, clear_member, keep_member, keep_pair, member, solve_once
-from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission, MissionImage, OrthoExport
+from georeg.jobs.mission import (
+    ADJUST,
+    EXPORT,
+    REGISTER,
+    Mission,
+    MissionArea,
+    MissionImage,
+    OrthoExport,
+)
 from georeg.jobs.model import Lease, Resource
 from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
@@ -78,6 +87,7 @@ from georeg.pipeline import (
     scene_dem_le90_m,
     write_crop,
 )
+from georeg.qa import pdf
 from georeg.qa.grade import Grade, GradeParams
 from georeg.qa.report import atomic_write, report, writable_rpc
 from georeg.qa.verify import VerifyParams
@@ -87,6 +97,7 @@ from georeg.settings import OrthoDefaults
 _CACHED_MISSIONS: Final = 16
 #: The ends of sidecar names GDAL reads an RPC from: .RPB, _RPC.TXT, KOMPSAT and EROS .RPC
 #: (other .txt files, such as Maxar's README, are not RPCs).
+_log = logging.getLogger(__name__)
 _SIDECAR_ENDS: Final = (".rpb", "_rpc.txt", ".rpc")
 _WORK: Final = ".work"
 #: Where the job's joint adjustment is kept, in the work folder (no image is named so: an
@@ -482,13 +493,35 @@ class MissionTasks:
             out["audit"] = {"head": head}
         ctx.check()
         atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
+        report = self._write_report(ctx, qa, img, unit.area)
         self.audit.record(worker_actor(lease.worker), "image.exported",
                           subject={"job_id": lease.job_id, "image": lease.image},
                           detail={"grade": out.get("grade"), "rpc": out["rpc_out"] is not None,
-                                  "ortho": out["ortho_out"] is not None})  # fmt: skip
+                                  "ortho": out["ortho_out"] is not None,
+                                  "report": report})  # fmt: skip
         shutil.rmtree(work, ignore_errors=True)
         with contextlib.suppress(OSError):  # other images' work is still there
             work.parent.rmdir()
+
+    def _write_report(
+        self, ctx: TaskContext, qa: Path, img: MissionImage, area: MissionArea | None
+    ) -> bool:
+        """The image's PDF report beside its QA JSON (FR-OUT-007), with the job's log so
+        far. A report that cannot be made never fails the export: the coordinator makes it
+        again when it is asked for, and the reason is logged here."""
+        ctx.report(0.95, "writing the PDF report")
+        try:
+            rings = [] if area is None else [
+                ring for g in Aoi.from_geojson(area.geometry).geometries
+                for ring in pdf.outer_rings(g)]  # fmt: skip
+            events = self.orchestrator.status(ctx.lease.job_id).events
+            pdf.write_report(qa, self.roots.resolve, supplier_rpc=img.rpc, area=rings,
+                             events=events)  # fmt: skip
+        except Exception as exc:
+            _log.warning("%s: no PDF report (%s: %s)", ctx.lease.image, type(exc).__name__,
+                         exc)  # fmt: skip
+            return False
+        return True
 
     def _write_rpcs(
         self,
