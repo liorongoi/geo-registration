@@ -1152,15 +1152,27 @@ def _close_ups(s: _Scene) -> list[Flowable]:
                   "lines. Only places with enough edges in both are shown. The yellow arrow "
                   "is the supplier's error there, which way and how far it put the image; "
                   "the green one is the error left at the nearest check point. Each is "
-                  "drawn longer than life, by the factor in its picture's key.", _BODY),
+                  "drawn longer than life, by one factor for the page, in the keys.", _BODY),
     ]  # fmt: skip
-    for k, (lon, lat) in enumerate(spots, 1):
+    moves = [s.shift.at(*spot) if s.shift is not None else (math.nan, math.nan)
+             for spot in spots]  # fmt: skip
+    checks: list[dict[str, Any] | None] = []
+    for lon, lat in spots:
+        b = None
+        if blocks:
+            x, y = _east_north(lon, lat, [b["lon"] for b in blocks], [b["lat"] for b in blocks])
+            near = int(np.argmin(np.hypot(x, y)))
+            b = blocks[near] if math.hypot(x[near], y[near]) <= side_m / 2 else None
+        checks.append(b)
+    # one exaggeration for each kind of arrow on the page, so close-ups compare
+    errors = [math.hypot(*m) for m in moves if all(map(math.isfinite, m))]
+    lefts = [math.hypot(b["east_m"], b["north_m"]) for b in checks if b is not None]
+    for k, ((lon, lat), move, b) in enumerate(zip(spots, moves, checks, strict=True), 1):
         v, edges, drawn = s.drawn[lon, lat]
         gp = v.ground_px()
         notes = [f"{abs(lat):.5f}°{'N' if lat >= 0 else 'S'} "
                  f"{abs(lon):.5f}°{'E' if lon >= 0 else 'W'}"]  # fmt: skip
         before, after = _Marks(ground_px=gp), _Marks(ground_px=gp)
-        move = s.shift.at(lon, lat) if s.shift is not None else (math.nan, math.nan)
         if all(map(math.isfinite, move)):
             size = math.hypot(*move)
             notes.append(f"the supplier's RPC put the image {size:.2f} m off here; the "
@@ -1168,18 +1180,14 @@ def _close_ups(s: _Scene) -> list[Flowable]:
             # the error is the opposite of the correction: drawn where the image sits
             # against the orthophoto, longer than life so it reads
             _arrows(v, np.array([[lon, lat]]), -np.array([move]), _YELLOW, before,
-                    share=0.25, name="supplier's error ")  # fmt: skip
-        if blocks:
-            x, y = _east_north(lon, lat, [b["lon"] for b in blocks], [b["lat"] for b in blocks])
-            near = int(np.argmin(np.hypot(x, y)))
-            if math.hypot(x[near], y[near]) <= side_m / 2:
-                b = blocks[near]
-                notes.append(f"the check point here is off by "
-                             f"{math.hypot(b['east_m'], b['north_m']):.2f} m after the "
-                             "correction")  # fmt: skip
-                _arrows(v, np.array([[b["lon"], b["lat"]]]),
-                        np.array([[b["east_m"], b["north_m"]]]), _GREEN, after,
-                        share=0.25, name="error left ")  # fmt: skip
+                    share=0.25, name="supplier's error ", longest=max(errors))  # fmt: skip
+        if b is not None:
+            notes.append(f"the check point here is off by "
+                         f"{math.hypot(b['east_m'], b['north_m']):.2f} m after the "
+                         "correction")  # fmt: skip
+            _arrows(v, np.array([[b["lon"], b["lat"]]]),
+                    np.array([[b["east_m"], b["north_m"]]]), _GREEN, after,
+                    share=0.25, name="error left ", longest=max(lefts))  # fmt: skip
         pictures = [_Picture(_with_edges(drawn, edges), 84 * mm, before,
                              f"{k} · Before: the supplier's RPC")]  # fmt: skip
         if s.after is not None:
@@ -1193,14 +1201,17 @@ def _close_ups(s: _Scene) -> list[Flowable]:
 
 
 def _arrows(v: _View, at: np.ndarray, move: np.ndarray, colour: Colour, marks: _Marks, *,
-            share: float = 0.12, name: str = "") -> None:  # fmt: skip
+            share: float = 0.12, name: str = "",
+            longest: float | None = None) -> None:  # fmt: skip
     """Arrows of ``move`` (rows of east and north, metres) at ``at`` (rows of lon and lat),
     longer than life by a round factor, and their key (``name``d), onto ``marks``; none for
-    none. The longest is about ``share`` of the picture."""
+    none. The longest (or an arrow ``longest`` metres, to share a factor with other
+    pictures) is about ``share`` of the picture."""
     if not len(move):
         return
     gp = v.ground_px()
-    times, key = _arrow_scale(np.hypot(move[:, 0], move[:, 1]), v.width * gp, share)
+    lengths = np.hypot(move[:, 0], move[:, 1]) if longest is None else np.array([longest])
+    times, key = _arrow_scale(lengths, v.width * gp, share)
     marks.key = (
         key * times / gp,
         f"{name}{_distance(key)} (drawn \N{MULTIPLICATION SIGN}{times:g})",
