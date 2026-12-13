@@ -55,6 +55,9 @@ from georeg.qa.grade import NOT_CHECKED, Grade
 from georeg.qa.metrics import CE90_PER_SIGMA, LE90_PER_SIGMA
 from georeg.settings import MemorySettings, Settings, SettingsStore
 
+# End-to-end runs: the coverage job runs these with compiled kernels (see ci.yml).
+pytestmark = pytest.mark.e2e
+
 # ------------------------------------------------------------------------ storage roots
 
 

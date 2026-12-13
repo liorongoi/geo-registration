@@ -22,6 +22,9 @@ from georeg.parsers.rpc import open_image
 from georeg.pipeline import RegisterParams, RegisterResult, register
 from georeg.qa.grade import Grade
 
+# End-to-end runs: the coverage job runs these with compiled kernels (see ci.yml).
+pytestmark = pytest.mark.e2e
+
 #: DEM posts of about 50 m over the 1 km scene; 700 m of relief.
 DEM_T = from_origin(35.20, 31.78, 0.0005, 0.0005)
 _i, _j = np.mgrid[0:40, 0:40] / 40.0

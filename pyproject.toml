@@ -111,6 +111,7 @@ addopts = [
 markers = [
     "gpu: needs a CUDA or MPS device; skipped when none is present",
     "network: reaches the internet; skipped unless GEOREG_NETWORK_TESTS=1",
+    "e2e: runs the pipeline end to end; the coverage job runs these with compiled kernels",
 ]
 filterwarnings = ["error"]
 
