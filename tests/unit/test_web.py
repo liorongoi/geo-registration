@@ -217,3 +217,13 @@ def test_a_big_folder_is_cut(shared: Path, monkeypatch: pytest.MonkeyPatch) -> N
     m1 = _browse(shared).get("/storage/inputs", params={"path": "m1"}).json()
     assert len(m1["folders"]) + len(m1["files"]) == 2
     assert m1["cut"] is True
+
+
+def test_missing_web_app_files_are_not_audited_as_refusals() -> None:
+    from georeg.audit import MemoryAuditLog  # noqa: PLC0415
+
+    log = MemoryAuditLog()
+    client = _client(api.create_app(MemoryOrchestrator(), audit=log))
+    client.get("/app/assets/old-chunk.js")
+    client.get("/jobs/nope")
+    assert [e.action for e in log.entries(10, None, None)] == ["request.refused"]

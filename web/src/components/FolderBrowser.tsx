@@ -1,5 +1,5 @@
 // Pick files or a folder under the coordinator's storage roots (SRS FR-ING-001).
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type FileKind, type Listing } from "../api";
 import { size } from "../format";
 import { t, type Key } from "../i18n";
@@ -33,6 +33,7 @@ export function FolderBrowser({ purpose, start, onPick, onClose }: Props) {
   const [listing, setListing] = useState<Listing | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [picked, setPicked] = useState<string[]>([]);
+  const chosen = useMemo(() => new Set(picked), [picked]);
 
   useEffect(() => {
     dialog.current?.showModal();
@@ -164,7 +165,7 @@ export function FolderBrowser({ purpose, start, onPick, onClose }: Props) {
                             id={id}
                             type={wants.many ? "checkbox" : "radio"}
                             name="pick"
-                            checked={picked.includes(f.path)}
+                            checked={chosen.has(f.path)}
                             onChange={() => toggle(f.path)}
                           />
                         )}
@@ -223,7 +224,7 @@ export function FolderBrowser({ purpose, start, onPick, onClose }: Props) {
               close();
             }}
           >
-            {wants.many ? t("browser.add", { n: picked.length }) : t("ortho.pick")}
+            {wants.many ? t("browser.add", { n: picked.length }) : t("choose")}
           </button>
         )}
       </div>

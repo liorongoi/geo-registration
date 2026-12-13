@@ -22,6 +22,8 @@ Kind = Literal["image", "rpc", "dem", "gcp", "other"]
 
 _IMAGE: Final = (".tif", ".tiff", ".ntf", ".nitf", ".jp2", ".j2k", ".vrt")
 _DEM: Final = (".dt0", ".dt1", ".dt2", ".gtx")
+#: The RPC sidecars a worker reads (georeg.jobs.registration._SIDECAR_ENDS).
+_RPC: Final = (".rpb", "_rpc.txt", ".rpc")
 
 
 class Entry(TypedDict):
@@ -42,7 +44,7 @@ class Listing(TypedDict):
 def kind(name: str) -> Kind:
     """What a file is likely to be, by its name alone (the screen's icons and filters)."""
     low = name.lower()
-    if low.endswith(("_rpc.txt", ".rpb")) or (low.startswith("rpc_") and low.endswith(".xml")):
+    if low.endswith(_RPC) or (low.startswith("rpc_") and low.endswith(".xml")):
         return "rpc"
     if low.endswith(_DEM):
         return "dem"
@@ -99,4 +101,4 @@ def list_folder(roots: StorageRoots, root: str, rel: str = "") -> Listing:
             "kinds": {f["name"]: kind(f["name"]) for f in files}, "cut": cut}  # fmt: skip
 
 
-__all__ = ["MAX_ENTRIES", "Entry", "Listing", "StorageError", "kind", "list_folder"]
+__all__ = ["MAX_ENTRIES", "Entry", "Listing", "kind", "list_folder"]

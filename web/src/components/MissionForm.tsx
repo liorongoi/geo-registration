@@ -3,7 +3,7 @@
 import { useState, type ReactNode } from "react";
 import { api, ApiError } from "../api";
 import { t } from "../i18n";
-import { base, missing, parent, toMission, type Adjustment, type Draft } from "../mission";
+import { base, missing, parent, toMission, type Draft } from "../mission";
 import { FolderBrowser, type Purpose } from "./FolderBrowser";
 
 const CRS = [
@@ -37,6 +37,36 @@ function Step(props: {
       </h3>
       {props.children}
     </section>
+  );
+}
+
+/** A row of radio buttons drawn as one segmented control. */
+function Seg<T extends string | number>(props: {
+  name: string;
+  label: string;
+  options: readonly T[];
+  value: T;
+  text: (v: T) => string;
+  onChange: (v: T) => void;
+}) {
+  return (
+    <div className="field inline">
+      <span id={`${props.name}-label`}>{props.label}</span>
+      <div className="seg" role="radiogroup" aria-labelledby={`${props.name}-label`}>
+        {props.options.map((v) => (
+          <label key={v}>
+            <input
+              type="radio"
+              name={props.name}
+              id={`${props.name}-${v}`}
+              checked={props.value === v}
+              onChange={() => props.onChange(v)}
+            />
+            <span>{props.text(v)}</span>
+          </label>
+        ))}
+      </div>
+    </div>
   );
 }
 
@@ -173,7 +203,7 @@ export function MissionForm({ draft: d, setDraft, onSubmitted }: Props) {
             ) : (
               <Chosen
                 value={d.ortho}
-                label={t("ortho.pick")}
+                label={t("choose")}
                 onChange={() => setBrowsing("ortho")}
                 extra={
                   d.ortho === undefined && (
@@ -216,7 +246,7 @@ export function MissionForm({ draft: d, setDraft, onSubmitted }: Props) {
             <Chosen
               value={d.geoid}
               unset={t("geoid.optional")}
-              label={t("ortho.pick")}
+              label={t("choose")}
               onChange={() => setBrowsing("geoid")}
               extra={
                 d.geoid && (
@@ -234,23 +264,14 @@ export function MissionForm({ draft: d, setDraft, onSubmitted }: Props) {
         </Step>
 
         <Step n={3} title={t("step.accuracy")} done={!needs.includes("need.vendor")}>
-          <div className="field inline">
-            <span id="target-label">{t("target.label")}</span>
-            <div className="seg" role="radiogroup" aria-labelledby="target-label">
-              {([3, 5, 10] as const).map((m) => (
-                <label key={m}>
-                  <input
-                    type="radio"
-                    name="target"
-                    id={`target-${m}`}
-                    checked={d.target === m}
-                    onChange={() => set({ target: m })}
-                  />
-                  <span>{m} m</span>
-                </label>
-              ))}
-            </div>
-          </div>
+          <Seg
+            name="target"
+            label={t("target.label")}
+            options={[3, 5, 10] as const}
+            value={d.target}
+            text={(m) => `${m} m`}
+            onChange={(target) => set({ target })}
+          />
           <div className="field inline">
             <label htmlFor="vendor-ce90">{t("vendor.label")}</label>
             <span className="num-input">
@@ -264,23 +285,14 @@ export function MissionForm({ draft: d, setDraft, onSubmitted }: Props) {
               {t("vendor.unit")}
             </span>
           </div>
-          <div className="field inline">
-            <span id="adjust-label">{t("adjust.label")}</span>
-            <div className="seg" role="radiogroup" aria-labelledby="adjust-label">
-              {(["auto", "image", "joint"] as Adjustment[]).map((a) => (
-                <label key={a}>
-                  <input
-                    type="radio"
-                    name="adjust"
-                    id={`adjust-${a}`}
-                    checked={d.adjustment === a}
-                    onChange={() => set({ adjustment: a })}
-                  />
-                  <span>{t(`adjust.${a}`)}</span>
-                </label>
-              ))}
-            </div>
-          </div>
+          <Seg
+            name="adjust"
+            label={t("adjust.label")}
+            options={["auto", "image", "joint"] as const}
+            value={d.adjustment}
+            text={(a) => t(`adjust.${a}`)}
+            onChange={(adjustment) => set({ adjustment })}
+          />
         </Step>
 
         <Step n={4} title={t("step.output")} done={!!d.output}>

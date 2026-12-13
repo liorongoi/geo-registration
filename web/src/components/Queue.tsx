@@ -1,6 +1,6 @@
 // The queue and progress (SRS FR-PRG-001 to 004, FR-JOB-006): every job with its bar,
 // state, place in line, time taken and left, each image's step, and its controls.
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { api, ApiError, type ImageStatus, type JobStatus } from "../api";
 import { duration, percent, remaining } from "../format";
 import { t, type Key } from "../i18n";
@@ -16,6 +16,21 @@ function useNow(every = 1000): number {
     return () => clearInterval(id);
   }, [every]);
   return now;
+}
+
+/** The job's time taken and left, the only parts of a card that change every second. */
+function Times({ job, first }: { job: JobStatus; first: Sample | undefined }) {
+  const now = useNow();
+  const left =
+    job.state === "running" && first ? remaining(first, { at: now, progress: job.progress }) : null;
+  return (
+    <>
+      {job.state !== "done" && job.state !== "stopped" && (
+        <span>{t("job.elapsed", { t: duration(now - job.submitted_at) })}</span>
+      )}
+      {left !== null && <span className="strong">{t("job.left", { t: duration(left) })}</span>}
+    </>
+  );
 }
 
 /** What a job, or one of its images, can be told to do in its state. */
@@ -70,17 +85,14 @@ function Controls(props: {
 interface JobProps {
   job: JobStatus;
   first: Sample | undefined;
-  now: number;
   onError: (m: string | null) => void;
 }
 
-function Job({ job, first, now, onError }: JobProps) {
+const Job = memo(function Job({ job, first, onError }: JobProps) {
   const [open, setOpen] = useState<boolean | null>(null);
   const showImages = open ?? (job.state === "running" || job.state === "paused");
   const done = job.images.filter((i) => i.state === "succeeded").length;
   const failed = job.images.filter((i) => i.state === "failed").length;
-  const left =
-    job.state === "running" && first ? remaining(first, { at: now, progress: job.progress }) : null;
   const last = job.events[job.events.length - 1];
   const short = job.job_id.slice(0, 8);
   return (
@@ -110,10 +122,7 @@ function Job({ job, first, now, onError }: JobProps) {
             {job.position <= 1 ? t("job.position") : t("job.positionN", { n: job.position })}
           </span>
         )}
-        {job.state !== "done" && job.state !== "stopped" && (
-          <span>{t("job.elapsed", { t: duration(now - job.submitted_at) })}</span>
-        )}
-        {left !== null && <span className="strong">{t("job.left", { t: duration(left) })}</span>}
+        <Times job={job} first={first} />
       </div>
       {last && job.state !== "done" && (
         <p className="last" title={last}>
@@ -163,7 +172,7 @@ function Job({ job, first, now, onError }: JobProps) {
       )}
     </li>
   );
-}
+});
 
 interface QueueProps {
   jobs: JobStatus[];
@@ -172,7 +181,6 @@ interface QueueProps {
 }
 
 export function Queue({ jobs, first, feed }: QueueProps) {
-  const now = useNow();
   const [error, setError] = useState<string | null>(null);
   const [cls, label] =
     feed === "live"
@@ -204,13 +212,7 @@ export function Queue({ jobs, first, feed }: QueueProps) {
         {ordered.length ? (
           <ul className="jobs">
             {ordered.map((j) => (
-              <Job
-                key={j.job_id}
-                job={j}
-                first={first.get(j.job_id)}
-                now={now}
-                onError={setError}
-              />
+              <Job key={j.job_id} job={j} first={first.get(j.job_id)} onError={setError} />
             ))}
           </ul>
         ) : (

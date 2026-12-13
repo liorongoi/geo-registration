@@ -39,7 +39,7 @@ from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
-from georeg.coordinator.browse import Listing, list_folder
+from georeg.coordinator.browse import list_folder
 from georeg.coordinator.web import mount_web
 from georeg.gcp_library import (
     AREA_PATTERN,
@@ -175,6 +175,7 @@ class _JobFeed:
     def __init__(self, orchestrator: Orchestrator) -> None:
         self.orchestrator = orchestrator
         self.event, self.body, self.version = "jobs", "[]", 0
+        self.frame = ""  # the last list as one server-sent event, shared by the streams
         self.listeners = 0
         self._changed: asyncio.Condition | None = None
         self._task: asyncio.Task[None] | None = None
@@ -192,6 +193,7 @@ class _JobFeed:
             if (event, body) != (self.event, self.body) or not self.version:
                 async with changed:
                     self.event, self.body = event, body
+                    self.frame = f"event: {event}\ndata: {body}\n\n"
                     self.version += 1
                     changed.notify_all()
             await asyncio.sleep(STREAM_POLL_S)
@@ -218,10 +220,10 @@ class _JobFeed:
                     with contextlib.suppress(TimeoutError):
                         wait = min(STREAM_KEEPALIVE_S, max(ends - time.monotonic(), 0))
                         await asyncio.wait_for(changed.wait_for(partial(self._newer, seen)), wait)
-                    event, body, now = self.event, self.body, self.version
+                    frame, now = self.frame, self.version
                 if now > seen:
                     seen = now
-                    yield f"event: {event}\ndata: {body}\n\n"
+                    yield frame
                 else:
                     yield ": still here\n\n"
         finally:
@@ -296,7 +298,10 @@ class _AuditRefusals:
         try:
             await self.app(scope, receive, note)
         finally:
-            if code >= 400:  # written off the event loop: the database may be slow
+            # A web-app file that is missing (an old chunk after an update, a browser's
+            # guess) or not built is no refusal of the API's.
+            page = str(scope.get("path", "")).startswith("/app/") and code in (404, 503)
+            if code >= 400 and not page:  # written off the event loop: the DB may be slow
                 outcome: Outcome = "refused" if code < 500 else "failed"
                 await run_in_threadpool(
                     self.log.record, ANYONE, f"request.{outcome}", outcome,
@@ -436,9 +441,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     @app.get("/storage/{root}")
     def storage_folder(
         root: str, path: Annotated[str, Query(max_length=MAX_STORED)] = ""
-    ) -> Listing:
+    ) -> Response:
         try:
-            return list_folder(roots, root, path)
+            return _json(list_folder(roots, root, path))
         except StorageError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
         except OSError as exc:  # missing, or unreadable: the message would name the folder
