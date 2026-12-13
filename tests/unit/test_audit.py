@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 from pathlib import Path
 from typing import Any
@@ -32,8 +33,14 @@ SECRETS = ["hunter2", "s3cr3t-token", "10.20.30.40", "fe80::1ff:fe23:4567:890a",
            r"\\fileserver\share", "35.21234", "31.77788"]  # fmt: skip
 
 
+#: Random by nature: the chain's hex hashes and the raw float time and duration (the ISO
+#: ``time`` stays), which can hold a secret's digits by chance.
+_RANDOM = {"prev", "hash", "at", "duration_ms"}
+
+
 def _dump(log: MemoryAuditLog) -> str:
-    return json.dumps([e.as_json() for e in log.entries(limit=10_000)])
+    return json.dumps([{k: v for k, v in e.as_json().items() if k not in _RANDOM}
+                       for e in log.entries(limit=10_000)])  # fmt: skip
 
 
 @pytest.mark.parametrize(
@@ -275,7 +282,11 @@ def test_nothing_classified_reaches_the_log(client: TestClient, log: MemoryAudit
     dump = _dump(log)
     assert len(log.entries()) == 5
     for secret in SECRETS:
-        assert secret not in dump, secret
+        if secret.isdigit():
+            # A number of its own: "5432", not the digits of a longer number.
+            assert not re.search(rf"(?<![0-9]){secret}(?![0-9])", dump), secret
+        else:
+            assert secret not in dump, secret
     host = socket.gethostname()
     if len(host) >= 3 and host != "localhost":
         assert host not in dump
