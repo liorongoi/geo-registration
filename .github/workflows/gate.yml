@@ -1,0 +1,110 @@
+name: Gate
+
+# The Phase 2 gate (plan): a joint mission of 50 images run end to end through the API on
+# one machine, each image exported as it passes verification. `georeg gate make` writes a
+# synthetic mission whose truth is known (50 scenes of 4000 x 4000 px of 1 m, delivered
+# with biased RPCs); `georeg serve --workers auto` runs the coordinator and this machine's
+# workers; `georeg gate run` submits the mission with POST /missions, follows the job and
+# checks every image's outputs and its corrected RPC against the truth. The report is
+# kept as an artifact. The Windows run is in windows-package.yml, on the installed MSI.
+#
+# It takes an hour or more, so it runs when asked: by hand, or on a pull request with
+# the label "gate".
+
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: "images in the mission"
+        default: "50"
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: Gate on ${{ matrix.name }}
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (contains(github.event.pull_request.labels.*.name, 'gate') &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ${{ matrix.labels }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "Linux, CPU only", labels: [ubuntu-latest] }
+          # Lior's Mac (self-hosted): its Apple GPU. Never runs code from a fork (above).
+          - { name: "Mac GPU (MPS)", labels: [self-hosted, macOS, ARM64] }
+    env:
+      GEOREG_WEIGHTS: ~/georeg-weights
+      IMAGES: ${{ inputs.images || '50' }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - run: uv sync --no-dev
+      - name: Fetch matcher weights (checksums pinned in weights.toml)
+        run: uv run georeg-data fetch src/georeg/matching/weights.toml --root ~/georeg-weights
+      - name: Make the mission
+        run: |
+          echo "GATE=$RUNNER_TEMP/gate" >> "$GITHUB_ENV"
+          GATE="$RUNNER_TEMP/gate"
+          rm -rf "$GATE"
+          uv run georeg gate make "$GATE" --images "$IMAGES"
+      - name: Start the coordinator with this machine's workers
+        run: |
+          nohup uv run georeg serve --port 8700 --workers auto \
+            --root inputs="$GATE/inputs" --root refs="$GATE/refs" \
+            --root height="$GATE/height" --root outputs="$GATE/outputs" \
+            > "$RUNNER_TEMP/serve.log" 2>&1 &
+          for i in $(seq 60); do
+            curl -fs http://127.0.0.1:8700/health && exit 0
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/serve.log"
+          exit 1
+      - name: Run the mission through the API
+        run: |
+          uv run georeg gate run "$GATE" --url http://127.0.0.1:8700 \
+            --report "$RUNNER_TEMP/gate-report.json" > /dev/null
+      - name: Summary
+        if: always()
+        run: |
+          uv run python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, os, pathlib
+          p = pathlib.Path(os.environ["RUNNER_TEMP"], "gate-report.json")
+          if not p.exists():
+              print("No report: the run did not finish.")
+          else:
+              r = json.loads(p.read_text())
+              keys = ("passed", "state", "images", "succeeded", "seconds", "first_export_s",
+                      "last_export_s", "grades", "worst_error_p90_px")
+              print("| | |\n|---|---|")
+              for k in keys:
+                  print(f"| {k} | {r[k]} |")
+          EOF
+      - name: Stop the coordinator
+        if: always()
+        run: |
+          pkill -f "georeg serve --port 8700" || true
+          tail -n 50 "$RUNNER_TEMP/serve.log" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-report-${{ runner.os }}
+          path: |
+            ${{ runner.temp }}/gate-report.json
+            ${{ runner.temp }}/serve.log
+          if-no-files-found: ignore
+      - name: Remove the mission
+        if: always()
+        run: rm -rf "$GATE"

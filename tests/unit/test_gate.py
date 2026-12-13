@@ -1,0 +1,173 @@
+"""The many-image gate's tool: its synthetic mission, following a job, checking outputs."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import rasterio
+from rasterio.crs import CRS
+from rasterio.warp import transform as warp
+
+from georeg import cli, gate
+from georeg.jobs.mission import Mission
+from georeg.parsers.rpc import read_rpc
+from georeg.parsers.rpc_write import parse_rpb, rpc_to_rpb
+
+
+@pytest.fixture(scope="module")
+def made(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    folder = tmp_path_factory.mktemp("gate")
+    gate.make(folder, images=2, side=1000)
+    return folder
+
+
+def test_make_writes_a_valid_mission(made: Path) -> None:
+    mission = Mission.model_validate_json((made / "mission.json").read_text())
+    assert [i.name for i in mission.images] == ["img000", "img001"]
+    assert mission.joint
+    for root in gate.ROOTS:
+        assert (made / root).is_dir()
+    with rasterio.open(made / "height" / "dem.tif") as dem:
+        assert np.all(dem.read(1) == gate.HEIGHT_M)
+    vendor = parse_rpb((made / "truth" / "img001.vendor.RPB").read_text())
+    delivered = read_rpc(made / "inputs" / "img001.tif")  # the image carries the biased RPC
+    assert (delivered.line_off, delivered.samp_off) == pytest.approx(
+        (vendor.line_off, vendor.samp_off), abs=1e-9
+    )
+
+
+def test_the_images_see_the_orthophoto_through_the_true_models(made: Path) -> None:
+    """Pixel for pixel: a point of the ground has the same value in the image (at the
+    true model's pixel) and in the orthophoto, to the image's noise."""
+    true = parse_rpb((made / "truth" / "img001.RPB").read_text())
+    rng = np.random.default_rng(3)
+    line, samp = rng.uniform(50, 950, (2, 400))
+    g = true.image_to_ground(line, samp, np.full(line.size, gate.HEIGHT_M))
+    with rasterio.open(made / "inputs" / "img001.tif") as img:
+        image = img.read(1).astype(np.float64)
+    with rasterio.open(made / "refs" / "ortho.tif") as ortho:
+        x, y = warp(CRS.from_epsg(4326), ortho.crs, g.lon.tolist(), g.lat.tolist())
+        t = ortho.transform
+        col, row = (np.asarray(x) - t.c) / t.a, (np.asarray(y) - t.f) / t.e
+        ref = ortho.read(1).astype(np.float64)
+
+    def at(a: np.ndarray, r: np.ndarray, c: np.ndarray) -> np.ndarray:  # bilinear
+        r0, c0 = np.floor(r).astype(int), np.floor(c).astype(int)
+        fr, fc = r - r0, c - c0
+        return ((1 - fr) * ((1 - fc) * a[r0, c0] + fc * a[r0, c0 + 1])
+                + fr * ((1 - fc) * a[r0 + 1, c0] + fc * a[r0 + 1, c0 + 1]))  # fmt: skip
+
+    diff = at(image, line, samp) - at(ref, row - 0.5, col - 0.5)
+    assert np.abs(diff).mean() < 6.0  # the noise is 4 DN; half a pixel off would be ~30
+
+
+def test_the_texture_is_continuous_across_chunks(tmp_path: Path) -> None:
+    grid = gate._Grid(CRS.from_epsg(32636), rasterio.Affine(1, 0, 5e5, 0, -1, 4e6), 2 * 4096, 300)
+    gate._write_ortho(tmp_path / "o.tif", grid, seed=1)
+    with rasterio.open(tmp_path / "o.tif") as src:
+        a = src.read(1).astype(np.float64)
+    steps = np.abs(np.diff(a, axis=1)).mean(axis=0)
+    assert steps[4095] < 3 * np.median(steps)  # no seam where the chunks meet
+
+
+def _status(state: str, images: list[tuple[str, int, str]]) -> dict[str, Any]:
+    return {"job_id": "j1", "state": state, "events": [],
+            "images": [{"name": n, "stage": s, "state": st} for n, s, st in images]}  # fmt: skip
+
+
+def test_follow_times_each_image_until_the_job_ends() -> None:
+    script = iter([
+        _status("running", [("a", 0, "running"), ("b", 0, "waiting")]),
+        _status("running", [("a", 1, "running"), ("b", 0, "running")]),
+        _status("done", [("a", 3, "succeeded"), ("b", 3, "succeeded")]),
+    ])  # fmt: skip
+    posted: list[tuple[str, dict[str, Any]]] = []
+    ticks = iter(range(100))
+
+    def post(path: str, body: dict[str, Any]) -> dict[str, str]:
+        posted.append((path, body))
+        return {"job_id": "j1"}
+
+    job = gate.follow(lambda _: next(script), post, {"owner": "x"},
+                      clock=lambda: float(next(ticks)), sleep=lambda _: None)  # fmt: skip
+    assert posted == [("/missions", {"owner": "x"})]
+    assert job["state"] == "done"
+    assert job["seconds"] == 3.0
+    assert job["timeline"]["a"] == {"stage:0": 1.0, "running": 1.0, "stage:1": 2.0,
+                                    "stage:3": 3.0, "succeeded": 3.0}  # fmt: skip
+    assert job["timeline"]["b"]["waiting"] == 1.0
+
+
+def test_follow_gives_up_after_its_timeout() -> None:
+    ticks = iter(range(100))
+    with pytest.raises(TimeoutError, match="still running"):
+        gate.follow(lambda _: _status("running", []), lambda *_: {"job_id": "j1"}, {},
+                    timeout_s=2, clock=lambda: float(next(ticks)),
+                    sleep=lambda _: None)  # fmt: skip
+
+
+def _finished(made: Path, out: Path, *, fix: bool = True) -> dict[str, Any]:
+    """A job that wrote each image's outputs: the true RPC when ``fix``, else the vendor's."""
+    for name in ("img000", "img001"):
+        folder = out / "j1" / name
+        folder.mkdir(parents=True)
+        (folder / f"{name}_qa.json").write_text(json.dumps({"grade": "A"}))
+        src = made / "truth" / (f"{name}.RPB" if fix else f"{name}.vendor.RPB")
+        (folder / f"{name}.RPB").write_text(src.read_text())
+    job = _status("done", [("img000", 3, "succeeded"), ("img001", 3, "succeeded")])
+    timeline = {"img000": {"succeeded": 8.0}, "img001": {"succeeded": 9.0}}
+    return job | {"seconds": 9.0, "timeline": timeline}
+
+
+def test_check_passes_corrected_outputs(made: Path, tmp_path: Path) -> None:
+    report = gate.check(_finished(made, tmp_path), tmp_path, made / "truth")
+    assert report["passed"]
+    assert (report["succeeded"], report["grades"]) == (2, {"A": 2})
+    assert (report["first_export_s"], report["last_export_s"]) == (8.0, 9.0)
+    assert report["worst_error_p90_px"] == 0.0
+    row = report["per_image"]["img001"]
+    assert row["before_p90_px"] > 1.0
+    assert row["timeline"] == {"succeeded": 9.0}
+
+
+def test_check_fails_an_uncorrected_or_missing_output(made: Path, tmp_path: Path) -> None:
+    job = _finished(made, tmp_path, fix=False)
+    assert not gate.check(job, tmp_path, made / "truth")["passed"]
+    assert gate.check(job, tmp_path)["passed"]  # without the truth, only the files count
+    (tmp_path / "j1" / "img000" / "img000_qa.json").unlink()
+    report = gate.check(job, tmp_path)
+    assert not report["passed"]
+    assert report["per_image"]["img000"]["qa"] is False
+
+
+def test_http_takes_only_web_addresses() -> None:
+    with pytest.raises(ValueError, match="http"):
+        gate.http("file:///etc/passwd")
+    get, _ = gate.http("http://127.0.0.1:9/")
+    with pytest.raises(OSError, match="refused"):
+        get("/health")
+
+
+def test_the_cli(made: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert cli.main(["gate", "make", str(tmp_path), "--images", "0"]) == 1
+    assert cli.main(["gate", "make", str(tmp_path), "--side", "100"]) == 1
+    assert cli.main(["gate", "run"]) == 1  # no folder and no mission
+    out = tmp_path / "out"
+    job = _finished(made, out)
+    monkeypatch.setattr(gate, "http", lambda url: (None, None))
+    monkeypatch.setattr(gate, "follow", lambda get, post, mission, poll_s: job)
+    report = tmp_path / "report.json"
+    argv = ["gate", "run", "--mission", str(made / "mission.json"), "--output", str(out)]
+    assert cli.main([*argv, "--report", str(report)]) == 0
+    assert json.loads(report.read_text())["passed"]
+    (out / "j1" / "img001" / "img001.RPB").unlink()
+    assert cli.main(argv) == 2
+
+
+def test_rpb_round_trip_is_exact(made: Path) -> None:
+    text = (made / "truth" / "img000.RPB").read_text()
+    assert rpc_to_rpb(parse_rpb(text)) == text

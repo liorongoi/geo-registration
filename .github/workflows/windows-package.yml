@@ -5,9 +5,14 @@ name: Windows MSI
 # services, and uninstalls it. The MSI is kept as a build artifact. It is signed only
 # when the repository holds a certificate (secrets WINDOWS_SIGN_PFX, base64, and
 # WINDOWS_SIGN_PASSWORD); no secret is ever available to a pull request from a fork.
+#
+# With the gate (by hand with gate=true, or on a pull request labelled "gate"), the
+# installed services also run the Phase 2 gate's 50-image mission (gate.yml, georeg.gate)
+# through their API before the uninstall: it takes an hour or more.
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths: ["packaging/**", "src/**", "web/**", "pyproject.toml", "uv.lock",
             ".github/workflows/windows-package.yml"]
   push:
@@ -15,6 +20,11 @@ on:
     paths: ["packaging/**", "src/**", "web/**", "pyproject.toml", "uv.lock",
             ".github/workflows/windows-package.yml"]
   workflow_dispatch:
+    inputs:
+      gate:
+        description: "also run the 50-image gate on the installed services"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,7 +37,9 @@ jobs:
   msi:
     name: Build, install and uninstall the MSI
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: ${{ (inputs.gate || contains(github.event.pull_request.labels.*.name, 'gate')) && 300 || 60 }}
+    env:
+      GATE: ${{ (inputs.gate || contains(github.event.pull_request.labels.*.name, 'gate')) && 'C:\gate' || '' }}
     defaults:
       run:
         shell: pwsh
@@ -72,12 +84,23 @@ jobs:
           pwsh packaging/windows/build.ps1 -Out build/windows
           -CertFile "${{ steps.cert.outputs.file }}"
           -Compression ${{ github.event_name == 'pull_request' && 'medium' || 'high' }}
+      - name: Make the gate's mission
+        if: ${{ env.GATE != '' }}
+        run: |
+          uv run georeg gate make $env:GATE
+          if ($LASTEXITCODE -ne 0) { throw "gate make failed" }
+          # The services' account writes the outputs.
+          icacls "$env:GATE\outputs" /grant "*S-1-5-20:(OI)(CI)M"
       - name: Install as a site would
         run: |
           New-Item -ItemType Directory -Force C:\georeg-work | Out-Null
+          $roots = "work=C:\georeg-work"
+          if ($env:GATE) {
+            $roots = (("inputs", "refs", "height", "outputs") | ForEach-Object { "$_=$env:GATE\$_" }) -join ";"
+          }
           $msi = (Get-ChildItem build/windows -Filter "georeg-*.msi").FullName
           $p = Start-Process msiexec -Wait -PassThru -ArgumentList @(
-            "/i", "`"$msi`"", "/qn", "/l*v", "`"$PWD\install.log`"", 'ROOTS="work=C:\georeg-work"')
+            "/i", "`"$msi`"", "/qn", "/l*v", "`"$PWD\install.log`"", "ROOTS=`"$roots`"")
           if ($p.ExitCode -ne 0) { throw "msiexec /i failed with $($p.ExitCode)" }
       - name: The services and the API are up
         run: |
@@ -112,6 +135,17 @@ jobs:
               throw "C:\ProgramData\georeg\$d is open to other users"
             }
           }
+      - name: The gate's mission through the installed services' API
+        if: ${{ env.GATE != '' }}
+        run: |
+          uv run georeg gate run $env:GATE --url http://127.0.0.1:8000 `
+            --report "$env:RUNNER_TEMP\gate-report.json" | Out-Null
+          $code = $LASTEXITCODE
+          $r = Get-Content "$env:RUNNER_TEMP\gate-report.json" -Raw | ConvertFrom-Json
+          "Gate: passed $($r.passed), $($r.succeeded) of $($r.images) images in $($r.seconds) s, " +
+            "exports from $($r.first_export_s) s to $($r.last_export_s) s, " +
+            "worst error $($r.worst_error_p90_px) px" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          if ($code -ne 0) { throw "the gate failed" }
       - name: Uninstall
         run: |
           $msi = (Get-ChildItem build/windows -Filter "georeg-*.msi").FullName
@@ -136,4 +170,5 @@ jobs:
             build/windows/georeg-*.msi.sha256
             install.log
             uninstall.log
+            ${{ runner.temp }}/gate-report.json
           if-no-files-found: ignore

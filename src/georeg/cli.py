@@ -16,6 +16,10 @@ runs the coordinator's job API on this machine, over the PostgreSQL queue (passw
 
 ``georeg worker --dsn USER@HOST:PORT/DB --root NAME=FOLDER ...`` runs missions' tasks from
 the PostgreSQL queue on this machine, with its files under the storage roots given.
+
+``georeg gate make FOLDER`` writes a synthetic mission of many images whose truth is known;
+``georeg gate run FOLDER`` submits it to a running coordinator, follows it to its end and
+checks every image's outputs (:mod:`georeg.gate`); the exit status is 0 when it passes.
 """
 
 from __future__ import annotations
@@ -37,7 +41,7 @@ from georeg.aoi import Aoi, RpcScope
 from georeg.audit import AuditLog
 from georeg.geometry.ortho import Band
 from georeg.geometry.rpc import RpcModel
-from georeg.jobs.model import Resource, check_worker_resource
+from georeg.jobs.model import MAX_IMAGES, Resource, check_worker_resource
 from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
 from georeg.parsers.metadata import parse_band
@@ -485,7 +489,57 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(fn=cmd_audit_verify)
 
     _setup_windows_parser(sub)
+    _gate_parsers(sub)
     return p
+
+
+def _gate_parsers(sub: Any) -> None:
+    """``georeg gate make`` and ``georeg gate run`` (see :mod:`georeg.gate`)."""
+    sp = sub.add_parser("gate", help="the many-image gate, end to end through the API")
+    gate = sp.add_subparsers(dest="gate", required=True)
+    mk = gate.add_parser("make", help="write a synthetic mission whose truth is known")
+    mk.add_argument("folder", type=Path, help="where (roots inputs, refs, height, outputs)")
+    mk.add_argument("--images", type=int, default=50)
+    mk.add_argument("--side", type=int, default=4000, help="image side, pixels of 1 m")
+    mk.add_argument("--seed", type=int, default=0)
+    mk.set_defaults(fn=cmd_gate_make)
+    run = gate.add_parser("run", help="submit a mission to the coordinator, follow and check")
+    run.add_argument("folder", type=Path, nargs="?", help="a folder 'gate make' wrote")
+    run.add_argument("--mission", type=Path, help="or a mission's JSON")
+    run.add_argument("--output", type=Path, help="and the folder its output root names")
+    run.add_argument("--url", default="http://127.0.0.1:8000", help="the coordinator's API")
+    run.add_argument("--poll", type=float, default=1.0, metavar="S")
+    run.add_argument("--report", type=Path, help="also write the report (JSON) here")
+    run.set_defaults(fn=cmd_gate_run)
+
+
+def cmd_gate_make(args: argparse.Namespace) -> int:
+    from georeg.gate import make  # noqa: PLC0415
+
+    if not 1 <= args.images <= MAX_IMAGES or not 2000 <= args.side <= 40_000:
+        raise ValueError(f"give 1 to {MAX_IMAGES} images of 2000 to 40000 pixels")
+    print(f"wrote {make(args.folder, args.images, args.side, args.seed)}")
+    return 0
+
+
+def cmd_gate_run(args: argparse.Namespace) -> int:
+    from georeg.gate import check, follow, http  # noqa: PLC0415
+
+    if args.folder is not None:
+        folder: Path = args.folder
+        mission, output, truth = folder / "mission.json", folder / "outputs/gate", folder / "truth"
+    elif args.mission is not None and args.output is not None:
+        mission, output, truth = args.mission, args.output, None
+    else:
+        raise ValueError("give a folder 'gate make' wrote, or --mission and --output")
+    get, post = http(args.url)
+    job = follow(get, post, json.loads(mission.read_text()), poll_s=args.poll)
+    report = check(job, output, truth)
+    text = json.dumps(report, indent=1)
+    if args.report is not None:
+        args.report.write_text(text)
+    print(text)
+    return 0 if report["passed"] else 2
 
 
 def _setup_windows_parser(sub: Any) -> None:

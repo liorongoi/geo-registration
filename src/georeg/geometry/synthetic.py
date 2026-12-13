@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -130,16 +131,34 @@ class SyntheticBlock:
     vendor: list[RpcModel]
 
 
-def synthetic_block(images: int, *, bias_px: float = 4.0, seed: int = 0) -> SyntheticBlock:
-    """``images`` small scenes (1000 x 1000 px, about 1 m) in a row, each overlapping the
-    next by half; each views the ground from its own angle (its own height parallax), so
-    tie points between them fix their ground heights only weakly, as in real blocks."""
+def square_scene(side: int, gsd_m: float = 1.0) -> dict[str, float]:
+    """A ``side`` x ``side`` pixel scene of ``gsd_m`` pixels, centred where :data:`SCENE` is
+    (:data:`SMALL_SCENE` is ``square_scene(1000)``, to rounding)."""
+    half = side / 2.0
+    east = M_PER_DEG * math.cos(math.radians(SCENE["lat_off"]))
+    return SCENE | {"line_off": half, "samp_off": half, "line_scale": half,
+                    "samp_scale": half, "lat_scale": half * gsd_m / M_PER_DEG,
+                    "lon_scale": half * gsd_m / east}  # fmt: skip
+
+
+def synthetic_block(
+    images: int,
+    *,
+    bias_px: float = 4.0,
+    seed: int = 0,
+    scene: dict[str, float] | None = None,
+) -> SyntheticBlock:
+    """``images`` scenes (``scene``, by default :data:`SMALL_SCENE`: 1000 x 1000 px of
+    about 1 m) in a row, each overlapping the next by half; each views the ground from its
+    own angle (its own height parallax), so tie points between them fix their ground
+    heights only weakly, as in real blocks."""
     rng = np.random.default_rng(seed)
+    base = SMALL_SCENE if scene is None else scene
     true: list[RpcModel] = []
     vendor: list[RpcModel] = []
     for i in range(images):
-        scene = SMALL_SCENE | {"lon_off": SMALL_SCENE["lon_off"] + i * SMALL_SCENE["lon_scale"]}
-        model = scene_model(seed=100 + i, scene=scene)
+        lon = base["lon_off"] + i * base["lon_scale"]
+        model = scene_model(seed=100 + i, scene=base | {"lon_off": lon})
         c = model.coeffs.copy()
         c[3, 0] += rng.uniform(-0.05, 0.05)  # line parallax: an along-track view angle
         model = model.with_coeffs(c)
