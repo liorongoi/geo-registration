@@ -177,7 +177,15 @@ def grade(m: GradeInputs, p: GradeParams = GradeParams()) -> GradeResult:
 
     found: list[tuple[Grade, str]] = []
     if m.correction_m > p.max_correction_factor * m.vendor_ce90_m:
-        found.append((Grade.D, "correction implausible"))
+        # Against an orthophoto a correction that large is implausible. A relative result
+        # only aligns the images with each other, so it says nothing about the ground; it
+        # is still exported, graded C (Lior, 13 Dec), and the reason says how far it moved.
+        if m.relative:
+            found.append(
+                (Grade.C, f"correction {m.correction_m:.0f} m, relative to the other images")
+            )
+        else:
+            found.append((Grade.D, "correction implausible"))
     if ce90 > p.b_factor * p.target_m:
         found.append(
             (Grade.D, "check points fail" if verified else "estimated CE90 over 2 x target")
