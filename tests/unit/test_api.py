@@ -277,6 +277,9 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> N
         def __init__(self, connect: object, schema: str) -> None:
             made.append(f"audit log in {schema}")
 
+        def close(self) -> None:
+            made.append("audit log closed")
+
     monkeypatch.setattr(gcp_library, "PostgresGcpLibrary", FakeLibrary)
     monkeypatch.setattr(audit, "PostgresAuditLog", FakeAudit)
     monkeypatch.setattr(api, "serve", lambda q, host, port, roots, settings, library, audit: None)
@@ -287,6 +290,7 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> N
         "settings in s1",
         "GCP library in s1",
         "audit log in s1",
+        "audit log closed",
     ]  # with the queue
 
     def unreachable(connect: object, schema: str) -> None:

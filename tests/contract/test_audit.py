@@ -81,6 +81,26 @@ def test_the_file_rolls_over(tmp_path: Path) -> None:
     assert log.entries(limit=1)[0].action == "job.n19"
 
 
+def test_a_line_cut_short_is_skipped(tmp_path: Path) -> None:
+    path = tmp_path / "audit.jsonl"
+    log = FileAuditLog(path)
+    log.record("lior", "job.submit")
+    with path.open("a") as f:
+        f.write('{"at": 1734.5, "act')
+    assert [e.action for e in log.entries()] == ["job.submit"]
+    without = FileAuditLog(tmp_path / "b.jsonl", max_bytes=200, backups=0)
+    for n in range(5):
+        without.record("lior", f"job.n{n}")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["audit.jsonl", "b.jsonl"]
+
+
+def test_actions_are_found_by_their_start_only(log: AuditLog) -> None:
+    log.record("lior", "job_x")
+    log.record("lior", "jobs")
+    assert [e.action for e in log.entries(action="job_")] == ["job_x"]
+    assert log.entries(action="%") == []
+
+
 def test_postgres_entries_outlive_the_process(pg_schema: tuple[Connect, str]) -> None:
     connect, schema = pg_schema
     first = PostgresAuditLog(connect, schema)

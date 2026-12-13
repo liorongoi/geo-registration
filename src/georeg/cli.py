@@ -287,6 +287,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     finally:
         if stop is not None:
             stop.set()  # the threads are daemons: a running task ends with the process
+        if isinstance(audit, PostgresAuditLog):
+            audit.close()
     return 0
 
 
@@ -319,6 +321,8 @@ def cmd_worker(args: argparse.Namespace) -> int:
         stop.set()
         for t in threads:
             t.join()
+    finally:
+        audit.close()
     return 0
 
 

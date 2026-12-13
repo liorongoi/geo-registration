@@ -12,7 +12,8 @@ before it is stored, whoever recorded it:
   cookie, DSN or connection, and any ``user@host:port/db`` or ``scheme://`` string;
 * the network: IP addresses, ``host:port`` pairs, this machine's host names, and absolute
   folders (only the file's name is kept);
-* positions: coordinates, boxes, footprints and AOI geometry (names are kept).
+* positions: coordinates, boxes, footprints and AOI geometry under their keys, and in
+  text, runs of decimal numbers and numbers with four decimals or more (names are kept).
 
 Entries are kept in the queue's PostgreSQL database (``audit_log``), or, for a coordinator
 without one, in a JSON-lines file, or in memory. They are not hash-chained (Lior, 13 Dec).
@@ -44,8 +45,14 @@ MAX_TEXT: Final = 500
 #: The most entries one read returns.
 MAX_READ: Final = 10_000
 
-_SECRET_KEY = re.compile(r"pass|secret|token|key|credential|cookie|dsn|connection|auth",
-                         re.IGNORECASE)  # fmt: skip
+#: A key naming a secret: holding password, secret, token, credential or dsn anywhere
+#: (PGPASSWORD, dbPassword), or key, auth, pass, pwd, cookie or connection as a word of it
+#: (API_KEY, auth-token; not author, keypoints or passes).
+_SECRET_KEY = re.compile(
+    r"passw(?:or)?d|secret|token|credential|dsn"
+    r"|(?:^|[_\-.\s])(?:api_?key|key|auth(?:orization)?|pass|pwd|cookie|connection)(?:$|[_\-.\s])",
+    re.IGNORECASE,
+)
 _POSITION_KEYS: Final = frozenset({"lon", "lat", "x", "y", "box", "bounds", "footprint",
                                    "aoi", "geometry", "coordinates", "wkt", "corners"})  # fmt: skip
 _NETWORK = re.compile(
@@ -56,9 +63,12 @@ _NETWORK = re.compile(
     r"|\[?(?<![\w:])(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?::"  # IPv6 with ::
     r"(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?(?![\w:])\]?(?::\d+)?"
     r"|\b(?:pass\w*|pwd|secret|token|api[_-]?key)\s*[=:]\s*\S+"  # password=...
-    r"|\b[a-z][\w-]*(?:\.[\w-]+)*:\d{2,5}\b",  # host:port
+    r"|\b(?:localhost|[a-z][\w-]*(?:\.[\w-]+)+):\d{2,5}\b",  # host.domain:port
     re.IGNORECASE,
 )
+#: Positions in text: two or more decimal numbers in a row ("34.78 32.07", "[34.7, 32.1]"),
+#: or one with four decimals or more (a degree's ten-thousandth is about 10 m).
+_POSITIONS = re.compile(r"-?\d{1,3}\.\d+(?:\s*[,;\s]\s*-?\d{1,3}\.\d+)+|-?\d{1,3}\.\d{4,}")
 #: An absolute folder (POSIX, home, Windows drive or share): its last part is kept.
 _FOLDER = re.compile(r"(?<![\w.])(?:~|[a-z]:)?[/\\]{1,2}(?:[^\s/\\'\"]+[/\\])+", re.IGNORECASE)
 
@@ -79,6 +89,7 @@ def scrub_text(text: str) -> str:
     """``text`` with the network, secrets in connection strings and folders taken out."""
     text = _NETWORK.sub(REDACTED, text[: MAX_TEXT * 2])
     text = _FOLDER.sub("", text)
+    text = _POSITIONS.sub("[position]", text)
     if (hosts := _host_names()) is not None:
         text = hosts.sub("[host]", text)
     return text[:MAX_TEXT]
@@ -216,7 +227,10 @@ class FileAuditLog(_Log):
                     older = self.path.with_name(f"{self.path.name}.{n}")
                     if older.exists():
                         os.replace(older, self.path.with_name(f"{self.path.name}.{n + 1}"))
-                os.replace(self.path, self.path.with_name(f"{self.path.name}.1"))
+                if self._backups:
+                    os.replace(self.path, self.path.with_name(f"{self.path.name}.1"))
+                else:
+                    self.path.unlink()
             with self.path.open("a", encoding="utf-8") as f:
                 f.write(line)
 
@@ -227,7 +241,10 @@ class FileAuditLog(_Log):
             lines = self.path.read_text(encoding="utf-8").splitlines() if self.path.exists() else []
         found: list[Entry] = []
         for line in reversed(lines):
-            e = Entry(**json.loads(line))
+            try:
+                e = Entry(**json.loads(line))
+            except (ValueError, TypeError):  # a line cut short (the process killed mid-write)
+                continue
             if _matches(e, action, since):
                 found.append(e)
                 if len(found) >= min(limit, MAX_READ):
@@ -242,6 +259,7 @@ _DDL = (
         action text NOT NULL,
         body jsonb NOT NULL)""",
     "CREATE INDEX IF NOT EXISTS audit_log_at ON {t} (at)",
+    "CREATE INDEX IF NOT EXISTS audit_log_action ON {t} (action text_pattern_ops, seq)",
 )
 
 
@@ -263,11 +281,11 @@ class PostgresAuditLog(_Log):
                 since: float | None = None) -> list[Entry]:  # fmt: skip
         """See :meth:`AuditLog.entries`."""
         rows = self._db.run(
-            "SELECT body FROM {t} WHERE (CAST(:a AS text) IS NULL OR starts_with(action, :a))"
+            "SELECT body FROM {t} WHERE (CAST(:p AS text) IS NULL OR action LIKE :p)"
             " AND (CAST(:s AS double precision) IS NULL OR at >= :s)"
             " ORDER BY seq DESC LIMIT :n",
             read=True,
-            a=action,
+            p=None if action is None else _like_prefix(action),
             s=since,
             n=min(limit, MAX_READ),
         )
@@ -275,6 +293,11 @@ class PostgresAuditLog(_Log):
 
     def close(self) -> None:
         self._db.close()
+
+
+def _like_prefix(text: str) -> str:
+    """A LIKE pattern for the values starting with ``text``."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
 def worker_actor(name: str) -> str:

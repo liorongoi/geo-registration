@@ -30,6 +30,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import Field
 from rasterio.errors import RasterioError
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -217,12 +218,15 @@ class _AuditRefusals:
         try:
             await self.app(scope, receive, note)
         finally:
-            if code >= 400:
-                self.log.record(ANYONE, "request.refused" if code < 500 else "request.failed",
-                                "refused" if code < 500 else "failed",
-                                subject={"method": scope["method"], "route": _route(scope)},
-                                detail={"status": code},
-                                duration_ms=(time.perf_counter() - started) * 1e3)  # fmt: skip
+            if code >= 400:  # written off the event loop: the database may be slow
+                await run_in_threadpool(
+                    self.log.record, ANYONE,
+                    "request.refused" if code < 500 else "request.failed",
+                    "refused" if code < 500 else "failed",
+                    subject={"method": scope["method"], "route": _route(scope)},
+                    detail={"status": code},
+                    duration_ms=(time.perf_counter() - started) * 1e3,
+                )  # fmt: skip
 
 
 def create_app(  # noqa: PLR0915 (the routes, one statement or two each)

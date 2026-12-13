@@ -143,33 +143,38 @@ class Worker:
             # version, during an upgrade) may have the handler.
             error = f"no handler for task kind {lease.kind!r} on worker {self.name}"
             self._settle(ctx, partial(self.orchestrator.fail, error=error))
+            self._audit_failure(lease, error, retry=True)
             return True
         self._beat_for(ctx)
         outcome: Callable[[Lease], None]
+        failed: tuple[str, bool] | None = None  # the error, and whether it is tried again
         try:
             handler(ctx)
             outcome = self.orchestrator.complete
         except TaskCancelledError:  # if the lease is still held, the handler gave up
             outcome = partial(self.orchestrator.fail, error="the handler cancelled the task")
         except PermanentTaskError as exc:
-            error = str(exc) or type(exc).__name__
-            outcome = partial(self.orchestrator.fail, error=error, retry=False)
+            failed = (str(exc) or type(exc).__name__, False)
+            outcome = partial(self.orchestrator.fail, error=failed[0], retry=False)
         except Exception as exc:  # any other failure is tried again by the queue
             log.exception("task %s failed", lease.task_id)
-            outcome = partial(self.orchestrator.fail, error=f"{type(exc).__name__}: {exc}")
+            failed = (f"{type(exc).__name__}: {exc}", True)
+            outcome = partial(self.orchestrator.fail, error=failed[0])
         finally:
             self._beat_for(None)
         if ctx.cancelled.is_set():
             log.info("task %s dropped: its lease was lost", lease.task_id)
         else:
             self._settle(ctx, outcome)
-        if isinstance(outcome, partial):  # failed (completions are the queue's own record)
-            self.audit.record(worker_actor(self.name), "task.failed", "failed",
-                              subject={"job_id": lease.job_id, "image": lease.image,
-                                       "stage": lease.kind},
-                              detail={"error": outcome.keywords["error"],
-                                      "retry": outcome.keywords.get("retry", True)})  # fmt: skip
+            if failed is not None:  # not a stop (the job's stop is recorded) nor a lost lease
+                self._audit_failure(lease, *failed)
         return True
+
+    def _audit_failure(self, lease: Lease, error: str, retry: bool) -> None:
+        self.audit.record(worker_actor(self.name), "task.failed", "failed",
+                          subject={"job_id": lease.job_id, "image": lease.image,
+                                   "stage": lease.kind},
+                          detail={"error": error, "retry": retry})  # fmt: skip
 
     # One heartbeat thread per worker, for its whole life, not one per task: with
     # PostgreSQL each thread holds its own connection, so a thread per task would open a

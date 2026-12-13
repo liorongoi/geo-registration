@@ -53,14 +53,26 @@ def test_text_is_scrubbed(text: str, kept: str) -> None:
     assert scrub_text(text) == kept
 
 
+@pytest.mark.parametrize("key", ["author", "keypoints", "passes", "connections_max"])
+def test_keys_that_only_look_secret_are_kept(key: str) -> None:
+    assert scrub({key: "x"}) == {key: "x"}
+
+
 def test_secrets_and_positions_are_taken_out_by_key() -> None:
-    value = {"password": "x", "settings": {"db_dsn": "a", "max_jobs": 3, "API_KEY": "k"},
+    value = {"password": "x", "settings": {"db_dsn": "a", "max_jobs": 3, "API_KEY": "k",
+                                           "PGPASSWORD": "p", "authToken": "t"},
              "lon": 3.0, "box": [1, 2], "footprint": "POLYGON(...)", "name": "m1",
              "images": ["a", {"lat": 1.0, "name": "b"}], "when": object()}  # fmt: skip
     out = scrub(value)
     assert isinstance(out, dict)
     assert out["password"] == REDACTED
-    assert out["settings"] == {"db_dsn": REDACTED, "max_jobs": 3, "API_KEY": REDACTED}
+    assert out["settings"] == {
+        "db_dsn": REDACTED,
+        "max_jobs": 3,
+        "API_KEY": REDACTED,
+        "PGPASSWORD": REDACTED,
+        "authToken": REDACTED,
+    }
     assert out["images"] == ["a", {"name": "b"}]
     assert {"lon", "box", "footprint"}.isdisjoint(out)
     assert out["when"].startswith("<object")
@@ -185,6 +197,23 @@ def test_workers_record_their_life_and_failed_tasks(log: MemoryAuditLog) -> None
     assert failed.detail == {"error": "cannot read x.tif on [redacted]", "retry": False}
     assert (started.action, stopped.action) == ("worker.start", "worker.stop")
     assert started.detail["resource"] == "cpu"
+
+
+def test_a_stopped_task_is_not_a_failure_and_a_missing_handler_is(log: MemoryAuditLog) -> None:
+    from georeg.jobs.worker import TaskCancelledError  # noqa: PLC0415
+
+    q = MemoryOrchestrator()
+    q.submit(api.JobIn.model_validate(_job()).spec())
+
+    def stopped(ctx: TaskContext) -> None:
+        raise TaskCancelledError
+
+    Worker(q, "n/cpu", Resource.CPU, {"a": stopped}, audit=log).run_once()
+    assert log.entries() == []
+    Worker(q, "n/cpu", Resource.CPU, {}, audit=log).run_once()
+    [e] = log.entries()
+    assert (e.action, e.detail["retry"]) == ("task.failed", True)
+    assert "no handler" in e.detail["error"]
 
 
 def test_nothing_classified_reaches_the_log(client: TestClient, log: MemoryAuditLog) -> None:
