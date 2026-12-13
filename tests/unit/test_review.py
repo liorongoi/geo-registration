@@ -7,6 +7,7 @@ import dataclasses
 import io
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -207,3 +208,19 @@ def test_an_image_whose_rpc_the_mission_gave_apart_is_drawn_through_it(share: Pa
     _qa(share, job_id, "bare", graded=False)
     got = client.get(f"/jobs/{job_id}/review", params={"unit": "bare"}).json()
     assert got["before"]["rpc"] == "in:rpcs/supplier.txt"
+
+
+def test_tiles_asked_for_at_once_are_all_drawn(share: Path) -> None:
+    # A map asks for a screenful of tiles at once, so the orthorectifying kernels run in
+    # several threads together; on macOS that used to abort the whole server.
+    roots = StorageRoots({"in": share})
+    client = TestClient(api.create_app(MemoryOrchestrator(), roots),
+                        base_url="http://127.0.0.1:8000")  # fmt: skip
+    z, x0, y0 = CENTRE
+    urls = [f"/tiles/image/{z}/{x0 + dx}/{y0 + dy}.png" for dx in (-1, 0, 1) for dy in (-1, 0, 1)]
+    query = {"image": "in:raw.tif", "dem": ["in:dem.tif"]}
+    alone = [client.get(u, params=query).content for u in urls]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        together = list(pool.map(lambda u: client.get(u, params=query), urls * 3))
+    assert all(r.status_code == 200 for r in together)
+    assert [r.content for r in together] == alone * 3
