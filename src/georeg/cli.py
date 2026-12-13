@@ -40,6 +40,7 @@ from georeg.geometry.rpc import RpcModel
 from georeg.jobs.model import Resource, check_worker_resource
 from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
+from georeg.parsers.metadata import parse_band
 from georeg.parsers.rpc import RpcFormatError, open_image
 from georeg.parsers.rpc_write import IMAGE_COPY, check_image_copy, format_for, write_rpc
 from georeg.pipeline import (
@@ -74,12 +75,9 @@ def _positive(text: str) -> float:
 
 def _bands(text: str) -> Band:
     try:
-        values = tuple(int(v) for v in text.split(","))
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"bands are 1-based integers, got {text}") from None
-    if len(values) not in {1, 3} or min(values) < 1:
-        raise argparse.ArgumentTypeError(f"give one band or three (R,G,B), got {text}")
-    return values[0] if len(values) == 1 else (values[0], values[1], values[2])
+        return parse_band(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
 
 
 def _input_files(args: argparse.Namespace) -> list[Path]:

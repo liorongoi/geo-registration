@@ -48,7 +48,7 @@ from georeg.jobs import (
 )
 from georeg.jobs import mission as mission_mod
 from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission
-from georeg.jobs.registration import MissionTasks, _device, native_rpc
+from georeg.jobs.registration import MissionTasks, _device, bands_question, native_rpc
 from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
 from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc, rpc_to_text
 from georeg.parsers.rpc_write import RpcFormat, rpc_to_rpb
@@ -849,6 +849,80 @@ def test_input_errors_fail_the_image_for_good(roots: StorageRoots, share: Path) 
     for name, error in (("norpc", "no RPC found"), ("away", "no storage root 'elsewhere'"),
                         ("eo", "no-such-matcher")):  # fmt: skip
         assert error in images[name].message, images[name].message
+
+
+def _four_bands(share: Path) -> None:
+    """``inputs/four.tif``: the scene in four bands, their colours unknown."""
+    if not (share / "inputs" / "four.tif").exists():
+        data = (1000.0 + 400.0 * texture((1000, 1000), seed=5)).astype(np.float32)
+        open_rpc_image(share / "inputs" / "four.tif", BIASED, np.stack([data] * 4)).close()
+
+
+def test_an_image_of_unknown_colours_asks_which_bands(roots: StorageRoots, share: Path) -> None:
+    """FR-ASK-001: four bands with no colours in the file or its metadata: the image asks,
+    the job waits for it alone, and the answer is used and reported."""
+    _four_bands(share)
+    q = MemoryOrchestrator()
+    m = Mission.model_validate(_mission(images=[{"path": "inputs:four.tif"}], route="cpu",
+                                        matcher="sift", adjustment="image"))  # fmt: skip
+    roots.folder("outputs").mkdir(exist_ok=True)
+    job_id = q.submit(m.job_spec())
+    tasks = MissionTasks(q, roots)
+    _run(q, tasks)
+    (image,) = q.status(job_id).images
+    assert image.state is ImageState.ASKING
+    (asked,) = q.questions(job_id)
+    assert asked.ask == bands_question(4)
+    assert (asked.ask.options[:3], asked.ask.suggestion) == (("3,2,1", "1,2,3", "1"), "3,2,1")
+    q.answer(job_id, asked.id, "1", "lior")
+    _run(q, tasks)
+    s = q.status(job_id)
+    assert s.images[0].state is ImageState.SUCCEEDED, s.images[0].message
+    assert "four: bands answered '1' by lior" in s.events
+    (qa,) = roots.folder("outputs").rglob("*_qa.json")
+    assert "bands 1, as answered by the user" in json.loads(qa.read_text())["warnings"]
+
+
+def test_an_answer_the_image_cannot_use_is_asked_again(roots: StorageRoots, share: Path) -> None:
+    _four_bands(share)
+    q = MemoryOrchestrator()
+    m = Mission.model_validate(_mission(images=[{"path": "inputs:four.tif"}], route="cpu",
+                                        matcher="sift", adjustment="image"))  # fmt: skip
+    roots.folder("outputs").mkdir(exist_ok=True)
+    job_id = q.submit(m.job_spec())
+    tasks = MissionTasks(q, roots)
+    _run(q, tasks)
+    q.answer(job_id, q.questions(job_id)[0].id, "7", "lior")  # a free answer: no band 7
+    _run(q, tasks)
+    (again,) = q.questions(job_id)
+    assert again.ask == bands_question(4, "7")
+    assert again.ask.text.startswith("The answer '7' cannot be used.")
+    q.answer(job_id, again.id, "3,2,1", "lior")
+    _run(q, tasks)
+    assert q.status(job_id).images[0].state is ImageState.SUCCEEDED
+
+
+def test_a_joint_pair_waits_for_the_partners_band_answer(roots: StorageRoots, share: Path) -> None:
+    """The image that matches the pair cannot read its partner's bands yet: it leaves the
+    pair to the partner, which matches it once the user has answered."""
+    _four_bands(share)
+    q = MemoryOrchestrator()
+    roots.folder("outputs").mkdir(exist_ok=True)
+    images = [{"path": "inputs:eo.tif"}, {"path": "inputs:four.tif"}]
+    m = Mission.model_validate(_mission(images=images, route="cpu", matcher="sift"))
+    job_id = q.submit(m.job_spec())
+    tasks = MissionTasks(q, roots)
+    _run(q, tasks)
+    (asked,) = q.questions(job_id)
+    assert "eo: the tie points with four wait for its band answer" in q.status(job_id).events
+    q.answer(job_id, asked.id, "1", "lior")
+    _run(q, tasks)
+    status = q.status(job_id)
+    assert [i.state for i in status.images] == [ImageState.SUCCEEDED] * 2
+    out = roots.resolve("outputs:runs") / job_id
+    adj = json.loads((out / "eo" / "eo_qa.json").read_text())["adjustment"]
+    assert (adj["mode"], adj["images"]) == ("joint", 2)
+    assert adj["tie_points"] > 100  # the pair four matched for it
 
 
 def test_a_job_without_a_mission_fails_for_good(roots: StorageRoots) -> None:

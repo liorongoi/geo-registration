@@ -248,6 +248,51 @@ def read_metadata(src: DatasetReader) -> SensorMetadata:
                    acquired=acquired or found.acquired, bands=bands)  # fmt: skip
 
 
+class BandError(ValueError):
+    """The band to match cannot be chosen in an image of ``count`` bands."""
+
+    def __init__(self, message: str, count: int) -> None:
+        super().__init__(message)
+        self.count = count
+
+
+class UnknownBandsError(BandError):
+    """A multi-band image whose colours neither the file nor its metadata gives."""
+
+    def __init__(self, count: int) -> None:
+        super().__init__(
+            f"the image has {count} bands and neither the file nor its metadata says which "
+            "is red, green and blue: give --bands R,G,B (or one band)",
+            count,
+        )
+
+
+def parse_band(text: str) -> Band:
+    """``"3,2,1"`` (the red, green and blue bands) or ``"1"`` (one band), 1-based."""
+    try:
+        values = tuple(int(v) for v in text.split(","))
+    except ValueError:
+        raise ValueError(f"bands are 1-based integers, got {text}") from None
+    if len(values) not in {1, 3} or min(values) < 1:
+        raise ValueError(f"give one band or three (R,G,B), got {text}")
+    return values[0] if len(values) == 1 else (values[0], values[1], values[2])
+
+
+#: The usual red, green and blue bands by band count, as a suggestion for the user to
+#: confirm, never applied unasked: Maxar's 4-band products are blue, green, red, NIR, and
+#: WorldView's 8-band ones coastal, blue, green, yellow, red, red edge, NIR 1 and 2.
+_USUAL_RGB: Final = {4: "3,2,1", 8: "5,3,2"}
+
+
+def band_choices(count: int, most: int) -> tuple[tuple[str, ...], str]:
+    """At most ``most`` answers to offer for an image of ``count`` bands whose colours are
+    unknown (red, green and blue band numbers, or one band), and the one to suggest."""
+    rgb = [c for c in (_USUAL_RGB.get(count), "1,2,3", "3,2,1") if c] if count >= 3 else []
+    singles = [str(b) for b in range(1, min(count, most - len(rgb)) + 1)]
+    options = tuple(dict.fromkeys([*rgb, *singles]))
+    return options, options[0]
+
+
 def image_band(count: int, meta: SensorMetadata, override: Band | None = None) -> Band:
     """The band to match: ``override`` if given; the only band of a one-band image; the
     panchromatic band; or the luminance of the red, green and blue bands. Raises when
@@ -262,10 +307,7 @@ def image_band(count: int, meta: SensorMetadata, override: Band | None = None) -
             r, g, b = (meta.bands.index(c) + 1 for c in "RGB")
             band = (r, g, b)
     if band is None:
-        raise ValueError(
-            f"the image has {count} bands and neither the file nor its metadata says which "
-            "is red, green and blue: give --bands R,G,B (or one band)"
-        )
+        raise UnknownBandsError(count)
     if not all(1 <= b <= count for b in (band if isinstance(band, tuple) else (band,))):
-        raise ValueError(f"band {band} is not in an image of {count} bands")
+        raise BandError(f"band {band} is not in an image of {count} bands", count)
     return band

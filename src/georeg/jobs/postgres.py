@@ -35,12 +35,15 @@ from georeg.jobs.model import (
     IMAGE_ENDED,
     JOB_ACTIVE,
     WAITING_FOR_JOB,
+    Ask,
     ImageState,
     ImageStatus,
     JobSpec,
     JobState,
     JobStatus,
     Lease,
+    Question,
+    QuestionState,
     Resource,
     TaskState,
     check_worker_resource,
@@ -128,6 +131,24 @@ FROM (SELECT tk.job_id, tk.image_idx, count(*) AS total,
       FROM {s}.tasks tk JOIN {s}.images im ON im.job_id = tk.job_id AND im.idx = tk.image_idx
       WHERE im.total_tasks = 0 GROUP BY tk.job_id, tk.image_idx) c
 WHERE i.job_id = c.job_id AND i.idx = c.image_idx AND i.total_tasks = 0;
+CREATE TABLE IF NOT EXISTS {s}.questions (
+    id text PRIMARY KEY,
+    seq bigserial,
+    job_id text NOT NULL REFERENCES {s}.jobs ON DELETE CASCADE,
+    image_idx integer NOT NULL,
+    key text NOT NULL,
+    text text NOT NULL,
+    options text[] NOT NULL,
+    suggestion text NOT NULL,
+    evidence text NOT NULL,
+    free boolean NOT NULL DEFAULT false,
+    asked_at double precision NOT NULL,
+    state text NOT NULL,
+    answer text NOT NULL DEFAULT '',
+    answered_by text NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS questions_by_image ON {s}.questions (job_id, image_idx, seq);
+CREATE INDEX IF NOT EXISTS questions_open ON {s}.questions (asked_at) WHERE state = 'open';
 CREATE TABLE IF NOT EXISTS {s}.workers (
     name text PRIMARY KEY,
     resource text NOT NULL,
@@ -179,6 +200,16 @@ _RENEW = (
 )
 #: A GPU worker's renewal also notes it on line, at most _SEEN_EVERY times a lease.
 _RENEW_SEEN = "WITH seen AS (UPDATE {s}.workers SET last_seen = :now WHERE name = :w) "
+
+#: The queued jobs to admit, in order, into the slots that admitted jobs leave free; a job
+#: whose every image not ended asks the user (needs-input) holds none.
+_ADMIT = (
+    "SELECT id, paused FROM {s}.jobs WHERE state = 'queued' ORDER BY seq "
+    "LIMIT GREATEST(:n - (SELECT count(*) FROM {s}.jobs j WHERE j.state IN ('running', "
+    "'paused') AND NOT (EXISTS (SELECT 1 FROM {s}.images w WHERE w.job_id = j.id "
+    "AND w.state = 'needs-input') AND NOT EXISTS (SELECT 1 FROM {s}.images w "
+    "WHERE w.job_id = j.id AND w.state IN ('waiting', 'running', 'paused')))), 0)"
+)
 
 _POSITION = (
     "SELECT count(*) FROM {s}.jobs WHERE state IN ('queued', 'running', 'paused') AND seq < :seq"
@@ -358,19 +389,12 @@ class PostgresOrchestrator:
             return job_id
 
     def _admit(self, t: _Txn) -> None:
-        rows = t.run(
-            "SELECT id, paused FROM {s}.jobs WHERE state IN ('queued', 'running', "
-            "'paused') ORDER BY seq LIMIT :n",
-            n=self.max_admitted,
-        )
+        """See :meth:`MemoryOrchestrator._admit`: a job waiting only on answers holds no slot."""
+        rows = t.run(_ADMIT, n=self.max_admitted)
         for job_id, paused in rows:
             state = JobState.PAUSED if paused else JobState.RUNNING
-            if t.run(
-                "UPDATE {s}.jobs SET state = :st WHERE id = :id AND state = 'queued' RETURNING id",
-                st=state.value,
-                id=job_id,
-            ):
-                t.event(job_id, "admitted")
+            t.run("UPDATE {s}.jobs SET state = :st WHERE id = :id", st=state.value, id=job_id)
+            t.event(job_id, "admitted")
 
     # ------------------------------------------------------------------------- workers
 
@@ -498,6 +522,124 @@ class PostgresOrchestrator:
         with self._txn() as t:
             return self._expire(t)
 
+    # ------------------------------------------------------------------- questions
+
+    def ask(self, lease: Lease, ask: Ask) -> str:
+        with self._holding(lease) as (t, job_id, image, _):
+            question_id = uuid.uuid4().hex
+            t.run(
+                "UPDATE {s}.questions SET state = 'withdrawn' WHERE job_id = :j "
+                "AND image_idx = :i AND key = :k AND state = 'open'",
+                j=job_id,
+                i=image,
+                k=ask.key,
+            )
+            t.run(
+                "INSERT INTO {s}.questions (id, job_id, image_idx, key, text, options, "
+                "suggestion, evidence, free, asked_at, state) VALUES (:id, :j, :i, :k, :text, "
+                "CAST(:o AS text[]), :sug, :ev, :free, :at, 'open')",
+                id=question_id,
+                j=job_id,
+                i=image,
+                k=ask.key,
+                text=ask.text,
+                o=list(ask.options),
+                sug=ask.suggestion,
+                ev=ask.evidence,
+                free=ask.free,
+                at=self._wall(),
+            )
+            # Back in its place in the queue, this try not counted: nothing went wrong.
+            t.run(
+                "UPDATE {s}.tasks SET state = 'ready', worker = '', progress = 0, "
+                "attempts = attempts - 1 WHERE id = :id",
+                id=lease.task_id,
+            )
+            name = t.one(
+                "UPDATE {s}.images SET message = :m, state = CASE WHEN state = 'paused' "
+                "THEN 'paused' ELSE 'needs-input' END WHERE job_id = :j AND idx = :i "
+                "RETURNING name",
+                m=f"needs your input: {ask.text}",
+                j=job_id,
+                i=image,
+            )
+            t.event(job_id, f"{name}: asked ({ask.key}): {ask.text}")
+            self._admit(t)  # the job may now wait only on answers, and free its slot
+            return question_id
+
+    def answer(self, job_id: str, question_id: str, answer: str, by: str) -> None:
+        with self._txn() as t:
+            rows = t.run(
+                "SELECT q.image_idx, " + _ASK_COLUMNS + ", q.state, i.name "
+                "FROM {s}.questions q JOIN {s}.images i ON i.job_id = q.job_id "
+                "AND i.idx = q.image_idx WHERE q.job_id = :j AND q.id = :id FOR UPDATE",
+                j=job_id,
+                id=question_id,
+            )
+            if not rows:
+                self._job(t, job_id)  # an unknown job says so
+                raise UnknownJobError(f"job {job_id} has no question {question_id}")
+            image, *asked, state, name = rows[0]
+            if state != QuestionState.OPEN.value:
+                raise JobStateError(f"question {question_id} is {state}")
+            ask = _ask(*asked)
+            ask.check_answer(answer)
+            key = ask.key
+            t.run(
+                "UPDATE {s}.questions SET state = 'answered', answer = :a, answered_by = :b "
+                "WHERE id = :id",
+                a=answer,
+                b=by,
+                id=question_id,
+            )
+            t.event(job_id, f"{name}: {key} answered {answer!r} by {by}")
+            t.run(
+                "UPDATE {s}.images i SET message = '', state = CASE WHEN EXISTS "
+                "(SELECT 1 FROM {s}.tasks tk WHERE tk.job_id = i.job_id AND tk.image_idx = i.idx "
+                "AND tk.state IN ('leased', 'done')) THEN 'running' ELSE 'waiting' END "
+                "WHERE i.job_id = :j AND i.idx = :i AND i.state = 'needs-input' AND NOT EXISTS "
+                "(SELECT 1 FROM {s}.questions q WHERE q.job_id = i.job_id "
+                "AND q.image_idx = i.idx AND q.state = 'open')",
+                j=job_id,
+                i=image,
+            )
+
+    def answers(self, job_id: str, image: str) -> dict[str, str]:
+        with self._txn(write=False) as t:
+            self._job_exists(t, job_id)
+            idx, _ = self._image(t, job_id, image)
+            rows = t.run(
+                "SELECT key, answer FROM {s}.questions WHERE job_id = :j AND image_idx = :i "
+                "AND state = 'answered' ORDER BY seq",
+                j=job_id,
+                i=idx,
+            )
+            return {str(k): str(a) for k, a in rows}
+
+    def questions(self, job_id: str | None = None, *, open_only: bool = True) -> list[Question]:
+        with self._txn(write=False) as t:
+            if job_id is not None:
+                self._job_exists(t, job_id)
+            rows = t.run(
+                "SELECT q.id, q.job_id, j.owner, i.name, " + _ASK_COLUMNS + ", "
+                "q.asked_at, q.state, q.answer, q.answered_by "
+                "FROM {s}.questions q JOIN {s}.jobs j ON j.id = q.job_id "
+                "JOIN {s}.images i ON i.job_id = q.job_id AND i.idx = q.image_idx "
+                "WHERE (CAST(:j AS text) IS NULL OR q.job_id = :j) "
+                "AND (NOT :open OR q.state = 'open') ORDER BY q.asked_at, j.seq, q.seq",
+                j=job_id,
+                open=open_only,
+            )
+            return [
+                Question(qid, jid, owner, image, _ask(*asked), at, QuestionState(state), answer, by)
+                for qid, jid, owner, image, *asked, at, state, answer, by in rows
+            ]
+
+    @staticmethod
+    def _job_exists(t: _Txn, job_id: str) -> None:
+        if not t.run("SELECT 1 FROM {s}.jobs WHERE id = :id", id=job_id):
+            raise UnknownJobError(f"no job {job_id}")
+
     def _expire(self, t: _Txn) -> list[str]:
         out = []
         rows = t.run(
@@ -550,12 +692,19 @@ class PostgresOrchestrator:
             j=job_id,
             i=image,
         )
+        if state is not ImageState.SUCCEEDED:  # a succeeding image has no open question
+            t.run(
+                "UPDATE {s}.questions SET state = 'withdrawn' WHERE job_id = :j "
+                "AND image_idx = :i AND state = 'open'",
+                j=job_id,
+                i=image,
+            )
         if state is not ImageState.SUCCEEDED:
             t.event(job_id, f"{name}: {why}")
         _release(t, job_id)  # an image that ends no longer holds the others back
-        open_images = t.one(
-            "SELECT count(*) FROM {s}.images WHERE job_id = :j "
-            "AND state NOT IN ('stopped', 'succeeded', 'failed')",
+        ((open_images, asking),) = t.run(
+            "SELECT count(*), count(*) FILTER (WHERE state = 'needs-input') FROM {s}.images "
+            "WHERE job_id = :j AND state NOT IN ('stopped', 'succeeded', 'failed')",
             j=job_id,
         )
         if open_images == 0 and t.run(
@@ -564,6 +713,8 @@ class PostgresOrchestrator:
             j=job_id,
         ):
             t.event(job_id, "done")
+            self._admit(t)
+        elif open_images and asking == open_images:  # the rest wait for the user: a free slot
             self._admit(t)
 
     # ------------------------------------------------------------------------- control
@@ -607,11 +758,18 @@ class PostgresOrchestrator:
                     j=job_id,
                     i=idx,
                 )
-                new = (
-                    ImageState.PAUSED
-                    if paused
-                    else (ImageState.RUNNING if running else ImageState.WAITING)
+                asking = not paused and t.run(
+                    "SELECT 1 FROM {s}.questions WHERE job_id = :j AND image_idx = :i "
+                    "AND state = 'open' LIMIT 1",
+                    j=job_id,
+                    i=idx,
                 )
+                if paused:
+                    new = ImageState.PAUSED
+                elif asking:  # still waiting for the user
+                    new = ImageState.ASKING
+                else:
+                    new = ImageState.RUNNING if running else ImageState.WAITING
                 t.run(
                     "UPDATE {s}.images SET state = :st WHERE job_id = :j AND idx = :i",
                     st=new.value,
@@ -619,6 +777,8 @@ class PostgresOrchestrator:
                     i=idx,
                 )
                 t.event(job_id, f"{name}: {verb}")
+                if new is ImageState.ASKING:  # the job may now wait only on answers
+                    self._admit(t)
                 return
             t.run(
                 "UPDATE {s}.jobs SET paused = :p, state = CASE WHEN state = 'queued' "
@@ -725,6 +885,16 @@ class PostgresOrchestrator:
             active = [row[0] for row in rows if row[2] in _ACTIVE]  # in order: their places
             places = {job_id: n for n, job_id in enumerate(active)}
             return _statuses(t, rows, places)
+
+
+#: A question's Ask, as :func:`_ask` reads it back.
+_ASK_COLUMNS: Final = "q.key, q.text, q.options, q.suggestion, q.evidence, q.free"
+
+
+def _ask(*row: Any) -> Ask:
+    """The Ask of :data:`_ASK_COLUMNS`."""
+    key, text, options, suggestion, evidence, free = row
+    return Ask(key, text, tuple(options or ()), suggestion, evidence, free)
 
 
 def close_quietly(conn: pg8000.native.Connection) -> None:

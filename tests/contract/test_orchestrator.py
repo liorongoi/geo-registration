@@ -16,6 +16,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from georeg.jobs import (
+    Ask,
     ImageSpec,
     ImageState,
     JobSpec,
@@ -24,7 +25,9 @@ from georeg.jobs import (
     Lease,
     LeaseLostError,
     MemoryOrchestrator,
+    NeedsAnswerError,
     Orchestrator,
+    QuestionState,
     Resource,
     StageSpec,
     TaskContext,
@@ -282,6 +285,47 @@ def test_only_max_admitted_jobs_run(make: Factory, clock: Clock) -> None:
     assert q.status(ids[2]).state is JobState.RUNNING
     third = take(q, "c3", CPU)
     assert third.job_id == ids[2]
+
+
+def test_a_job_waiting_only_on_answers_frees_its_slot(make: Factory, clock: Clock) -> None:
+    """Lior, 13 Dec: a job whose every image left asks the user gives its slot to the next
+    job; once answered it carries on at once."""
+    q = make(max_admitted=1, clock=clock)
+    two, other = q.submit(job(scene("a"), scene("b"))), q.submit(job(scene("c")))
+    a = take(q, "c1", CPU)
+    qa = q.ask(a, BANDS)
+    assert q.status(other).state is JobState.QUEUED  # b can still run: the slot is held
+    b = take(q, "c1", CPU)
+    assert b.image == "b"
+    q.ask(b, BANDS)
+    assert q.status(other).state is JobState.RUNNING  # both ask: the slot is free
+    assert take(q, "c2", CPU).job_id == other
+    q.answer(two, qa, "3,2,1", "ana")
+    assert q.status(two).state is JobState.RUNNING
+    assert take(q, "c3", CPU).image == "a"  # answered, it runs beside the other job
+
+
+def test_a_job_whose_last_running_image_ends_while_one_asks_frees_its_slot(
+    make: Factory, clock: Clock
+) -> None:
+    q = make(max_admitted=1, clock=clock)
+    first = q.submit(job(scene("a"), image("b", ("ingest", CPU, 1))))
+    other = q.submit(job(scene("c")))
+    q.ask(take(q, "c1", CPU), BANDS)
+    q.complete(take(q, "c1", CPU))  # b succeeds: only a, asking, is left
+    assert q.status(first).images[1].state is ImageState.SUCCEEDED
+    assert q.status(other).state is JobState.RUNNING
+
+
+def test_resuming_an_asking_image_frees_the_slot(make: Factory, clock: Clock) -> None:
+    q = make(max_admitted=1, clock=clock)
+    first, other = q.submit(job(scene("a"))), q.submit(job(scene("c")))
+    lease = take(q, "c1", CPU)
+    q.pause(first, "a")
+    q.ask(lease, BANDS)  # a user's pause stands: the slot is held
+    assert q.status(other).state is JobState.QUEUED
+    q.resume(first, "a")
+    assert q.status(other).state is JobState.RUNNING
 
 
 # ------------------------------------------------------------------- leases (FR-JOB-007)
@@ -672,6 +716,157 @@ def test_invariants_under_any_sequence(make: Factory, ops: list[tuple[str, int]]
             assert 0.0 <= s.progress <= 1.0
 
 
+# ------------------------------------------------------------ ask, don't guess
+
+BANDS = Ask("bands", "Which bands are red, green and blue?", ("3,2,1", "1,2,3"), "3,2,1",
+            evidence='{"bands": 4}')  # fmt: skip
+
+
+def test_a_question_holds_only_its_image(q: Orchestrator) -> None:
+    """FR-ASK-001/002: the asking image waits; the job's other images run on."""
+    jid = q.submit(job(scene("a"), scene("b")))
+    lease = take(q, "c1", CPU)
+    qid = q.ask(lease, BANDS)
+    a, b = q.status(jid).images
+    assert (a.state, a.message) == (ImageState.ASKING, f"needs your input: {BANDS.text}")
+    assert b.state is ImageState.WAITING
+    assert take(q, "c1", CPU).image == "b"  # a's ingest is not handed out
+    assert q.claim("c2", CPU) is None
+    (asked,) = q.questions()
+    assert (asked.id, asked.job_id, asked.owner, asked.image) == (qid, jid, "ana", "a")
+    assert (asked.ask, asked.state) == (BANDS, QuestionState.OPEN)
+    assert q.questions(jid) == [asked]
+    assert q.answers(jid, "a") == {}
+
+    q.answer(jid, qid, "3,2,1", "ana")
+    again = take(q, "c2", CPU)
+    assert (again.image, again.kind, again.attempt) == ("a", "ingest", 1)  # try not counted
+    assert q.answers(jid, "a") == {"bands": "3,2,1"}
+    assert q.questions() == []
+    (done,) = q.questions(open_only=False)
+    assert (done.state, done.answer, done.answered_by) == (QuestionState.ANSWERED, "3,2,1", "ana")
+    events = q.status(jid).events
+    assert f"a: asked (bands): {BANDS.text}" in events
+    assert "a: bands answered '3,2,1' by ana" in events
+
+
+def test_answers_are_checked(q: Orchestrator) -> None:
+    jid = q.submit(job(scene("a")))
+    qid = q.ask(take(q, "c1", CPU), BANDS)
+    with pytest.raises(ValueError, match="one of"):
+        q.answer(jid, qid, "4,3,2", "ana")
+    with pytest.raises(UnknownJobError):
+        q.answer(jid, "no-such-question", "3,2,1", "ana")
+    with pytest.raises(UnknownJobError):
+        q.answer("no-such-job", qid, "3,2,1", "ana")
+    with pytest.raises(UnknownJobError):
+        q.questions("no-such-job")
+    with pytest.raises(UnknownJobError):
+        q.answers(jid, "no-such-image")
+    q.answer(jid, qid, "1,2,3", "ben")
+    with pytest.raises(JobStateError, match="answered"):
+        q.answer(jid, qid, "3,2,1", "ana")
+    free = q.ask(take(q, "c1", CPU), Ask("crs", "Which CRS?"))  # no options: any text
+    q.answer(jid, free, "EPSG:2039", "ana")
+    usual = dataclasses.replace(BANDS, key="rgb", free=True)  # the options, or any text
+    other = q.ask(take(q, "c1", CPU), usual)
+    assert q.questions(jid)[0].ask == usual
+    q.answer(jid, other, "5,3,2", "ana")
+    assert q.answers(jid, "a") == {"bands": "1,2,3", "crs": "EPSG:2039", "rgb": "5,3,2"}
+
+
+def test_asking_again_replaces_the_open_question(q: Orchestrator) -> None:
+    jid = q.submit(job(scene("a", tiles=2)))
+    q.complete(take(q, "c1", CPU))
+    m1, m2 = take(q, "g1", GPU), take(q, "g2", GPU)
+    first = q.ask(m1, BANDS)
+    second = q.ask(m2, dataclasses.replace(BANDS, text="And now?"))  # a sibling, same key
+    states = {x.id: x.state for x in q.questions(jid, open_only=False)}
+    assert states == {first: QuestionState.WITHDRAWN, second: QuestionState.OPEN}
+    q.answer(jid, second, "1,2,3", "ana")
+    assert q.status(jid).images[0].state is ImageState.RUNNING
+    third = q.ask(take(q, "g1", GPU), BANDS)  # the answer did not do: asked once more
+    q.answer(jid, third, "3,2,1", "ana")
+    assert q.answers(jid, "a") == {"bands": "3,2,1"}  # the latest answer
+
+
+def test_an_image_that_ends_withdraws_its_questions(q: Orchestrator) -> None:
+    jid = q.submit(job(scene("a"), scene("b")))
+    qa = q.ask(take(q, "c1", CPU), BANDS)
+    qb = q.ask(take(q, "c1", CPU), BANDS)
+    q.stop(jid, "a")
+    assert [x.id for x in q.questions()] == [qb]
+    with pytest.raises(JobStateError, match="withdrawn"):
+        q.answer(jid, qa, "3,2,1", "ana")
+    q.stop(jid)
+    assert q.questions() == []
+    q.rerun(jid)
+    assert q.status(jid).images[0].state is ImageState.WAITING
+    q.delete(jid)
+    assert q.questions(open_only=False) == []
+
+
+def test_a_pause_while_asking_stands(q: Orchestrator) -> None:
+    jid = q.submit(job(scene("a")))
+    qid = q.ask(take(q, "c1", CPU), BANDS)
+    q.pause(jid, "a")
+    q.resume(jid, "a")
+    assert q.status(jid).images[0].state is ImageState.ASKING  # still waiting for the user
+    q.pause(jid, "a")
+    q.answer(jid, qid, "3,2,1", "ana")
+    assert q.status(jid).images[0].state is ImageState.PAUSED  # the user's pause stands
+    assert q.claim("c1", CPU) is None
+    q.resume(jid, "a")
+    assert q.status(jid).images[0].state is ImageState.WAITING
+    assert take(q, "c1", CPU).image == "a"
+
+
+def test_a_task_asked_while_paused_waits_for_both(q: Orchestrator) -> None:
+    jid = q.submit(job(scene("a", tiles=2)))
+    q.complete(take(q, "c1", CPU))
+    m1, m2 = take(q, "g1", GPU), take(q, "g2", GPU)
+    q.pause(jid, "a")
+    qid = q.ask(m1, BANDS)
+    assert q.status(jid).images[0].state is ImageState.PAUSED
+    q.complete(m2)  # its sibling finishes
+    q.resume(jid, "a")
+    assert q.status(jid).images[0].state is ImageState.ASKING
+    q.answer(jid, qid, "3,2,1", "ana")
+    assert q.status(jid).images[0].state is ImageState.RUNNING  # it has done tasks
+    assert take(q, "g1", GPU).index == m1.index
+
+
+def test_only_the_holder_asks(q: Orchestrator, clock: Clock) -> None:
+    q.submit(job(scene("a")))
+    lease = take(q, "c1", CPU)
+    with pytest.raises(LeaseLostError):
+        q.ask(dataclasses.replace(lease, worker="c2"), BANDS)
+    clock.now += LEASE_S + 1
+    with pytest.raises(LeaseLostError):
+        q.ask(lease, BANDS)
+
+
+def test_questions_are_bounded() -> None:
+    with pytest.raises(ValueError, match="key"):
+        Ask("", "Which?")
+    with pytest.raises(ValueError, match="text"):
+        Ask("k", "")
+    with pytest.raises(ValueError, match="suggestion"):
+        Ask("k", "Which?", ("a", "b"), "c")
+    with pytest.raises(ValueError, match="differ"):
+        Ask("k", "Which?", ("a", "a"))
+    with pytest.raises(ValueError, match="evidence"):
+        Ask("k", "Which?", evidence="x" * (64 * 1024 + 1))
+    with pytest.raises(ValueError, match="options"):
+        Ask("k", "Which?", tuple(str(i) for i in range(21)))
+    with pytest.raises(ValueError, match="option"):
+        Ask("k", "Which?", ("",))
+    with pytest.raises(ValueError, match="suggestion"):
+        Ask("k", "Which?", (), "x" * 301)
+    with pytest.raises(ValueError, match="answer"):
+        Ask("k", "Which?").check_answer("")
+
+
 # ------------------------------------------------------------------- the worker loop
 
 
@@ -711,3 +906,26 @@ def test_a_worker_drops_a_stopped_task(make: Factory) -> None:
     assert w.run_once()
     w.close()
     assert q.status(jid).state is JobState.STOPPED
+
+
+def test_a_worker_asks_and_reads_the_answer(make: Factory) -> None:
+    """FR-ASK-001: a handler that cannot go on asks; once answered, it reads the answer."""
+    q = make()
+    jid = q.submit(job(image("x", ("ingest", CPU, 1))))
+    seen: list[str | None] = []
+
+    def handler(ctx: TaskContext) -> None:
+        bands = ctx.answer("bands")
+        seen.append(bands)
+        if bands is None:
+            raise NeedsAnswerError(BANDS)
+
+    w = Worker(q, "cpu1", CPU, {"ingest": handler})
+    assert w.run_once()
+    assert not w.run_once()  # the image waits for the user
+    (asked,) = q.questions(jid)
+    q.answer(jid, asked.id, "3,2,1", "ana")
+    assert w.run_once()
+    w.close()
+    assert seen == [None, "3,2,1"]
+    assert q.status(jid).state is JobState.DONE
