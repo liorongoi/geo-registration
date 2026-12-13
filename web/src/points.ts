@@ -58,9 +58,12 @@ export function groundXY(corners: [number, number][], size: number, lon: number,
   return { x: ((dx * by - dy * bx) / det) * size, y: ((ax * dy - ay * dx) / det) * size };
 }
 
-/** A point from a row of a GCP file, as text; null when the row is unusable. */
-export function fromFile(row: Record<keyof GcpRow, string>): EditPoint | null {
+/** A point from a row of a GCP file, as text; kept even when unusable (no id, say), so
+ *  the operator can mend it rather than lose it on the next save. */
+export function fromFile(row: Record<keyof GcpRow, string>): EditPoint {
   const n = (s: string) => (s.trim() === "" ? NaN : Number(s));
+  const word = (s: string) => s.trim().toLowerCase(); // as georeg.gcp reads source and use
+  const use = word(row.use);
   const p: EditPoint = {
     key: newKey(),
     id: row.id,
@@ -70,9 +73,9 @@ export function fromFile(row: Record<keyof GcpRow, string>): EditPoint | null {
     lon: n(row.lon),
     lat: n(row.lat),
     height: row.height.trim() ? n(row.height) : null,
-    source: row.source === "gnss" ? "gnss" : "orthophoto",
+    source: word(row.source) === "gnss" ? "gnss" : "orthophoto",
     accuracy_m: n(row.accuracy_m) || 1,
-    use: row.use === "check" || row.use === "off" ? row.use : "control",
+    use: use === "check" || use === "off" ? use : "control",
     source_name: row.source_name,
     inImage: false,
     onGround: false,
@@ -80,7 +83,7 @@ export function fromFile(row: Record<keyof GcpRow, string>): EditPoint | null {
   };
   p.inImage = Number.isFinite(p.line) && Number.isFinite(p.sample);
   p.onGround = Number.isFinite(p.lon) && Number.isFinite(p.lat);
-  return p.id ? p : null;
+  return p;
 }
 
 /** Library proposals as points to confirm; ids are the library names, made unique. */
@@ -125,8 +128,11 @@ export function withResults(points: EditPoint[], qa: QaSummary): EditPoint[] {
 /** What keeps the points from being saved, as message keys with a count. */
 export function blockers(
   points: EditPoint[],
-): { key: "pts.unconfirmed" | "pts.unplaced" | "pts.twice"; n: number }[] {
-  const out: { key: "pts.unconfirmed" | "pts.unplaced" | "pts.twice"; n: number }[] = [];
+): { key: "pts.unconfirmed" | "pts.unplaced" | "pts.twice" | "pts.noId"; n: number }[] {
+  const out: {
+    key: "pts.unconfirmed" | "pts.unplaced" | "pts.twice" | "pts.noId";
+    n: number;
+  }[] = [];
   const unconfirmed = points.filter((p) => p.proposed).length;
   if (unconfirmed) out.push({ key: "pts.unconfirmed", n: unconfirmed });
   const unplaced = points.filter((p) => !p.proposed && (!p.inImage || !p.onGround)).length;
@@ -139,6 +145,8 @@ export function blockers(
     seen.add(k);
   }
   if (twice) out.push({ key: "pts.twice", n: twice });
+  const noId = points.filter((p) => !p.id.trim()).length;
+  if (noId) out.push({ key: "pts.noId", n: noId });
   return out;
 }
 

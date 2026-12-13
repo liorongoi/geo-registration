@@ -157,6 +157,7 @@
   "pts.unconfirmed": "Proposed, to confirm: {n}. Click each one in the image",
   "pts.unplaced": "Still to place in the image or on the orthophoto: {n}",
   "pts.twice": "Names used twice in one image: {n}",
+  "pts.noId": "Points without a name: {n}",
   "pts.addHint": "Click the map near the point, then click it exactly in the image and on the orthophoto",
   "pts.pickFirst": "Pick a point in the table, or add one, first",
   "pts.proposed": "Library points proposed where the RPC puts them: {n}. Click each one exactly in the image to confirm it",

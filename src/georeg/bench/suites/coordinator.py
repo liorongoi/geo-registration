@@ -339,3 +339,85 @@ def image_chip(ctx: BenchContext) -> Workload:
         tmp.cleanup()
 
     return Workload(run, items=calls, unit="requests", close=done, params={"side": side})
+
+
+@register(
+    "coordinator.ortho_chip",
+    "GET /chips/ortho: a 256 px view of a 4,000 px RGB orthophoto, through the HTTP app.",
+)
+def ortho_chip(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+    import rasterio  # noqa: PLC0415
+    import rasterio.warp  # noqa: PLC0415
+    from fastapi.testclient import TestClient  # noqa: PLC0415 (server-side only)
+    from rasterio.transform import from_origin  # noqa: PLC0415
+
+    from georeg.coordinator.api import create_app  # noqa: PLC0415
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+
+    side = 1000 if ctx.quick else 4000
+    calls = 5 if ctx.quick else 40
+    tmp = tempfile.TemporaryDirectory()
+    pixels = np.random.default_rng(7).integers(0, 255, (3, side, side), dtype=np.uint8)
+    with rasterio.open(Path(tmp.name) / "ortho.tif", "w", driver="GTiff", width=side,
+                       height=side, count=3, dtype="uint8", crs="EPSG:32636",
+                       transform=from_origin(700000.0, 3520000.0, 0.5, 0.5)) as dst:  # fmt: skip
+        dst.write(pixels)
+    roots = StorageRoots({"inputs": tmp.name})
+    client = TestClient(create_app(MemoryOrchestrator(), roots), base_url="http://127.0.0.1:8000")
+    east, north = np.random.default_rng(8).uniform(150, side * 0.5 - 150, (2, calls))
+    lons, lats = rasterio.warp.transform(
+        "EPSG:32636", "EPSG:4326", list(700000.0 + east), list(3520000.0 - north)
+    )
+
+    def run() -> object:
+        for lon, lat in zip(lons, lats, strict=True):
+            at = {"path": "inputs:ortho.tif", "lon": lon, "lat": lat}
+            client.get("/chips/ortho", params=at).raise_for_status()
+        return calls
+
+    def done() -> None:
+        client.close()
+        tmp.cleanup()
+
+    return Workload(run, items=calls, unit="requests", close=done, params={"side": side})
+
+
+@register(
+    "coordinator.locate",
+    "GET /locate: where an image's RPC puts a ground point, through the HTTP app.",
+)
+def locate(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+    from fastapi.testclient import TestClient  # noqa: PLC0415 (server-side only)
+
+    from georeg.coordinator.api import create_app  # noqa: PLC0415
+    from georeg.geometry.synthetic import open_rpc_image, scene_model  # noqa: PLC0415
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+
+    calls = 5 if ctx.quick else 100
+    model = scene_model()
+    tmp = tempfile.TemporaryDirectory()
+    open_rpc_image(Path(tmp.name) / "scene.tif", model, np.zeros((1, 64, 64), np.uint8)).close()
+    roots = StorageRoots({"inputs": tmp.name})
+    client = TestClient(create_app(MemoryOrchestrator(), roots), base_url="http://127.0.0.1:8000")
+    lines, samples = np.random.default_rng(8).uniform(0, 1000, (2, calls))
+    ground = model.image_to_ground(lines, samples, model.height_off)
+
+    def run() -> object:
+        for lon, lat in zip(ground.lon.tolist(), ground.lat.tolist(), strict=True):
+            at: dict[str, str | float] = {"path": "inputs:scene.tif", "lon": lon, "lat": lat}
+            client.get("/locate", params=at).raise_for_status()
+        return calls
+
+    def done() -> None:
+        client.close()
+        tmp.cleanup()
+
+    return Workload(run, items=calls, unit="requests", close=done, params={"calls": calls})

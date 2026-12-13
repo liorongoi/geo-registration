@@ -156,3 +156,25 @@ def test_a_runs_qa_file_gives_the_points_residuals(client: TestClient, share: Pa
     (share / "notes_qa.json").write_text("[1, 2]")
     assert client.get("/qa", params={"path": "in:notes_qa.json"}).status_code == 422
     assert client.get("/qa", params={"path": "in:raw.tif"}).status_code == 422
+
+
+def test_a_file_in_map_coordinates_loads_as_lon_lat(share: Path) -> None:
+    path = share / "gcps" / "survey.csv"
+    path.write_text("id,image,line,sample,x,y,epsg,accuracy_m\n"
+                    "S1,raw,1,2,700050,3519950,32636,0.1\n"
+                    "S2,raw,1,2,,,,0.1\n", encoding="utf-8")  # fmt: skip
+    [lon], [lat] = rasterio.warp.transform("EPSG:32636", "EPSG:4326", [700050.0], [3519950.0])
+    s1, s2 = load(path)
+    assert (float(s1["lon"]), float(s1["lat"])) == pytest.approx((lon, lat), abs=1e-9)
+    assert (s2["lon"], s2["lat"]) == ("", "")  # nothing to read: left for the operator
+
+
+def test_saving_never_replaces_a_file_that_is_not_a_gcp_file(share: Path) -> None:
+    other = share / "gcps" / "table.csv"
+    other.write_text("name,value\na,1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a GCP file"):
+        save(other, [_row("A")])
+    assert other.read_text(encoding="utf-8") == "name,value\na,1\n"
+    save(share / "gcps" / "points.csv", [_row("A")])
+    save(share / "gcps" / "points.csv", [_row("B")])  # its own file it replaces
+    assert [r["id"] for r in load(share / "gcps" / "points.csv")] == ["B"]

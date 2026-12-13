@@ -137,7 +137,9 @@ export function App() {
             }
             draft={draft}
             setDraft={setDraft}
-            onSubmitted={() =>
+            onSubmitted={() => {
+              setPoints([]); // the draft's GCP file goes with the mission sent
+              setSelected(undefined);
               setDraft((d) => ({
                 ...emptyDraft(d.owner),
                 dem: d.dem,
@@ -145,8 +147,8 @@ export function App() {
                 output: d.output,
                 target: d.target,
                 vendorCe90: d.vendorCe90,
-              }))
-            }
+              }));
+            }}
           />
         </section>
         <section className={`pane map${editing ? " editing" : ""}`} aria-label={t("map.title")}>

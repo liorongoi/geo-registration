@@ -112,6 +112,7 @@ function pinStyle(f: FeatureLike): Style {
         ...AOI_LABEL,
       }),
     });
+    if (pinStyles.size > 2000) pinStyles.clear(); // names change as they are typed
     pinStyles.set(key, s);
   }
   return s;

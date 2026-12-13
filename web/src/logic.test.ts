@@ -266,7 +266,14 @@ describe("the point editor", () => {
       onGround: true,
     });
     const b = fromFile({ ...row, id: "B", line: "" });
-    expect(b?.inImage).toBe(false);
+    expect(b.inImage).toBe(false);
+    // as the run reads them: case and spaces aside; a row with no id is kept to mend
+    expect(fromFile({ ...row, source: " GNSS", use: "Off " })).toMatchObject({
+      source: "gnss",
+      use: "off",
+    });
+    const nameless = fromFile({ ...row, id: "" });
+    expect(blockers([nameless])).toEqual([{ key: "pts.noId", n: 1 }]);
     const proposed = fromProposals(
       [
         {

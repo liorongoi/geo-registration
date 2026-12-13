@@ -163,7 +163,7 @@ export function PointEditor(p: Props) {
     if (!p.file || loadedFile.current === p.file || points.length) return;
     loadedFile.current = p.file;
     pointApi.load(p.file).then(
-      (rows) => setPoints(() => rows.map(fromFile).filter((q): q is EditPoint => !!q)),
+      (rows) => setPoints(() => rows.map(fromFile)),
       (e: unknown) => setError(why(e)),
     );
   }, [p.file, points.length, setPoints]);
@@ -207,7 +207,14 @@ export function PointEditor(p: Props) {
   // A map click brings both views there; the image's through its RPC.
   useEffect(() => {
     if (!spot || !current) return;
-    pointApi.locate(current, spot.lon, spot.lat).then(setImgAt, (e: unknown) => setError(why(e)));
+    let live = true; // a later click, or another image, wins over a late answer
+    pointApi.locate(current, spot.lon, spot.lat).then(
+      (at) => live && setImgAt(at),
+      (e: unknown) => live && setError(why(e)),
+    );
+    return () => {
+      live = false;
+    };
   }, [spot, current]);
 
   const goTo = (q: EditPoint) => {
@@ -275,7 +282,7 @@ export function PointEditor(p: Props) {
     try {
       if (kind === "gcp") {
         const rows = await pointApi.load(path);
-        setPoints(() => rows.map(fromFile).filter((q): q is EditPoint => !!q));
+        setPoints(() => rows.map(fromFile));
         p.onSaved(path);
       } else {
         const qa = await pointApi.qa(path);
@@ -488,11 +495,13 @@ export function PointEditor(p: Props) {
                           type="number"
                           min={0.01}
                           step={0.1}
-                          value={q.accuracy_m}
+                          defaultValue={q.accuracy_m}
                           aria-label={t("pts.accuracy")}
-                          onChange={(e) =>
-                            change(q.key, { accuracy_m: Number(e.target.value) || 1 })
-                          }
+                          onChange={(e) => {
+                            // uncontrolled, so "0.5" can be typed through "0" and "0."
+                            const v = e.target.valueAsNumber;
+                            if (v > 0) change(q.key, { accuracy_m: v });
+                          }}
                         />
                       </td>
                       <td>

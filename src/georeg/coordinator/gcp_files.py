@@ -13,9 +13,10 @@ import io
 from pathlib import Path
 from typing import Annotated, Final, Literal
 
+import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
-from georeg.gcp import COLUMNS, ID_LENGTH, MAX_ROWS, Source, parse_gcps
+from georeg.gcp import COLUMNS, ID_LENGTH, MAX_ROWS, Source, _to_wgs84, parse_gcps
 from georeg.gcp_proposals import _safe
 from georeg.qa.report import atomic_write
 
@@ -68,13 +69,39 @@ def save(path: Path, rows: list[GcpRow]) -> None:
         raise ValueError("its folder does not exist")
     if path.exists() and not path.is_file():
         raise ValueError("that name is taken by a folder")
+    if path.exists() and not _is_gcp_file(path):
+        raise ValueError(f"{path.name} is not a GCP file: choose another name")
     text = gcp_csv(rows)
     atomic_write(path, lambda p: p.write_text(text, encoding="utf-8"))
 
 
+def _is_gcp_file(path: Path) -> bool:
+    """Whether ``path`` starts with a GCP file's header, so saving may replace it."""
+    try:
+        with path.open(newline="", encoding="utf-8-sig") as f:
+            header = next(csv.reader(f), [])
+    except (OSError, UnicodeDecodeError, csv.Error):
+        return False
+    return {"id", "image", "line", "sample"} <= {h.strip() for h in header}
+
+
+def _as_lon_lat(row: dict[str, str]) -> dict[str, str]:
+    """``row`` with a position given as x, y and epsg read as lon and lat; unchanged if it
+    has lon or lat, or its x, y and epsg do not make a position."""
+    if row["lon"].strip() or row["lat"].strip():
+        return row
+    try:
+        x, y, epsg = (float(row.get(k) or "") for k in ("x", "y", "epsg"))
+        lon, lat = _to_wgs84(np.array([x]), np.array([y]), int(epsg))
+    except ValueError:
+        return row
+    return {**row, "lon": repr(float(lon[0])), "lat": repr(float(lat[0]))}
+
+
 def load(path: Path) -> list[dict[str, str]]:
     """The rows of the GCP file ``path``, as text by column, unchecked: the editor shows a
-    file the run would refuse, so the operator can mend it."""
+    file the run would refuse, so the operator can mend it. A position given as x, y and
+    epsg comes back as lon and lat, as the run reads it."""
     if path.stat().st_size > MAX_FILE_BYTES:
         raise ValueError(f"{path.name} is over {MAX_FILE_BYTES // 1_000_000} MB")
     with path.open(newline="", encoding="utf-8-sig") as f:
@@ -82,5 +109,7 @@ def load(path: Path) -> list[dict[str, str]]:
         for row in csv.DictReader(f):
             if len(rows) >= min(MAX_EDITOR_ROWS, MAX_ROWS):
                 raise ValueError(f"{path.name} holds over {MAX_EDITOR_ROWS} points")
-            rows.append({k: (row.get(k) or "") for k in COLUMNS})
+            cells = {k: (row.get(k) or "") for k in (*COLUMNS, "x", "y", "epsg")}
+            ground = _as_lon_lat(cells)
+            rows.append({k: ground[k] for k in COLUMNS})
     return rows
