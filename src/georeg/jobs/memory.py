@@ -110,6 +110,12 @@ class _Job:
                 if q.image == image and q.state is QuestionState.OPEN]  # fmt: skip
 
 
+def _waits(job: _Job) -> bool:
+    """Whether the job waits only on the user's answers: every image not ended asks."""
+    left = [i.state for i in job.images if i.state not in IMAGE_ENDED]
+    return bool(left) and all(s is ImageState.ASKING for s in left)
+
+
 class MemoryOrchestrator:
     """See :class:`georeg.jobs.orchestrator.Orchestrator`. Thread-safe."""
 
@@ -169,10 +175,16 @@ class MemoryOrchestrator:
             return job.id
 
     def _admit(self) -> None:
-        for job in self._active[: self.max_admitted]:
-            if job.state is JobState.QUEUED:
-                job.state = JobState.PAUSED if job.paused else JobState.RUNNING
-                job.events.append("admitted")
+        """Admits queued jobs, in order, while fewer than max_admitted admitted jobs hold a
+        slot. A job waiting only on the user's answers holds none (Lior, 13 Dec): an
+        answered one carries on at once, even if that briefly runs one job more."""
+        queued = [j for j in self._active if j.state is JobState.QUEUED]
+        if not queued:
+            return
+        held = sum(1 for j in self._active if j.state is not JobState.QUEUED and not _waits(j))
+        for job in queued[: max(self.max_admitted - held, 0)]:
+            job.state = JobState.PAUSED if job.paused else JobState.RUNNING
+            job.events.append("admitted")
 
     # ------------------------------------------------------------------------- workers
 
@@ -185,7 +197,7 @@ class MemoryOrchestrator:
                 self._gpus.add(worker)
                 self._gpu_seen = now
             wanted = takes(resource, self._gpu_seen >= now - self.lease_s)
-            for job in self._active[: self.max_admitted]:
+            for job in self._active:
                 if job.state is not JobState.RUNNING:
                     continue
                 for image in job.images:
@@ -279,6 +291,8 @@ class MemoryOrchestrator:
                 image.state = ImageState.ASKING
             image.message = f"needs your input: {ask.text}"
             job.events.append(f"{name}: asked ({ask.key}): {ask.text}")
+            if _waits(job):
+                self._admit()
             return question.id
 
     def answer(self, job_id: str, question_id: str, answer: str, by: str) -> None:
@@ -402,6 +416,8 @@ class MemoryOrchestrator:
             job.events.append("done")
             self._active.remove(job)
             self._admit()
+        elif _waits(job):  # the rest only wait for the user: the job frees its slot
+            self._admit()
 
     # ------------------------------------------------------------------------- control
 
@@ -439,6 +455,8 @@ class MemoryOrchestrator:
                     image.state = ImageState.PAUSED
                 elif job.open_questions(name):  # still waiting for the user
                     image.state = ImageState.ASKING
+                    if _waits(job):
+                        self._admit()
                 else:
                     image.state = self._unpaused(image)
                 job.events.append(f"{name}: {verb}")

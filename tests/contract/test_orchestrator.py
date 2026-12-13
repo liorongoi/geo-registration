@@ -287,6 +287,47 @@ def test_only_max_admitted_jobs_run(make: Factory, clock: Clock) -> None:
     assert third.job_id == ids[2]
 
 
+def test_a_job_waiting_only_on_answers_frees_its_slot(make: Factory, clock: Clock) -> None:
+    """Lior, 13 Dec: a job whose every image left asks the user gives its slot to the next
+    job; once answered it carries on at once."""
+    q = make(max_admitted=1, clock=clock)
+    two, other = q.submit(job(scene("a"), scene("b"))), q.submit(job(scene("c")))
+    a = take(q, "c1", CPU)
+    qa = q.ask(a, BANDS)
+    assert q.status(other).state is JobState.QUEUED  # b can still run: the slot is held
+    b = take(q, "c1", CPU)
+    assert b.image == "b"
+    q.ask(b, BANDS)
+    assert q.status(other).state is JobState.RUNNING  # both ask: the slot is free
+    assert take(q, "c2", CPU).job_id == other
+    q.answer(two, qa, "3,2,1", "ana")
+    assert q.status(two).state is JobState.RUNNING
+    assert take(q, "c3", CPU).image == "a"  # answered, it runs beside the other job
+
+
+def test_a_job_whose_last_running_image_ends_while_one_asks_frees_its_slot(
+    make: Factory, clock: Clock
+) -> None:
+    q = make(max_admitted=1, clock=clock)
+    first = q.submit(job(scene("a"), image("b", ("ingest", CPU, 1))))
+    other = q.submit(job(scene("c")))
+    q.ask(take(q, "c1", CPU), BANDS)
+    q.complete(take(q, "c1", CPU))  # b succeeds: only a, asking, is left
+    assert q.status(first).images[1].state is ImageState.SUCCEEDED
+    assert q.status(other).state is JobState.RUNNING
+
+
+def test_resuming_an_asking_image_frees_the_slot(make: Factory, clock: Clock) -> None:
+    q = make(max_admitted=1, clock=clock)
+    first, other = q.submit(job(scene("a"))), q.submit(job(scene("c")))
+    lease = take(q, "c1", CPU)
+    q.pause(first, "a")
+    q.ask(lease, BANDS)  # a user's pause stands: the slot is held
+    assert q.status(other).state is JobState.QUEUED
+    q.resume(first, "a")
+    assert q.status(other).state is JobState.RUNNING
+
+
 # ------------------------------------------------------------------- leases (FR-JOB-007)
 
 

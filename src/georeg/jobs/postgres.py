@@ -201,6 +201,16 @@ _RENEW = (
 #: A GPU worker's renewal also notes it on line, at most _SEEN_EVERY times a lease.
 _RENEW_SEEN = "WITH seen AS (UPDATE {s}.workers SET last_seen = :now WHERE name = :w) "
 
+#: The queued jobs to admit, in order, into the slots that admitted jobs leave free; a job
+#: whose every image not ended asks the user (needs-input) holds none.
+_ADMIT = (
+    "SELECT id, paused FROM {s}.jobs WHERE state = 'queued' ORDER BY seq "
+    "LIMIT GREATEST(:n - (SELECT count(*) FROM {s}.jobs j WHERE j.state IN ('running', "
+    "'paused') AND NOT (EXISTS (SELECT 1 FROM {s}.images w WHERE w.job_id = j.id "
+    "AND w.state = 'needs-input') AND NOT EXISTS (SELECT 1 FROM {s}.images w "
+    "WHERE w.job_id = j.id AND w.state IN ('waiting', 'running', 'paused')))), 0)"
+)
+
 _POSITION = (
     "SELECT count(*) FROM {s}.jobs WHERE state IN ('queued', 'running', 'paused') AND seq < :seq"
 )
@@ -379,19 +389,12 @@ class PostgresOrchestrator:
             return job_id
 
     def _admit(self, t: _Txn) -> None:
-        rows = t.run(
-            "SELECT id, paused FROM {s}.jobs WHERE state IN ('queued', 'running', "
-            "'paused') ORDER BY seq LIMIT :n",
-            n=self.max_admitted,
-        )
+        """See :meth:`MemoryOrchestrator._admit`: a job waiting only on answers holds no slot."""
+        rows = t.run(_ADMIT, n=self.max_admitted)
         for job_id, paused in rows:
             state = JobState.PAUSED if paused else JobState.RUNNING
-            if t.run(
-                "UPDATE {s}.jobs SET state = :st WHERE id = :id AND state = 'queued' RETURNING id",
-                st=state.value,
-                id=job_id,
-            ):
-                t.event(job_id, "admitted")
+            t.run("UPDATE {s}.jobs SET state = :st WHERE id = :id", st=state.value, id=job_id)
+            t.event(job_id, "admitted")
 
     # ------------------------------------------------------------------------- workers
 
@@ -561,6 +564,7 @@ class PostgresOrchestrator:
                 i=image,
             )
             t.event(job_id, f"{name}: asked ({ask.key}): {ask.text}")
+            self._admit(t)  # the job may now wait only on answers, and free its slot
             return question_id
 
     def answer(self, job_id: str, question_id: str, answer: str, by: str) -> None:
@@ -698,9 +702,9 @@ class PostgresOrchestrator:
         if state is not ImageState.SUCCEEDED:
             t.event(job_id, f"{name}: {why}")
         _release(t, job_id)  # an image that ends no longer holds the others back
-        open_images = t.one(
-            "SELECT count(*) FROM {s}.images WHERE job_id = :j "
-            "AND state NOT IN ('stopped', 'succeeded', 'failed')",
+        ((open_images, asking),) = t.run(
+            "SELECT count(*), count(*) FILTER (WHERE state = 'needs-input') FROM {s}.images "
+            "WHERE job_id = :j AND state NOT IN ('stopped', 'succeeded', 'failed')",
             j=job_id,
         )
         if open_images == 0 and t.run(
@@ -709,6 +713,8 @@ class PostgresOrchestrator:
             j=job_id,
         ):
             t.event(job_id, "done")
+            self._admit(t)
+        elif open_images and asking == open_images:  # the rest wait for the user: a free slot
             self._admit(t)
 
     # ------------------------------------------------------------------------- control
@@ -771,6 +777,8 @@ class PostgresOrchestrator:
                     i=idx,
                 )
                 t.event(job_id, f"{name}: {verb}")
+                if new is ImageState.ASKING:  # the job may now wait only on answers
+                    self._admit(t)
                 return
             t.run(
                 "UPDATE {s}.jobs SET paused = :p, state = CASE WHEN state = 'queued' "
