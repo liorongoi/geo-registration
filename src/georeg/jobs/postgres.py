@@ -149,7 +149,6 @@ CREATE TABLE IF NOT EXISTS {s}.questions (
 );
 CREATE INDEX IF NOT EXISTS questions_by_image ON {s}.questions (job_id, image_idx, seq);
 CREATE INDEX IF NOT EXISTS questions_open ON {s}.questions (asked_at) WHERE state = 'open';
-CREATE INDEX IF NOT EXISTS questions_asked ON {s}.questions (asked_at);
 CREATE TABLE IF NOT EXISTS {s}.workers (
     name text PRIMARY KEY,
     resource text NOT NULL,
@@ -567,8 +566,7 @@ class PostgresOrchestrator:
     def answer(self, job_id: str, question_id: str, answer: str, by: str) -> None:
         with self._txn() as t:
             rows = t.run(
-                "SELECT q.image_idx, q.key, q.text, q.options, q.suggestion, q.free, q.state, "
-                "i.name "
+                "SELECT q.image_idx, " + _ASK_COLUMNS + ", q.state, i.name "
                 "FROM {s}.questions q JOIN {s}.images i ON i.job_id = q.job_id "
                 "AND i.idx = q.image_idx WHERE q.job_id = :j AND q.id = :id FOR UPDATE",
                 j=job_id,
@@ -577,10 +575,12 @@ class PostgresOrchestrator:
             if not rows:
                 self._job(t, job_id)  # an unknown job says so
                 raise UnknownJobError(f"job {job_id} has no question {question_id}")
-            image, key, text, options, suggestion, free, state, name = rows[0]
+            image, *asked, state, name = rows[0]
             if state != QuestionState.OPEN.value:
                 raise JobStateError(f"question {question_id} is {state}")
-            Ask(key, text, tuple(options or ()), suggestion, free=free).check_answer(answer)
+            ask = _ask(*asked)
+            ask.check_answer(answer)
+            key = ask.key
             t.run(
                 "UPDATE {s}.questions SET state = 'answered', answer = :a, answered_by = :b "
                 "WHERE id = :id",
@@ -617,8 +617,8 @@ class PostgresOrchestrator:
             if job_id is not None:
                 self._job_exists(t, job_id)
             rows = t.run(
-                "SELECT q.id, q.job_id, j.owner, i.name, q.key, q.text, q.options, "
-                "q.suggestion, q.evidence, q.free, q.asked_at, q.state, q.answer, q.answered_by "
+                "SELECT q.id, q.job_id, j.owner, i.name, " + _ASK_COLUMNS + ", "
+                "q.asked_at, q.state, q.answer, q.answered_by "
                 "FROM {s}.questions q JOIN {s}.jobs j ON j.id = q.job_id "
                 "JOIN {s}.images i ON i.job_id = q.job_id AND i.idx = q.image_idx "
                 "WHERE (CAST(:j AS text) IS NULL OR q.job_id = :j) "
@@ -627,11 +627,9 @@ class PostgresOrchestrator:
                 open=open_only,
             )
             return [
-                Question(qid, jid, owner, name, Ask(key, text, tuple(opts or ()), sug, ev, free),
-                         at, QuestionState(state), answer, by)
-                for qid, jid, owner, name, key, text, opts, sug, ev, free, at, state, answer, by
-                in rows
-            ]  # fmt: skip
+                Question(qid, jid, owner, image, _ask(*asked), at, QuestionState(state), answer, by)
+                for qid, jid, owner, image, *asked, at, state, answer, by in rows
+            ]
 
     @staticmethod
     def _job_exists(t: _Txn, job_id: str) -> None:
@@ -690,12 +688,13 @@ class PostgresOrchestrator:
             j=job_id,
             i=image,
         )
-        t.run(
-            "UPDATE {s}.questions SET state = 'withdrawn' WHERE job_id = :j "
-            "AND image_idx = :i AND state = 'open'",
-            j=job_id,
-            i=image,
-        )
+        if state is not ImageState.SUCCEEDED:  # a succeeding image has no open question
+            t.run(
+                "UPDATE {s}.questions SET state = 'withdrawn' WHERE job_id = :j "
+                "AND image_idx = :i AND state = 'open'",
+                j=job_id,
+                i=image,
+            )
         if state is not ImageState.SUCCEEDED:
             t.event(job_id, f"{name}: {why}")
         _release(t, job_id)  # an image that ends no longer holds the others back
@@ -878,6 +877,16 @@ class PostgresOrchestrator:
             active = [row[0] for row in rows if row[2] in _ACTIVE]  # in order: their places
             places = {job_id: n for n, job_id in enumerate(active)}
             return _statuses(t, rows, places)
+
+
+#: A question's Ask, as :func:`_ask` reads it back.
+_ASK_COLUMNS: Final = "q.key, q.text, q.options, q.suggestion, q.evidence, q.free"
+
+
+def _ask(*row: Any) -> Ask:
+    """The Ask of :data:`_ASK_COLUMNS`."""
+    key, text, options, suggestion, evidence, free = row
+    return Ask(key, text, tuple(options or ()), suggestion, evidence, free)
 
 
 def close_quietly(conn: pg8000.native.Connection) -> None:

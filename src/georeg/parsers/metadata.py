@@ -248,15 +248,23 @@ def read_metadata(src: DatasetReader) -> SensorMetadata:
                    acquired=acquired or found.acquired, bands=bands)  # fmt: skip
 
 
-class UnknownBandsError(ValueError):
+class BandError(ValueError):
+    """The band to match cannot be chosen in an image of ``count`` bands."""
+
+    def __init__(self, message: str, count: int) -> None:
+        super().__init__(message)
+        self.count = count
+
+
+class UnknownBandsError(BandError):
     """A multi-band image whose colours neither the file nor its metadata gives."""
 
     def __init__(self, count: int) -> None:
         super().__init__(
             f"the image has {count} bands and neither the file nor its metadata says which "
-            "is red, green and blue: give --bands R,G,B (or one band)"
+            "is red, green and blue: give --bands R,G,B (or one band)",
+            count,
         )
-        self.count = count
 
 
 def parse_band(text: str) -> Band:
@@ -276,11 +284,11 @@ def parse_band(text: str) -> Band:
 _USUAL_RGB: Final = {4: "3,2,1", 8: "5,3,2"}
 
 
-def band_choices(count: int) -> tuple[tuple[str, ...], str]:
-    """The answers to offer for an image of ``count`` bands whose colours are unknown
-    (red, green and blue band numbers, or one band), and the one to suggest."""
+def band_choices(count: int, most: int) -> tuple[tuple[str, ...], str]:
+    """At most ``most`` answers to offer for an image of ``count`` bands whose colours are
+    unknown (red, green and blue band numbers, or one band), and the one to suggest."""
     rgb = [c for c in (_USUAL_RGB.get(count), "1,2,3", "3,2,1") if c] if count >= 3 else []
-    singles = [str(b) for b in range(1, min(count, 20 - 3) + 1)]
+    singles = [str(b) for b in range(1, min(count, most - len(rgb)) + 1)]
     options = tuple(dict.fromkeys([*rgb, *singles]))
     return options, options[0]
 
@@ -301,5 +309,5 @@ def image_band(count: int, meta: SensorMetadata, override: Band | None = None) -
     if band is None:
         raise UnknownBandsError(count)
     if not all(1 <= b <= count for b in (band if isinstance(band, tuple) else (band,))):
-        raise ValueError(f"band {band} is not in an image of {count} bands")
+        raise BandError(f"band {band} is not in an image of {count} bands", count)
     return band

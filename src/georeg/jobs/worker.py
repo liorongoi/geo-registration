@@ -249,10 +249,9 @@ class Worker:
         """Report the task's outcome; whether the queue took it."""
         try:
             report(ctx.lease)
+            return True
         except LeaseLostError:  # stopped or timed out meanwhile: someone else owns it now
             log.info("task %s was no longer ours to report", ctx.lease.task_id)
         except Exception:  # the queue is unreachable: the lease runs out and it is retried
             log.warning("could not report task %s", ctx.lease.task_id, exc_info=True)
-        else:
-            return True
         return False

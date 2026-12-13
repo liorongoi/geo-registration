@@ -388,8 +388,9 @@ class MemoryOrchestrator:
     def _end_image(self, job: _Job, image: _Image, state: ImageState, why: str) -> None:
         image.state, image.message = state, why
         image.ready.clear()
-        for q in job.open_questions(image.spec.name):
-            q.state = QuestionState.WITHDRAWN
+        if state is not ImageState.SUCCEEDED:  # a succeeding image has no open question
+            for q in job.open_questions(image.spec.name):
+                q.state = QuestionState.WITHDRAWN
         for t in image.tasks:
             if t.state in (TaskState.BLOCKED, TaskState.READY, TaskState.LEASED):
                 t.state = TaskState.CANCELLED

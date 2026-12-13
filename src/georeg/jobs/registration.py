@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Final
 
 import numpy as np
+from rasterio.io import DatasetReader
 
 import georeg
 from georeg.aoi import Aoi, RpcScope
@@ -57,14 +58,14 @@ from georeg.jobs.joint import (
     solve_once,
 )
 from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission, MissionImage, OrthoExport
-from georeg.jobs.model import Ask, Lease, Resource
+from georeg.jobs.model import MAX_OPTIONS, Ask, Lease, Resource
 from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
 from georeg.jobs.worker import Handler, NeedsAnswerError, PermanentTaskError, TaskContext
 from georeg.matching.route import JobRoute, choose_route
 from georeg.pairs import PairImage, match_pair, pair_grid
 from georeg.parsers.metadata import (
-    SensorMetadata,
+    BandError,
     UnknownBandsError,
     band_choices,
     image_band,
@@ -130,26 +131,13 @@ BANDS: Final = "bands"
 def bands_question(count: int, unusable: str | None = None) -> Ask:
     """The question for an image of ``count`` bands whose colours are not known (asked
     again, saying why, after an ``unusable`` answer)."""
-    options, suggestion = band_choices(count)
+    options, suggestion = band_choices(count, MAX_OPTIONS)
     text = (f"The image has {count} bands, and neither the file nor its metadata says which "
             "are red, green and blue. Which bands should be matched? Give the red, green "
             "and blue band numbers (for example 3,2,1), or one band.")  # fmt: skip
     if unusable is not None:
         text = f"The answer {unusable!r} cannot be used. {text}"
     return Ask(BANDS, text, options, suggestion, json.dumps({"bands": count}), free=True)
-
-
-def _told_band(image: Path, given: str | None) -> Band | None:
-    """The band the user's answer ``given`` names for ``image``; asks again when the image
-    cannot use it (a free answer)."""
-    if given is None:
-        return None
-    with open_image(image) as src:
-        count = src.count
-    try:
-        return image_band(count, SensorMetadata(), parse_band(given))
-    except ValueError:
-        raise NeedsAnswerError(bands_question(count, given)) from None
 
 
 def _device(resource: Resource) -> ComputeDevice | None:
@@ -190,6 +178,17 @@ def _pairs_of(images: Sequence[MissionImage], img: MissionImage) -> list[Mission
     for d in range(1, n // 2 + 1):
         j = (i + d) % n
         if 2 * d < n or i < j:  # with an even count the opposite image is matched once
+            out.append(images[j])
+    return out
+
+
+def _matched_by(images: Sequence[MissionImage], img: MissionImage) -> list[MissionImage]:
+    """The images that match ``img`` (the pairs of :func:`_pairs_of` the other way)."""
+    n, i = len(images), images.index(img)
+    out = []
+    for d in range(1, n // 2 + 1):
+        j = (i - d) % n
+        if 2 * d < n or j < i:
             out.append(images[j])
     return out
 
@@ -282,9 +281,15 @@ class MissionTasks:
         ctx.report(0.0, "reading the image, its RPC and the heights")
         given = ctx.answer(BANDS)
         try:
-            model, band, heights = prepare(image, dem, geoid, rpc, _told_band(image, given))
-        except UnknownBandsError as exc:  # ask, don't guess (FR-ASK-001)
-            raise NeedsAnswerError(bands_question(exc.count)) from None
+            told = None if given is None else parse_band(given)
+        except ValueError:  # an answer the image cannot use: asked again
+            with open_image(image) as src:
+                raise NeedsAnswerError(bands_question(src.count, given)) from None
+        try:
+            model, band, heights = prepare(image, dem, geoid, rpc, told)
+        except BandError as exc:  # ask, don't guess (FR-ASK-001)
+            unusable = None if isinstance(exc, UnknownBandsError) else given
+            raise NeedsAnswerError(bands_question(exc.count, unusable)) from None
         ctx.check()
         target = m.target_ce90_m
         params = _params(m, band)
@@ -312,8 +317,8 @@ class MissionTasks:
                               gcps=gcps, gcp_only=only and control, aoi=aoi)  # fmt: skip
         ctx.check()
         if given:  # the report says what the user chose (FR-ASK-005)
-            told = f"bands {given}, as answered by the user"
-            result = dataclasses.replace(result, warnings=(*result.warnings, told))
+            note = f"bands {given}, as answered by the user"
+            result = dataclasses.replace(result, warnings=(*result.warnings, note))
         clear_member(work)  # an earlier try's part of the block
         if m.joint:
             self._keep_for_block(ctx, m, img, work, model, heights, result, job)
@@ -380,12 +385,11 @@ class MissionTasks:
                     relative=no_ortho)  # fmt: skip
         resolve = self.roots.resolve
         job_id = ctx.lease.job_id
-        # Its own pairs, and those an image left to it while it waited for its band answer.
-        partners = _pairs_of(m.images, img) + [
-            p for p in m.images
-            if p is not img and img in _pairs_of(m.images, p)
-            and left_to(self._folders(m, job_id, p.name)[1], img.name)
-        ]  # fmt: skip
+        # Its own pairs, and, if it asked for its bands, those left to it meanwhile.
+        partners = _pairs_of(m.images, img)
+        if ctx.answer(BANDS) is not None:
+            partners += [p for p in _matched_by(m.images, img)
+                         if left_to(self._folders(m, job_id, p.name)[1], img.name)]  # fmt: skip
         if route is None:
             route = choose_route(_device(ctx.resource) or select_device(), result.route,
                                  result.matcher)  # fmt: skip
@@ -398,10 +402,7 @@ class MissionTasks:
                 try:
                     their = read_rpc_text(resolve(other.rpc)) if other.rpc else read_rpc(path)
                     with open_image(path) as osrc:
-                        given = self.orchestrator.answers(job_id, other.name)
-                        told = given.get(BANDS)  # the partner's own answer, if it was asked
-                        band = image_band(osrc.count, read_metadata(osrc),
-                                          parse_band(told) if told else None)  # fmt: skip
+                        band = self._band_of(job_id, other.name, osrc)
                         them = PairImage(osrc, their, band)
                         grid = pair_grid(me, them, heights)
                         if grid is None:
@@ -415,6 +416,18 @@ class MissionTasks:
                     why = f"{type(exc).__name__}: {exc}"
                     self.orchestrator.log(ctx.lease.job_id, f"{img.name}: no tie points with "
                                           f"{other.name} ({why})")  # fmt: skip
+
+    def _band_of(self, job_id: str, image: str, src: DatasetReader) -> Band:
+        """The band to match of the job's ``image``: from its file and metadata, or else
+        from the user's answer, if it was asked (raises UnknownBandsError if not yet)."""
+        meta = read_metadata(src)
+        try:
+            return image_band(src.count, meta)
+        except UnknownBandsError:
+            told = self.orchestrator.answers(job_id, image).get(BANDS)
+            if told is None:
+                raise
+            return image_band(src.count, meta, parse_band(told))
 
     # ---------------------------------------------------------------------------- adjust
 

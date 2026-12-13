@@ -116,7 +116,9 @@ class SettingsIn(_Model):
 AreaPath = PathParam(pattern=AREA_PATTERN)
 
 
-PointId = PathParam(pattern=r"^[0-9a-f]{32}$")
+#: The id of a library point, a saved AOI or a question: 32 hex digits.
+HexId = PathParam(pattern=r"^[0-9a-f]{32}$")
+PointId = AoiId = QuestionId = HexId
 
 
 class PointsIn(_Model):
@@ -127,12 +129,6 @@ class PointsIn(_Model):
 class AoiIn(_Model):
     aoi: Aoi
     by: ChangedBy = "local"
-
-
-AoiId = PathParam(pattern=r"^[0-9a-f]{32}$")
-
-
-QuestionId = PathParam(pattern=r"^[0-9a-f]{32}$")
 
 
 class AnswerIn(_Model):

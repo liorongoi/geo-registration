@@ -309,12 +309,12 @@ def test_unknown_colours_offer_the_usual_choices() -> None:
     with pytest.raises(UnknownBandsError) as err:
         image_band(4, SensorMetadata())
     assert err.value.count == 4
-    assert band_choices(4) == (("3,2,1", "1,2,3", "1", "2", "3", "4"), "3,2,1")
-    assert band_choices(8)[0][:3] == ("5,3,2", "1,2,3", "3,2,1")
-    assert band_choices(3) == (("1,2,3", "3,2,1", "1", "2", "3"), "1,2,3")
-    assert band_choices(2) == (("1", "2"), "1")
-    many = band_choices(40)[0]
-    assert len(many) == 19  # within a question's 20 options
+    assert band_choices(4, 20) == (("3,2,1", "1,2,3", "1", "2", "3", "4"), "3,2,1")
+    assert band_choices(8, 20)[0][:3] == ("5,3,2", "1,2,3", "3,2,1")
+    assert band_choices(3, 20) == (("1,2,3", "3,2,1", "1", "2", "3"), "1,2,3")
+    assert band_choices(2, 20) == (("1", "2"), "1")
+    many = band_choices(40, 20)[0]
+    assert len(many) == 20  # a question holds at most 20 options
     for option in many:
         image_band(40, SensorMetadata(), parse_band(option))  # every option is usable
 
