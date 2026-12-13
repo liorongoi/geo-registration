@@ -209,7 +209,7 @@ def test_a_large_relative_correction_still_exports_graded_c() -> None:
     RPC 217 m off on La Crau, 13 Dec): C and exported, not D, and the reason says so."""
     r = _r(relative=True, correction_m=217.0)
     assert (r.grade, r.action) == (Grade.C, Action.PUBLISH_SHIFT_ONLY)
-    assert r.reasons == ("correction 217 m, relative to the other images", NOT_CHECKED)
+    assert r.reasons == ("large correction (217 m)", NOT_CHECKED)
     assert _r(correction_m=217.0).grade == Grade.D  # against an orthophoto it is implausible
 
 
