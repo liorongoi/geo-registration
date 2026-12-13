@@ -1173,6 +1173,33 @@ def test_an_aoi_focus_mission_writes_the_rpc_files_only(roots: StorageRoots, sha
     assert [e.subject["image"] for e in audit.entries(action="image.exported")] == ["eo@centre"]
 
 
+def test_an_aoi_focus_mission_matches_each_image_once(
+    roots: StorageRoots, share: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scope aoi-focus matches the whole image for each area: the image's other areas read
+    its kept tie points instead of matching again, and are fitted as before."""
+    from georeg import pipeline  # noqa: PLC0415 (patched here only)
+
+    calls: list[int] = []
+    collect = pipeline.collect_tie_points
+
+    def counted(*a: Any, **k: Any) -> Any:
+        calls.append(1)
+        return collect(*a, **k)
+
+    monkeypatch.setattr(pipeline, "collect_tie_points", counted)
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, images=list(EO_ONLY),
+                     aoi={"areas": [CENTRE, CORNER], "scope": "aoi-focus"})  # fmt: skip
+    _run(q, MissionTasks(q, roots))
+    assert q.status(job_id).state is JobState.DONE
+    assert len(calls) == 1
+    out = roots.resolve("outputs:runs") / job_id
+    for unit in ("eo@centre", "eo@corner"):
+        qa = json.loads((out / unit / f"{unit}_qa.json").read_text())
+        assert qa["grade"] in {"A", "B"}, qa["reasons"]
+
+
 def test_an_aoi_mission_is_checked(roots: StorageRoots, share: Path) -> None:
     def make(**kw: Any) -> Mission:
         return Mission.model_validate(_mission(**kw))

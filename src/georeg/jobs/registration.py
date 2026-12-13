@@ -218,6 +218,13 @@ class MissionTasks:
         job = self.roots.resolve(m.output) / job_id
         return job / image, job / _WORK / image
 
+    def _ties(self, m: Mission, job_id: str, image: str) -> Path | None:
+        """Where an image's tie points are kept for its other areas (aoi-focus matches the
+        whole image for each area, so it matches once), else None."""
+        if m.aoi is None or RpcScope(m.aoi.scope) is not RpcScope.AOI_FOCUS:
+            return None
+        return self._folders(m, job_id, image)[1] / "ties"
+
     # -------------------------------------------------------------------------- register
 
     def register(self, ctx: TaskContext) -> None:
@@ -260,7 +267,8 @@ class MissionTasks:
             result = register(image, resolve(m.ortho), heights, model,
                               vendor_ce90_m=m.vendor_ce90(img), eros_c=img.eros_c,
                               params=params, route=m.route, matcher=m.matcher, device=dev,
-                              gcps=gcps, gcp_only=only and control, aoi=aoi)  # fmt: skip
+                              gcps=gcps, gcp_only=only and control, aoi=aoi,
+                              ties=self._ties(m, lease.job_id, img.name))  # fmt: skip
         ctx.check()
         clear_member(work)  # an earlier try's part of the block
         if m.joint:

@@ -7,6 +7,9 @@ stage has its own benchmark to find where a slowdown comes from.
 from __future__ import annotations
 
 import dataclasses
+import shutil
+import tempfile
+from pathlib import Path
 
 import numpy as np
 import rasterio
@@ -29,11 +32,22 @@ def register_fallback(ctx: BenchContext) -> Workload:
     return _register_scene(ctx, vendor_ce90_m=0.001)
 
 
-def _register_scene(ctx: BenchContext, *, vendor_ce90_m: float) -> Workload:
+@register(
+    "pipeline.register_aoi_area",
+    "georeg register, aoi-focus: another area of the 1 Mpx image, its tie points kept.",
+)
+def register_aoi_area(ctx: BenchContext) -> Workload:
+    return _register_scene(ctx, vendor_ce90_m=10.0, kept_ties=True)
+
+
+def _register_scene(
+    ctx: BenchContext, *, vendor_ce90_m: float, kept_ties: bool = False
+) -> Workload:
     from rasterio.crs import CRS  # noqa: PLC0415 (keep suite import light)
     from rasterio.transform import from_origin  # noqa: PLC0415
     from rasterio.warp import transform  # noqa: PLC0415
 
+    from georeg.aoi import Aoi, RpcScope  # noqa: PLC0415
     from georeg.geometry.height import Grid, HeightService  # noqa: PLC0415
     from georeg.geometry.ortho import TargetGrid, orthorectify  # noqa: PLC0415
     from georeg.geometry.synthetic import (  # noqa: PLC0415
@@ -66,14 +80,26 @@ def _register_scene(ctx: BenchContext, *, vendor_ce90_m: float) -> Workload:
         dst.write(ortho, 1)
     tile = 512 if ctx.quick else 1024
     params = RegisterParams(tile_px=tile, block_px=128, block_spacing_px=400, buffer_m=20.0)
+    aoi, ties = None, None
+    if kept_ties:  # the first area matched; time the next one, which reads its tie points
+        params = dataclasses.replace(params, scope=RpcScope.AOI_FOCUS, block_px=64,
+                                     block_spacing_px=200)  # fmt: skip
+        aoi = Aoi.box(35.2070, 31.7670, 35.2130, 31.7730)
+        ties = Path(tempfile.mkdtemp(prefix="georeg-bench-ties-"))
 
     def run() -> object:
         return register_image(img, ref, heights, biased, vendor_ce90_m=vendor_ce90_m,
-                              params=params, device=ctx.device)  # fmt: skip
+                              params=params, device=ctx.device, aoi=aoi,
+                              ties=ties)  # fmt: skip
+
+    if ties is not None:
+        run()
 
     def close() -> None:
         rasterio.shutil.delete(img)
         rasterio.shutil.delete(ref)
+        if ties is not None:
+            shutil.rmtree(ties, ignore_errors=True)
 
     return Workload(
         run, items=1.0, unit="images", close=close, params={"mpx": n * n / 1e6, "tile": tile}
