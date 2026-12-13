@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Protocol
 
+from georeg.qa.report import atomic_write
+
 #: A session ends after this long without a request, seconds.
 IDLE_S: Final = 30 * 60
 #: A session ends this long after sign-in whatever happens, seconds.
@@ -58,8 +60,8 @@ class Directory(Protocol):
         ...
 
 
-def _hash(password: str, salt: bytes) -> bytes:
-    return hashlib.scrypt(password.encode(), salt=salt, n=_N, r=_R, p=_P, maxmem=_MAXMEM)
+def _hash(password: str, salt: bytes, n: int = _N, r: int = _R, p: int = _P) -> bytes:
+    return hashlib.scrypt(password.encode(), salt=salt, n=n, r=r, p=p, maxmem=_MAXMEM)
 
 
 def set_admin_password(path: Path, password: str) -> None:
@@ -69,11 +71,13 @@ def set_admin_password(path: Path, password: str) -> None:
         raise ValueError(f"the password must be 12 to {MAX_INPUT} characters")
     salt = secrets.token_bytes(16)
     text = f"scrypt${_N}${_R}${_P}${salt.hex()}${_hash(password, salt).hex()}\n"
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="ascii") as f:
-        f.write(text)
-    tmp.replace(path)
+
+    def private(tmp: Path) -> None:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w",
+                       encoding="ascii") as f:  # fmt: skip
+            f.write(text)
+
+    atomic_write(path, private)
 
 
 class LocalAdmin:
@@ -90,8 +94,7 @@ class LocalAdmin:
             kind, n, r, p, salt, want = self.path.read_text(encoding="ascii").strip().split("$")
             if kind != "scrypt":
                 return None
-            got = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=int(n),
-                                 r=int(r), p=int(p), maxmem=_MAXMEM)  # fmt: skip
+            got = _hash(password, bytes.fromhex(salt), int(n), int(r), int(p))
         except (OSError, ValueError):
             return None
         if not hmac.compare_digest(got, bytes.fromhex(want)):
@@ -120,6 +123,9 @@ class _Session:
     started: float
     seen: float
 
+    def expired(self, now: float) -> bool:
+        return now - self.seen > IDLE_S or now - self.started > MAX_S
+
 
 #: Sign-in attempts checked at once (each local one costs scrypt's 128 MB), and how many
 #: failures a name may have in :data:`FAILED_WINDOW_S` before it must wait that long.
@@ -139,13 +145,13 @@ class Throttle:
         self.checks = threading.BoundedSemaphore(CHECKS_AT_ONCE)
 
     def blocked(self, name: str) -> bool:
-        now = self._clock()
+        now, key = self._clock(), name.lower()
         with self._lock:
-            recent = [t for t in self._failed.get(name.lower(), []) if now - t < FAILED_WINDOW_S]
+            recent = [t for t in self._failed.get(key, []) if now - t < FAILED_WINDOW_S]
             if recent:
-                self._failed[name.lower()] = recent
+                self._failed[key] = recent
             else:
-                self._failed.pop(name.lower(), None)
+                self._failed.pop(key, None)
             return len(recent) >= MAX_FAILED
 
     def failed(self, name: str) -> None:
@@ -189,7 +195,7 @@ class Sessions:
             s = self._by_key.get(key)
             if s is None:
                 return None
-            if now - s.seen > IDLE_S or now - s.started > MAX_S:
+            if s.expired(now):
                 del self._by_key[key]
                 return None
             if touch:
@@ -202,8 +208,7 @@ class Sessions:
                 self._by_key.pop(self._key(token), None)
 
     def _sweep(self, now: float) -> None:
-        for key in [k for k, s in self._by_key.items()
-                    if now - s.seen > IDLE_S or now - s.started > MAX_S]:  # fmt: skip
+        for key in [k for k, s in self._by_key.items() if s.expired(now)]:
             del self._by_key[key]
 
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import ipaddress
 import json
@@ -188,11 +189,16 @@ def _question(q: Question) -> dict[str, Any]:
             "state": q.state, "answer": q.answer, "answered_by": q.answered_by}  # fmt: skip
 
 
+@functools.lru_cache(maxsize=4096)
+def _stand_in(job_id: str) -> str:
+    """Another user's job id as the queue shows it: the same each time, not the real one."""
+    return "other-" + hashlib.sha256(job_id.encode()).hexdigest()[:16]
+
+
 def _anonymous(s: JobStatus) -> dict[str, Any]:
     """Another user's job as the queue shows it to a user (Lior, 13 Dec 2026): its place,
     state and progress, no owner, files or log. Its id is a stand-in, the same each time."""
-    key = "other-" + hashlib.sha256(s.job_id.encode()).hexdigest()[:16]
-    return {"job_id": key, "owner": None, "anonymous": True, "state": s.state,
+    return {"job_id": _stand_in(s.job_id), "owner": None, "anonymous": True, "state": s.state,
             "submitted_at": s.submitted_at, "position": s.position, "progress": s.progress,
             "images": [{"name": f"{k + 1}", "state": i.state, "stage": i.stage,
                         "tasks_done": i.tasks_done, "tasks_total": i.tasks_total,
@@ -324,24 +330,25 @@ class _JobFeed:
         self.statuses: list[JobStatus] = []  # the list the body was made from
         self._changed: asyncio.Condition | None = None
         self._task: asyncio.Task[None] | None = None
-        self._next: list[JobStatus] = []
+        self._views: dict[str, tuple[int, str]] = {}  # per user: (version, frame)
 
-    def _read(self) -> tuple[str, str]:
+    def _read(self) -> tuple[str, str, list[JobStatus] | None]:
         try:
-            self._next = self.orchestrator.jobs()
-            return "jobs", _dumps([_status(s) for s in self._next])
+            found = self.orchestrator.jobs()
+            return "jobs", _dumps([_status(s) for s in found]), found
         except Exception as exc:  # the screens say so, and the feed keeps trying
             return "unavailable", _dumps({"detail": f"the queue cannot be read: "
-                                                    f"{type(exc).__name__}"})  # fmt: skip
+                                                    f"{type(exc).__name__}"}), None  # fmt: skip
 
     async def _poll(self, changed: asyncio.Condition) -> None:
         while self.listeners:
-            event, body = await run_in_threadpool(self._read)
+            event, body, found = await run_in_threadpool(self._read)
             if (event, body) != (self.event, self.body) or not self.version:
                 async with changed:
                     self.event, self.body = event, body
-                    if event == "jobs":
-                        self.statuses = self._next
+                    if found is not None:
+                        self.statuses = found
+                    self._views.clear()
                     self.frame = f"event: {event}\ndata: {body}\n\n"
                     self.version += 1
                     changed.notify_all()
@@ -351,15 +358,23 @@ class _JobFeed:
     def _newer(self, seen: int) -> bool:
         return self.version > seen
 
+    def _view(self, key: str, view: Callable[[list[JobStatus]], str]) -> str:
+        """The list as ``key``'s listeners see it, made once per change for all of them."""
+        made = self._views.get(key)
+        if made is None or made[0] != self.version:
+            made = self.version, f"event: jobs\ndata: {view(self.statuses)}\n\n"
+            self._views[key] = made
+        return made[1]
+
     async def stream(
         self,
         request: Request,
-        view: Callable[[list[JobStatus]], str] | None = None,
+        view: tuple[str, Callable[[list[JobStatus]], str]] | None = None,
         alive: Callable[[], bool] | None = None,
     ) -> AsyncIterator[str]:
         """Server-sent events: the list now, then each change, until the stream's time
-        is up, the page goes or (``alive``) its session ends. ``view``: the list as this
-        listener may see it."""
+        is up, the page goes or (``alive``) its session ends. ``view``: who listens and
+        the list as they may see it; without, the list as it is."""
         if self._changed is None:
             self._changed = asyncio.Condition()
         changed = self._changed
@@ -377,10 +392,9 @@ class _JobFeed:
                     with contextlib.suppress(TimeoutError):
                         wait = min(STREAM_KEEPALIVE_S, max(ends - time.monotonic(), 0))
                         await asyncio.wait_for(changed.wait_for(partial(self._newer, seen)), wait)
-                    frame, now, statuses = self.frame, self.version, self.statuses
-                    personal = view is not None and self.event == "jobs" and now > seen
-                if personal and view is not None:  # made outside the lock, only on a change
-                    frame = f"event: jobs\ndata: {view(statuses)}\n\n"
+                    frame, now = self.frame, self.version
+                    if view is not None and self.event == "jobs" and now > seen:
+                        frame = self._view(*view)
                 if now > seen:
                     seen = now
                     yield frame
@@ -529,9 +543,13 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         user = user_of(request)
         return given if user is None else user.name
 
+    def sees_all(user: User | None) -> bool:
+        """Whether every job is theirs to see and change: an administrator, or anyone
+        without sign-in."""
+        return access is None or (user is not None and user.admin)
+
     def admin_only(request: Request) -> None:
-        user = user_of(request)
-        if access is not None and (user is None or not user.admin):
+        if not sees_all(user_of(request)):
             raise HTTPException(status.HTTP_403_FORBIDDEN, "for administrators only")
 
     def mine(request: Request, job_id: str) -> JobStatus:
@@ -539,12 +557,12 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         found otherwise, so that another user's job ids are not confirmed."""
         found = orchestrator.status(job_id)
         user = user_of(request)
-        if access is not None and (user is None or (not user.admin and found.owner != user.name)):
+        if not sees_all(user) and (user is None or found.owner != user.name):
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"no job {job_id}")
         return found
 
     def visible(user: User | None, statuses: list[JobStatus]) -> str:
-        if access is None or (user is not None and user.admin):
+        if sees_all(user):
             return _dumps([_status(s) for s in statuses])
         name = None if user is None else user.name
         return _dumps([_status(s) if s.owner == name else _anonymous(s) for s in statuses])
@@ -634,11 +652,14 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     @app.get("/jobs/stream")
     async def jobs_stream(request: Request) -> StreamingResponse:
         """The job list as server-sent events: now, then on every change."""
-        view = alive = None
+        view: tuple[str, Callable[[list[JobStatus]], str]] | None = None
+        alive: Callable[[], bool] | None = None
         if access is not None:
-            view = partial(visible, user_of(request))
-            token = request.cookies.get(COOKIE)
-            alive = partial(lambda t: access.sessions.user(t, touch=False) is not None, token)
+            user = user_of(request)
+            if not sees_all(user):  # an administrator's list is everyone's: shared
+                view = ("" if user is None else user.name, partial(visible, user))
+            token, sessions = request.cookies.get(COOKIE), access.sessions
+            alive = lambda: sessions.user(token, touch=False) is not None  # noqa: E731
         return StreamingResponse(feed.stream(request, view, alive),
                                  media_type="text/event-stream",
                                  headers={"cache-control": "no-store",
@@ -679,7 +700,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         """Open questions, oldest first; with ``include_closed``, answered and withdrawn
         ones too."""
         user = user_of(request)
-        if access is not None and (user is None or not user.admin):
+        if not sees_all(user):
             owner = None if user is None else user.name  # only their own
         found = orchestrator.questions(job_id, open_only=not include_closed)
         return _json([_question(q) for q in found if owner is None or q.owner == owner])
@@ -1098,10 +1119,12 @@ def _box(text: str) -> Box:
     return w, s, e, n
 
 
-def check_local(host: str) -> None:
+def check_local(host: str, access: Access | None = None) -> None:
     """Refuse any address but the machine's own unless sign-in is on and the NGINX in
     front is named: one of the host names a request may carry (:data:`LOCAL_HOSTS`), so
     that every request to the address it listens on is accepted."""
+    if access is not None and access.proxies:
+        return  # beyond this machine only behind a named NGINX
     if host not in LOCAL_HOSTS or host == "[::1]":
         raise ValueError(
             f"the job API listens only on this machine (127.0.0.1, ::1 or localhost), not "
@@ -1122,9 +1145,9 @@ def serve(
     aois: AoiLibrary | None = None,
     access: Access | None = None,
 ) -> None:
-    """Run the API until interrupted: on this machine only without sign-in."""
-    if access is None:
-        check_local(host)
+    """Run the API until interrupted: on this machine only unless sign-in is on and the
+    NGINX in front is named."""
+    check_local(host, access)
     import uvicorn  # noqa: PLC0415 (only the server needs it)
 
     app = create_app(orchestrator, roots, settings, library=library, audit=audit,

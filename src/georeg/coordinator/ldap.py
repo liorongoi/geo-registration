@@ -90,8 +90,9 @@ class LdapDirectory:
                             attributes=["displayName"], size_limit=1)  # fmt: skip
                 return list(conn.entries)
 
-            admin = bool(member(s.admins_group))
-            found = member(s.users_group) if not admin else member(s.admins_group)
+            admins = member(s.admins_group)
+            found = admins or member(s.users_group)
+            admin = bool(admins)
             if not found:
                 return None
             display = str(found[0].displayName.value or name) if "displayName" in found[0] else name

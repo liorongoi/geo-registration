@@ -333,8 +333,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from georeg.settings import MemorySettings, PostgresSettings, SettingsStore  # noqa: PLC0415
 
     access = _access(args)  # before connecting to anything
-    if access is None or not access.proxies:  # beyond this machine only behind NGINX
-        check_local(args.host)
+    check_local(args.host, access)
     roots = StorageRoots.parse(args.root)
     orchestrator: Orchestrator
     settings: SettingsStore

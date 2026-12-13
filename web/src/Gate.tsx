@@ -19,7 +19,7 @@ export function Gate() {
     <App
       user={me.user}
       onSignOut={() => {
-        void authApi.logout().finally(() => setMe({ ...me, user: null }));
+        void authApi.logout().finally(() => window.dispatchEvent(new Event(SIGNED_OUT)));
       }}
     />
   );

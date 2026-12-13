@@ -32,8 +32,10 @@ def _list_jobs(
     for spec in full_load(jobs, images, 160):
         q.submit(spec)
     # Signed in as a user owning none of the jobs: every row is made anonymous.
-    access = Access(lambda name, _: User(name, name), Sessions(), secure=False)
-    app = create_app(q, access=access if signed_in else None)
+    access = (
+        Access(lambda name, _: User(name, name), Sessions(), secure=False) if signed_in else None
+    )
+    app = create_app(q, access=access)
     client = TestClient(app, base_url="http://127.0.0.1:8000")
     if signed_in:
         client.post("/login", json={"name": "bench", "password": "-"}).raise_for_status()
