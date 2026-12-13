@@ -9,6 +9,7 @@ import threading
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -166,6 +167,49 @@ def test_overlapped_tiles_give_the_same_tie_points(
     assert over.tie_points == plain.tie_points
     assert over.bias == plain.bias
     assert over.grade.ce90_m == plain.grade.ce90_m
+
+
+def test_kept_tie_points_are_read_back_not_matched_again(
+    scene: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    img, ref = scene
+    p = dataclasses.replace(AOI_PARAMS, scope=RpcScope.AOI_FOCUS)
+    calls: list[int] = []
+    collect = pipeline.collect_tie_points
+    monkeypatch.setattr(pipeline, "collect_tie_points",
+                        lambda *a: calls.append(1) or collect(*a))  # fmt: skip
+    kw: dict[str, Any] = {"vendor_ce90_m": 10.0, "params": p, "route": "cpu", "aoi": AOI}
+    first = register(img, ref, HEIGHTS, BIASED, ties=tmp_path, **kw)
+    again = register(img, ref, HEIGHTS, BIASED, ties=tmp_path, **kw)
+    assert len(calls) == 1
+    assert [f.name for f in tmp_path.iterdir()] == ["ties-cpu-cfog.npz"]
+    assert again.tie_points == first.tie_points
+    assert again.bias == first.bias
+    # Scope aoi matches only around its area: never kept, never read.
+    aoi_only = dataclasses.replace(AOI_PARAMS, scope=RpcScope.AOI)
+    register(img, ref, HEIGHTS, BIASED, ties=tmp_path, **(kw | {"params": aoi_only}))
+    assert len(calls) == 2
+
+
+def _ties(n: int) -> pipeline.TiePoints:
+    return pipeline.TiePoints(*(np.arange(n, dtype=np.float64) for _ in range(8)))
+
+
+def test_kept_tie_points_are_matched_again_when_unusable(tmp_path: Path) -> None:
+    job = cast(JobRoute, SimpleNamespace(route=Route.CPU, matcher="cfog"))
+    calls: list[int] = []
+
+    def collect() -> pipeline.TiePoints:
+        calls.append(1)
+        return _ties(3)
+
+    pipeline._kept_ties(tmp_path, job, "a", collect)
+    pipeline._kept_ties(tmp_path, job, "b", collect)  # matched from other inputs
+    (tmp_path / "ties-cpu-cfog.npz").write_bytes(b"not a zip")  # damaged
+    assert pipeline._kept_ties(tmp_path, job, "b", collect).count == 3
+    assert len(calls) == 3
+    assert pipeline._kept_ties(tmp_path, job, "b", collect).count == 3  # read back now
+    assert len(calls) == 3
 
 
 #: Read at collection, before the autouse fixture hides it (see tests/conftest.py).
