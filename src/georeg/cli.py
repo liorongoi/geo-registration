@@ -41,7 +41,7 @@ from georeg.aoi import Aoi, RpcScope
 from georeg.audit import AuditLog
 from georeg.geometry.ortho import Band
 from georeg.geometry.rpc import RpcModel
-from georeg.jobs.model import MAX_IMAGES, Resource, check_worker_resource
+from georeg.jobs.model import Resource, check_worker_resource
 from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
 from georeg.parsers.metadata import parse_band
@@ -516,25 +516,27 @@ def _gate_parsers(sub: Any) -> None:
 def cmd_gate_make(args: argparse.Namespace) -> int:
     from georeg.gate import make  # noqa: PLC0415
 
-    if not 1 <= args.images <= MAX_IMAGES or not 2000 <= args.side <= 40_000:
-        raise ValueError(f"give 1 to {MAX_IMAGES} images of 2000 to 40000 pixels")
     print(f"wrote {make(args.folder, args.images, args.side, args.seed)}")
     return 0
 
 
 def cmd_gate_run(args: argparse.Namespace) -> int:
     from georeg.gate import check, follow, http  # noqa: PLC0415
+    from georeg.jobs.mission import Mission  # noqa: PLC0415
 
-    if args.folder is not None:
-        folder: Path = args.folder
-        mission, output, truth = folder / "mission.json", folder / "outputs/gate", folder / "truth"
-    elif args.mission is not None and args.output is not None:
-        mission, output, truth = args.mission, args.output, None
-    else:
+    folder: Path | None = args.folder
+    if (folder is None) == (args.mission is None or args.output is None) or (
+        folder is not None and (args.mission or args.output)
+    ):
         raise ValueError("give a folder 'gate make' wrote, or --mission and --output")
+    if folder is not None:
+        mission, output, truth = folder / "mission.json", folder / "outputs/gate", folder / "truth"
+    else:
+        mission, output, truth = args.mission, args.output, None
+    body = json.loads(mission.read_text())
+    target = Mission.model_validate(body).target_ce90_m
     get, post = http(args.url)
-    job = follow(get, post, json.loads(mission.read_text()), poll_s=args.poll)
-    report = check(job, output, truth)
+    report = check(follow(get, post, body, poll_s=args.poll), output, truth, target)
     text = json.dumps(report, indent=1)
     if args.report is not None:
         args.report.write_text(text)

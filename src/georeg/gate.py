@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import math
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -51,8 +52,13 @@ _CHUNK: Final = 4096
 #: The texture's feature sizes, pixels (as :func:`georeg.geometry.synthetic.texture`).
 _SIGMAS: Final = (3, 9, 27)
 _MARGIN: Final = 4 * _SIGMAS[-1]
-#: The farthest a corrected RPC may be from the truth (90th percentile, pixels of 1 m).
-MAX_ERROR_PX: Final = 1.0
+#: The largest image side ``make`` writes (OpenCV's remap takes sides below 32767).
+MAX_SIDE: Final = 30_000
+#: The longest row ``make`` writes, degrees of longitude.
+MAX_ROW_DEG: Final = 4.0
+#: Polls of the job that may fail in a row (the coordinator restarting, a busy moment)
+#: before ``follow`` gives up: ten minutes at one a second.
+MAX_FAILED_POLLS: Final = 600
 _ENDED: Final = frozenset({"done", "failed", "stopped"})
 
 
@@ -62,10 +68,18 @@ _ENDED: Final = frozenset({"done", "failed", "stopped"})
 def make(folder: Path, images: int = 50, side: int = 4000, seed: int = 0) -> Path:
     """Write the gate mission of ``images`` scenes of ``side`` pixels under ``folder``;
     return its JSON's path. ``folder/truth`` holds each image's true RPC (``NAME.RPB``) and
-    the biased one it was delivered with (``NAME.vendor.RPB``)."""
+    the biased one it was delivered with (``NAME.vendor.RPB``).
+
+    Up to :data:`MAX_SIDE` pixels a side (OpenCV's limit), and a row of at most
+    :data:`MAX_ROW_DEG` of longitude (one orthophoto in one UTM zone, near enough)."""
+    scene = square_scene(side)
+    if images < 1 or not 1000 <= side <= MAX_SIDE:
+        raise ValueError(f"give at least one image of 1000 to {MAX_SIDE} pixels")
+    if (images + 1) * scene["lon_scale"] > MAX_ROW_DEG:
+        raise ValueError(f"{images} images of {side} pixels span over {MAX_ROW_DEG} degrees")
     for name in (*ROOTS, "truth"):
         (folder / name).mkdir(parents=True, exist_ok=True)
-    block = synthetic_block(images, scene=square_scene(side), seed=seed)
+    block = synthetic_block(images, scene=scene, seed=seed)
     grid = _ortho_grid(block.true)
     _write_ortho(folder / "refs" / "ortho.tif", grid, seed)
     _write_dem(folder / "height" / "dem.tif", block.true)
@@ -98,15 +112,28 @@ class _Grid:
 
 
 def _ortho_grid(models: list[RpcModel]) -> _Grid:
-    """A 1 m UTM grid over every image's ground, with 200 m to spare."""
-    lon = np.concatenate([m.lon_off + np.array([-1.0, 1.0]) * m.lon_scale for m in models])
-    lat = np.concatenate([m.lat_off + np.array([-1.0, 1.0]) * m.lat_scale for m in models])
+    """A 1 m UTM grid over every image's ground (its edges, projected), 200 m to spare."""
+    lon, lat = _footprints(models)
     zone = int((float(lon.mean()) + 180.0) // 6.0) + 1
     crs = CRS.from_epsg(32600 + zone)
     x, y = warp(CRS.from_epsg(4326), crs, lon.tolist(), lat.tolist())
     x0, y1 = math.floor(min(x)) - 200, math.ceil(max(y)) + 200
     width, height = math.ceil(max(x)) + 200 - x0, y1 - (math.floor(min(y)) - 200)
     return _Grid(crs, from_origin(x0, y1, 1.0, 1.0), width, height)
+
+
+def _footprints(models: list[RpcModel]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """The ground (lon, lat) of every image's edges, every tenth of a side."""
+    t = np.linspace(0.0, 1.0, 11)
+    edge = np.concatenate([t, np.ones(11), t[::-1], np.zeros(11)])
+    other = np.concatenate([np.zeros(11), t, np.ones(11), t[::-1]])
+    lons, lats = [], []
+    for m in models:
+        side = 2.0 * m.line_scale
+        g = m.image_to_ground(edge * side, other * side, np.full(edge.size, HEIGHT_M))
+        lons.append(g.lon)
+        lats.append(g.lat)
+    return np.concatenate(lons), np.concatenate(lats)
 
 
 def _write_ortho(path: Path, grid: _Grid, seed: int) -> None:
@@ -140,10 +167,9 @@ def _write_ortho(path: Path, grid: _Grid, seed: int) -> None:
 
 def _write_dem(path: Path, models: list[RpcModel]) -> None:
     """Flat ground at :data:`HEIGHT_M`, every 0.0005 degree (about 50 m), over the row."""
-    west = min(m.lon_off - m.lon_scale for m in models) - 0.01
-    east = max(m.lon_off + m.lon_scale for m in models) + 0.01
-    north = max(m.lat_off + m.lat_scale for m in models) + 0.01
-    south = min(m.lat_off - m.lat_scale for m in models) - 0.01
+    lon, lat = _footprints(models)
+    west, east = float(lon.min()) - 0.01, float(lon.max()) + 0.01
+    south, north = float(lat.min()) - 0.01, float(lat.max()) + 0.01
     step = 0.0005
     width, height = math.ceil((east - west) / step), math.ceil((north - south) / step)
     with rasterio.open(path, "w", driver="GTiff", width=width, height=height, count=1,
@@ -210,8 +236,14 @@ def http(url: str) -> tuple[Getter, Poster]:
         data = None if body is None else json.dumps(body).encode()
         headers = {"content-type": "application/json"}
         req = urllib.request.Request(base + path, data, headers)  # noqa: S310 (scheme checked)
-        with urllib.request.urlopen(req, timeout=60) as r:  # noqa: S310
-            return json.loads(r.read() or b"null")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:  # noqa: S310
+                return json.loads(r.read() or b"null")
+        except urllib.error.HTTPError as exc:  # the API's reason, which a user can act on
+            detail = exc.read(64_000).decode(errors="replace")
+            raise ValueError(
+                f"{req.get_method()} {path}: {exc.code} {exc.reason}: {detail}"
+            ) from None
 
     def get(path: str) -> Any:
         return call(path)
@@ -238,8 +270,17 @@ def follow(
     t0 = clock()
     job_id: str = post("/missions", mission)["job_id"]
     timeline: dict[str, dict[str, float]] = {}
+    failed = 0
     while True:
-        job: dict[str, Any] = get(f"/jobs/{job_id}")
+        try:
+            job: dict[str, Any] = get(f"/jobs/{job_id}")
+        except OSError:  # unreachable for a moment: try again, up to a point
+            failed += 1
+            if failed > MAX_FAILED_POLLS:
+                raise
+            sleep(poll_s)
+            continue
+        failed = 0
         now = round(clock() - t0, 1)
         for image in job["images"]:
             seen = timeline.setdefault(image["name"], {})
@@ -252,12 +293,15 @@ def follow(
         sleep(poll_s)
 
 
-def check(job: dict[str, Any], output: Path, truth: Path | None = None) -> dict[str, Any]:
+def check(
+    job: dict[str, Any], output: Path, truth: Path | None = None, target_m: float = 3.0
+) -> dict[str, Any]:
     """What the gate asks of a finished ``job`` whose mission wrote to ``output`` (the
     mission's output folder): every image succeeded, with its QA JSON and corrected RPC.
     With ``truth`` (the make step's models), the 90th percentile over each image of its
-    delivered and its corrected RPC's distance from the truth, in pixels (1 m), and the
-    gate also asks that every corrected one be within :data:`MAX_ERROR_PX`."""
+    delivered and its corrected RPC's distance from the truth (pixels of 1 m, so metres:
+    the image's CE90), and the gate also asks that every corrected one be within the
+    mission's accuracy target, ``target_m``."""
     folder = output / job["job_id"]
     images: dict[str, dict[str, Any]] = {}
     for image in job["images"]:
@@ -272,16 +316,16 @@ def check(job: dict[str, Any], output: Path, truth: Path | None = None) -> dict[
         if truth is not None and row["rpc"]:
             true = parse_rpb((truth / f"{name}.RPB").read_text())
             vendor = parse_rpb((truth / f"{name}.vendor.RPB").read_text())
-            row["before_p90_px"] = round(_error_p90(true, vendor), 3)
-            row["error_p90_px"] = round(_error_p90(true, parse_rpb(rpb.read_text())), 3)
+            row["before_p90_m"] = round(_error_p90(true, vendor), 3)
+            row["error_p90_m"] = round(_error_p90(true, parse_rpb(rpb.read_text())), 3)
         images[name] = row
     timeline = job["timeline"]
     exports = sorted(t["succeeded"] for t in timeline.values() if "succeeded" in t)
-    errors = [r["error_p90_px"] for r in images.values() if "error_p90_px" in r]
+    errors = [r["error_p90_m"] for r in images.values() if "error_p90_m" in r]
     passed = (
         job["state"] == "done"
         and all(r["state"] == "succeeded" and r["qa"] and r["rpc"] for r in images.values())
-        and all(e < MAX_ERROR_PX for e in errors)
+        and all(e <= target_m for e in errors)
     )
     return {
         "job_id": job["job_id"],
@@ -293,7 +337,8 @@ def check(job: dict[str, Any], output: Path, truth: Path | None = None) -> dict[
         "first_export_s": exports[0] if exports else None,
         "last_export_s": exports[-1] if exports else None,
         "grades": _count(r.get("grade") for r in images.values()),
-        "worst_error_p90_px": max(errors, default=None),
+        "target_ce90_m": target_m,
+        "worst_error_p90_m": max(errors, default=None),
         "per_image": {n: r | {"timeline": timeline.get(n, {})} for n, r in images.items()},
     }
 

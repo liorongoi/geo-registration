@@ -25,6 +25,18 @@ def made(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return folder
 
 
+def test_the_orthophoto_covers_every_image(made: Path) -> None:
+    lon, lat = gate._footprints([parse_rpb((made / "truth" / f"img00{i}.RPB").read_text())
+                                 for i in (0, 1)])  # fmt: skip
+    with rasterio.open(made / "refs" / "ortho.tif") as ortho:
+        x, y = warp(CRS.from_epsg(4326), ortho.crs, lon.tolist(), lat.tolist())
+        b = ortho.bounds
+    assert b.left + 150 < min(x)
+    assert max(x) < b.right - 150
+    assert b.bottom + 150 < min(y)
+    assert max(y) < b.top - 150
+
+
 def test_make_writes_a_valid_mission(made: Path) -> None:
     mission = Mission.model_validate_json((made / "mission.json").read_text())
     assert [i.name for i in mission.images] == ["img000", "img001"]
@@ -128,9 +140,9 @@ def test_check_passes_corrected_outputs(made: Path, tmp_path: Path) -> None:
     assert report["passed"]
     assert (report["succeeded"], report["grades"]) == (2, {"A": 2})
     assert (report["first_export_s"], report["last_export_s"]) == (8.0, 9.0)
-    assert report["worst_error_p90_px"] == 0.0
+    assert report["worst_error_p90_m"] == 0.0
     row = report["per_image"]["img001"]
-    assert row["before_p90_px"] > 1.0
+    assert row["before_p90_m"] > 1.0
     assert row["timeline"] == {"succeeded": 9.0}
 
 
@@ -144,6 +156,42 @@ def test_check_fails_an_uncorrected_or_missing_output(made: Path, tmp_path: Path
     assert report["per_image"]["img000"]["qa"] is False
 
 
+def test_follow_rides_out_a_coordinator_that_is_away_for_a_while(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gate, "MAX_FAILED_POLLS", 2)
+    answers: list[Any] = [OSError("reset"), OSError("reset"), _status("done", [])]
+
+    def get(_: str) -> Any:
+        a = answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+    ticks = iter(range(100))
+    job = gate.follow(get, lambda *_: {"job_id": "j1"}, {},
+                      clock=lambda: float(next(ticks)), sleep=lambda _: None)  # fmt: skip
+    assert job["state"] == "done"
+    answers[:] = [OSError("reset")] * 3
+    with pytest.raises(OSError, match="reset"):
+        gate.follow(get, lambda *_: {"job_id": "j1"}, {},
+                    clock=lambda: float(next(ticks)), sleep=lambda _: None)  # fmt: skip
+
+
+def test_the_apis_refusal_is_shown(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io  # noqa: PLC0415
+    import urllib.error  # noqa: PLC0415
+
+    def refuse(req: Any, timeout: float) -> Any:
+        body = io.BytesIO(b'{"detail": ["inputs:img000.tif: no such file"]}')
+        raise urllib.error.HTTPError(req.full_url, 422, "Unprocessable", {}, body)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(gate.urllib.request, "urlopen", refuse)
+    _, post = gate.http("http://127.0.0.1:8000")
+    with pytest.raises(ValueError, match=r"POST /missions: 422 .*img000.tif: no such file"):
+        post("/missions", {})
+
+
 def test_http_takes_only_web_addresses() -> None:
     with pytest.raises(ValueError, match="http"):
         gate.http("file:///etc/passwd")
@@ -155,11 +203,15 @@ def test_http_takes_only_web_addresses() -> None:
 def test_the_cli(made: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert cli.main(["gate", "make", str(tmp_path), "--images", "0"]) == 1
     assert cli.main(["gate", "make", str(tmp_path), "--side", "100"]) == 1
+    assert cli.main(["gate", "make", str(tmp_path), "--side", "40000"]) == 1  # OpenCV's limit
+    assert cli.main(["gate", "make", str(tmp_path), "--images", "1000"]) == 1  # 50 degrees
     assert cli.main(["gate", "run"]) == 1  # no folder and no mission
+    both = ["gate", "run", str(made), "--mission", str(made / "mission.json")]
+    assert cli.main(both) == 1
     out = tmp_path / "out"
     job = _finished(made, out)
     monkeypatch.setattr(gate, "http", lambda url: (None, None))
-    monkeypatch.setattr(gate, "follow", lambda get, post, mission, poll_s: job)
+    monkeypatch.setattr(gate, "follow", lambda get, post, body, poll_s: job)
     report = tmp_path / "report.json"
     argv = ["gate", "run", "--mission", str(made / "mission.json"), "--output", str(out)]
     assert cli.main([*argv, "--report", str(report)]) == 0

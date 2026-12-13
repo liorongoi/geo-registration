@@ -29,13 +29,18 @@ on:
 permissions:
   contents: read
 
+# Another label than "gate" added to a pull request starts a run of its own group: it
+# must not cancel the build (or the gate) that is running.
 concurrency:
-  group: windows-package-${{ github.ref }}
+  group: >-
+    windows-package-${{ github.ref }}${{ github.event.action == 'labeled' &&
+    github.event.label.name != 'gate' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
   msi:
     name: Build, install and uninstall the MSI
+    if: github.event.action != 'labeled' || github.event.label.name == 'gate'
     runs-on: windows-latest
     timeout-minutes: ${{ (inputs.gate || contains(github.event.pull_request.labels.*.name, 'gate')) && 300 || 60 }}
     env:
@@ -87,7 +92,7 @@ jobs:
       - name: Make the gate's mission
         if: ${{ env.GATE != '' }}
         run: |
-          uv run georeg gate make $env:GATE
+          uv run --no-dev georeg gate make $env:GATE
           if ($LASTEXITCODE -ne 0) { throw "gate make failed" }
           # The services' account writes the outputs.
           icacls "$env:GATE\outputs" /grant "*S-1-5-20:(OI)(CI)M"
@@ -138,13 +143,17 @@ jobs:
       - name: The gate's mission through the installed services' API
         if: ${{ env.GATE != '' }}
         run: |
-          uv run georeg gate run $env:GATE --url http://127.0.0.1:8000 `
-            --report "$env:RUNNER_TEMP\gate-report.json" | Out-Null
+          $report = "$env:RUNNER_TEMP\gate-report.json"
+          uv run --no-dev georeg gate run $env:GATE --url http://127.0.0.1:8000 --report $report | Out-Null
           $code = $LASTEXITCODE
-          $r = Get-Content "$env:RUNNER_TEMP\gate-report.json" -Raw | ConvertFrom-Json
+          if (-not (Test-Path $report)) {
+            "Gate: no report (gate run exited with $code)" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+            throw "the gate did not finish"
+          }
+          $r = Get-Content $report -Raw | ConvertFrom-Json
           "Gate: passed $($r.passed), $($r.succeeded) of $($r.images) images in $($r.seconds) s, " +
             "exports from $($r.first_export_s) s to $($r.last_export_s) s, " +
-            "worst error $($r.worst_error_p90_px) px" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+            "worst CE90 against the truth $($r.worst_error_p90_m) m" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           if ($code -ne 0) { throw "the gate failed" }
       - name: Uninstall
         run: |
