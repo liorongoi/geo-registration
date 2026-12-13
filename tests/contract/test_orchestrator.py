@@ -168,7 +168,7 @@ def test_a_job_runs_its_stages_in_order(q: Orchestrator) -> None:
     img = s.images[0]
     assert (img.state, img.stage, img.tasks_done, img.tasks_total) == (
         ImageState.SUCCEEDED, 3, 5, 5)  # fmt: skip
-    assert s.events[0] == "submitted by ana with 1 images"
+    assert s.events[0] == "submitted by ana with 1 image"
     assert s.events[-1] == "done"
 
 

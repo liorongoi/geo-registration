@@ -25,6 +25,7 @@ dependencies = [
     "pg8000>=1.31",
     "fastapi>=0.168",
     "uvicorn>=0.32",
+    "reportlab>=5.1",
     # The coordinator draws the review screen's chips and the report's pictures.
     "pillow>=13.0.0",
 ]
@@ -49,6 +50,7 @@ dev = [
     "pre-commit>=4.0",
     "pytest-xdist>=3.6",
     "httpx2>=2.18.1",
+    "types-reportlab>=5.1.0.20261204",
 ]
 
 [build-system]

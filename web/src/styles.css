@@ -346,7 +346,9 @@ h3 {
   cursor: pointer;
   border: 1px solid var(--line);
   background: var(--panel);
+  color: inherit;
   font-weight: 550;
+  text-decoration: none;
 }
 .btn:hover:not(:disabled) {
   border-color: var(--ink);

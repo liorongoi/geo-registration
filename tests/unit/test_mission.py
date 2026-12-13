@@ -328,7 +328,7 @@ def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path, tmp_path: P
     assert graded["eo"]["grade"] == "A"
     assert graded["eo"]["matcher"] == "sift"
     exported = {e.subject["image"]: e.detail for e in audit.entries(action="image.exported")}
-    assert exported["eo"] == {"grade": "A", "rpc": True, "ortho": False}
+    assert exported["eo"] == {"grade": "A", "rpc": True, "ortho": False, "report": True}
     assert {e.subject["job_id"] for e in audit.entries()} == {job_id}
     assert [i.state for i in status.images] == [ImageState.SUCCEEDED] * 2
     out = roots.resolve("outputs:runs") / job_id
@@ -358,7 +358,8 @@ def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path, tmp_path: P
     assert side["rpc_out"]["native"]["format"] == "rpb"
     assert side["rpc_out"]["image"] is None  # a sidecar RPC: no image copy
     assert qa["ortho_out"] is None  # not asked for
-    assert sorted(p.name for p in (out / "side").iterdir()) == ["side.RPB", "side_qa.json"]
+    assert sorted(p.name for p in (out / "side").iterdir()) == ["side.RPB", "side_qa.json",
+                                                              "side_report.pdf"]  # fmt: skip
     _assert_corrected(out / "side" / "side.RPB", share)
     assert any("eo: graded A, CE90" in e and "(cpu route, sift)" in e for e in status.events)
 
@@ -739,7 +740,7 @@ def test_an_orthorectified_copy(roots: StorageRoots, share: Path) -> None:
     err = np.median(np.abs(mine[ok] - truth[ok]))
     assert err < 0.1 * np.std(truth[ok]), err
     assert sorted(p.name for p in folder.iterdir()) == ["eo.RPB", "eo.tif", "eo_ortho.tif",
-                                                        "eo_qa.json"]  # fmt: skip
+                                                        "eo_qa.json", "eo_report.pdf"]  # fmt: skip
 
 
 def _on_reference(dst: Any, ref: Any) -> np.ndarray:
@@ -788,7 +789,7 @@ def test_extra_outputs_that_fail_leave_the_rest(
     qa = json.loads((folder / "eo_qa.json").read_text())
     assert qa["rpc_out"]["image"] == {"error": "eo.tif: not a GeoTIFF"}
     assert qa["ortho_out"] == {"error": "an orthophoto of 9 x 9 pixels is too large"}
-    assert sorted(p.name for p in folder.iterdir()) == ["eo.RPB", "eo_qa.json"]
+    assert sorted(p.name for p in folder.iterdir()) == ["eo.RPB", "eo_qa.json", "eo_report.pdf"]
 
 
 def test_a_stopped_orthophoto_leaves_no_temporary_file(tmp_path: Path, share: Path) -> None:
@@ -895,7 +896,8 @@ def test_a_failed_grade_exports_no_rpc(roots: StorageRoots) -> None:
     assert qa["rpc_out"] is None
     assert qa["ortho_out"] is None  # not for a grade D or F, even when asked for
     assert qa["rpc_error"] is None  # none is due
-    assert [p.name for p in folder.iterdir()] == ["eo_qa.json"]
+    # D and F: the QA JSON and its report (which says no RPC was exported) only.
+    assert sorted(p.name for p in folder.iterdir()) == ["eo_qa.json", "eo_report.pdf"]
 
 
 def test_input_errors_fail_the_image_for_good(roots: StorageRoots, share: Path) -> None:

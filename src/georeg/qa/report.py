@@ -7,7 +7,7 @@ import math
 import uuid
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 if TYPE_CHECKING:  # the report needs no engine at run time
     from numpy.typing import NDArray
@@ -107,7 +107,98 @@ def report(image: Path, result: RegisterResult, target_m: float) -> dict[str, An
         "dem_le90_m": finite(result.dem_le90_m),
         "warnings": list(result.warnings),
         "gcps": result.gcps,
+        "check_blocks": _blocks(result),
+        "tie_sample": _tie_sample(result),
+        "tie_stats": _tie_stats(result),
     }
+
+
+#: The most tie points the QA JSON keeps for the report's coverage map.
+TIE_SAMPLE: Final = 2000
+
+
+def _blocks(result: RegisterResult) -> list[dict[str, Any]] | None:
+    """Each measured check block: where it is (lon, lat) and where the corrected RPC put the
+    ground there against the orthophoto (east, north, metres); the report's residual
+    vectors and predicted-error map."""
+    v, at = result.verify, result.check_at
+    if v is None or at is None or len(at) != len(v.residuals_m):
+        return None
+    return [{"lon": float(lon), "lat": float(lat), "east_m": float(e), "north_m": float(n),
+             "rejected": bool(r)}
+            for (lon, lat), (e, n), r in zip(at, v.residuals_m, v.rejected, strict=True)
+            if math.isfinite(e) and math.isfinite(n)]  # fmt: skip
+
+
+def _tie_fit(result: RegisterResult, n: int) -> tuple[Any, Any]:
+    """The fit's ``n`` tie points: which it kept (gave weight), and their residual lengths
+    in metres (None when the fit's residuals do not match them row for row)."""
+    import numpy as np  # noqa: PLC0415 (the report needs no engine at import)
+
+    r, w = result.tie_residuals_px, result.tie_weights
+    kept = np.ones(n, bool) if w is None or len(w) != n else w > 0
+    res = None if r is None or len(r) != n else np.hypot(r[:, 0], r[:, 1]) * result.gsd_m
+    return kept, res
+
+
+def _tie_sample(result: RegisterResult) -> list[list[float | bool]] | None:
+    """Up to :data:`TIE_SAMPLE` of the fit's tie points, evenly through the list: lon and
+    lat to 1e-6 degree (about 10 cm), the residual in metres (to 1 cm; -1 for none) and
+    whether the fit kept it: the report's coverage map."""
+    t = result.train
+    if t is None or not t.count:
+        return None
+    kept, res = _tie_fit(result, t.count)
+    step = max(1, math.ceil(t.count / TIE_SAMPLE))
+    out: list[list[float | bool]] = []
+    for k in range(0, t.count, step):
+        e = None if res is None else finite(round(float(res[k]), 2))
+        out.append([round(float(t.lon[k]), 6), round(float(t.lat[k]), 6),
+                    -1.0 if e is None else e, bool(kept[k])])  # fmt: skip
+    return out
+
+
+def _tie_stats(result: RegisterResult) -> dict[str, Any] | None:
+    """The fit's tie points in numbers: how many and how many it kept, their spread over
+    the image (a 4 x 4 grid of the image, and the share their convex hull covers), and
+    their residuals in metres (mean, median, RMSE, 90th percentile, largest)."""
+    import numpy as np  # noqa: PLC0415
+
+    from georeg.qa.metrics import check_error, coverage  # noqa: PLC0415
+
+    t = result.train
+    if t is None or not t.count:
+        return None
+    kept, res = _tie_fit(result, t.count)
+    lines, samps = t.line[kept], t.samp[kept]
+    out: dict[str, Any] = {"count": t.count, "kept": int(kept.sum())}
+    if lines.size:
+        shape = result.size or (math.ceil(lines.max()) + 1, math.ceil(samps.max()) + 1)
+        cov = coverage(lines, samps, shape)
+        out |= {"cells": cov.cells, "cells_total": cov.total,
+                "hull_ratio": round(cov.hull_ratio, 3),
+                "grid": np.reshape(cov.counts, (4, 4)).tolist()}  # fmt: skip
+    if res is not None:
+        e = res[kept]
+        e = e[np.isfinite(e)]
+        if e.size:
+            err = check_error(e, np.zeros_like(e))  # the project's CE90 and RMSE
+            out["residual_m"] = {
+                "mean": round(float(e.mean()), 3), "median": round(float(np.median(e)), 3),
+                "rmse": round(err.rmse, 3), "p90": round(err.ce90, 3),
+                "max": round(float(e.max()), 3), "histogram": _histogram(e),
+            }  # fmt: skip
+    return out
+
+
+def _histogram(e: Any) -> dict[str, list[float] | list[int]]:
+    """Residuals in 12 bins up to their 99th percentile (the last bin takes the rest)."""
+    import numpy as np  # noqa: PLC0415
+
+    top = float(np.percentile(e, 99)) or float(e.max()) or 1.0
+    edges = np.linspace(0.0, top, 13)
+    counts, _ = np.histogram(np.minimum(e, top), bins=edges)
+    return {"edges_m": [round(float(x), 3) for x in edges], "counts": counts.tolist()}
 
 
 def _sensor(result: RegisterResult) -> dict[str, Any]:

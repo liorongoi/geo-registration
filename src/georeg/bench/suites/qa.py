@@ -93,3 +93,65 @@ def verify_blocks(ctx: BenchContext) -> Workload:
 
     n = len(blocks.windows)
     return Workload(run, items=n, unit="blocks", close=close, params={"blocks": n, "size": size})
+
+
+@register("qa.pdf_report", "The per-image PDF report of a 1 km scene: every page and picture.")
+def pdf_report(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import rasterio  # noqa: PLC0415
+    from rasterio.transform import from_origin  # noqa: PLC0415
+
+    from georeg.geometry.bias import AdjustedRpc, RpcBias, fold_bias  # noqa: PLC0415
+    from georeg.geometry.synthetic import (  # noqa: PLC0415
+        SMALL_SCENE,
+        flat_heights,
+        open_rpc_image,
+        scene_model,
+        texture,
+    )
+    from georeg.parsers.rpc_write import rpc_to_rpb  # noqa: PLC0415
+    from georeg.qa import pdf  # noqa: PLC0415
+
+    model = scene_model(scene=SMALL_SCENE)
+    tmp = tempfile.TemporaryDirectory(prefix="georeg-bench-")
+    share = Path(tmp.name)
+    data = (1000.0 + 2000.0 * texture((1000, 1000), seed=4)).astype(np.uint16)
+    open_rpc_image(share / "eo.tif", model, data[np.newaxis]).close()
+    corrected = fold_bias(AdjustedRpc(model, RpcBias(line=(3.0, 0.5, 0.0)))).model
+    (share / "eo.RPB").write_text(rpc_to_rpb(corrected), encoding="ascii")
+    dem = flat_heights(model).grid
+    with rasterio.open(share / "dem.tif", "w", driver="GTiff", width=dem.values.shape[1],
+                       height=dem.values.shape[0], count=1, dtype="float32", crs="EPSG:4326",
+                       transform=dem.transform) as dst:  # fmt: skip
+        dst.write(dem.values, 1)
+    ortho = (texture((800, 800), seed=5) * 255).astype(np.uint8)
+    with rasterio.open(share / "ortho.tif", "w", driver="GTiff", width=800, height=800,
+                       count=1, dtype="uint8", crs="EPSG:4326",
+                       transform=from_origin(model.lon_off - 0.007, model.lat_off + 0.006,
+                                             1.75e-5, 1.5e-5)) as dst:  # fmt: skip
+        dst.write(ortho, 1)
+    rng = np.random.default_rng(6)
+    lon = model.lon_off + rng.uniform(-0.004, 0.004, 400)
+    lat = model.lat_off + rng.uniform(-0.004, 0.004, 400)
+    histogram = {"edges_m": [0, 0.25, 0.5], "counts": [300, 100]}
+    qa = {"grade": "B", "ce90_m": 1.2, "target_ce90_m": 3.0, "gsd_m": 1.0,
+          "verifier": {"family": "classical", "possible": True, "check_blocks": 25},
+          "check_blocks": [{"lon": float(x), "lat": float(y), "east_m": 0.4, "north_m": -0.3,
+                            "rejected": False} for x, y in zip(lon[:25], lat[:25], strict=True)],
+          "tie_sample": [[float(x), float(y), 0.2, True] for x, y in zip(lon, lat, strict=True)],
+          "tie_stats": {"count": 400, "kept": 400, "cells": 16, "cells_total": 16,
+                        "hull_ratio": 0.8, "grid": [[25] * 4] * 4,
+                        "residual_m": {"mean": 0.2, "median": 0.2, "rmse": 0.2, "p90": 0.3,
+                                       "max": 0.5, "histogram": histogram}}}  # fmt: skip
+    f = pdf.Inputs(image=share / "eo.tif", supplier_rpc=None, corrected_rpc=share / "eo.RPB",
+                   after_image=share / "eo.tif", ortho=share / "ortho.tif",
+                   dem=(share / "dem.tif",), geoid=None)  # fmt: skip
+    reports = 1 if ctx.quick else 3
+
+    def run() -> object:
+        return [len(pdf.build(qa, f, unit="eo")) for _ in range(reports)]
+
+    return Workload(run, items=reports, unit="reports", close=tmp.cleanup,
+                    params={"reports": reports, "close_ups": pdf.CLOSE_UPS})  # fmt: skip
