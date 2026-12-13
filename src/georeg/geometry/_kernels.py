@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -35,7 +36,8 @@ def _reset_lock_in_child() -> None:
     PARALLEL_LOCK = threading.Lock()
 
 
-os.register_at_fork(after_in_child=_reset_lock_in_child)
+if sys.platform != "win32":  # Windows has no fork
+    os.register_at_fork(after_in_child=_reset_lock_in_child)
 
 
 def _workqueue() -> bool:
