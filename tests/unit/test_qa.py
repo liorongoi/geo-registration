@@ -204,6 +204,15 @@ def test_a_relative_result_is_c_at_best_and_can_be_worse() -> None:
     assert NOT_CHECKED in r.reasons
 
 
+def test_a_large_relative_correction_still_exports_graded_c() -> None:
+    """With no orthophoto, a large move only aligns the images with each other (the vendor
+    RPC 217 m off on La Crau, 13 Dec): C and exported, not D, and the reason says so."""
+    r = _r(relative=True, correction_m=217.0)
+    assert (r.grade, r.action) == (Grade.C, Action.PUBLISH_SHIFT_ONLY)
+    assert r.reasons == ("large correction (217 m)", NOT_CHECKED)
+    assert _r(correction_m=217.0).grade == Grade.D  # against an orthophoto it is implausible
+
+
 def test_a_pattern_under_the_minimum_size_does_not_count() -> None:
     small = {"pattern_z": 9.0, "pattern_m": 1.04}  # La Crau aft's size
     assert _r(**small).grade == Grade.A  # under the 1.5 m default

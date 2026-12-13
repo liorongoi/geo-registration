@@ -12,6 +12,12 @@ problem with three kinds of observation:
 * **priors**: the vendor's stated accuracy, a weak pull of each bias towards zero, so that
   an image with no control still has a place (and a block with no orthophoto at all is
   solvable: its images agree with each other, as accurate as the vendor's RPCs together).
+* **datum**, in each group of tied images with no control: the tie points fix how the images sit
+  against each other, not where the block sits on the ground; moving every image alike
+  barely changes them, so even a stated prior lets the block drift (La Crau with no
+  orthophoto: 4 km, 13 Dec). The prior-weighted mean of each bias term is held at zero:
+  the block stays where the vendor's RPCs put it on average, and only their differences
+  are corrected.
 
 The unknowns are the biases (at most 6 per image) and the tie points' ground positions
 (3 each). The ground points are eliminated per point (a 3 x 3 inverse each), leaving the
@@ -121,7 +127,8 @@ class BlockFit:
     converged: bool
 
 
-def _check(images: list[BlockImage], control: Control | None, ties: Ties | None) -> None:
+def _check(images: list[BlockImage], control: Control | None, ties: Ties | None) -> list[int]:
+    """Raises ``ValueError`` for an unsolvable block; else each image's tie group."""
     n = len(images)
     if n == 0:
         raise ValueError("a block needs at least one image")
@@ -140,7 +147,7 @@ def _check(images: list[BlockImage], control: Control | None, ties: Ties | None)
             raise ValueError(f"{name}: weights must be finite and non-negative")
     if ties is not None:
         _check_ties(ties)
-    _check_anchored(n, images, control, ties)
+    return _check_anchored(n, images, control, ties)
 
 
 def _check_ties(ties: Ties) -> None:
@@ -170,9 +177,21 @@ def _check_arrays(name: str, size: int, *arrays: F64 | I64) -> None:
 
 
 def _check_anchored(n: int, images: list[BlockImage], control: Control | None,
-                    ties: Ties | None) -> None:  # fmt: skip
+                    ties: Ties | None) -> list[int]:  # fmt: skip
     """Every group of images joined by tie points needs control or a prior somewhere,
-    or its biases are free (any common shift fits the ties equally well)."""
+    or its biases are free (any common shift fits the ties equally well). Returns each
+    image's group (see :func:`_tie_groups`)."""
+    group = _tie_groups(n, ties)
+    fixed = {group[i] for i, p in enumerate(images) if p.prior_px is not None}
+    fixed |= _controlled(group, control)
+    free = sorted({i for i in range(n) if group[i] not in fixed})
+    if free:
+        raise ValueError(f"images {free} have no control, no prior and no tie to one that has")
+    return group
+
+
+def _tie_groups(n: int, ties: Ties | None) -> list[int]:
+    """Each image's group of images joined by tie points, as one member's index."""
     parent = list(range(n))
 
     def root(i: int) -> int:
@@ -189,12 +208,30 @@ def _check_anchored(n: int, images: list[BlockImage], control: Control | None,
                 first[pt] = im
             else:
                 parent[root(im)] = root(int(first[pt]))
-    fixed = {root(i) for i, p in enumerate(images) if p.prior_px is not None}
-    if control is not None:
-        fixed |= {root(i) for i in np.unique(control.image[control.weight > 0]).tolist()}
-    free = sorted({i for i in range(n) if root(i) not in fixed})
-    if free:
-        raise ValueError(f"images {free} have no control, no prior and no tie to one that has")
+    return [root(i) for i in range(n)]
+
+
+def _controlled(group: list[int], control: Control | None) -> set[int]:
+    """The groups with control that counts (a positive weight)."""
+    if control is None:
+        return set()
+    return {group[i] for i in np.unique(control.image[control.weight > 0]).tolist()}
+
+
+def _datum(group: list[int], control: Control, prior: F64) -> F64 | None:
+    """The datum's projector (see the module), (n, n): one unit row per group of two or
+    more tied images with no control, weighting each image by its prior (1 / sigma**2, so
+    the mean is the one the priors alone would choose). None when no group needs one."""
+    member = np.asarray(group)
+    rows = []
+    for g in set(group) - _controlled(group, control):
+        v = np.where(member == g, prior, 0.0)
+        if np.count_nonzero(v) > 1:
+            rows.append(v / np.linalg.norm(v))
+    if not rows:
+        return None
+    m = np.array(rows)
+    return m.T @ m
 
 
 def _sum_by(index: I64, values: F64, size: int) -> F64:
@@ -309,7 +346,7 @@ class _Solver:
     """One Gauss-Newton step at a time over the biases, the tie points eliminated."""
 
     def __init__(self, images: list[BlockImage], control: Control, ties: Ties,
-                 huber_px: float) -> None:  # fmt: skip
+                 huber_px: float, group: list[int]) -> None:  # fmt: skip
         self.n = n = len(images)
         models = [p.model for p in images]
         self.control, self.ties, self.huber_px = control, ties, huber_px
@@ -322,6 +359,8 @@ class _Solver:
             if BiasOrder(p.order) is BiasOrder.SHIFT:
                 self.free[i, list(_DRIFT)] = False
         self.prior = np.array([0.0 if p.prior_px is None else p.prior_px**-2 for p in images])
+        #: The datum (see the module), as the projector onto its constraints.
+        self.datum = _datum(group, control, self.prior)
         self.ground = np.stack([ties.lon, ties.lat, ties.height], axis=1).astype(np.float64)
         self.pairs = _Pairs.of(ties.point)
         nc, nt = control.image.size, ties.image.size
@@ -367,6 +406,14 @@ class _Solver:
             b_vec += rhs
         dx = self._ties(tie_seen, res, w, s_mat, b_vec)  # the ties' res and w
         a = s_mat.transpose(0, 2, 1, 3).reshape(n * _NP, n * _NP)
+        if (d := self.datum) is not None:
+            # A stiff pull of each term's weighted mean to zero: in effect a constraint, far
+            # above everything else in the system, yet well inside float64's range.
+            stiff = 1e3 * float(np.diagonal(a).max())
+            a4 = a.reshape(n, _NP, n, _NP)  # a view: each term's (n, n) block
+            for j in range(_NP):
+                a4[:, j, :, j] += stiff * d
+            b_vec -= stiff * (d @ self.biases)
         fr = self.free.reshape(-1)
         a[~fr, :] = 0.0
         a[:, ~fr] = 0.0
@@ -455,8 +502,8 @@ def adjust_block(
     """
     if not huber_px > 0 or iterations < 1:
         raise ValueError("huber_px must be positive and iterations at least 1")
-    _check(images, control, ties)
-    s = _Solver(images, control or _NO_CONTROL, ties or NO_TIES, huber_px)
+    group = _check(images, control, ties)
+    s = _Solver(images, control or _NO_CONTROL, ties or NO_TIES, huber_px, group)
     it, step, converged = 0, math.inf, False
     while it < iterations and not converged:
         step = s.step()

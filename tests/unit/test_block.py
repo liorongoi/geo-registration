@@ -10,7 +10,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from georeg.geometry.bias import AdjustedRpc, BiasOrder, RpcBias, fit_bias
-from georeg.geometry.block import BlockImage, Control, Ties, adjust_block
+from georeg.geometry.block import BlockFit, BlockImage, Control, Ties, adjust_block
 from georeg.geometry.synthetic import block_observations, ground_points, synthetic_block
 
 BLOCK = synthetic_block(4, seed=1)
@@ -163,3 +163,54 @@ def test_a_solve_that_runs_out_of_iterations_says_so() -> None:
     fit = adjust_block(_images(prior_px=10.0), _control([0, 3]), _ties()[0], iterations=2)
     assert not fit.converged
     assert fit.iterations == 2
+
+
+def _shifts(fit: BlockFit) -> np.ndarray:
+    return np.array([[b.line[0], b.samp[0]] for b in fit.biases])
+
+
+def _split_ties(ties: Ties, groups: list[set[int]]) -> Ties:
+    """``ties`` without the points that join two of ``groups``."""
+    keep = np.array([any(set(ties.image[ties.point == k].tolist()) <= g for g in groups)
+                     for k in range(ties.lon.size)])  # fmt: skip
+    new = np.cumsum(keep) - 1
+    seen = keep[ties.point]
+    return Ties(new[ties.point[seen]], ties.image[seen], ties.line[seen], ties.samp[seen],
+                ties.weight[seen], ties.lon[keep], ties.lat[keep], ties.height[keep],
+                ties.height_sigma_m[keep])  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("priors", "groups", "control"),
+    [
+        ((2.0,) * 4, [{0, 1, 2, 3}], None),
+        ((500.0,) * 4, [{0, 1, 2, 3}], None),
+        ((2.0, 2.0, 20.0, 20.0), [{0, 1, 2, 3}], None),
+        ((None, 5.0, 5.0, 5.0), [{0, 1, 2, 3}], None),  # an image with no stated accuracy
+        ((5.0,) * 4, [{0, 1}, {2, 3}], None),  # two strips with no tie between them
+        ((5.0,) * 4, [{0, 1, 2, 3}], 0.0),  # control that counts for nothing
+    ],
+)
+def test_a_block_with_no_control_keeps_the_vendors_mean_position(
+    priors: tuple[float | None, ...], groups: list[set[int]], control: float | None
+) -> None:
+    """No orthophoto: the ties fix the images against each other, not the block on the
+    ground. Each tied group's prior-weighted mean stays where the vendor put it, however
+    weak the prior (it drifted 4 km on La Crau without this), and the images' differences
+    within it are the true ones."""
+    ties = _split_ties(_ties()[0], groups)
+    base = _control([0])
+    c = None if control is None else dataclasses.replace(base, weight=base.weight * control)
+    images = [BlockImage(m, BiasOrder.AFFINE, p) for m, p in zip(BLOCK.vendor, priors, strict=True)]
+    rel = adjust_block(images, c, ties)
+    r, a = _shifts(rel), _shifts(adjust_block(_images(), _control([0, 1, 2, 3])))
+    assert rel.converged
+    for g in groups:
+        k = sorted(g)
+        w = np.array([0.0 if priors[i] is None else priors[i] ** -2 for i in k])  # type: ignore[operator]
+        mean = np.average(r[k], axis=0, weights=w)
+        np.testing.assert_allclose(mean, 0.0, atol=1e-6)
+        if len(set(w[w > 0])) == 1:  # uneven priors pull the better-known images harder
+            np.testing.assert_allclose(r[k] - mean, a[k] - np.average(a[k], axis=0, weights=w),
+                                       atol=0.5)  # fmt: skip
+    assert np.nanmax(rel.rmse_px) < NOISE_PX
