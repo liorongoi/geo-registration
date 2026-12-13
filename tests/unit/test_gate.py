@@ -181,6 +181,13 @@ def test_a_joint_mission_passes_only_with_early_exports(made: Path, tmp_path: Pa
     assert report["passed"]
     assert (report["first_provisional_s"], report["last_provisional_s"]) == (4.0, 7.0)
     assert "| first_provisional_s | 4.0 |" in gate.summary(report)
+    # An image seen next past the adjustment (it was quick): its register end is then.
+    job["timeline"]["img001"] = {"stage:2": 6.0, "provisional": 6.0, "succeeded": 9.0}
+    assert gate.check(job, tmp_path, made / "truth", 3.0, joint=True)["passed"]
+    for seen in job["timeline"].values():  # the output folder was not watched
+        del seen["provisional"]
+    report = gate.check(job, tmp_path, made / "truth", 3.0, joint=True)
+    assert report["not_early"] == ["img000", "img001"]
 
 
 def test_check_fails_an_uncorrected_or_missing_output(made: Path, tmp_path: Path) -> None:

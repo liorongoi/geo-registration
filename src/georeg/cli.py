@@ -509,7 +509,9 @@ def _gate_parsers(sub: Any) -> None:
     run.add_argument("--output", type=Path, help="and the folder its output root names")
     run.add_argument("--url", default="http://127.0.0.1:8000", help="the coordinator's API")
     run.add_argument("--poll", type=float, default=1.0, metavar="S")
-    run.add_argument("--report", type=Path, help="also write the report (JSON) here")
+    run.add_argument(
+        "--report", type=Path, help="write the report (JSON) here, and print only its totals"
+    )
     run.add_argument("--summary", type=Path, help="and append its totals (Markdown) here")
     run.set_defaults(fn=cmd_gate_run)
 
@@ -522,7 +524,7 @@ def cmd_gate_make(args: argparse.Namespace) -> int:
 
 
 def cmd_gate_run(args: argparse.Namespace) -> int:
-    from georeg.gate import check, follow, http, summary  # noqa: PLC0415
+    from georeg.gate import EARLY_SLACK_S, check, follow, http, summary  # noqa: PLC0415
     from georeg.jobs.mission import Mission  # noqa: PLC0415
 
     folder: Path | None = args.folder
@@ -537,7 +539,8 @@ def cmd_gate_run(args: argparse.Namespace) -> int:
     body = json.loads(mission.read_text())
     m = Mission.model_validate(body)
     job = follow(http(args.url), body, poll_s=args.poll, output=output)
-    report = check(job, output, truth, m.target_ce90_m, joint=m.joint)
+    slack = EARLY_SLACK_S + args.poll  # an early export is seen at the next poll
+    report = check(job, output, truth, m.target_ce90_m, joint=m.joint, slack_s=slack)
     text = json.dumps(report, indent=1)
     if args.summary is not None:  # appended: a CI summary page gathers several steps
         with args.summary.open("a", encoding="utf-8") as f:

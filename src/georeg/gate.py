@@ -11,7 +11,10 @@ and ``outputs``, which the coordinator and its workers must have under those nam
 with ``POST /missions``, follows ``GET /jobs/{id}`` until the job ends and reports, in
 JSON, when each image reached each stage and when its export was done, as each image
 passed its verification; then that every image was graded and exported, and, with the
-true models, how far each corrected RPC is from the truth on the ground.
+true models, how far each corrected RPC is from the truth on the ground. In a joint
+mission it also watches each image's provisional folder: the gate passes only if every
+image's early export came as its register task ended (``not_early`` lists those that
+did not; ``first_provisional_s`` and ``last_provisional_s`` time them).
 
 Nothing is read or written outside ``FOLDER`` and the coordinator's API (``--url``, on
 this machine by default).
@@ -59,11 +62,11 @@ _MARGIN: Final = 4 * _SIGMAS[-1]
 MAX_SIDE: Final = 30_000
 #: The longest row ``make`` writes, degrees of longitude.
 MAX_ROW_DEG: Final = 4.0
+#: How long after an image's register task ends its provisional export may first be seen
+#: (it is written at the end of that task); gate run adds its poll interval.
+EARLY_SLACK_S: Final = 5.0
 #: Polls of the job that may fail in a row (the coordinator restarting, a busy moment)
 #: before ``follow`` gives up: ten minutes at one a second.
-#: How long after an image's register task ends its provisional export may first be seen
-#: (it is written at the end of that task; the polls are a second apart).
-EARLY_SLACK_S: Final = 5.0
 MAX_FAILED_POLLS: Final = 600
 
 
@@ -325,7 +328,10 @@ def check(  # noqa: PLR0917 (the job, and what it is held to)
     exports = sorted(t["succeeded"] for t in timeline.values() if "succeeded" in t)
     errors = [r["error_p90_m"] for r in images.values() if "error_p90_m" in r]
     early = sorted(t["provisional"] for t in timeline.values() if "provisional" in t)
-    late = [n for n in images if joint and not _early(timeline.get(n, {}), slack_s)]
+    if joint and not any("provisional" in t for t in timeline.values()):
+        late = list(images)  # none seen: was the output folder watched (follow's output)?
+    else:
+        late = [n for n in images if joint and not _early(timeline.get(n, {}), slack_s)]
     passed = (
         not late
         and job["state"] == "done"
@@ -353,9 +359,10 @@ def check(  # noqa: PLR0917 (the job, and what it is held to)
 
 def _early(seen: dict[str, float], slack_s: float) -> bool:
     """Whether an image's provisional export was seen within ``slack_s`` of its register
-    task's end (when it was first seen past its first stage)."""
-    ended = seen.get("stage:1")
-    return "provisional" in seen and ended is not None and seen["provisional"] <= ended + slack_s
+    task's end: when it was first seen past its first stage, or ended."""
+    past = [t for k, t in seen.items() if k.startswith("stage:") and k != "stage:0"]
+    past += [seen[k] for k in ("succeeded", "failed") if k in seen]
+    return "provisional" in seen and bool(past) and seen["provisional"] <= min(past) + slack_s
 
 
 def _error_p90(true: RpcModel, corrected: RpcModel) -> float:
