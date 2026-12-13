@@ -126,3 +126,21 @@ def test_the_tie_points_in_numbers() -> None:
     assert len(sample) == n
     assert sample[-1][3] is False
     assert sample[0][2] == pytest.approx(0.05)
+
+
+def test_check_points_at_one_place_still_give_an_estimate() -> None:
+    v = pdf._View.around((0.0, 0.0, 0.01, 0.01))
+    base = np.full((v.height, v.width, 4), 255, np.uint8)
+    blocks = _blocks([(0.004, 0.005), (0.004, 0.005), (0.006, 0.005)])
+    qa = {"check_blocks": blocks, "target_ce90_m": 3.0, "ce90_m": 0.5}
+    out = pdf._predicted(v, base, qa, np.ones((v.height, v.width), bool))
+    assert out is not None
+    x, y = v.pixel(0.005, 0.005)
+    assert out[int(y), int(x)].tolist() != [230, 230, 230]
+
+
+def test_no_arrows_and_no_key_for_none() -> None:
+    v = pdf._View.around((0.0, 0.0, 0.01, 0.01))
+    marks = pdf._Marks()
+    pdf._arrows(v, np.zeros((0, 2)), np.zeros((0, 2)), pdf._GREEN, marks)
+    assert (marks.arrows, marks.key) == ([], None)

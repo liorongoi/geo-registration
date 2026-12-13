@@ -95,9 +95,9 @@ from georeg.settings import OrthoDefaults
 
 #: Missions kept parsed per worker (a worker runs one or two jobs at a time).
 _CACHED_MISSIONS: Final = 16
+_log = logging.getLogger(__name__)
 #: The ends of sidecar names GDAL reads an RPC from: .RPB, _RPC.TXT, KOMPSAT and EROS .RPC
 #: (other .txt files, such as Maxar's README, are not RPCs).
-_log = logging.getLogger(__name__)
 _SIDECAR_ENDS: Final = (".rpb", "_rpc.txt", ".rpc")
 _WORK: Final = ".work"
 #: Where the job's joint adjustment is kept, in the work folder (no image is named so: an
@@ -493,12 +493,12 @@ class MissionTasks:
             out["audit"] = {"head": head}
         ctx.check()
         atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
-        report = self._write_report(ctx, qa, img, unit.area)
+        made_pdf = self._write_report(ctx, qa, img, unit.area)
         self.audit.record(worker_actor(lease.worker), "image.exported",
                           subject={"job_id": lease.job_id, "image": lease.image},
                           detail={"grade": out.get("grade"), "rpc": out["rpc_out"] is not None,
                                   "ortho": out["ortho_out"] is not None,
-                                  "report": report})  # fmt: skip
+                                  "report": made_pdf})  # fmt: skip
         shutil.rmtree(work, ignore_errors=True)
         with contextlib.suppress(OSError):  # other images' work is still there
             work.parent.rmdir()

@@ -688,12 +688,14 @@ def _predicted(v: _View, base: np.ndarray, qa: dict[str, Any],
     mag = np.hypot([b["east_m"] for b in blocks], [b["north_m"] for b in blocks])
     lon0, lat0 = float(blon.mean()), float(blat.mean())
     bx, by = _east_north(lon0, lat0, blon, blat)
-    if len(blocks) > 1:
-        d = np.hypot(bx[:, None] - bx[None, :], by[:, None] - by[None, :])
-        np.fill_diagonal(d, np.inf)
-        spacing = float(np.median(d.min(axis=1)))
-    else:
-        spacing = v.width * v.ground_px() / 4
+    # the median distance to the nearest other check point (points at one place count
+    # once); a view's quarter with one
+    d = np.hypot(bx[:, None] - bx[None, :], by[:, None] - by[None, :])
+    d[d < 1.0] = np.inf
+    nearest_other = d.min(axis=1)
+    nearest_other = nearest_other[np.isfinite(nearest_other)]
+    spacing = (float(np.median(nearest_other)) if nearest_other.size
+               else v.width * v.ground_px() / 4)  # fmt: skip
     step = 4
     cols = np.arange(0, v.width, step) + step / 2
     rows = np.arange(0, v.height, step) + step / 2
@@ -1072,7 +1074,9 @@ def _close_ups(s: _Scene) -> list[Flowable]:
 
 def _arrows(v: _View, at: np.ndarray, move: np.ndarray, colour: Colour, marks: _Marks) -> None:
     """Arrows of ``move`` (rows of east and north, metres) at ``at`` (rows of lon and lat),
-    longer than life by a round factor, and their key, onto ``marks``."""
+    longer than life by a round factor, and their key, onto ``marks``; none for none."""
+    if not len(move):
+        return
     gp = v.ground_px()
     times, key = _arrow_scale(np.hypot(move[:, 0], move[:, 1]), v.width * gp)
     marks.key = (key * times / gp, f"{_distance(key)} (drawn \N{MULTIPLICATION SIGN}{times:g})")

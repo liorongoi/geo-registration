@@ -580,6 +580,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 f"{unit}'s results cannot be read") from exc  # fmt: skip
 
+    # The reports made here after their job ended: their log is final (a few dozen bytes
+    # each; after a restart each is made once more).
+    final_reports: set[tuple[str, str]] = set()
+
     @app.get("/jobs/{job_id}/report")
     def job_report(job_id: str, unit: Annotated[str, Query(max_length=300)]) -> Response:
         """One finished image's PDF report (FR-OUT-007): ``<image>_report.pdf`` beside its
@@ -600,15 +604,19 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                 raise ValueError("it has no results yet")
             path = pdf.report_path(qa)
             job = orchestrator.status(job_id)
-            # Made again while the job still runs, so its log is the latest; kept after.
+            # Made again while the job still runs, so its log is the latest, and once more
+            # after it ends (the copy the run wrote has the log as it stood then); kept after.
             ended = job.state in {JobState.DONE, JobState.STOPPED}
-            if not (ended and path.is_file() and path.stat().st_mtime_ns >= qa.stat().st_mtime_ns):
+            if not (ended and (job_id, unit) in final_reports and path.is_file()
+                    and path.stat().st_mtime_ns >= qa.stat().st_mtime_ns):  # fmt: skip
                 area = [] if found.area is None else [
                     ring for g in GeoAoi.from_geojson(found.area.geometry).geometries
                     for ring in pdf.outer_rings(g)]  # fmt: skip
                 path = pdf.write_report(qa, roots.resolve, supplier_rpc=found.image.rpc,
                                         area=area,
                                         events=job.events)  # fmt: skip
+                if ended:
+                    final_reports.add((job_id, unit))
             data = path.read_bytes()
         except (StorageError, ValueError, KeyError, UnicodeDecodeError) as exc:
             readable = isinstance(exc, ValueError) and not isinstance(exc, StorageError)
