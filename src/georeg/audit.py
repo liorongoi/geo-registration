@@ -16,14 +16,24 @@ before it is stored, whoever recorded it:
   text, runs of decimal numbers and numbers with four decimals or more (names are kept).
 
 Entries are kept in the queue's PostgreSQL database (``audit_log``), or, for a coordinator
-without one, in a JSON-lines file, or in memory. They are not hash-chained (Lior, 13 Dec).
+without one, in JSON-lines files (numbered when full, never deleted), or in memory. Nothing is
+removed (Lior, 13 Dec).
+
+The entries are hash-chained (Lior, 13 Dec): each carries the SHA-256 of its own content and
+the entry before it, from the first entry on and across the numbered files, so an entry
+edited, removed or put out of order, or a file taken away, breaks the chain where it was;
+:meth:`AuditLog.verify` finds the first break. The newest entries taken away leave a shorter
+chain that is whole: the chain's head (its last hash) noted elsewhere shows that.
 """
 
 from __future__ import annotations
 
 import collections
+import dataclasses
 import datetime as dt
 import functools
+import glob
+import hashlib
 import json
 import logging
 import os
@@ -31,7 +41,7 @@ import re
 import socket
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -128,11 +138,44 @@ class Entry:
     subject: dict[str, Any] = field(default_factory=dict)
     detail: dict[str, Any] = field(default_factory=dict)
     duration_ms: float | None = None
+    #: The hash of the entry before it (:data:`GENESIS` for the first), and its own.
+    prev: str = ""
+    hash: str = ""
+
+    def digest(self) -> str:
+        """The SHA-256 of this entry's content and ``prev`` (all but ``hash``)."""
+        body = asdict(self)
+        del body["hash"]
+        text = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def chained(self, prev: str) -> Entry:
+        """This entry, linked after the entry whose hash is ``prev``."""
+        linked = dataclasses.replace(self, prev=prev, hash="")
+        return dataclasses.replace(linked, hash=linked.digest())
 
     def as_json(self) -> dict[str, Any]:
         d = asdict(self)
         d["time"] = dt.datetime.fromtimestamp(self.at, dt.UTC).isoformat(timespec="milliseconds")
         return d
+
+
+#: The ``prev`` of the first entry.
+GENESIS: Final = "0" * 64
+
+
+@dataclass(frozen=True, slots=True)
+class ChainCheck:
+    """What :meth:`AuditLog.verify` found."""
+
+    intact: bool
+    #: Entries checked, up to the first break.
+    entries: int
+    #: The last good entry's hash: note it elsewhere to show later that none were removed.
+    head: str
+    #: Where the chain breaks (a file and line, or the database's row), and how.
+    broken_at: str | None = None
+    reason: str | None = None
 
 
 class AuditLog:
@@ -168,6 +211,29 @@ class AuditLog:
         ``action``, at or after ``since``."""
         return self._read(max(0, min(limit, MAX_READ)), action, since)
 
+    def verify(self) -> ChainCheck:
+        """Walk the chain from its first entry; the first entry that does not follow from
+        the one before it, or whose content does not match its hash, is the break."""
+        prev, n = None, 0
+        for where, e in self._chain():
+            if e is None:
+                return ChainCheck(False, n, prev or GENESIS, where, "the entry cannot be read")
+            if e.prev != (prev or self._first_prev(e)):
+                return ChainCheck(False, n, prev or GENESIS, where,
+                                  "an entry before it was removed, changed or moved")  # fmt: skip
+            if e.digest() != e.hash:
+                return ChainCheck(False, n, prev or GENESIS, where, "the entry was changed")
+            prev, n = e.hash, n + 1
+        return ChainCheck(True, n, prev or GENESIS)
+
+    def _first_prev(self, first: Entry) -> str:
+        """What the first entry kept must follow (memory drops its oldest)."""
+        return GENESIS
+
+    def _chain(self) -> Iterator[tuple[str, Entry | None]]:
+        """Every entry kept, oldest first, with where it is (None: it cannot be read)."""
+        raise NotImplementedError
+
     def close(self) -> None:
         """Let go of what the store holds open."""
 
@@ -187,6 +253,9 @@ class NullAuditLog(AuditLog):
     def _read(self, limit: int, action: str | None, since: float | None) -> list[Entry]:
         return []
 
+    def _chain(self) -> Iterator[tuple[str, Entry | None]]:
+        return iter(())
+
 
 def _matches(e: Entry, action: str | None, since: float | None) -> bool:
     return (action is None or e.action.startswith(action)) and (since is None or e.at >= since)
@@ -199,10 +268,22 @@ class MemoryAuditLog(AuditLog):
         super().__init__(wall)
         self._entries: collections.deque[Entry] = collections.deque(maxlen=keep)
         self._lock = threading.Lock()
+        self._head = GENESIS
 
     def _write(self, entry: Entry) -> None:
         with self._lock:
+            entry = entry.chained(self._head)
             self._entries.append(entry)
+            self._head = entry.hash
+
+    def _first_prev(self, first: Entry) -> str:
+        return first.prev  # the entries before it may have been dropped
+
+    def _chain(self) -> Iterator[tuple[str, Entry | None]]:
+        with self._lock:
+            kept = list(self._entries)
+        for n, e in enumerate(kept, start=1):
+            yield f"entry {n}", e
 
     def _read(self, limit: int, action: str | None, since: float | None) -> list[Entry]:
         with self._lock:
@@ -211,49 +292,96 @@ class MemoryAuditLog(AuditLog):
 
 
 class FileAuditLog(AuditLog):
-    """JSON lines in ``path``; past ``max_bytes`` the file moves to ``path.1`` (and that one
-    to ``path.2``...), ``backups`` of them kept."""
+    """JSON lines in ``path``. Nothing is deleted (Lior, 13 Dec): a file that reaches
+    ``max_bytes`` is renamed with the next number (``audit.jsonl`` to ``audit_1.jsonl``,
+    then ``audit_2.jsonl``...) and a new ``path`` begins."""
 
     def __init__(self, path: Path, wall: Callable[[], float] = time.time, *,
-                 max_bytes: int = 10_000_000, backups: int = 5) -> None:  # fmt: skip
+                 max_bytes: int = 10_000_000) -> None:  # fmt: skip
         super().__init__(wall)
-        self.path = path
-        self._max, self._backups = max_bytes, backups
+        if max_bytes < 1:
+            raise ValueError("an audit file's quota must be positive")
+        self.path, self._max = path, max_bytes
         self._lock = threading.Lock()
         path.parent.mkdir(parents=True, exist_ok=True)
+        self._closed = max((n for n, _ in self._numbered()), default=0)
+        self._head = GENESIS
+        for p in [self.path, *(p for _, p in reversed(self._numbered()))]:  # the newest entry
+            if (last := _last_entry(p)) is not None:
+                self._head = last.hash
+                break
+
+    def _name(self, n: int) -> Path:
+        return self.path.with_name(f"{self.path.stem}_{n}{self.path.suffix}")
+
+    def _numbered(self) -> list[tuple[int, Path]]:
+        """The full files kept so far, by their number."""
+        stem, suffix = self.path.stem + "_", self.path.suffix
+        found = []
+        for p in self.path.parent.glob(f"{glob.escape(stem)}*{glob.escape(suffix)}"):
+            n = p.name[len(stem) : len(p.name) - len(suffix)]
+            if n.isdigit():
+                found.append((int(n), p))
+        return sorted(found)
 
     def _write(self, entry: Entry) -> None:
-        line = json.dumps(asdict(entry), separators=(",", ":")) + "\n"
         with self._lock:
+            entry = entry.chained(self._head)
+            line = json.dumps(asdict(entry), separators=(",", ":")) + "\n"
             if self.path.exists() and self.path.stat().st_size + len(line) > self._max:
-                for n in range(self._backups - 1, 0, -1):
-                    older = self.path.with_name(f"{self.path.name}.{n}")
-                    if older.exists():
-                        os.replace(older, self.path.with_name(f"{self.path.name}.{n + 1}"))
-                if self._backups:
-                    os.replace(self.path, self.path.with_name(f"{self.path.name}.1"))
-                else:
-                    self.path.unlink()
+                self._closed += 1
+                os.replace(self.path, self._name(self._closed))
             with self.path.open("a", encoding="utf-8") as f:
                 f.write(line)
+            self._head = entry.hash
+
+    def _chain(self) -> Iterator[tuple[str, Entry | None]]:
+        with self._lock:
+            files = [*(p for _, p in self._numbered()), self.path]
+        for path in files:
+            if not path.exists():
+                continue
+            with path.open(encoding="utf-8") as f:
+                for n, line in enumerate(f, start=1):
+                    yield f"{path.name} line {n}", _parse(line)
 
     def _read(self, limit: int, action: str | None, since: float | None) -> list[Entry]:
-        # the current file only
-        if not limit:
-            return []
-        with self._lock:
-            lines = self.path.read_text(encoding="utf-8").splitlines() if self.path.exists() else []
         found: list[Entry] = []
-        for line in reversed(lines):
-            try:
-                e = Entry(**json.loads(line))
-            except (ValueError, TypeError):  # a line cut short (the process killed mid-write)
-                continue
-            if _matches(e, action, since):
-                found.append(e)
-                if len(found) >= limit:
-                    break
+        if not limit:
+            return found
+        with self._lock:  # the current file, then the full ones, newest first
+            files = [self.path, *(p for _, p in reversed(self._numbered()))]
+            for path in files:
+                if not path.exists():
+                    continue
+                for line in reversed(path.read_text(encoding="utf-8").splitlines()):
+                    if (e := _parse(line)) is None:  # a line cut short (a process killed)
+                        continue
+                    if since is not None and e.at < since:
+                        return found  # older files hold older entries still
+                    if _matches(e, action, None):
+                        found.append(e)
+                        if len(found) >= limit:
+                            return found
         return found
+
+
+def _parse(line: str) -> Entry | None:
+    """The entry on a line of an audit file; None if it cannot be read."""
+    try:
+        return Entry(**json.loads(line))
+    except (ValueError, TypeError):
+        return None
+
+
+def _last_entry(path: Path) -> Entry | None:
+    """The newest entry that can be read in an audit file."""
+    if not path.exists():
+        return None
+    for line in reversed(path.read_text(encoding="utf-8").splitlines()):
+        if (e := _parse(line)) is not None:
+            return e
+    return None
 
 
 _DDL = (
@@ -276,10 +404,36 @@ class PostgresAuditLog(AuditLog):
 
         super().__init__(wall)
         self._db = PgTable(connect, schema, "audit_log", _DDL)
+        self._key = f"{schema}.audit_log"
 
     def _write(self, entry: Entry) -> None:
-        self._db.run("INSERT INTO {t} (at, action, body) VALUES (:at, :a, CAST(:b AS jsonb))",
-                     at=entry.at, a=entry.action, b=json.dumps(asdict(entry)))  # fmt: skip
+        # One writer at a time across the coordinator and every worker: each entry follows
+        # the one written last.
+        with self._db.transaction() as run:
+            run("SELECT pg_advisory_xact_lock(7308, hashtext(:k))", k=self._key)
+            last = run("SELECT body->>'hash' FROM {t} ORDER BY seq DESC LIMIT 1")
+            entry = entry.chained(last[0][0] if last else GENESIS)
+            run(
+                "INSERT INTO {t} (at, action, body) VALUES (:at, :a, CAST(:b AS jsonb))",
+                at=entry.at,
+                a=entry.action,
+                b=json.dumps(asdict(entry)),
+            )
+
+    def _chain(self) -> Iterator[tuple[str, Entry | None]]:
+        after, page = 0, 5000  # in pages, by the row number
+        while True:
+            rows = self._db.run("SELECT seq, body FROM {t} WHERE seq > :s ORDER BY seq LIMIT :n",
+                                read=True, s=after, n=page)  # fmt: skip
+            for seq, b in rows:
+                try:
+                    e: Entry | None = Entry(**(json.loads(b) if isinstance(b, str) else b))
+                except (ValueError, TypeError):
+                    e = None
+                yield f"row {seq}", e
+            if len(rows) < page:
+                return
+            after = rows[-1][0]
 
     def _read(self, limit: int, action: str | None, since: float | None) -> list[Entry]:
         rows = self._db.run(

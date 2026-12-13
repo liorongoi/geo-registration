@@ -276,7 +276,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
               "and a restart empties them", file=sys.stderr)  # fmt: skip
         orchestrator, settings = MemoryOrchestrator(), MemorySettings()
         library = MemoryGcpLibrary()
-        audit = FileAuditLog(args.audit_file) if args.audit_file else MemoryAuditLog()
+        audit = (
+            FileAuditLog(args.audit_file, max_bytes=int(args.audit_file_mb * 1e6))
+            if args.audit_file
+            else MemoryAuditLog()
+        )
     stop = None
     if args.workers is not None:  # the engine loads into this process
         resources = args.workers or _local_resources()
@@ -322,6 +326,26 @@ def cmd_worker(args: argparse.Namespace) -> int:
             t.join()
     finally:
         audit.close()
+    return 0
+
+
+def cmd_audit_verify(args: argparse.Namespace) -> int:
+    """Check the audit log's hash chain: 0 when whole, 2 at a break."""
+    from georeg.audit import FileAuditLog, PostgresAuditLog  # noqa: PLC0415
+
+    if (args.dsn is None) == (args.audit_file is None):
+        raise ValueError("name the audit log: --dsn or --audit-file")
+    audit: AuditLog = (_pg_store(args, PostgresAuditLog, "audit log") if args.dsn
+                       else FileAuditLog(args.audit_file))  # fmt: skip
+    try:
+        check = audit.verify()
+    finally:
+        audit.close()
+    print(f"{check.entries} entries; head {check.head}")
+    if not check.intact:
+        print(f"broken at {check.broken_at}: {check.reason}")
+        return 2
+    print("intact")
     return 0
 
 
@@ -408,6 +432,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--audit-file", type=Path, metavar="PATH",
                     help="without --dsn: keep the audit log in this JSON-lines file "
                          "(default: in memory)")  # fmt: skip
+    sp.add_argument("--audit-file-mb", type=float, default=10.0, metavar="MB",
+                    help="a full audit file is renamed _1, _2... and a new one begun; none "
+                         "is deleted (default: 10 MB)")  # fmt: skip
     sp.set_defaults(fn=cmd_serve)
 
     sp = sub.add_parser("worker", help="run missions' tasks from the PostgreSQL queue")
@@ -426,6 +453,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="this worker's name, unique among the queue's workers",
     )
     sp.set_defaults(fn=cmd_worker)
+
+    sp = sub.add_parser("audit-verify", help="check the audit log's hash chain")
+    sp.add_argument("--dsn", metavar="USER@HOST:PORT/DB",
+                    help="the queue's database (password from PGPASSWORD)")  # fmt: skip
+    sp.add_argument("--schema", default="georeg_jobs", help="the queue's schema")
+    sp.add_argument("--audit-file", type=Path, metavar="PATH",
+                    help="or the coordinator's audit file (and its numbered files)")  # fmt: skip
+    sp.set_defaults(fn=cmd_audit_verify)
     return p
 
 

@@ -16,6 +16,7 @@ open in a browser on that machine cannot drive it either, a request must name a 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import os
 import time
@@ -402,6 +403,15 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         since: Annotated[float | None, Query(description="seconds since the epoch")] = None,
     ) -> Response:
         return _json([e.as_json() for e in log.entries(limit, action, since)])
+
+    @app.get("/audit/verify")
+    def audit_verify() -> dict[str, object]:
+        """Whether the log's hash chain is whole, and where it first breaks if not."""
+        check = log.verify()
+        log.record(ANYONE, "audit.verify", "ok" if check.intact else "failed",
+                   detail={"entries": check.entries, "intact": check.intact,
+                           "broken_at": check.broken_at})  # fmt: skip
+        return dataclasses.asdict(check)
 
     return app
 
