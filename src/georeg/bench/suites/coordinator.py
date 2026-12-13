@@ -16,6 +16,7 @@ from georeg.jobs import MemoryOrchestrator, Orchestrator
 
 if TYPE_CHECKING:
     from georeg.gcp_library import GcpLibrary
+    from georeg.jobs.storage import StorageRoots
 
 
 def _list_jobs(q: Orchestrator, ctx: BenchContext, close: object = None) -> Workload:
@@ -118,10 +119,36 @@ def submit_mission(ctx: BenchContext) -> Workload:
                     params={"images": images, "calls": calls})  # fmt: skip
 
 
-def _gcp_box(library: GcpLibrary, ctx: BenchContext, close: object = None) -> Workload:
+def _gets(
+    library: GcpLibrary,
+    roots: StorageRoots | None,
+    requests: list[tuple[str, dict[str, str]]],
+    points: int,
+    close: object = None,
+) -> Workload:
+    """A workload that sends ``requests`` (path, query) to the HTTP app over ``library``."""
     from fastapi.testclient import TestClient  # noqa: PLC0415 (server-side only)
 
     from georeg.coordinator.api import create_app  # noqa: PLC0415
+
+    client = TestClient(create_app(MemoryOrchestrator(), roots, library=library),
+                        base_url="http://127.0.0.1:8000")  # fmt: skip
+
+    def run() -> object:
+        for path, params in requests:
+            client.get(path, params=params).raise_for_status()
+        return len(requests)
+
+    def done() -> None:
+        client.close()
+        if callable(close):
+            close()
+
+    return Workload(run, items=len(requests), unit="requests", close=done,
+                    params={"points": points})  # fmt: skip
+
+
+def _gcp_box(library: GcpLibrary, ctx: BenchContext, close: object = None) -> Workload:
     from georeg.gcp import Source  # noqa: PLC0415
     from georeg.gcp_library import LibraryPoint  # noqa: PLC0415
 
@@ -131,25 +158,11 @@ def _gcp_box(library: GcpLibrary, ctx: BenchContext, close: object = None) -> Wo
                          lat=31.0 + (k // side) * 1e-3, source=Source.GNSS, accuracy_m=0.05)
             for k in range(points)]  # fmt: skip
     library.add("bench", grid, "bench")
-    client = TestClient(create_app(MemoryOrchestrator(), library=library),
-                        base_url="http://127.0.0.1:8000")  # fmt: skip
     # An image's footprint: about a tenth of the area's width, 1% of its points.
     span = side * 1e-3 / 10
-
-    def run() -> object:
-        for c in range(calls):
-            w = 35.0 + (c % 9) * span
-            box = f"{w},31.0,{w + span},{31.0 + span}"
-            client.get("/gcp-library/bench", params={"box": box}).raise_for_status()
-        return calls
-
-    def done() -> None:
-        client.close()
-        if callable(close):
-            close()
-
-    return Workload(run, items=calls, unit="requests", close=done,
-                    params={"points": points})  # fmt: skip
+    boxes = [(35.0 + (c % 9) * span, 31.0) for c in range(calls)]
+    return _gets(library, None, [("/gcp-library/bench", {"box": f"{w},{s},{w + span},{s + span}"})
+                                 for w, s in boxes], points, close)  # fmt: skip
 
 
 @register(
@@ -196,9 +209,7 @@ def gcp_proposals(ctx: BenchContext) -> Workload:
     from pathlib import Path  # noqa: PLC0415
 
     import numpy as np  # noqa: PLC0415
-    from fastapi.testclient import TestClient  # noqa: PLC0415 (server-side only)
 
-    from georeg.coordinator.api import create_app  # noqa: PLC0415
     from georeg.gcp import Source  # noqa: PLC0415
     from georeg.gcp_library import LibraryPoint, MemoryGcpLibrary  # noqa: PLC0415
     from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model  # noqa: PLC0415
@@ -217,18 +228,11 @@ def gcp_proposals(ctx: BenchContext) -> Workload:
                                        source=Source.GNSS, accuracy_m=0.05)
                           for k, (x, y) in enumerate(zip(lon, lat, strict=True))],
                 "bench")  # fmt: skip
-    client = TestClient(create_app(MemoryOrchestrator(), StorageRoots({"bench": folder}),
-                                   library=library), base_url="http://127.0.0.1:8000")  # fmt: skip
-
-    def run() -> object:
-        for _ in range(calls):
-            client.get("/gcp-library/bench/proposals",
-                       params={"image": "bench:scene.tif"}).raise_for_status()  # fmt: skip
-        return calls
-
-    def done() -> None:
-        client.close()
-        shutil.rmtree(folder, ignore_errors=True)
-
-    return Workload(run, items=calls, unit="requests", close=done,
-                    params={"points": points})  # fmt: skip
+    request = ("/gcp-library/bench/proposals", {"image": "bench:scene.tif"})
+    return _gets(
+        library,
+        StorageRoots({"bench": folder}),
+        [request] * calls,
+        points,
+        lambda: shutil.rmtree(folder, ignore_errors=True),
+    )

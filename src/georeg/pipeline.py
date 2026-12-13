@@ -55,7 +55,7 @@ from georeg.geometry.ortho import (
     orthorectify,
     read_reference,
 )
-from georeg.geometry.rpc import RpcModel, gsd_m
+from georeg.geometry.rpc import RpcModel, corners_to_ground, gsd_m
 from georeg.matching.route import (
     MATCHERS,
     ROMA,
@@ -272,13 +272,7 @@ def write_crop(
 
 def _corners(src: DatasetReader, model: RpcModel, heights: list[float]) -> tuple[F64, F64]:
     """Longitude and latitude of the image corners and centre at each of ``heights``."""
-    h, w = src.height - 1.0, src.width - 1.0
-    line = np.tile([0.0, 0.0, h, h, h / 2], len(heights))
-    samp = np.tile([0.0, w, 0.0, w, w / 2], len(heights))
-    g = model.image_to_ground(line, samp, np.repeat(heights, 5))
-    if not g.converged.all():
-        raise ValueError("the image corners do not project to the ground")
-    return g.lon, g.lat
+    return corners_to_ground(model, (src.height, src.width), heights)
 
 
 def footprint_bounds(

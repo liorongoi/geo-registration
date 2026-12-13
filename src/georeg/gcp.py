@@ -60,6 +60,9 @@ MIN_CHECK_POINTS: Final = 3
 MAX_ROWS: Final = 100_000
 #: The longest point id.
 ID_LENGTH: Final = 64
+#: The columns of the GCP files georeg writes (positions as lon, lat; see the table above).
+COLUMNS: Final = ("id", "image", "line", "sample", "lon", "lat", "height", "source",
+                  "accuracy_m", "use", "source_name")  # fmt: skip
 
 
 class Source(StrEnum):
