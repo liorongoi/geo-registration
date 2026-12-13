@@ -214,6 +214,8 @@ def review(
     stored form; ``rpc``, the supplier's RPC sidecar when the mission gave one (stored).
     ValueError when the image has no QA JSON yet."""
     qa_path = output / job_id / unit / f"{unit}_qa.json"
+    if not qa_path.is_file():  # a joint mission's early result, until its final export
+        qa_path = output / job_id / unit / "provisional" / f"{unit}_qa.json"
     if not qa_path.is_file():
         raise ValueError(f"{unit} has no results yet")
     qa = load_qa(qa_path)
@@ -229,6 +231,7 @@ def review(
         "qa": store(qa_path),
         "grade": grade.get("grade") if isinstance(grade, dict) else grade,
         "ce90_m": qa.get("ce90_m"),
+        "provisional": qa.get("provisional") is True,  # replaced by the final export
         "before": {"image": job.get("image"), "rpc": rpc},
         "after": after,
         "ortho": job.get("ortho"),

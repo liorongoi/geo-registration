@@ -38,7 +38,10 @@ try {
   Write-Host "1/6 Python 3.12 (a relocatable CPython build, through uv)"
   $PyHome = Join-Path $Out "uv-python"
   uv python install 3.12 --install-dir $PyHome
-  $Py = Get-ChildItem $PyHome -Directory -Filter "cpython-3.12*-windows-x86_64-none" | Select-Object -First 1
+  # The versioned folder, not uv's cpython-3.12-... link to it (a junction).
+  $Py = Get-ChildItem $PyHome -Directory -Filter "cpython-3.12.*-windows-x86_64-none" |
+    Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+    Select-Object -First 1
   Copy-Item $Py.FullName (Join-Path $Stage "python") -Recurse
   $Python = Join-Path $Stage "python\python.exe"
   Remove-Item -ErrorAction SilentlyContinue (Join-Path $Stage "python\Lib\EXTERNALLY-MANAGED")

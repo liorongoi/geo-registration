@@ -14,6 +14,11 @@ keeps its report and, for grades A to C, the corrected RPC in the job's work fol
 * for every grade, the QA JSON ``<image>_qa.json``: the run's report, the files written and
   the job's provenance.
 
+In a joint mission ``register`` also exports the image as soon as its own fit is graded
+(Lior, 13 Dec), to ``<image>/provisional/``: the corrected RPC files and the QA JSON (with
+``"provisional": true``), not the image copy or the orthophoto. The final ``export``,
+after the joint adjustment, removes that folder once its own outputs are written.
+
 Every file is written through a temporary file and renamed, so a stopped or failed task
 never leaves a half-written output. An image copy or orthophoto that cannot be made is
 recorded in the QA JSON with the reason; the RPC files and the QA JSON are still written.
@@ -116,6 +121,8 @@ _log = logging.getLogger(__name__)
 #: The ends of sidecar names GDAL reads an RPC from: .RPB, _RPC.TXT, KOMPSAT and EROS .RPC
 #: (other .txt files, such as Maxar's README, are not RPCs).
 _SIDECAR_ENDS: Final = (".rpb", "_rpc.txt", ".rpc")
+#: An image's provisional export, inside its output folder.
+PROVISIONAL: Final = "provisional"
 _WORK: Final = ".work"
 #: Where the job's joint adjustment is kept, in the work folder (no image is named so: an
 #: image's name starts with a letter, a digit or "_").
@@ -282,7 +289,7 @@ class MissionTasks:
 
     # -------------------------------------------------------------------------- register
 
-    def register(self, ctx: TaskContext) -> None:
+    def register(self, ctx: TaskContext) -> None:  # noqa: PLR0915 (the whole run, in order)
         lease = ctx.lease
         m = self.mission(lease.job_id)
         unit = m.unit(lease.image)
@@ -343,6 +350,7 @@ class MissionTasks:
             self._keep_for_block(ctx, m, img, work, model, heights, result, job)
         # Last: an image is in the block only once its own report is kept.
         self._keep(lease, lease.image, work, image, model, result, target)
+        self.provisional(ctx, m)
 
     def _keep(  # noqa: PLR0917 (the run and where it goes)
         self,
@@ -528,6 +536,56 @@ class MissionTasks:
 
     # ---------------------------------------------------------------------------- export
 
+    def provisional(self, ctx: TaskContext, m: Mission) -> None:
+        """A joint mission's image, exported from its own fit as soon as that is graded,
+        at the end of its register task, to ``<image>/provisional/``: the corrected RPC
+        files (graded A to C) and the QA JSON. Not for an area's clip (its RPC is the
+        clip's), nor once the final export is out (a late task). Best effort: a failure is
+        logged, and the final export still comes."""
+        if not m.joint or (m.aoi is not None and m.aoi.scope == "aoi"):
+            return
+        lease = ctx.lease
+        folder, work = self._folders(m, lease.job_id, lease.image)
+        if (folder / f"{lease.image}_qa.json").exists():
+            return
+        try:
+            out: dict[str, Any] = json.loads((work / "report.json").read_text())
+            early = folder / PROVISIONAL
+            early.mkdir(parents=True, exist_ok=True)
+            out["provisional"] = True
+            out["rpc_out"] = out["ortho_out"] = None
+            corrected = work / "corrected_rpc.txt"
+            if corrected.exists():
+                model = read_rpc_text(corrected)
+                ctx.check()
+                out["rpc_out"] = self._write_rpcs(ctx, m.unit(lease.image).image, lease.image,
+                                                  model, early, copy_image=False)  # fmt: skip
+            out["job"] = self._provenance(lease, m)
+            qa = early / f"{lease.image}_qa.json"
+            atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
+        except (OSError, ValueError, PermanentTaskError) as exc:
+            self.orchestrator.log(lease.job_id, f"{lease.image}: no provisional export ({exc})")
+            return
+        self.audit.record(worker_actor(lease.worker), "image.exported",
+                          subject={"job_id": lease.job_id, "image": lease.image},
+                          detail={"grade": out.get("grade"), "rpc": out["rpc_out"] is not None,
+                                  "ortho": False, "provisional": True})  # fmt: skip
+
+    def _provenance(self, lease: Lease, m: Mission) -> dict[str, Any]:
+        """The QA JSON's ``job`` entry: where the export came from."""
+        unit = m.unit(lease.image)
+        return {
+            "job_id": lease.job_id,
+            "owner": m.owner,
+            "image": unit.image.path,
+            "area": None if unit.area is None else unit.area.name,
+            "ortho": m.ortho,
+            "dem": list(m.dem),
+            "geoid": m.geoid,
+            "engine": f"georeg {georeg.__version__}",
+            "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+
     def export(self, ctx: TaskContext) -> None:
         lease = ctx.lease
         m = self.mission(lease.job_id)
@@ -562,17 +620,7 @@ class MissionTasks:
                 out["ortho_out"] = self._write_ortho(ctx, m, source, lease.image, spec=spec,
                                                      model=model, folder=folder,
                                                      work=work)  # fmt: skip
-        out["job"] = {
-            "job_id": lease.job_id,
-            "owner": m.owner,
-            "image": img.path,
-            "area": None if unit.area is None else unit.area.name,
-            "ortho": m.ortho,
-            "dem": list(m.dem),
-            "geoid": m.geoid,
-            "engine": f"georeg {georeg.__version__}",
-            "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        }
+        out["job"] = self._provenance(lease, m)
         # The audit log's head, kept outside it: a log later cut short or written again
         # no longer holds it (Lior, 13 Dec).
         if (head := self.audit.anchor(f"job {lease.job_id} {lease.image}")) is not None:
@@ -585,6 +633,7 @@ class MissionTasks:
                           detail={"grade": out.get("grade"), "rpc": out["rpc_out"] is not None,
                                   "ortho": out["ortho_out"] is not None,
                                   "report": made_pdf})  # fmt: skip
+        shutil.rmtree(folder / PROVISIONAL, ignore_errors=True)  # superseded
         shutil.rmtree(work, ignore_errors=True)
         ties = self._ties(m, lease.job_id, img.name)
         if ties is not None and all(  # the image's last area is out

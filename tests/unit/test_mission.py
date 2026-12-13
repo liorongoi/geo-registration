@@ -48,6 +48,7 @@ from georeg.jobs import (
 )
 from georeg.jobs import mission as mission_mod
 from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission
+from georeg.jobs.model import Lease
 from georeg.jobs.registration import MissionTasks, _device, bands_question, native_rpc
 from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
 from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc, rpc_to_text
@@ -383,6 +384,69 @@ def test_a_joint_mission(roots: StorageRoots, share: Path) -> None:
         assert qa["bias"]["samp"][0] == pytest.approx(2.0, abs=0.05)
     _assert_corrected(out / "side" / "side.RPB", share)
     assert any("eo: graded A (joint)" in e for e in status.events)
+
+
+def test_a_joint_missions_images_are_exported_before_the_block_is_solved(
+    roots: StorageRoots, share: Path
+) -> None:
+    """Each image's own fit is exported to its provisional folder as soon as it is graded
+    (Lior, 13 Dec); the final export, once the block is solved, removes that folder."""
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, adjustment="joint")
+    out = roots.resolve("outputs:runs") / job_id
+    worker = Worker(q, "w-cpu", Resource.CPU, MissionTasks(q, roots).handlers())
+    seen: set[str] = set()
+    while worker.run_once():
+        for name in ("eo", "side"):
+            early = out / name / "provisional"
+            if (early / f"{name}_qa.json").exists():
+                qa = json.loads((early / f"{name}_qa.json").read_text())
+                assert (qa["provisional"], qa["adjustment"]["mode"]) == (True, "image")
+                assert (early / f"{name}.RPB").exists()
+                assert not (early / f"{name}.tif").exists()  # the copy: final only
+                assert not (out / name / f"{name}_qa.json").exists()
+                seen.add(name)
+    worker.close()
+    assert seen == {"eo", "side"}
+    for name in ("eo", "side"):
+        assert not (out / name / "provisional").exists()
+        qa = json.loads((out / name / f"{name}_qa.json").read_text())
+        assert "provisional" not in qa
+        assert qa["adjustment"]["mode"] == "joint"
+    assert (out / "eo" / "eo.tif").exists()
+    _assert_corrected(out / "side" / "side.RPB", share)
+
+
+def test_a_late_provisional_export_is_skipped(roots: StorageRoots) -> None:
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, adjustment="joint")
+    tasks = MissionTasks(q, roots)
+    _run(q, tasks)
+    out = roots.resolve("outputs:runs") / job_id / "eo"
+    lease = Lease("t", job_id, "eo", 0, "register", 0, Resource.CPU, "w", 0.0, 1, 60.0)
+    tasks.provisional(TaskContext(lease, Resource.CPU), tasks.mission(job_id))
+    assert not (out / "provisional").exists()  # the final export is out
+
+
+def test_a_failed_provisional_export_is_only_logged(
+    roots: StorageRoots, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    q = MemoryOrchestrator()
+    tasks = MissionTasks(q, roots)
+    job_id = _submit(q, roots, adjustment="joint")
+    real = tasks._write_rpcs
+
+    def away(ctx: TaskContext, *args: Any, **kw: Any) -> dict[str, Any]:
+        if ctx.lease.kind == "register":
+            raise OSError("the share is away")
+        return real(ctx, *args, **kw)
+
+    monkeypatch.setattr(tasks, "_write_rpcs", away)
+    _run(q, tasks)
+    status = q.status(job_id)
+    assert [i.state for i in status.images] == [ImageState.SUCCEEDED] * 2
+    assert any("eo: no provisional export (the share is away)" in e for e in status.events)
+    assert (roots.resolve("outputs:runs") / job_id / "eo" / "eo.RPB").exists()
 
 
 def test_a_mission_with_no_orthophoto(roots: StorageRoots) -> None:

@@ -195,3 +195,60 @@ def gcp_read(ctx: BenchContext) -> Workload:
 
     return Workload(run, items=images * per / 1e3, unit="kpoints",
                     params={"images": images, "points_per_image": per})  # fmt: skip
+
+
+@register(
+    "jobs.export_provisional",
+    "A joint mission's provisional exports, at the end of each register task: 50 images' "
+    "corrected RPC files (.RPB) and QA JSON written from their own fits.",
+)
+def export_provisional(ctx: BenchContext) -> Workload:
+    import shutil  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+
+    from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model  # noqa: PLC0415
+    from georeg.jobs import TaskContext  # noqa: PLC0415
+    from georeg.jobs.mission import Mission  # noqa: PLC0415
+    from georeg.jobs.registration import PROVISIONAL, MissionTasks  # noqa: PLC0415
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+    from georeg.parsers.rpc import rpc_to_text  # noqa: PLC0415
+
+    n = 5 if ctx.quick else 50
+    tmp = tempfile.TemporaryDirectory()
+    root = Path(tmp.name)
+    for d in ("inputs", "outputs"):
+        (root / d).mkdir()
+    model = scene_model(scene=SMALL_SCENE)
+    names = [f"i{k}" for k in range(n)]
+    for name in names:  # small images: the RPC files and the report are what is written
+        open_rpc_image(root / "inputs" / f"{name}.tif", model,
+                       np.zeros((1, 64, 64), np.uint16)).close()  # fmt: skip
+    roots = StorageRoots({d: root / d for d in ("inputs", "outputs")})
+    mission = Mission.model_validate({
+        "owner": "bench", "images": [{"path": f"inputs:{name}.tif"} for name in names],
+        "ortho": "inputs:ortho.tif", "dem": ["inputs:dem.tif"], "output": "outputs:runs",
+        "vendor_ce90_m": 10, "adjustment": "joint", "route": "cpu"})  # fmt: skip
+    q = MemoryOrchestrator()
+    job_id = q.submit(mission.job_spec())
+    tasks = MissionTasks(q, roots)
+    report = '{"grade": "A", "ce90_m": 1.2, "warnings": []}'
+    corrected = rpc_to_text(model)
+    job = root / "outputs" / "runs" / job_id
+    for name in names:
+        work = job / ".work" / name
+        work.mkdir(parents=True)
+        (work / "report.json").write_text(report)
+        (work / "corrected_rpc.txt").write_text(corrected)
+    leases = [q.claim("w", Resource.CPU) for _ in names]  # the images' register tasks
+    contexts = [TaskContext(lease, Resource.CPU) for lease in leases if lease is not None]
+
+    def run() -> object:
+        for c in contexts:
+            shutil.rmtree(job / c.lease.image / PROVISIONAL, ignore_errors=True)
+            tasks.provisional(c, mission)
+        return n
+
+    return Workload(run, items=n, unit="images", close=tmp.cleanup, params={"images": n})
