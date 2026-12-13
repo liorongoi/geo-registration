@@ -51,3 +51,22 @@ def test_parallel_kernels_skip_the_lock_on_a_thread_safe_layer() -> None:
     img = np.ones((4, 4), np.float32)
     radiometry._stretch(img, 0.0, 1.0, np.empty_like(img))
     assert _kernels._take_lock is _kernels._workqueue()
+
+
+def test_a_forked_child_gets_a_free_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    held = _kernels.PARALLEL_LOCK
+    monkeypatch.setattr(_kernels, "PARALLEL_LOCK", held)
+    with held:  # a parent thread inside a kernel when the process forks
+        _kernels._reset_lock_in_child()
+        assert _kernels.PARALLEL_LOCK is not held
+        assert not _kernels.PARALLEL_LOCK.locked()
+
+
+@pytest.mark.parametrize("take", [True, False])
+def test_kernels_follow_the_decided_layer(take: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_kernels, "_take_lock", take)
+    img = np.full((4, 4), 0.5, np.float32)
+    out = np.empty_like(img)
+    radiometry._stretch(img, 0.0, 1.0, out)
+    np.testing.assert_allclose(out, 0.5)
+    assert _kernels._take_lock is take  # decided once, not again

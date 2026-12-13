@@ -17,7 +17,6 @@ so this module is tested against GDAL's warper, which the verifier uses.
 from __future__ import annotations
 
 import math
-import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -398,9 +397,12 @@ def _block_mean(img: F32, k: int) -> F32:
     """Means of the ``k`` x ``k`` blocks of ``img`` over their valid pixels (NaN where none),
     as GDAL's average reduction does. The shape must be a multiple of ``k``."""
     rows, cols = img.shape[0] // k, img.shape[1] // k
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN blocks
-        return np.nanmean(img.reshape(rows, k, cols, k), axis=(1, 3)).astype(np.float32)
+    blocks = img.reshape(rows, k, cols, k)
+    n = np.count_nonzero(~np.isnan(blocks), axis=(1, 3))
+    # errstate, not catch_warnings: that one changes the filters of every thread.
+    with np.errstate(invalid="ignore", divide="ignore"):  # all-NaN blocks
+        mean: F32 = (np.nansum(blocks, axis=(1, 3)) / n).astype(np.float32)
+    return mean
 
 
 def _reduced(  # noqa: PLR0917 (private helper of resample)

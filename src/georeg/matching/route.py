@@ -69,6 +69,8 @@ class RouteMatcher:
     #: Whether the route may take it on its own (first choice or fallback); if not, it
     #: runs only when named, or as the pipeline's steep-terrain fallback.
     automatic: bool = True
+    #: Whether it computes on the job's device (SIFT runs on the CPU whatever the device).
+    on_device: bool = True
 
 
 def _sift_matcher(_: ComputeDevice) -> TileMatcher:
@@ -110,7 +112,7 @@ def _aliked_matcher(device: ComputeDevice) -> TileMatcher:
 MATCHERS: dict[Route, dict[str, RouteMatcher]] = {
     Route.CPU: {
         "cfog": RouteMatcher("area", _cfog_matcher),
-        "sift": RouteMatcher("classical", _sift_matcher),
+        "sift": RouteMatcher("classical", _sift_matcher, on_device=False),
     },
     Route.GPU: {
         "aliked-lightglue": RouteMatcher(
@@ -153,6 +155,13 @@ class JobRoute:
     fallback: str | None = None
     #: Whether the job named its route or matcher (else ``auto`` chose both).
     requested: bool = False
+    #: Whether the matcher computes on the job's device (see ``RouteMatcher.on_device``).
+    on_device: bool = True
+
+    @property
+    def matches_on_gpu(self) -> bool:
+        """Whether tile matching runs on a GPU, leaving the CPU free meanwhile."""
+        return self.on_device and self.device.is_gpu
 
     def match_tile(
         self, eo: F32, ref: F32, eo_weight: F32 | None = None, ref_weight: F32 | None = None
@@ -202,7 +211,8 @@ def _job(
     m = MATCHERS[route][name]
     if (lacks := m.missing()) is not None:
         raise ValueError(f"the {route.value} route's matcher {name!r} needs {lacks}")
-    return JobRoute(route, device, name, m.family, m.build(device), fallback, requested)
+    build = m.build(device)
+    return JobRoute(route, device, name, m.family, build, fallback, requested, m.on_device)
 
 
 def fallback_route(job: JobRoute) -> JobRoute | None:

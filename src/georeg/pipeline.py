@@ -530,7 +530,7 @@ def match_tiles[R](  # noqa: PLR0917 (the pipeline's inputs)
         return t, tile, eo, e, o, ew, weight, kept
 
     tiles = _tiles(grid.width, grid.height, params.tile_px, params.tile_overlap_px)
-    for p in _ahead(prepare, tiles, route.device.is_gpu):
+    for p in _ahead(prepare, tiles, route.matches_on_gpu):
         if p is None:
             continue
         t, tile, eo, e, o, ew, weight, kept = p
@@ -542,9 +542,8 @@ def match_tiles[R](  # noqa: PLR0917 (the pipeline's inputs)
 
 def _ahead[T, U](f: Callable[[T], U], items: Sequence[T], overlap: bool) -> Iterator[U]:
     """``f`` of each item in order. With ``overlap``, one thread computes the next item's
-    while the caller works on this one: on a GPU route the CPU prepares the next tile
-    while the GPU matches this one. Only that thread calls ``f``, so what ``f`` reads (the
-    image, the reference, the heights) is never read from two threads at once."""
+    while the caller works on this one: the CPU prepares the next tile while the GPU
+    matches this one. Within one call only that thread calls ``f``."""
     if not overlap or len(items) < 2:
         yield from map(f, items)
         return
