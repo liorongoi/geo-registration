@@ -163,3 +163,22 @@ def test_a_solve_that_runs_out_of_iterations_says_so() -> None:
     fit = adjust_block(_images(prior_px=10.0), _control([0, 3]), _ties()[0], iterations=2)
     assert not fit.converged
     assert fit.iterations == 2
+
+
+@pytest.mark.parametrize("prior_px", [2.0, 500.0])
+def test_a_block_with_no_control_keeps_the_vendors_mean_position(prior_px: float) -> None:
+    """No orthophoto: the ties fix the images against each other, not the block on the
+    ground. Its mean stays where the vendor put it, however weak the prior (it drifted 4 km
+    on La Crau without this), and the images' differences are the true ones."""
+    ties, _ = _ties()
+    rel = adjust_block(_images(prior_px=prior_px), None, ties)
+    absolute = adjust_block(_images(), _control([0, 1, 2, 3]))
+
+    def shifts(fit: object) -> np.ndarray:
+        return np.array([[b.line[0], b.samp[0]] for b in fit.biases])  # type: ignore[attr-defined]
+
+    r, a = shifts(rel), shifts(absolute)
+    assert rel.converged
+    np.testing.assert_allclose(r.mean(axis=0), 0.0, atol=1e-6)
+    np.testing.assert_allclose(r - r.mean(axis=0), a - a.mean(axis=0), atol=0.3)
+    assert rel.rmse_px.max() < NOISE_PX

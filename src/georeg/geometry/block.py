@@ -12,6 +12,12 @@ problem with three kinds of observation:
 * **priors**: the vendor's stated accuracy, a weak pull of each bias towards zero, so that
   an image with no control still has a place (and a block with no orthophoto at all is
   solvable: its images agree with each other, as accurate as the vendor's RPCs together).
+* **datum**, in a block with no control at all: the tie points fix how the images sit
+  against each other, not where the block sits on the ground; moving every image alike
+  barely changes them, so even a stated prior lets the block drift (La Crau with no
+  orthophoto: 4 km, 13 Dec). The prior-weighted mean of each bias term is held at zero:
+  the block stays where the vendor's RPCs put it on average, and only their differences
+  are corrected.
 
 The unknowns are the biases (at most 6 per image) and the tie points' ground positions
 (3 each). The ground points are eliminated per point (a 3 x 3 inverse each), leaving the
@@ -322,6 +328,9 @@ class _Solver:
             if BiasOrder(p.order) is BiasOrder.SHIFT:
                 self.free[i, list(_DRIFT)] = False
         self.prior = np.array([0.0 if p.prior_px is None else p.prior_px**-2 for p in images])
+        #: The datum's weights (see the module): a block with no control, all with priors.
+        self.datum = (np.sqrt(self.prior) if n > 1 and control.image.size == 0
+                      and all(p.prior_px is not None for p in images) else None)  # fmt: skip
         self.ground = np.stack([ties.lon, ties.lat, ties.height], axis=1).astype(np.float64)
         self.pairs = _Pairs.of(ties.point)
         nc, nt = control.image.size, ties.image.size
@@ -367,6 +376,15 @@ class _Solver:
             b_vec += rhs
         dx = self._ties(tie_seen, res, w, s_mat, b_vec)  # the ties' res and w
         a = s_mat.transpose(0, 2, 1, 3).reshape(n * _NP, n * _NP)
+        b_flat = b_vec.reshape(-1)
+        if (v := self.datum) is not None:
+            # A stiff pull of each term's weighted mean to zero: in effect a constraint, far
+            # above everything else in the system, yet well inside float64's range.
+            stiff = 1e3 * float(np.diagonal(a).max()) / float((v * v).sum())
+            for j in range(_NP):
+                k = np.arange(n) * _NP + j
+                a[np.ix_(k, k)] += stiff * np.outer(v, v)
+                b_flat[k] -= stiff * v * float(v @ self.biases[:, j])
         fr = self.free.reshape(-1)
         a[~fr, :] = 0.0
         a[:, ~fr] = 0.0
@@ -377,7 +395,7 @@ class _Solver:
             pivots = np.diagonal(np.linalg.cholesky(a)) ** 2
             if np.any(pivots <= _RANK_TOL * np.diagonal(a)):
                 raise np.linalg.LinAlgError
-            dc = np.linalg.solve(a, np.where(fr, b_vec.reshape(-1), 0.0)).reshape(n, _NP)
+            dc = np.linalg.solve(a, np.where(fr, b_flat, 0.0)).reshape(n, _NP)
         except np.linalg.LinAlgError:
             dc = np.full((n, _NP), np.nan)
         if not np.all(np.isfinite(dc)):
