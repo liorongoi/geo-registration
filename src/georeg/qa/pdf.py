@@ -242,6 +242,21 @@ def _edges(rgba: np.ndarray) -> np.ndarray:
 MIN_EDGES: Final = 0.02
 
 
+#: The shortest straight edge that counts towards a close-up's place, metres.
+LINE_M: Final = 15.0
+
+
+def _lines_m(rgba: np.ndarray, gp: float) -> float:
+    """The length, metres, of the picture's straight edges at least LINE_M long."""
+    edges = _edges(rgba).astype(np.uint8) * 255
+    lines = cv2.HoughLinesP(edges, 1, math.pi / 180, 30, minLineLength=LINE_M / gp,
+                            maxLineGap=2.0 / gp)  # fmt: skip
+    if lines is None:
+        return 0.0
+    x0, y0, x1, y1 = lines.reshape(-1, 4).T.astype(np.float64)
+    return float(np.hypot(x1 - x0, y1 - y0).sum() * gp)
+
+
 def _edge_share(edges: np.ndarray, rgba: np.ndarray) -> float:
     """The share of the picture's drawn pixels on ``edges``."""
     drawn = rgba[..., 3] > 0
@@ -357,6 +372,17 @@ def _vertex(three: np.ndarray) -> float:
     a, b, c = (float(t) for t in three)
     d = a - 2 * b + c
     return 0.5 * (a - c) / d if d < 0 else 0.0
+
+
+def _bordered(rgb: np.ndarray, board: np.ndarray) -> np.ndarray:
+    """``rgb`` with a thin light line on the ``board``'s square borders, for the eye to
+    follow to the steps."""
+    border = np.zeros_like(board)
+    border[1:] |= board[1:] != board[:-1]
+    border[:, 1:] |= board[:, 1:] != board[:, :-1]
+    out = rgb.copy()
+    out[border] = (rgb[border] * 0.4 + 255 * 0.6).astype(np.uint8)
+    return out
 
 
 def _faded(rgba: np.ndarray) -> np.ndarray:
@@ -1155,23 +1181,24 @@ class _Scene:
         return self.v, self.base, self.faded
 
     def _detailed(self, spots: list[tuple[float, float]]) -> list[tuple[float, float]]:
-        """The first CLOSE_UPS of ``spots`` with enough edges, in the orthophoto and in the
-        image, to show an offset (a field or water shows nothing); the one with the most
-        if none has."""
+        """Of ``spots``, the CLOSE_UPS with the most long straight edges (roads, roofs,
+        field edges: their steps at the square borders show) among those with enough
+        edges in the orthophoto and the image and where the two correlate (a field, water
+        or changed ground shows nothing), in their order; the one with the most edges if
+        none qualifies."""
         best, most = spots[:1], -1.0
-        kept: list[tuple[float, float]] = []
+        good: list[tuple[float, tuple[float, float]]] = []
         for spot in spots:
             v = _View.around(_around(*spot, self.side))
             ortho, before = v.draw(self.ortho_tile), v.draw(self.before)
-            share = min(_edge_share(_edges(ortho), ortho), _edge_share(_edges(before), before))
             self.drawn[spot] = (v, ortho, before)
-            if share >= MIN_EDGES:
-                kept.append(spot)
-                if len(kept) == CLOSE_UPS:
-                    break
+            share = min(_edge_share(_edges(ortho), ortho), _edge_share(_edges(before), before))
+            if share >= MIN_EDGES and _offset(before, ortho, v.ground_px()) is not None:
+                good.append((_lines_m(ortho, v.ground_px()), spot))
             elif share > most:
                 best, most = [spot], share
-        return kept or best
+        top = {spot for _, spot in sorted(good, reverse=True)[:CLOSE_UPS]}
+        return [spot for _, spot in good if spot in top] or best
 
     def marks(self, v: _View, **more: Any) -> _Marks:
         """Marks with the image's outline and the AOI, a scale bar and a north arrow."""
@@ -1247,6 +1274,9 @@ def _close_ups(s: _Scene) -> list[Flowable]:
     # one exaggeration for each kind of arrow on the page, so close-ups compare
     errors = [math.hypot(*m) for m in moves if all(map(math.isfinite, m))]
     lefts = [math.hypot(b["east_m"], b["north_m"]) for b in checks if b is not None]
+    # one softening for the page: the orthophoto's sharpness is its resolution's, the same
+    # everywhere, though one place's ground may read sharper or softer
+    soft = float(np.median([_soft_as(s.drawn[spot][2], s.drawn[spot][1]) for spot in spots]))
     for k, ((lon, lat), move, b) in enumerate(zip(spots, moves, checks, strict=True), 1):
         v, ortho, drawn = s.drawn[lon, lat]
         board = v.checker(squares, lat)
@@ -1258,7 +1288,6 @@ def _close_ups(s: _Scene) -> list[Flowable]:
                 off = _offset(picture, ortho, v.ground_px())
                 measured.append(f"{when} {math.hypot(*off):.1f} m {_towards(*off)}"
                                 if off is not None else f"{when} not measurable")  # fmt: skip
-        soft = _soft_as(drawn, ortho)
         drawn = _blurred(drawn, soft)
         later = None if later is None else _blurred(later, soft)
         ortho = _matched(ortho, drawn)
@@ -1282,10 +1311,10 @@ def _close_ups(s: _Scene) -> list[Flowable]:
                     np.array([[b["east_m"], b["north_m"]]]), _GREEN, after,
                     share=0.15, name="error left ", longest=max(lefts))  # fmt: skip
         notes.append("offset measured in the pictures: " + ", ".join(measured))
-        pictures = [_Picture(_over(drawn, ortho, board), 84 * mm, before,
+        pictures = [_Picture(_bordered(_over(drawn, ortho, board), board), 84 * mm, before,
                              f"{k} · Before: the supplier's RPC")]  # fmt: skip
         if later is not None:
-            pictures.append(_Picture(_over(later, ortho, board), 84 * mm, after,
+            pictures.append(_Picture(_bordered(_over(later, ortho, board), board), 84 * mm, after,
                                      f"{k} · After: the corrected RPC"))  # fmt: skip
         story.append(KeepTogether([
             Paragraph(f"<b>{k}</b> · " + _esc("; ".join(notes)), _SMALL), Spacer(1, 2),

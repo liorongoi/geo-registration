@@ -164,12 +164,30 @@ def test_which_way(east: float, north: float, word: str) -> None:
     assert pdf._towards(east, north).startswith(word + " ")
 
 
-def test_close_ups_skip_places_without_edges(monkeypatch: pytest.MonkeyPatch) -> None:
-    flat = np.full((64, 64, 4), 120, np.uint8)
-    flat[..., 3] = 255
-    busy = flat.copy()
-    busy[:, ::8, :3] = 255  # roads every eight pixels
-    pictures = {(0.0, 0.0): flat, (1.0, 0.0): busy, (2.0, 0.0): busy}
+def _picture(grey: np.ndarray) -> np.ndarray:
+    out = np.full((*grey.shape, 4), 255, np.uint8)
+    out[..., :3] = np.clip(grey, 0, 255).astype(np.uint8)[..., None]
+    return out
+
+
+def test_close_ups_prefer_straight_edges_that_correlate(monkeypatch: pytest.MonkeyPatch) -> None:
+    rng = np.random.default_rng(4)
+
+    def blobs() -> np.ndarray:
+        g = cv2.GaussianBlur(rng.random((200, 200)).astype(np.float32), (0, 0), 3)
+        return _picture((g - g.min()) / np.ptp(g) * 255)
+
+    flat = _picture(np.full((200, 200), 120.0))
+    grid = np.full((200, 200), 90.0)
+    grid[:, 20::45] = grid[25::50, :] = 230  # roads across the close-up
+    roads = _picture(grid + rng.normal(0, 4, grid.shape))
+    dots = blobs()
+    pictures = {  # place: (the orthophoto, the image)
+        (0.0, 0.0): (roads, blobs()),  # changed ground: edges, but nothing correlates
+        (1.0, 0.0): (dots, dots),
+        (2.0, 0.0): (roads, roads),
+        (3.0, 0.0): (flat, flat),
+    }
 
     class View:
         def __init__(self, box: tuple[float, ...]) -> None:
@@ -179,18 +197,30 @@ def test_close_ups_skip_places_without_edges(monkeypatch: pytest.MonkeyPatch) ->
         def around(cls, box: tuple[float, ...]) -> View:
             return cls(box)
 
-        def draw(self, tile: Any) -> np.ndarray:
-            return pictures[min(pictures, key=lambda p: math.dist(p, self.at))]
+        def ground_px(self) -> float:
+            return 0.5
+
+        def draw(self, tile: str) -> np.ndarray:
+            ortho, image = pictures[min(pictures, key=lambda p: math.dist(p, self.at))]
+            return ortho if tile == "ortho" else image
 
     monkeypatch.setattr(pdf, "_View", View)
+    scene = SimpleNamespace(side=10.0, ortho_tile="ortho", before="image", drawn={})
     monkeypatch.setattr(pdf, "CLOSE_UPS", 1)
-    scene = SimpleNamespace(side=10.0, ortho_tile=None, before=None, drawn={})
-    assert pdf._Scene._detailed(scene, list(pictures)) == [(1.0, 0.0)]  # type: ignore[arg-type]
-    assert set(scene.drawn) == {(0.0, 0.0), (1.0, 0.0)}  # stopped once one was found
-    # with nothing busy, the one with most edges rather than none
-    pictures[1.0, 0.0] = pictures[2.0, 0.0] = flat
-    scene.drawn = {}
+    assert pdf._Scene._detailed(scene, list(pictures)) == [(2.0, 0.0)]  # type: ignore[arg-type]
+    monkeypatch.setattr(pdf, "CLOSE_UPS", 2)  # in their order, spread as given
+    assert pdf._Scene._detailed(scene, list(pictures)) == [(1.0, 0.0), (2.0, 0.0)]  # type: ignore[arg-type]
+    # with nothing that qualifies, the one with most edges rather than none
+    pictures[1.0, 0.0] = pictures[2.0, 0.0] = (flat, flat)
     assert pdf._Scene._detailed(scene, list(pictures)) == [(0.0, 0.0)]  # type: ignore[arg-type]
+
+
+def test_square_borders_are_outlined() -> None:
+    board = np.zeros((8, 8), bool)
+    board[:, 4:] = True
+    out = pdf._bordered(np.zeros((8, 8, 3), np.uint8), board)
+    assert (out[:, 4] > 100).all()
+    assert (out[:, :4] == 0).all()
 
 
 def test_the_orthophoto_takes_a_grey_images_tones() -> None:
