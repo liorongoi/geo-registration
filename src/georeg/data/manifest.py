@@ -31,6 +31,7 @@ class Role(StrEnum):
     CHECKPOINTS = "checkpoints"  # independent check points or truth
     METADATA = "metadata"  # sidecar files (RPC text, XML, tarballs of metadata)
     MODEL = "model"  # learned matcher weights
+    PROGRAM = "program"  # a third-party program an installer bundles
 
 
 class ManifestError(ValueError):

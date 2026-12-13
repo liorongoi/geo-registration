@@ -1,0 +1,273 @@
+"""The Windows MSI's set-up step: ``georeg setup-windows`` (ADR 0007).
+
+The MSI copies the files and registers the services itself, under the account the
+installer was given (an AD service account, else Network Service), so that account's
+password goes only to Windows. This step does what the MSI cannot:
+
+* **coordinator**: makes the database's password (a random one, kept in
+  ``<data>\\secrets\\db.txt``, readable by SYSTEM, Administrators and the service account
+  only), initialises PostgreSQL's data folder for it if there is none yet, and writes the
+  coordinator service's configuration (``georeg serve`` with its workers in the process);
+* **worker**: writes the worker service's configuration (``georeg worker``), against the
+  coordinator's database, with the password file copied from the coordinator.
+
+Each service is a WinSW wrapper the MSI puts at ``<data>\\services\\<id>.exe``, reading the
+``<id>.xml`` written here beside it. An AD account is also given the right to log on as a
+service (Network Service has it already). Run again, the step keeps the data folder and
+the password and rewrites the configuration, so an upgrade or a change of storage roots
+is the same command.
+"""
+
+from __future__ import annotations
+
+import os
+import secrets
+import subprocess
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
+from xml.sax.saxutils import escape, quoteattr
+
+#: The services the MSI registers; their WinSW configurations are written here.
+COORDINATOR: Final = "georeg-coordinator"
+WORKER: Final = "georeg-worker"
+POSTGRES: Final = "georeg-postgres"
+#: The database role and the database the queue, settings, libraries and audit log live in.
+DB_USER: Final = "georeg"
+DB_NAME: Final = "postgres"
+#: The coordinator's PostgreSQL listens on this machine only.
+PG_HOST: Final = "127.0.0.1"
+DEFAULT_PG_PORT: Final = 55433
+DEFAULT_ACCOUNT: Final = r"NT AUTHORITY\NetworkService"
+
+#: Accounts Windows gives the right to log on as a service already.
+_BUILT_IN: Final = ("NT AUTHORITY\\", "NT SERVICE\\", "LOCALSYSTEM")
+
+#: Well-known accounts by SID, for icacls.
+_WELL_KNOWN: Final = {"NT AUTHORITY\\NETWORKSERVICE": "*S-1-5-20",
+                      "NT AUTHORITY\\NETWORK SERVICE": "*S-1-5-20",
+                      "NT AUTHORITY\\LOCALSERVICE": "*S-1-5-19",
+                      "NT AUTHORITY\\LOCAL SERVICE": "*S-1-5-19"}  # fmt: skip
+
+Run = Callable[[Sequence[str]], None]
+
+
+@dataclass(frozen=True, slots=True)
+class Layout:
+    """Where things are: ``home`` is the install folder (read-only to the services:
+    ``python``, ``pgsql``, ``weights``); ``data`` is the site's data folder
+    (``pgdata``, ``secrets``, ``services``, ``logs``), usually under ProgramData."""
+
+    home: Path
+    data: Path
+
+    @property
+    def python(self) -> Path:
+        return self.home / "python" / "python.exe"
+
+    @property
+    def pgdata(self) -> Path:
+        return self.data / "pgdata"
+
+    @property
+    def password_file(self) -> Path:
+        return self.data / "secrets" / "db.txt"
+
+    @property
+    def services(self) -> Path:
+        return self.data / "services"
+
+    @property
+    def logs(self) -> Path:
+        return self.data / "logs"
+
+
+@dataclass(frozen=True, slots=True)
+class Options:
+    """The installer's choices. ``roots`` are ``NAME=FOLDER`` storage roots; ``dsn``
+    (worker only) names the coordinator's database as ``user@host:port/database``."""
+
+    role: str = "coordinator"
+    account: str = DEFAULT_ACCOUNT
+    port: int = 8000
+    pg_port: int = DEFAULT_PG_PORT
+    roots: tuple[str, ...] = ()
+    dsn: str = ""
+    basemap: bool = True
+
+    def __post_init__(self) -> None:
+        if self.role not in {"coordinator", "worker"}:
+            raise ValueError(f"role must be coordinator or worker, got {self.role!r}")
+        if self.role == "worker" and not self.dsn:
+            raise ValueError("a worker needs --dsn, the coordinator's database")
+        for r in self.roots:
+            name, sep, folder = r.partition("=")
+            if not (sep and name and folder):
+                raise ValueError(f"a storage root is NAME=FOLDER, got {r!r}")
+        if not (0 < self.port < 65536 and 0 < self.pg_port < 65536):
+            raise ValueError("ports must be between 1 and 65535")
+
+
+def setup(layout: Layout, options: Options, run: Run | None = None,
+          grant: Callable[[str], None] | None = None) -> list[Path]:  # fmt: skip
+    """Prepares this machine for the services the MSI registers; returns the files
+    written. ``run`` runs a command (``subprocess.run(check=True)`` by default); ``grant``
+    gives an account the right to log on as a service (the Windows LSA by default)."""
+    run = run or _run
+    if not options.account.upper().startswith(_BUILT_IN):
+        (grant or grant_service_logon)(options.account)
+    for d in (layout.services, layout.logs):
+        d.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    if options.role == "coordinator":
+        if not layout.password_file.exists():
+            _new_password(layout.password_file)
+        _restrict(layout.password_file.parent, options.account, run, write=False)
+        if not (layout.pgdata / "PG_VERSION").exists():
+            run([str(layout.home / "pgsql" / "bin" / "initdb.exe"), "-D", str(layout.pgdata),
+                 "-U", DB_USER, "--auth=scram-sha-256", f"--pwfile={layout.password_file}",
+                 "-E", "UTF8", "--locale=C"])  # fmt: skip
+        _restrict(layout.pgdata, options.account, run, write=True)
+        dsn = f"{DB_USER}@{PG_HOST}:{options.pg_port}/{DB_NAME}"
+        argv = ["serve", "--host", "127.0.0.1", "--port", str(options.port),
+                "--workers", "auto"] + ([] if options.basemap else ["--no-basemap"])  # fmt: skip
+        service, title = COORDINATOR, "georeg coordinator"
+    else:
+        if not layout.password_file.exists():
+            raise ValueError(f"copy the coordinator's {layout.password_file.name} to "
+                             f"{layout.password_file} first")  # fmt: skip
+        _restrict(layout.password_file.parent, options.account, run, write=False)
+        dsn, argv, service, title = options.dsn, ["worker"], WORKER, "georeg worker"
+    argv += ["--dsn", dsn, "--password-file", str(layout.password_file)]
+    for r in options.roots:
+        argv += ["--root", r]
+    _restrict(layout.logs, options.account, run, write=True)
+    xml = layout.services / f"{service}.xml"
+    xml.write_text(service_xml(layout, service, title, argv,
+                               POSTGRES if options.role == "coordinator" else None),
+                   encoding="utf-8")  # fmt: skip
+    written.append(xml)
+    return written
+
+
+def service_xml(layout: Layout, service: str, title: str, argv: Sequence[str],
+                depends: str | None) -> str:  # fmt: skip
+    """The WinSW configuration of one service: ``python -m georeg.cli`` with ``argv``,
+    restarted after a failure, its output kept in rolled log files. The account is not
+    here: the MSI sets it on the service."""
+    args = " ".join(_quote(a) for a in ["-I", "-m", "georeg.cli", *argv])
+    dep = f"  <depend>{escape(depends)}</depend>\n" if depends else ""
+    return (
+        "<service>\n"
+        f"  <id>{escape(service)}</id>\n"
+        f"  <name>{escape(title)}</name>\n"
+        f"  <description>{escape(title)} (georeg)</description>\n"
+        f"  <executable>{escape(str(layout.python))}</executable>\n"
+        f"  <arguments>{escape(args)}</arguments>\n"
+        f"  <workingdirectory>{escape(str(layout.data))}</workingdirectory>\n"
+        f'  <env name="GEOREG_WEIGHTS" value={quoteattr(str(layout.home / "weights"))}/>\n'
+        f'  <env name="NUMBA_CACHE_DIR" value={quoteattr(str(layout.data / "numba"))}/>\n'
+        f"{dep}"
+        "  <stoptimeout>60 sec</stoptimeout>\n"
+        '  <onfailure action="restart" delay="10 sec"/>\n'
+        '  <onfailure action="restart" delay="60 sec"/>\n'
+        f"  <logpath>{escape(str(layout.logs))}</logpath>\n"
+        '  <log mode="roll-by-size"><sizeThreshold>10240</sizeThreshold>'
+        "<keepFiles>10</keepFiles></log>\n"
+        "</service>\n"
+    )
+
+
+def _quote(arg: str) -> str:
+    """One argument quoted for a Windows command line (CommandLineToArgvW's rules)."""
+    if arg and not any(c in arg for c in ' \t"'):
+        return arg
+    out, slashes = ['"'], 0
+    for c in arg:
+        if c == "\\":
+            slashes += 1
+            continue
+        if c == '"':
+            out.append("\\" * (2 * slashes + 1) + '"')
+        else:
+            out.append("\\" * slashes + c)
+        slashes = 0
+    out.append("\\" * (2 * slashes) + '"')
+    return "".join(out)
+
+
+def _new_password(path: Path) -> None:
+    """A new random database password in ``path`` (created, never overwritten)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(secrets.token_urlsafe(32) + "\n")
+
+
+def _restrict(folder: Path, account: str, run: Run, *, write: bool) -> None:
+    """Only SYSTEM, Administrators and ``account`` may open ``folder`` (and what is in
+    it); ``account`` may change it only if ``write``."""
+    right = "(OI)(CI)M" if write else "(OI)(CI)RX"
+    who = _WELL_KNOWN.get(account.upper(), account)  # names differ by Windows language
+    run(["icacls", str(folder), "/inheritance:r",
+         "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F",
+         "/grant:r", f"{who}:{right}"])  # fmt: skip
+
+
+def _run(argv: Sequence[str]) -> None:
+    subprocess.run(list(argv), check=True, stdout=subprocess.DEVNULL)  # noqa: S603 (no shell)
+
+
+def read_password(path: Path) -> str:
+    """The database password kept in ``path`` (its first line)."""
+    text = path.read_text(encoding="ascii").splitlines()
+    if not text or not text[0].strip():
+        raise ValueError(f"{path} holds no password")
+    return text[0].strip()
+
+
+def grant_service_logon(account: str) -> None:  # pragma: no cover (Windows only; CI installs it)
+    """Gives ``account`` (``DOMAIN\\user``) the right to log on as a service
+    (SeServiceLogonRight), through the LSA: no password is needed or seen."""
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    if os.name != "nt":
+        raise OSError("granting a service logon right needs Windows")
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+
+    class LsaString(ctypes.Structure):
+        _fields_ = [("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT),
+                    ("Buffer", wintypes.LPWSTR)]  # fmt: skip
+
+    class LsaAttributes(ctypes.Structure):
+        _fields_ = [("Length", wintypes.ULONG), ("RootDirectory", wintypes.HANDLE),
+                    ("ObjectName", ctypes.c_void_p), ("Attributes", wintypes.ULONG),
+                    ("SecurityDescriptor", ctypes.c_void_p),
+                    ("SecurityQualityOfService", ctypes.c_void_p)]  # fmt: skip
+
+    sid = ctypes.create_string_buffer(68)
+    sid_size, domain_size = wintypes.DWORD(68), wintypes.DWORD(256)
+    domain, use = ctypes.create_unicode_buffer(256), wintypes.DWORD()
+    if not advapi.LookupAccountNameW(None, account, sid, ctypes.byref(sid_size), domain,
+                                     ctypes.byref(domain_size), ctypes.byref(use)):  # fmt: skip
+        error = ctypes.get_last_error()  # type: ignore[attr-defined,unused-ignore]
+        raise OSError(f"no account {account!r} (error {error})")
+    policy = wintypes.HANDLE()
+    attrs = LsaAttributes()
+    attrs.Length = ctypes.sizeof(LsaAttributes)
+    policy_create_account, policy_lookup_names = 0x10, 0x800
+    status = advapi.LsaOpenPolicy(None, ctypes.byref(attrs),
+                                  policy_create_account | policy_lookup_names,
+                                  ctypes.byref(policy))  # fmt: skip
+    if status:
+        raise OSError(f"cannot open the local security policy (status {status:#x})")
+    try:
+        name = "SeServiceLogonRight"
+        right = LsaString(len(name) * 2, (len(name) + 1) * 2, name)
+        status = advapi.LsaAddAccountRights(policy, sid, ctypes.byref(right), 1)
+        if status:
+            raise OSError(f"cannot let {account} log on as a service (status {status:#x})")
+    finally:
+        advapi.LsaClose(policy)

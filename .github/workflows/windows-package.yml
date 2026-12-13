@@ -1,0 +1,129 @@
+name: Windows MSI
+
+# Builds the georeg MSI (ADR 0007) on a hosted Windows runner, installs it as a site would
+# (msiexec /qn), checks that PostgreSQL, the coordinator and its API come up as Windows
+# services, and uninstalls it. The MSI is kept as a build artifact. It is signed only
+# when the repository holds a certificate (secrets WINDOWS_SIGN_PFX, base64, and
+# WINDOWS_SIGN_PASSWORD); no secret is ever available to a pull request from a fork.
+
+on:
+  pull_request:
+    paths: ["packaging/**", "src/**", "web/**", "pyproject.toml", "uv.lock",
+            ".github/workflows/windows-package.yml"]
+  push:
+    branches: [main]
+    paths: ["packaging/**", "src/**", "web/**", "pyproject.toml", "uv.lock",
+            ".github/workflows/windows-package.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  msi:
+    name: Build, install and uninstall the MSI
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: WiX v6
+        run: |
+          dotnet tool install --global wix --version 6.0.2
+          wix extension add --global WixToolset.Util.wixext/6.0.2
+      - run: uv sync --no-dev
+      - name: The bundled programs' checksums are pinned
+        run: |
+          $m = Get-Content packaging/windows/downloads.toml -Raw
+          if ($m -notmatch 'frozen = true') {
+            uv run georeg-data freeze packaging/windows/downloads.toml --root build/windows/downloads --version 1.0.0
+            Get-Content packaging/windows/downloads.toml | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+            throw "downloads.toml is not frozen: review the checksums above and commit them"
+          }
+      - name: Signing certificate
+        id: cert
+        env:
+          PFX: ${{ secrets.WINDOWS_SIGN_PFX }}
+        run: |
+          if ($env:PFX) {
+            $path = Join-Path $env:RUNNER_TEMP "sign.pfx"
+            [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:PFX))
+            "file=$path" >> $env:GITHUB_OUTPUT
+          }
+      - name: Build
+        env:
+          GEOREG_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+        run: pwsh packaging/windows/build.ps1 -Out build/windows -CertFile "${{ steps.cert.outputs.file }}"
+      - name: Install as a site would
+        run: |
+          New-Item -ItemType Directory -Force C:\georeg-work | Out-Null
+          $msi = (Get-ChildItem build/windows -Filter "georeg-*.msi").FullName
+          $p = Start-Process msiexec -Wait -PassThru -ArgumentList @(
+            "/i", "`"$msi`"", "/qn", "/l*v", "`"$PWD\install.log`"", 'ROOTS="work=C:\georeg-work"')
+          if ($p.ExitCode -ne 0) { throw "msiexec /i failed with $($p.ExitCode)" }
+      - name: The services and the API are up
+        run: |
+          foreach ($s in "georeg-postgres", "georeg-coordinator") {
+            $svc = Get-Service $s
+            "$s $($svc.Status)" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          }
+          $ok = $false
+          foreach ($i in 1..60) {
+            try {
+              $h = Invoke-RestMethod http://127.0.0.1:8000/health
+              if ($h.status -eq "ok") { $ok = $true; break }
+            } catch { Start-Sleep -Seconds 5 }
+          }
+          if (-not $ok) { throw "the API did not answer in 5 minutes" }
+          $jobs = Invoke-RestMethod http://127.0.0.1:8000/jobs
+          "API up; $(@($jobs).Count) jobs" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          # The queue is in the installed PostgreSQL: the audit log there is whole.
+          & "C:\Program Files\georeg\python\python.exe" -I -m georeg.cli audit-verify `
+            --dsn georeg@127.0.0.1:55433/postgres `
+            --password-file "C:\ProgramData\georeg\secrets\db.txt"
+          if ($LASTEXITCODE -ne 0) { throw "audit-verify failed" }
+          # Only SYSTEM, Administrators and the services' account may read the password.
+          icacls C:\ProgramData\georeg\secrets | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          if ((icacls C:\ProgramData\georeg\secrets) -match "BUILTIN\\Users|Everyone") {
+            throw "the secrets folder is open to all users"
+          }
+      - name: Uninstall
+        run: |
+          $msi = (Get-ChildItem build/windows -Filter "georeg-*.msi").FullName
+          $p = Start-Process msiexec -Wait -PassThru -ArgumentList @(
+            "/x", "`"$msi`"", "/qn", "/l*v", "`"$PWD\uninstall.log`"")
+          if ($p.ExitCode -ne 0) { throw "msiexec /x failed with $($p.ExitCode)" }
+          foreach ($s in "georeg-postgres", "georeg-coordinator") {
+            if (Get-Service $s -ErrorAction SilentlyContinue) { throw "$s is still installed" }
+          }
+          if (-not (Test-Path C:\ProgramData\georeg\pgdata\PG_VERSION)) {
+            throw "uninstalling must keep the site's data"
+          }
+      - name: Service logs
+        if: ${{ always() }}
+        run: Get-ChildItem C:\ProgramData\georeg\logs -ErrorAction SilentlyContinue | ForEach-Object { "== $($_.Name)"; Get-Content $_.FullName -Tail 50 }
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: georeg-msi
+          path: |
+            build/windows/georeg-*.msi
+            build/windows/georeg-*.msi.sha256
+            install.log
+            uninstall.log
+          if-no-files-found: ignore
