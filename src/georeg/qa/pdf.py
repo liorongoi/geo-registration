@@ -330,9 +330,6 @@ _SMOOTH_M: Final = 1.5
 #: counts as found.
 _SEARCH_M: Final = 25.0
 _MIN_NCC: Final = 0.25
-#: An offset over _CLEAR_M metres counts only if its peak is _CLEAR_NCC over no offset.
-_CLEAR_M: Final = 3.0
-_CLEAR_NCC: Final = 0.1
 #: How far, metres, a close-up's measured offsets may stray from what the run says (the
 #: supplier's error before, the nearest check point's after) before the place is
 #: taken for a false match; before, also half the supplier's error.
@@ -363,12 +360,7 @@ def _offset(image: np.ndarray, ortho: np.ndarray, gp: float) -> tuple[float, flo
     fx, fy = x + _vertex(found[y, x - 1 : x + 2]), y + _vertex(found[y - 1 : y + 2, x])
     # the image's (reach, reach) shows the orthophoto's (fx, fy): the image sits that far
     # the other way
-    east, north = (reach - fx) * m_px, (fy - reach) * m_px
-    # an offset only where its peak stands clear of no offset at all: a grass field or
-    # repeated rows correlate almost as well anywhere
-    if math.hypot(east, north) > _CLEAR_M and peak - float(found[reach, reach]) < _CLEAR_NCC:
-        return None
-    return east, north
+    return (reach - fx) * m_px, (fy - reach) * m_px
 
 
 def _smoothed(rgba: np.ndarray, size: tuple[int, int], sigma: float,
