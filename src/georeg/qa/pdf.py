@@ -220,10 +220,6 @@ def _over(top: np.ndarray, base: np.ndarray, where: np.ndarray | None = None) ->
     return out
 
 
-#: The orthophoto's edges over a close-up.
-_EDGE: Final = (0, 229, 255)
-
-
 def _edges(rgba: np.ndarray) -> np.ndarray:
     """True on the picture's edges (Canny, thresholds from its median), two pixels wide."""
     grey = cv2.GaussianBlur(cv2.cvtColor(np.ascontiguousarray(rgba[..., :3]),
@@ -235,11 +231,6 @@ def _edges(rgba: np.ndarray) -> np.ndarray:
     return out
 
 
-#: The image's edges over a close-up, and where both pictures have an edge.
-_IMAGE_EDGE: Final = (255, 40, 120)
-_BOTH: Final = (0, 0, 0)
-
-
 #: The least share of a close-up's pixels on edges, in the orthophoto and in the image.
 MIN_EDGES: Final = 0.02
 
@@ -248,17 +239,6 @@ def _edge_share(edges: np.ndarray, rgba: np.ndarray) -> float:
     """The share of the picture's drawn pixels on ``edges``."""
     drawn = rgba[..., 3] > 0
     return float(edges[drawn].mean()) if drawn.any() else 0.0
-
-
-def _with_edges(image: np.ndarray, edges: np.ndarray) -> np.ndarray:
-    """The image faded, its own edges in magenta and the orthophoto's ``edges`` in cyan:
-    where the two agree they coincide (black); an offset shows as doubled lines."""
-    out = _faded(image)
-    mine = _edges(image)
-    out[mine] = _IMAGE_EDGE
-    out[edges] = _EDGE
-    out[mine & edges] = _BOTH
-    return out
 
 
 def _faded(rgba: np.ndarray) -> np.ndarray:
@@ -1002,7 +982,7 @@ class _Scene:
     shown: Box = (0.0, 0.0, 0.0, 0.0)  # the checkerboard's: the AOI's, else the whole
     side: float = 0.0  # a close-up's, metres
     spots: list[tuple[float, float]] = field(default_factory=list)
-    #: Each close-up's view, the orthophoto's edges and the image before, by its place.
+    #: Each close-up's view, the orthophoto and the image before, by its place.
     drawn: dict[tuple[float, float], tuple[_View, np.ndarray, np.ndarray]] = field(
         default_factory=dict
     )
@@ -1057,9 +1037,8 @@ class _Scene:
         for spot in spots:
             v = _View.around(_around(*spot, self.side))
             ortho, before = v.draw(self.ortho_tile), v.draw(self.before)
-            edges = _edges(ortho)
-            share = min(_edge_share(edges, ortho), _edge_share(_edges(before), before))
-            self.drawn[spot] = (v, edges, before)
+            share = min(_edge_share(_edges(ortho), ortho), _edge_share(_edges(before), before))
+            self.drawn[spot] = (v, ortho, before)
             if share >= MIN_EDGES:
                 kept.append(spot)
                 if len(kept) == CLOSE_UPS:
@@ -1074,20 +1053,10 @@ class _Scene:
         return _Marks(rings=rings, ground_px=v.ground_px(), **more)
 
 
-def _checker_pair(s: _Scene, v: _View, ortho: np.ndarray, side: int, lat: float, *,
-                  label: str = "") -> Table:  # fmt: skip
-    """The checkerboards before and after of a view, side by side."""
-    board = v.checker(side, lat)
-    return _row([_Picture(_over(v.draw(tile), ortho, board), 84 * mm,
-                          _Marks(ground_px=v.ground_px()), f"{label}{caption}")
-                 for caption, tile in (("Before: the supplier's RPC", s.before),
-                                       ("After: the corrected RPC", s.after))
-                 if tile is not None])  # fmt: skip
-
-
 def _overview(s: _Scene) -> list[Flowable]:
-    """The footprint and AOI map with the close-ups marked, and the checkerboard before
-    and after over the area (FR-CHK-002/003)."""
+    """The footprint and AOI map with the close-ups marked (their checkerboards,
+    FR-CHK-002/003, follow: a whole-image board is too small to show a shift, Lior,
+    13 Dec)."""
     v, base, _ = s.view()
     f = s.f
     marks = s.marks(v)
@@ -1099,28 +1068,9 @@ def _overview(s: _Scene) -> list[Flowable]:
     caption += " over the orthophoto" if f.ortho is not None else ""
     story: list[Flowable] = [
         Paragraph("Footprint" + (" and area of interest" if s.area else ""), _H2),
-        _Picture(_over(base, base), 130 * mm, marks, caption, max_h=115 * mm),
+        _Picture(_over(base, base), 170 * mm, marks, caption, max_h=200 * mm),
     ]
-    if f.ortho is None:
-        return story
-    sv, ortho = v, base  # the whole image: the footprint's orthophoto, drawn once
-    if s.shown != s.whole:  # an AOI: its own, closer view
-        sv = _View.around(s.shown)
-        ortho = sv.draw(s.ortho_tile)
-    side = square_for(_width_m(s.shown))
-    group: list[Flowable] = [
-        Paragraph(f"Checkerboard against the orthophoto ({side} m squares)", _H2),
-        Paragraph("The image and the orthophoto in alternating squares: an offset shows as "
-                  "breaks in roads and edges at the square borders. At this scale a shift of "
-                  "a few metres hardly shows; the close-ups that follow are at the image's "
-                  "own resolution.", _BODY),
-        Spacer(1, 3),
-        _checker_pair(s, sv, ortho, side, (s.shown[1] + s.shown[3]) / 2),
-    ]  # fmt: skip
-    if f.corrected_rpc is None:
-        group.append(Paragraph("No corrected RPC was exported for this grade, so there is no "
-                               "after picture.", _BODY))  # fmt: skip
-    return [*story, KeepTogether(group)]
+    return story
 
 
 _COMPASS: Final = ("north", "north-east", "east", "south-east", "south", "south-west", "west",
@@ -1134,22 +1084,24 @@ def _towards(east: float, north: float) -> str:
 
 
 def _close_ups(s: _Scene) -> list[Flowable]:
-    """A few places at the image's own resolution, before and after, with the
-    orthophoto's edges drawn over the image: before they sit off the image's roads and
-    corners, after on them."""
+    """A few places at the image's own resolution, before and after, as checkerboards
+    against the orthophoto with squares small enough that a shift breaks roads and edges
+    at their borders (Lior, 13 Dec)."""
     s.view()
     spots, side_m = s.spots, s.side
     if not spots:
         return []
     blocks = _blocks(s.qa, kept=True)
+    squares = square_for(side_m)
     story: list[Flowable] = [
-        Paragraph("Close-ups", _H2),
+        Paragraph(f"Close-ups: checkerboard against the orthophoto ({squares} m squares)",
+                  _H2),
         Paragraph(f"{_plural(len(spots), 'place')} {_distance(side_m)} across at the image's "
                   "own resolution, numbered as on the footprint map: the image through the "
-                  "supplier's RPC (before) and the corrected RPC (after), with its edges in "
-                  "magenta and the orthophoto's in cyan. Where the two agree the edges "
-                  "coincide and show black; an offset shows as doubled magenta and cyan "
-                  "lines. Only places with enough edges in both are shown. The yellow arrow "
+                  "supplier's RPC (before) and the corrected RPC (after) in alternating "
+                  "squares with the orthophoto. An offset shows as roads and edges that break "
+                  "at the square borders; after the correction they run straight on. Only "
+                  "places with detail in both are shown. The yellow arrow "
                   "is the supplier's error there, which way and how far it put the image; "
                   "the green one is the error left at the nearest check point. Each is "
                   "drawn longer than life, by one factor for the page, in the keys.", _BODY),
@@ -1168,7 +1120,8 @@ def _close_ups(s: _Scene) -> list[Flowable]:
     errors = [math.hypot(*m) for m in moves if all(map(math.isfinite, m))]
     lefts = [math.hypot(b["east_m"], b["north_m"]) for b in checks if b is not None]
     for k, ((lon, lat), move, b) in enumerate(zip(spots, moves, checks, strict=True), 1):
-        v, edges, drawn = s.drawn[lon, lat]
+        v, ortho, drawn = s.drawn[lon, lat]
+        board = v.checker(squares, lat)
         gp = v.ground_px()
         notes = [f"{abs(lat):.5f}°{'N' if lat >= 0 else 'S'} "
                  f"{abs(lon):.5f}°{'E' if lon >= 0 else 'W'}"]  # fmt: skip
@@ -1180,18 +1133,18 @@ def _close_ups(s: _Scene) -> list[Flowable]:
             # the error is the opposite of the correction: drawn where the image sits
             # against the orthophoto, longer than life so it reads
             _arrows(v, np.array([[lon, lat]]), -np.array([move]), _YELLOW, before,
-                    share=0.25, name="supplier's error ", longest=max(errors))  # fmt: skip
+                    share=0.15, name="supplier's error ", longest=max(errors))  # fmt: skip
         if b is not None:
             notes.append(f"the check point here is off by "
                          f"{math.hypot(b['east_m'], b['north_m']):.2f} m after the "
                          "correction")  # fmt: skip
             _arrows(v, np.array([[b["lon"], b["lat"]]]),
                     np.array([[b["east_m"], b["north_m"]]]), _GREEN, after,
-                    share=0.25, name="error left ", longest=max(lefts))  # fmt: skip
-        pictures = [_Picture(_with_edges(drawn, edges), 84 * mm, before,
+                    share=0.15, name="error left ", longest=max(lefts))  # fmt: skip
+        pictures = [_Picture(_over(drawn, ortho, board), 84 * mm, before,
                              f"{k} · Before: the supplier's RPC")]  # fmt: skip
         if s.after is not None:
-            pictures.append(_Picture(_with_edges(v.draw(s.after), edges), 84 * mm, after,
+            pictures.append(_Picture(_over(v.draw(s.after), ortho, board), 84 * mm, after,
                                      f"{k} · After: the corrected RPC"))  # fmt: skip
         story.append(KeepTogether([
             Paragraph(f"<b>{k}</b> · " + _esc("; ".join(notes)), _SMALL), Spacer(1, 2),
