@@ -74,7 +74,7 @@ def test_close_ups_fall_back_to_tie_points_then_the_middle() -> None:
 
 def test_the_predicted_error_follows_the_check_points() -> None:
     v = pdf._View.around((0.0, 0.0, 0.01, 0.01))
-    base = np.full((v.height, v.width, 4), 255, np.uint8)
+    base = np.full((v.height, v.width, 3), 200, np.uint8)
     inside = np.ones((v.height, v.width), bool)
     # A good corner and a bad one; nothing near the far side.
     blocks = _blocks([(0.001, 0.009), (0.002, 0.009)], err=0.5)
@@ -130,7 +130,7 @@ def test_the_tie_points_in_numbers() -> None:
 
 def test_check_points_at_one_place_still_give_an_estimate() -> None:
     v = pdf._View.around((0.0, 0.0, 0.01, 0.01))
-    base = np.full((v.height, v.width, 4), 255, np.uint8)
+    base = np.full((v.height, v.width, 3), 200, np.uint8)
     blocks = _blocks([(0.004, 0.005), (0.004, 0.005), (0.006, 0.005)])
     qa = {"check_blocks": blocks, "target_ce90_m": 3.0, "ce90_m": 0.5}
     out = pdf._predicted(v, base, qa, np.ones((v.height, v.width), bool))
@@ -144,3 +144,14 @@ def test_no_arrows_and_no_key_for_none() -> None:
     marks = pdf._Marks()
     pdf._arrows(v, np.zeros((0, 2)), np.zeros((0, 2)), pdf._GREEN, marks)
     assert (marks.arrows, marks.key) == ([], None)
+
+
+def test_a_report_says_how_much_of_the_log_it_holds() -> None:
+    assert pdf.logged(b"... /Keywords (georeg-log:12) ...") == 12
+    assert pdf.logged(b"%PDF-1.4 no keywords") is None
+
+
+def test_an_areas_rings() -> None:
+    square = {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]}
+    assert pdf.area_rings(None) == []
+    assert pdf.area_rings(square) == [[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]]

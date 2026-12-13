@@ -82,6 +82,9 @@ class Coverage:
     total: int
     #: Convex-hull area of the points over the scene area, 0 to 1.
     hull_ratio: float
+    #: Points in each cell, row by row from the scene's first lines (the PDF report's
+    #: spread table).
+    counts: tuple[int, ...] = ()
 
 
 def _hull_area(x: np.ndarray, y: np.ndarray) -> float:
@@ -127,7 +130,7 @@ def coverage(
     counts = np.bincount(cell, minlength=grid * grid)
     cells = int(np.count_nonzero(counts >= min_per_cell))
     hull = _hull_area(si[mask], li[mask]) / (shape[0] * shape[1]) if cell.size >= 3 else 0.0
-    return Coverage(cells, grid * grid, min(hull, 1.0))
+    return Coverage(cells, grid * grid, min(hull, 1.0), tuple(int(n) for n in counts))
 
 
 @dataclass(frozen=True, slots=True)

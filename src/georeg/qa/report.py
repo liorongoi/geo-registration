@@ -128,32 +128,31 @@ def _blocks(result: RegisterResult) -> list[dict[str, Any]] | None:
             if math.isfinite(e) and math.isfinite(n)]  # fmt: skip
 
 
-def _tie_residuals_m(result: RegisterResult) -> Any:
-    """The fit's residual lengths in metres, row for row with ``train``, or None."""
+def _tie_fit(result: RegisterResult, n: int) -> tuple[Any, Any]:
+    """The fit's ``n`` tie points: which it kept (gave weight), and their residual lengths
+    in metres (None when the fit's residuals do not match them row for row)."""
     import numpy as np  # noqa: PLC0415 (the report needs no engine at import)
 
-    r, t = result.tie_residuals_px, result.train
-    if r is None or t is None or len(r) != t.count:
-        return None
-    return np.hypot(r[:, 0], r[:, 1]) * result.gsd_m
+    r, w = result.tie_residuals_px, result.tie_weights
+    kept = np.ones(n, bool) if w is None or len(w) != n else w > 0
+    res = None if r is None or len(r) != n else np.hypot(r[:, 0], r[:, 1]) * result.gsd_m
+    return kept, res
 
 
 def _tie_sample(result: RegisterResult) -> list[list[float | bool]] | None:
     """Up to :data:`TIE_SAMPLE` of the fit's tie points, evenly through the list: lon and
-    lat to 1e-6 degree (about 10 cm), the residual in metres (to 1 cm) and whether the fit
-    kept it: the report's coverage map."""
+    lat to 1e-6 degree (about 10 cm), the residual in metres (to 1 cm; -1 for none) and
+    whether the fit kept it: the report's coverage map."""
     t = result.train
     if t is None or not t.count:
         return None
+    kept, res = _tie_fit(result, t.count)
     step = max(1, math.ceil(t.count / TIE_SAMPLE))
-    res = _tie_residuals_m(result)
-    w = result.tie_weights
     out: list[list[float | bool]] = []
     for k in range(0, t.count, step):
         e = None if res is None else finite(round(float(res[k]), 2))
-        kept = True if w is None or len(w) != t.count else bool(w[k] > 0)
         out.append([round(float(t.lon[k]), 6), round(float(t.lat[k]), 6),
-                    -1.0 if e is None else e, kept])  # fmt: skip
+                    -1.0 if e is None else e, bool(kept[k])])  # fmt: skip
     return out
 
 
@@ -163,35 +162,29 @@ def _tie_stats(result: RegisterResult) -> dict[str, Any] | None:
     their residuals in metres (mean, median, RMSE, 90th percentile, largest)."""
     import numpy as np  # noqa: PLC0415
 
-    from georeg.qa.metrics import coverage  # noqa: PLC0415
+    from georeg.qa.metrics import check_error, coverage  # noqa: PLC0415
 
-    t, res = result.train, _tie_residuals_m(result)
+    t = result.train
     if t is None or not t.count:
         return None
-    w = result.tie_weights
-    kept = np.ones(t.count, bool) if w is None or len(w) != t.count else w > 0
+    kept, res = _tie_fit(result, t.count)
     lines, samps = t.line[kept], t.samp[kept]
     out: dict[str, Any] = {"count": t.count, "kept": int(kept.sum())}
     if lines.size:
-        shape = (math.ceil(lines.max()) + 1, math.ceil(samps.max()) + 1)
-        if result.size is not None:
-            shape = result.size
+        shape = result.size or (math.ceil(lines.max()) + 1, math.ceil(samps.max()) + 1)
         cov = coverage(lines, samps, shape)
-        rows = np.minimum((lines * 4 / shape[0]).astype(int), 3)
-        cols = np.minimum((samps * 4 / shape[1]).astype(int), 3)
-        grid = np.zeros((4, 4), int)
-        np.add.at(grid, (np.clip(rows, 0, 3), np.clip(cols, 0, 3)), 1)
         out |= {"cells": cov.cells, "cells_total": cov.total,
-                "hull_ratio": round(cov.hull_ratio, 3), "grid": grid.tolist()}  # fmt: skip
-    if res is not None and kept.any():
+                "hull_ratio": round(cov.hull_ratio, 3),
+                "grid": np.reshape(cov.counts, (4, 4)).tolist()}  # fmt: skip
+    if res is not None:
         e = res[kept]
         e = e[np.isfinite(e)]
         if e.size:
+            err = check_error(e, np.zeros_like(e))  # the project's CE90 and RMSE
             out["residual_m"] = {
                 "mean": round(float(e.mean()), 3), "median": round(float(np.median(e)), 3),
-                "rmse": round(float(np.sqrt(np.mean(e**2))), 3),
-                "p90": round(float(np.percentile(e, 90)), 3), "max": round(float(e.max()), 3),
-                "histogram": _histogram(e),
+                "rmse": round(err.rmse, 3), "p90": round(err.ce90, 3),
+                "max": round(float(e.max()), 3), "histogram": _histogram(e),
             }  # fmt: skip
     return out
 

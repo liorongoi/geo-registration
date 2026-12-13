@@ -31,6 +31,7 @@ from __future__ import annotations
 import functools
 import io
 import math
+import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -58,6 +59,7 @@ from reportlab.platypus import (
     TableStyle,
 )
 
+from georeg.aoi import Aoi
 from georeg.coordinator import review
 from georeg.geometry.height import M_PER_DEG
 from georeg.geometry.rpc import RpcModel, corners_to_ground
@@ -102,6 +104,13 @@ def outer_rings(geometry: dict[str, Any]) -> list[Ring]:
     if geometry.get("type") == "Polygon":
         polygons = [polygons]
     return [[(float(x), float(y)) for x, y, *_ in poly[0]] for poly in polygons if poly]
+
+
+def area_rings(geometry: dict[str, Any] | None) -> list[Ring]:
+    """The outer rings (lon/lat) of an AOI's GeoJSON geometry; none for no AOI."""
+    if geometry is None:
+        return []
+    return [ring for g in Aoi.from_geojson(geometry).geometries for ring in outer_rings(g)]
 
 
 def square_for(width_m: float) -> int:
@@ -265,13 +274,18 @@ def _arrow(c: Canvas, start: tuple[float, float], end: tuple[float, float], colo
     c.drawPath(p, stroke=1, fill=1)
 
 
+def _patch(c: Canvas, x: float, y: float, w: float, h: float) -> None:
+    """A white patch behind a mark, so it reads over any picture."""
+    c.setFillColor(colors.white)
+    c.setFillAlpha(0.85)
+    c.rect(x, y, w, h, stroke=0, fill=1)
+    c.setFillAlpha(1)
+
+
 def _label(c: Canvas, x: float, y: float, text: str, size: float = 7) -> None:
     """``text`` on a white patch, its lower-left corner at (x, y)."""
     w = c.stringWidth(text, "Helvetica-Bold", size)
-    c.setFillColor(colors.white)
-    c.setFillAlpha(0.85)
-    c.rect(x - 1.5, y - 1.5, w + 3, size + 2, stroke=0, fill=1)
-    c.setFillAlpha(1)
+    _patch(c, x - 1.5, y - 1.5, w + 3, size + 2)
     c.setFillColor(colors.black)
     c.setFont("Helvetica-Bold", size)
     c.drawString(x, y + 0.5, text)
@@ -288,9 +302,7 @@ class _Picture(Flowable):
     def __init__(self, rgb: np.ndarray, width: float, marks: _Marks | None = None,
                  caption: str = "", max_h: float = PICTURE_MAX_H) -> None:  # fmt: skip
         super().__init__()
-        buf = io.BytesIO()
-        PilImage.fromarray(rgb).save(buf, format="PNG", compress_level=1)
-        self.image = ImageReader(buf)
+        self.image = ImageReader(PilImage.fromarray(rgb))
         self.scale = min(width / rgb.shape[1], max_h / rgb.shape[0])
         self.w = rgb.shape[1] * self.scale
         self.h = rgb.shape[0] * self.scale
@@ -350,10 +362,7 @@ class _Picture(Flowable):
             length, text = m.key
             n = length * self.scale
             x = self.w - 6 - c.stringWidth(text, "Helvetica-Bold", 7)
-            c.setFillColor(colors.white)
-            c.setFillAlpha(0.85)
-            c.rect(x - n - 8, 3.5, n + 5, 10, stroke=0, fill=1)
-            c.setFillAlpha(1)
+            _patch(c, x - n - 8, 3.5, n + 5, 10)
             _arrow(c, (x - n - 5, 8.5), (x - 5, 8.5), colors.black)
             _label(c, x, 5, text)
         if self.caption:
@@ -367,10 +376,7 @@ class _Picture(Flowable):
         n = metres / m_per_pt
         text = _distance(metres)
         x, y = 6.0, 6.0
-        c.setFillColor(colors.white)
-        c.setFillAlpha(0.85)
-        c.rect(x - 3, y - 3, n + 9 + c.stringWidth(text, "Helvetica", 6.5), 9, stroke=0, fill=1)
-        c.setFillAlpha(1)
+        _patch(c, x - 3, y - 3, n + 9 + c.stringWidth(text, "Helvetica", 6.5), 9)
         c.setStrokeColor(colors.black)
         c.setLineWidth(0.5)
         c.setFillColor(colors.black)
@@ -384,10 +390,7 @@ class _Picture(Flowable):
     def _north(self) -> None:
         c = self.canv
         x, y = self.w - 11, self.h - 20
-        c.setFillColor(colors.white)
-        c.setFillAlpha(0.85)
-        c.rect(x - 6, y - 3, 12, 20, stroke=0, fill=1)
-        c.setFillAlpha(1)
+        _patch(c, x - 6, y - 3, 12, 20)
         c.setFillColor(colors.black)
         p = c.beginPath()
         p.moveTo(x, y + 15)
@@ -672,9 +675,10 @@ def _spots(qa: dict[str, Any], within: Box, side_m: float, n: int,
     return [(float(pts[k, 0]), float(pts[k, 1])) for k in chosen]
 
 
-def _predicted(v: _View, base: np.ndarray, qa: dict[str, Any],
+def _predicted(v: _View, faded: np.ndarray, qa: dict[str, Any],
                inside: np.ndarray) -> np.ndarray | None:  # fmt: skip
-    """The predicted error over the view (Lior, 13 Dec): at each place the error of the
+    """The predicted error over the view (``faded``, its picture as :func:`_faded` makes
+    it) (Lior, 13 Dec): at each place the error of the
     kept check points weighted by inverse distance squared, never below the image's CE90;
     light grey farther than :data:`NO_ESTIMATE` spacings from all; None with no check
     points or no target."""
@@ -711,10 +715,13 @@ def _predicted(v: _View, base: np.ndarray, qa: dict[str, Any],
         wsum += w
         wmag += w * mag[k]
     est = np.maximum(wmag / wsum, floor)
-    colour = np.repeat(np.repeat(_ramp(est / target), step, 0), step, 1)[: v.height, : v.width]
-    known = np.repeat(np.repeat(nearest <= NO_ESTIMATE * spacing, step, 0), step, 1)
-    known = known[: v.height, : v.width]
-    out = _faded(base)
+
+    def up(a: np.ndarray) -> np.ndarray:  # the coarse grid to the view's pixels
+        return np.repeat(np.repeat(a, step, 0), step, 1)[: v.height, : v.width]
+
+    colour = up(_ramp(est / target))
+    known = up(nearest <= NO_ESTIMATE * spacing)
+    out = faded.copy()
     show = inside & known
     out[show] = (0.65 * colour[show] + 0.35 * out[show]).astype(np.uint8)
     out[inside & ~known] = 230
@@ -922,10 +929,16 @@ def _summary(qa: dict[str, Any], unit: str, grade: str, moved: Moved | None) -> 
 Tile = Callable[[int, int, int], bytes | None]
 
 
+def _memo(tile: Tile) -> Tile:
+    """``tile`` drawn once per tile: neighbouring close-ups share tiles."""
+    return functools.cache(tile)
+
+
 @dataclass(slots=True)
 class _Scene:
-    """What the pictures share: the run, its footprint, the whole image's view and its
-    drawing (the orthophoto, else the image), made once."""
+    """What the pictures share, each made once: the run, its footprint, the whole image's
+    view and its drawing (the orthophoto, else the image), the close-ups' places and the
+    tiles drawn."""
 
     qa: dict[str, Any]
     f: Inputs
@@ -934,77 +947,74 @@ class _Scene:
     footprint: Ring = ()
     whole: Box = (0.0, 0.0, 0.0, 0.0)
     shown: Box = (0.0, 0.0, 0.0, 0.0)  # the checkerboard's: the AOI's, else the whole
-    _view: tuple[_View, np.ndarray] | None = None
+    side: float = 0.0  # a close-up's, metres
+    spots: list[tuple[float, float]] = field(default_factory=list)
+    v: _View | None = None
+    base: np.ndarray | None = None
+    faded: np.ndarray | None = None
+    ortho_tile: Tile = field(init=False)
+    before: Tile = field(init=False)
+    after: Tile | None = field(init=False)
 
-    def ortho_tile(self, z: int, x: int, y: int) -> bytes | None:
-        return None if self.f.ortho is None else review.geo_tile(self.f.ortho, z, x, y)
+    def __post_init__(self) -> None:
+        f = self.f
+        ortho = f.ortho
+        self.ortho_tile = _memo(lambda z, x, y: None if ortho is None
+                                else review.geo_tile(ortho, z, x, y))  # fmt: skip
+        self.before = self._tiles(f.image, f.supplier_rpc)
+        self.after = (None if f.corrected_rpc is None or f.after_image is None
+                      else self._tiles(f.after_image, f.corrected_rpc))  # fmt: skip
 
     def _tiles(self, image: Path, rpc: Path | None) -> Tile:
-        f = self.f
-        return lambda z, x, y: review.image_tile(image, z, x, y, rpc=rpc, dem=list(f.dem),
-                                                 geoid=f.geoid, whole=f.image)  # fmt: skip
+        dem, geoid, whole = list(self.f.dem), self.f.geoid, self.f.image
+        return _memo(lambda z, x, y: review.image_tile(image, z, x, y, rpc=rpc, dem=dem,
+                                                       geoid=geoid, whole=whole))  # fmt: skip
 
-    def before(self) -> Tile:
-        return self._tiles(self.f.image, self.f.supplier_rpc)
-
-    def after(self) -> Tile | None:
-        f = self.f
-        if f.corrected_rpc is None or f.after_image is None:
-            return None
-        return self._tiles(f.after_image, f.corrected_rpc)
-
-    def view(self) -> tuple[_View, np.ndarray]:
-        if self._view is None:
+    def view(self) -> tuple[_View, np.ndarray, np.ndarray]:
+        """The whole image's view, its drawing and that drawing faded; the first call
+        also finds the footprint, the areas shown and the close-ups' places."""
+        if self.v is None or self.base is None or self.faded is None:
             self.footprint = _footprint(self.f)
             self.whole = _box(self.footprint, 0.05)
             area = [p for ring in self.area for p in ring]
             self.shown = _box(area, AOI_MARGIN) if area else self.whole
-            v = _View.around(self.whole)
-            self._view = v, v.draw(self.ortho_tile if self.f.ortho is not None
-                                   else self.before())  # fmt: skip
-        return self._view
+            gsd = self.qa.get("gsd_m")
+            side = max(CLOSE_M, CLOSE_PX * gsd if isinstance(gsd, (int, float)) else 0.0)
+            # at least CLOSE_M, at most a third of the area shown, in whole tens
+            self.side = max(10.0, 10.0 * round(min(side, _width_m(self.shown) / 3) / 10))
+            if self.f.ortho is not None:  # close-ups need an orthophoto to set against
+                self.spots = _spots(self.qa, self.shown, self.side, CLOSE_UPS, self.footprint)
+            self.v = _View.around(self.whole)
+            self.base = self.v.draw(self.ortho_tile if self.f.ortho is not None
+                                    else self.before)  # fmt: skip
+            self.faded = _faded(self.base)
+        return self.v, self.base, self.faded
 
-    def side(self) -> float:
-        """A close-up's side on the ground, metres: :data:`CLOSE_PX` image pixels, at
-        least :data:`CLOSE_M`, at most a third of the area shown, in whole tens."""
-        gsd = self.qa.get("gsd_m")
-        side = max(CLOSE_M, CLOSE_PX * gsd if isinstance(gsd, (int, float)) else 0.0)
-        side = min(side, _width_m(self.shown) / 3)
-        return max(10.0, 10.0 * round(side / 10))
-
-    def spots(self) -> list[tuple[float, float]]:
-        """The close-ups' places (none without an orthophoto to set them against)."""
-        if self.f.ortho is None:
-            return []
-        self.view()
-        return _spots(self.qa, self.shown, self.side(), CLOSE_UPS, self.footprint)
-
-    def outlines(self, v: _View) -> list[tuple[list[tuple[float, float]], Colour]]:
-        return [(v.ring(self.footprint), _ORANGE)] + [(v.ring(r), _BLUE) for r in self.area]
+    def marks(self, v: _View, **more: Any) -> _Marks:
+        """Marks with the image's outline and the AOI, a scale bar and a north arrow."""
+        rings = [(v.ring(self.footprint), _ORANGE)] + [(v.ring(r), _BLUE) for r in self.area]
+        return _Marks(rings=rings, ground_px=v.ground_px(), **more)
 
 
 def _checker_pair(s: _Scene, v: _View, ortho: np.ndarray, side: int, lat: float, *,
                   label: str = "") -> Table:  # fmt: skip
     """The checkerboards before and after of a view, side by side."""
     board = v.checker(side, lat)
-    halves: list[Flowable] = [_Picture(_over(v.draw(s.before()), ortho, board), 84 * mm,
-                                       _Marks(ground_px=v.ground_px()),
-                                       f"{label}Before: the supplier's RPC")]  # fmt: skip
-    if (after := s.after()) is not None:
-        halves.append(_Picture(_over(v.draw(after), ortho, board), 84 * mm,
-                               _Marks(ground_px=v.ground_px()),
-                               f"{label}After: the corrected RPC"))  # fmt: skip
-    return _row(halves)
+    return _row([_Picture(_over(v.draw(tile), ortho, board), 84 * mm,
+                          _Marks(ground_px=v.ground_px()), f"{label}{caption}")
+                 for caption, tile in (("Before: the supplier's RPC", s.before),
+                                       ("After: the corrected RPC", s.after))
+                 if tile is not None])  # fmt: skip
 
 
 def _overview(s: _Scene) -> list[Flowable]:
     """The footprint and AOI map with the close-ups marked, and the checkerboard before
     and after over the area (FR-CHK-002/003)."""
-    v, base = s.view()
+    v, base, _ = s.view()
     f = s.f
-    marks = _Marks(rings=s.outlines(v), ground_px=v.ground_px())
-    for k, (lon, lat) in enumerate(s.spots(), 1):
-        w, so, e, n = _around(lon, lat, s.side())
+    marks = s.marks(v)
+    for k, (lon, lat) in enumerate(s.spots, 1):
+        w, so, e, n = _around(lon, lat, s.side)
         marks.boxes.append((*v.pixel(w, n), *v.pixel(e, so), str(k)))
     caption = "The image's outline (orange)" + (", the AOI (blue)" if s.area else "")
     caption += ", the close-ups (numbered)" if marks.boxes else ""
@@ -1037,10 +1047,10 @@ def _overview(s: _Scene) -> list[Flowable]:
 
 def _close_ups(s: _Scene) -> list[Flowable]:
     """A few places at the image's own resolution, before and after."""
-    spots = s.spots()
+    s.view()
+    spots, side_m = s.spots, s.side
     if not spots:
         return []
-    side_m = s.side()
     side = square_for(side_m)
     blocks = _blocks(s.qa, kept=True)
     story: list[Flowable] = [
@@ -1088,20 +1098,18 @@ def _arrows(v: _View, at: np.ndarray, move: np.ndarray, colour: Colour, marks: _
 def _errors(s: _Scene) -> list[Flowable]:
     """The correction and the error left at each check point as arrows, and the predicted
     error over the image."""
-    v, base = s.view()
-    faded = _faded(base)
+    v, _, faded = s.view()
     pictures: list[Flowable] = []
     if s.shift is not None:
         lon, lat, east, north = s.shift.field()
         ok = np.isfinite(east) & np.isfinite(north)
-        marks = _Marks(rings=s.outlines(v), ground_px=v.ground_px())
+        marks = s.marks(v)
         _arrows(v, np.c_[lon[ok], lat[ok]], np.c_[east[ok], north[ok]], _ORANGE, marks)
         pictures.append(_Picture(faded, 84 * mm, marks, "The correction"))
     if blocks := _blocks(s.qa):
-        kept = [b for b in blocks if not b.get("rejected")]
-        marks = _Marks(rings=s.outlines(v), ground_px=v.ground_px(),
-                       crosses=[(*v.pixel(b["lon"], b["lat"]), _RED)
-                                for b in blocks if b.get("rejected")])  # fmt: skip
+        kept = _blocks(s.qa, kept=True)
+        marks = s.marks(v, crosses=[(*v.pixel(b["lon"], b["lat"]), _RED)
+                                    for b in blocks if b.get("rejected")])  # fmt: skip
         _arrows(v, np.array([(b["lon"], b["lat"]) for b in kept]).reshape(-1, 2),
                 np.array([(b["east_m"], b["north_m"]) for b in kept]).reshape(-1, 2),
                 _GREEN, marks)  # fmt: skip
@@ -1117,7 +1125,7 @@ def _errors(s: _Scene) -> list[Flowable]:
                   "picture's corner shows.", _BODY),
         Spacer(1, 3), _row(pictures),
     ])]  # fmt: skip
-    predicted = _predicted(v, base, s.qa, _mask(v, s.footprint))
+    predicted = _predicted(v, faded, s.qa, _mask(v, s.footprint))
     if predicted is not None:
         story.append(KeepTogether([
             Paragraph("Predicted error", _H2),
@@ -1127,8 +1135,7 @@ def _errors(s: _Scene) -> list[Flowable]:
                       f"{NO_ESTIMATE:g} check-point spacings from all of them there is no "
                       "estimate.", _BODY),
             Spacer(1, 3),
-            _Picture(predicted, 130 * mm, _Marks(rings=s.outlines(v), ground_px=v.ground_px()),
-                     max_h=100 * mm),
+            _Picture(predicted, 130 * mm, s.marks(v), max_h=100 * mm),
             Spacer(1, 3), _Legend(float(s.qa["target_ce90_m"]), 130 * mm),
         ]))  # fmt: skip
     return story
@@ -1195,15 +1202,15 @@ def _ties(s: _Scene) -> list[Flowable]:
     if side:
         story += [Spacer(1, 8), _row(side, [80 * mm, 90 * mm][: len(side)])]
     if sample := s.qa.get("tie_sample") or []:
-        v, base = s.view()
-        marks = _Marks(rings=s.outlines(v), ground_px=v.ground_px())
+        v, _, faded = s.view()
+        marks = s.marks(v)
         for lon, lat, _, ok in sample:
             x, y = v.pixel(lon, lat)
             (marks.dots if ok else marks.crosses).append((x, y, _BLUE if ok else _RED))
         shown = "all" if len(sample) >= count else f"{len(sample)} of the {count}"
         story.append(KeepTogether([
             Paragraph("Where they are", _H2),
-            _Picture(_faded(base), 130 * mm, marks,
+            _Picture(faded, 130 * mm, marks,
                      f"Tie points ({shown}): kept (blue), given no weight (red)",
                      max_h=105 * mm),
         ]))  # fmt: skip
@@ -1322,9 +1329,20 @@ def build(qa: dict[str, Any], f: Inputs, *, unit: str | None = None, area: Seque
     SimpleDocTemplate(buf, pagesize=A4, leftMargin=20 * mm, rightMargin=20 * mm,
                       topMargin=16 * mm, bottomMargin=16 * mm, title=f"{unit} report",
                       author=str(job.get("owner", "")), subject="Geo-registration report",
-                      creator=str(job.get("engine", "georeg"))
+                      creator=str(job.get("engine", "georeg")),
+                      keywords=[f"georeg-log:{len(events)}"]
                       ).build(story, onFirstPage=footer, onLaterPages=header)  # fmt: skip
     return buf.getvalue()
+
+
+#: How the PDF's keywords carry the number of log entries it was made with.
+_LOGGED: Final = re.compile(rb"/Keywords \(georeg-log:(\d+)\)")
+
+
+def logged(report: bytes) -> int | None:
+    """How many entries of its job's log a report holds; None for one that does not say."""
+    found = _LOGGED.search(report)
+    return None if found is None else int(found[1])
 
 
 def report_path(qa_path: Path) -> Path:
@@ -1333,18 +1351,20 @@ def report_path(qa_path: Path) -> Path:
 
 
 def write_report(qa_path: Path, resolve: Callable[[str], Path], *,
-                 supplier_rpc: str | None = None, area: Sequence[Ring] = (),
+                 supplier_rpc: str | None = None, area: dict[str, Any] | None = None,
                  events: Sequence[str] = ()) -> Path:  # fmt: skip
     """Write the report of the run whose QA JSON is ``qa_path`` beside it, and return its
     path. ``resolve`` turns a stored path into this machine's; ``supplier_rpc`` is the
-    supplier's RPC sidecar (stored) when the mission gave one apart."""
+    supplier's RPC sidecar (stored) when the mission gave one apart; ``area`` the AOI's
+    GeoJSON geometry for an AOI job."""
     qa = review.load_qa(qa_path)
     unit = qa_path.name.removesuffix("_qa.json")
-    pdf = build(qa, inputs(qa, resolve, supplier_rpc), unit=unit, area=area, events=events)
+    pdf = build(qa, inputs(qa, resolve, supplier_rpc), unit=unit, area=area_rings(area),
+                events=events)  # fmt: skip
     path = report_path(qa_path)
     atomic_write(path, lambda p: p.write_bytes(pdf))
     return path
 
 
-__all__ = ["SQUARES", "Inputs", "build", "inputs", "outer_rings", "report_path", "square_for",
-           "write_report"]  # fmt: skip
+__all__ = ["SQUARES", "Inputs", "area_rings", "build", "inputs", "logged", "outer_rings",
+           "report_path", "square_for", "write_report"]  # fmt: skip

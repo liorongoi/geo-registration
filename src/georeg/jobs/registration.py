@@ -511,11 +511,9 @@ class MissionTasks:
         again when it is asked for, and the reason is logged here."""
         ctx.report(0.95, "writing the PDF report")
         try:
-            rings = [] if area is None else [
-                ring for g in Aoi.from_geojson(area.geometry).geometries
-                for ring in pdf.outer_rings(g)]  # fmt: skip
             events = self.orchestrator.status(ctx.lease.job_id).events
-            pdf.write_report(qa, self.roots.resolve, supplier_rpc=img.rpc, area=rings,
+            pdf.write_report(qa, self.roots.resolve, supplier_rpc=img.rpc,
+                             area=None if area is None else area.geometry,
                              events=events)  # fmt: skip
         except Exception as exc:
             _log.warning("%s: no PDF report (%s: %s)", ctx.lease.image, type(exc).__name__,
