@@ -33,7 +33,7 @@ def test_the_move_is_the_bias_on_the_ground() -> None:
     lon, lat, e, n = shift.field(3)
     assert len(lon) == 9
     assert np.hypot(e, n) == pytest.approx(centre, rel=0.1)
-    assert shift.at(float(lon[4]), float(lat[4])) == pytest.approx(centre, rel=0.01)
+    assert math.hypot(*shift.at(float(lon[4]), float(lat[4]))) == pytest.approx(centre, rel=0.01)
     # A clip's corrected RPC counts its pixels from the clip's corner.
     assert pdf._Shift(MODEL, MODEL, (0, 0), (1000, 1000)).moved() == pytest.approx((0, 0, 0, 0))
 
@@ -155,3 +155,24 @@ def test_an_areas_rings() -> None:
     square = {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]}
     assert pdf.area_rings(None) == []
     assert pdf.area_rings(square) == [[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]]
+
+
+@pytest.mark.parametrize(("east", "north", "word"),
+                         [(0, 1, "north"), (-1, -1, "south-west"), (1, 0, "east")])  # fmt: skip
+def test_which_way(east: float, north: float, word: str) -> None:
+    assert pdf._towards(east, north).startswith(word + " ")
+
+
+def test_edges_that_agree_show_black_and_an_offset_doubles_them() -> None:
+    rgba = np.zeros((64, 64, 4), np.uint8)
+    rgba[..., 3] = 255
+    rgba[:, 32:, :3] = 255  # one vertical edge
+    shifted = np.roll(rgba, 6, axis=1)
+    edges = pdf._edges(rgba)
+    same = pdf._with_edges(rgba, edges)
+    off = pdf._with_edges(shifted, edges)
+    black = (same == 0).all(axis=2)
+    assert black.any()
+    assert not (off == 0).all(axis=2)[:, 20:44].any()  # no coincident edge near either
+    assert (off == pdf._EDGE).all(axis=2).any()
+    assert (off == pdf._IMAGE_EDGE).all(axis=2).any()

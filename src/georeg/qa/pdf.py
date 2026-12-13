@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
+import cv2
 import numpy as np
 from PIL import Image as PilImage
 from PIL import ImageDraw
@@ -79,8 +80,8 @@ LOG_LINES: Final = 40
 #: Close-ups the report shows, and their side on the ground: the larger of
 #: :data:`CLOSE_M` metres and :data:`CLOSE_PX` of the image's pixels.
 CLOSE_UPS: Final = 4
-CLOSE_M: Final = 120.0
-CLOSE_PX: Final = 256
+CLOSE_M: Final = 60.0
+CLOSE_PX: Final = 200
 #: Arrows across the image for the correction (a grid of this many on a side).
 FIELD_N: Final = 7
 #: How far from every check point, in check-point spacings, the predicted error has no
@@ -216,6 +217,37 @@ def _over(top: np.ndarray, base: np.ndarray, where: np.ndarray | None = None) ->
     if where is not None:
         put &= where
     out[put] = top[put, :3]
+    return out
+
+
+#: The orthophoto's edges over a close-up.
+_EDGE: Final = (0, 229, 255)
+
+
+def _edges(rgba: np.ndarray) -> np.ndarray:
+    """True on the picture's edges (Canny, thresholds from its median), two pixels wide."""
+    grey = cv2.GaussianBlur(cv2.cvtColor(np.ascontiguousarray(rgba[..., :3]),
+                                         cv2.COLOR_RGB2GRAY), (5, 5), 0)  # fmt: skip
+    med = float(np.median(grey[rgba[..., 3] > 0])) if (rgba[..., 3] > 0).any() else 128.0
+    edges = cv2.Canny(grey, max(10.0, 0.5 * med), max(30.0, 1.0 * med))
+    edges[rgba[..., 3] == 0] = 0
+    out: np.ndarray = cv2.dilate(edges, np.ones((2, 2), np.uint8)) > 0
+    return out
+
+
+#: The image's edges over a close-up, and where both pictures have an edge.
+_IMAGE_EDGE: Final = (255, 40, 120)
+_BOTH: Final = (0, 0, 0)
+
+
+def _with_edges(image: np.ndarray, edges: np.ndarray) -> np.ndarray:
+    """The image faded, its own edges in magenta and the orthophoto's ``edges`` in cyan:
+    where the two agree they coincide (black); an offset shows as doubled lines."""
+    out = _faded(image)
+    mine = _edges(image)
+    out[mine] = _IMAGE_EDGE
+    out[edges] = _EDGE
+    out[mine & edges] = _BOTH
     return out
 
 
@@ -560,12 +592,12 @@ class _Shift:
         north = (b.lat - a.lat) * M_PER_DEG
         return a.lon, a.lat, east, north
 
-    def at(self, lon: float, lat: float) -> float:
-        """The move, metres, at a place on the ground (NaN off the image)."""
+    def at(self, lon: float, lat: float) -> tuple[float, float]:
+        """The move east and north, metres, at a place on the ground (NaN off the image)."""
         line, samp = self.supplier.ground_to_image(lon, lat, self.corrected.height_off)
         _, _, e, n = self.at_pixels(np.atleast_1d(line - self.offset[0]),
                                     np.atleast_1d(samp - self.offset[1]))  # fmt: skip
-        return float(np.hypot(e, n)[0])
+        return float(e[0]), float(n[0])
 
     def field(self, n: int = FIELD_N) -> tuple[np.ndarray, ...]:
         """:meth:`at_pixels` on an ``n`` by ``n`` grid of cell centres over the image."""
@@ -735,14 +767,15 @@ def _mask(v: _View, ring: Ring) -> np.ndarray:
     return np.asarray(img, bool)
 
 
-def _arrow_scale(lengths: np.ndarray, picture_m: float) -> tuple[float, float]:
+def _arrow_scale(lengths: np.ndarray, picture_m: float,
+                 share: float = 0.12) -> tuple[float, float]:  # fmt: skip
     """How many times longer than life to draw arrows of ``lengths`` metres so the longest
-    is about an eighth of a picture ``picture_m`` across, and the key's length, metres: both
-    round numbers."""
+    is about ``share`` of a picture ``picture_m`` across (never shorter than life), and the
+    key's length, metres: both round numbers."""
     top = float(lengths.max(initial=0.0))
     if not top > 0:
         return 1.0, 1.0
-    return _nice(0.12 * picture_m / top), _nice(top)
+    return max(1.0, _nice(share * picture_m / top)), _nice(top)
 
 
 # ------------------------------------------------------------------------------ text
@@ -1046,50 +1079,86 @@ def _overview(s: _Scene) -> list[Flowable]:
     return [*story, KeepTogether(group)]
 
 
+_COMPASS: Final = ("north", "north-east", "east", "south-east", "south", "south-west", "west",
+                   "north-west")  # fmt: skip
+
+
+def _towards(east: float, north: float) -> str:
+    """The compass direction of a move east and north."""
+    bearing = math.degrees(math.atan2(east, north)) % 360
+    return f"{_COMPASS[round(bearing / 45) % 8]} (bearing {bearing:.0f}°)"
+
+
 def _close_ups(s: _Scene) -> list[Flowable]:
-    """A few places at the image's own resolution, before and after."""
+    """A few places at the image's own resolution, before and after, with the
+    orthophoto's edges drawn over the image: before they sit off the image's roads and
+    corners, after on them."""
     s.view()
     spots, side_m = s.spots, s.side
     if not spots:
         return []
-    side = square_for(side_m)
     blocks = _blocks(s.qa, kept=True)
     story: list[Flowable] = [
         Paragraph("Close-ups", _H2),
-        Paragraph(f"{_plural(len(spots), 'place')} {_distance(side_m)} across, numbered as on "
-                  f"the footprint map, with {side} m squares, before (the supplier's RPC) and "
-                  "after (the corrected RPC). Roads and edges that break at the square "
-                  "borders before and run on straight after show the correction.", _BODY),
+        Paragraph(f"{_plural(len(spots), 'place')} {_distance(side_m)} across at the image's "
+                  "own resolution, numbered as on the footprint map: the image through the "
+                  "supplier's RPC (before) and the corrected RPC (after), with its edges in "
+                  "magenta and the orthophoto's in cyan. Where the two agree the edges "
+                  "coincide and show black; an offset shows as doubled magenta and cyan "
+                  "lines. The red arrow is the supplier's error there, which way and how far "
+                  "it put the image; the green one, at the same scale, is the error left at "
+                  "the nearest check point.", _BODY),
     ]  # fmt: skip
     for k, (lon, lat) in enumerate(spots, 1):
         v = _View.around(_around(lon, lat, side_m))
+        gp = v.ground_px()
+        edges = _edges(v.draw(s.ortho_tile))
         notes = [f"{abs(lat):.5f}°{'N' if lat >= 0 else 'S'} "
                  f"{abs(lon):.5f}°{'E' if lon >= 0 else 'W'}"]  # fmt: skip
-        if s.shift is not None and math.isfinite(moved := s.shift.at(lon, lat)):
-            notes.append(f"the correction moved the image {moved:.2f} m here")
+        before, after = _Marks(ground_px=gp), _Marks(ground_px=gp)
+        move = s.shift.at(lon, lat) if s.shift is not None else (math.nan, math.nan)
+        if all(map(math.isfinite, move)):
+            size = math.hypot(*move)
+            notes.append(f"the supplier's RPC put the image {size:.2f} m off here; the "
+                         f"correction moved it {_towards(*move)}")  # fmt: skip
+            # the error is the opposite of the correction: drawn where the image sits
+            # against the orthophoto, longer than life so it reads
+            _arrows(v, np.array([[lon, lat]]), -np.array([move]), _RED, before, share=0.25)
         if blocks:
             x, y = _east_north(lon, lat, [b["lon"] for b in blocks], [b["lat"] for b in blocks])
             near = int(np.argmin(np.hypot(x, y)))
             if math.hypot(x[near], y[near]) <= side_m / 2:
                 b = blocks[near]
-                notes.append(
-                    f"the check point here is off by "
-                    f"{math.hypot(b['east_m'], b['north_m']):.2f} m after the correction"
-                )
+                notes.append(f"the check point here is off by "
+                             f"{math.hypot(b['east_m'], b['north_m']):.2f} m after the "
+                             "correction")  # fmt: skip
+                _arrows(v, np.array([[b["lon"], b["lat"]]]),
+                        np.array([[b["east_m"], b["north_m"]]]), _GREEN, after,
+                        share=0.25, scale_of=math.hypot(*move) if all(map(math.isfinite, move))
+                        else None)  # fmt: skip
+        pictures = [_Picture(_with_edges(v.draw(s.before), edges), 84 * mm, before,
+                             f"{k} · Before: the supplier's RPC")]  # fmt: skip
+        if s.after is not None:
+            pictures.append(_Picture(_with_edges(v.draw(s.after), edges), 84 * mm, after,
+                                     f"{k} · After: the corrected RPC"))  # fmt: skip
         story.append(KeepTogether([
             Paragraph(f"<b>{k}</b> · " + _esc("; ".join(notes)), _SMALL), Spacer(1, 2),
-            _checker_pair(s, v, v.draw(s.ortho_tile), side, lat, label=f"{k} · "), Spacer(1, 8),
+            _row(pictures), Spacer(1, 8),
         ]))  # fmt: skip
     return story
 
 
-def _arrows(v: _View, at: np.ndarray, move: np.ndarray, colour: Colour, marks: _Marks) -> None:
+def _arrows(v: _View, at: np.ndarray, move: np.ndarray, colour: Colour, marks: _Marks, *,
+            share: float = 0.12, scale_of: float | None = None) -> None:  # fmt: skip
     """Arrows of ``move`` (rows of east and north, metres) at ``at`` (rows of lon and lat),
-    longer than life by a round factor, and their key, onto ``marks``; none for none."""
+    longer than life by a round factor, and their key, onto ``marks``; none for none. The
+    longest (or an arrow ``scale_of`` metres long, to share another picture's scale) is
+    about ``share`` of the picture."""
     if not len(move):
         return
     gp = v.ground_px()
-    times, key = _arrow_scale(np.hypot(move[:, 0], move[:, 1]), v.width * gp)
+    lengths = np.hypot(move[:, 0], move[:, 1]) if scale_of is None else np.array([scale_of])
+    times, key = _arrow_scale(lengths, v.width * gp, share)
     marks.key = (key * times / gp, f"{_distance(key)} (drawn \N{MULTIPLICATION SIGN}{times:g})")
     for (x, y), (e, n) in zip(at, move, strict=True):
         px, py = v.pixel(float(x), float(y))
