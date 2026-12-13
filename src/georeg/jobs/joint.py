@@ -31,7 +31,7 @@ from georeg.pairs import PairTies, block_ties
 from georeg.parsers.rpc import read_rpc_text, rpc_to_text
 from georeg.pipeline import TiePoints
 from georeg.qa.metrics import CE90_PER_SIGMA, LE90_PER_SIGMA
-from georeg.qa.report import atomic_write
+from georeg.qa.report import atomic_write, load_columns, save_columns
 
 #: The image's own report, kept by ``register``: the block takes only images graded A to C.
 OWN_REPORT: Final = "own_report.json"
@@ -79,7 +79,7 @@ def keep_member(
     work.mkdir(parents=True, exist_ok=True)
     atomic_write(work / _VENDOR, lambda p: p.write_text(rpc_to_text(model)))
     columns = {f.name: getattr(control, f.name) for f in fields(TiePoints)}
-    atomic_write(work / _CONTROL, lambda p: _save(p, columns))
+    atomic_write(work / _CONTROL, lambda p: save_columns(p, columns))
     meta = {
         "held": held,
         "shift_only": shift_only,
@@ -101,17 +101,7 @@ def clear_member(work: Path) -> None:
 def keep_pair(work: Path, other: str, ties: PairTies) -> None:
     """Keep the tie points between the image and ``other``."""
     columns = {f.name: getattr(ties, f.name) for f in fields(PairTies)}
-    atomic_write(work / _PAIR.format(other), lambda p: _save(p, columns))
-
-
-def _save(path: Path, columns: dict[str, Any]) -> None:
-    with path.open("wb") as f:  # np.savez would add .npz to the temporary name
-        np.savez(f, **columns)
-
-
-def _load(path: Path) -> dict[str, np.ndarray]:
-    with np.load(path, allow_pickle=False) as z:
-        return {k: z[k] for k in z.files}
+    atomic_write(work / _PAIR.format(other), lambda p: save_columns(p, columns))
 
 
 def member(name: str, work: Path) -> Member | None:
@@ -123,9 +113,9 @@ def member(name: str, work: Path) -> Member | None:
     meta = json.loads((work / _META).read_text())
     if not meta["relative"] and json.loads((work / OWN_REPORT).read_text())["grade"] not in _GOOD:
         return None
-    control = TiePoints(**_load(work / _CONTROL))
+    control = TiePoints(**load_columns(work / _CONTROL))
     prefix, suffix = _PAIR.split("{}")
-    pairs = {p.name[len(prefix) : -len(suffix)]: PairTies(**_load(p))
+    pairs = {p.name[len(prefix) : -len(suffix)]: PairTies(**load_columns(p))
              for p in work.glob(_PAIR.format("*"))}  # fmt: skip
     return Member(name, read_rpc_text(work / _VENDOR), control, int(meta["held"]),
                   bool(meta["shift_only"]), float(meta["prior_px"]),
@@ -205,7 +195,7 @@ def solve_once(work_of: dict[str, Path], cache: Path, *, huber_px: float) -> Joi
     if meta.exists() and arrays.exists():
         kept = json.loads(meta.read_text())
         if kept["key"] == key:
-            return _read_result(kept, _load(arrays))
+            return _read_result(kept, load_columns(arrays))
     result = solve(members(work_of), huber_px=huber_px)
     if result is not None:
         cache.mkdir(parents=True, exist_ok=True)
@@ -215,7 +205,9 @@ def solve_once(work_of: dict[str, Path], cache: Path, *, huber_px: float) -> Joi
                    "control_weights": f.control_weights, "tie_weights": f.tie_weights,
                    "rmse_px": f.rmse_px, "tie_image": result.tie_image,
                    "tie_line": result.tie_line, "tie_samp": result.tie_samp}  # fmt: skip
-        atomic_write(arrays, lambda p: _save(p, columns))  # before the key that vouches for it
+        atomic_write(
+            arrays, lambda p: save_columns(p, columns)
+        )  # before the key that vouches for it
         doc = {"key": key, "names": result.names, "counts": result.counts,
                "tie_points": result.tie_points, "iterations": f.iterations,
                "last_step_px": f.last_step_px, "converged": f.converged}  # fmt: skip

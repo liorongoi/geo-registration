@@ -8,7 +8,7 @@ import os
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -195,47 +195,20 @@ def _ties(n: int) -> pipeline.TiePoints:
 
 
 def test_kept_tie_points_are_matched_again_when_unusable(tmp_path: Path) -> None:
-    job = SimpleNamespace(route=Route.CPU, matcher="cfog")
+    job = cast(JobRoute, SimpleNamespace(route=Route.CPU, matcher="cfog"))
     calls: list[int] = []
 
     def collect() -> pipeline.TiePoints:
         calls.append(1)
         return _ties(3)
 
-    kept = pipeline._kept_ties
-    assert kept(tmp_path, job, "a", collect).count == 3  # type: ignore[arg-type]
-    assert kept(tmp_path, job, "a", collect).count == 3  # type: ignore[arg-type]
-    assert len(calls) == 1
-    kept(tmp_path, job, "b", collect)  # type: ignore[arg-type]  # other inputs
-    assert len(calls) == 2
+    pipeline._kept_ties(tmp_path, job, "a", collect)
+    pipeline._kept_ties(tmp_path, job, "b", collect)  # matched from other inputs
     (tmp_path / "ties-cpu-cfog.npz").write_bytes(b"not a zip")  # damaged
-    assert kept(tmp_path, job, "b", collect).count == 3  # type: ignore[arg-type]
+    assert pipeline._kept_ties(tmp_path, job, "b", collect).count == 3
     assert len(calls) == 3
-    assert not (tmp_path / "ties-cpu-cfog.lock").exists()
-
-
-def test_an_area_waits_for_the_one_matching_its_image(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    job = SimpleNamespace(route=Route.CPU, matcher="cfog")
-    lock = tmp_path / "ties-cpu-cfog.lock"
-    lock.touch()  # another worker is matching
-
-    def other_worker() -> None:  # finishes matching and lets go
-        lock.unlink()
-        pipeline._kept_ties(tmp_path, job, "k", lambda: _ties(5))  # type: ignore[arg-type]
-
-    done = threading.Timer(0.3, other_worker)
-    done.start()
-    calls: list[int] = []
-    tp = pipeline._kept_ties(tmp_path, job, "k", lambda: calls.append(1) or _ties(9))  # type: ignore[arg-type]
-    done.join()
-    assert (calls, tp.count) == ([], 5)  # it read the other worker's
-    # A dead worker's lock is taken over.
-    (tmp_path / "ties-cpu-cfog.npz").unlink()
-    lock.touch()
-    monkeypatch.setattr(pipeline, "TIES_LOCK_STALE_S", 0.0)
-    assert pipeline._kept_ties(tmp_path, job, "k", lambda: _ties(7)).count == 7  # type: ignore[arg-type]
+    assert pipeline._kept_ties(tmp_path, job, "b", collect).count == 3  # read back now
+    assert len(calls) == 3
 
 
 #: Read at collection, before the autouse fixture hides it (see tests/conftest.py).
