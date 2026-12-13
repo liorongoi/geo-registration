@@ -11,12 +11,12 @@ from __future__ import annotations
 import csv
 import io
 from pathlib import Path
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
-from georeg.gcp import COLUMNS, ID_LENGTH, MAX_ROWS, Source, _to_wgs84, parse_gcps
+from georeg.gcp import COLUMNS, ID_LENGTH, MAX_ROWS, Source, Use, _to_wgs84, parse_gcps
 from georeg.gcp_proposals import _safe
 from georeg.qa.report import atomic_write
 
@@ -40,14 +40,14 @@ class GcpRow(BaseModel):
     height: Annotated[float | None, Field(allow_inf_nan=False)] = None
     source: Source = Source.ORTHOPHOTO
     accuracy_m: Annotated[float, Field(gt=0, le=1000)]
-    use: Literal["control", "check", "off"] = "control"
+    use: Use = Use.CONTROL
     source_name: Annotated[str, Field(max_length=200)] = ""
 
 
 def _cells(r: GcpRow) -> list[str]:
     return [_safe(r.id), _safe(r.image), repr(r.line), repr(r.sample), repr(r.lon),
             repr(r.lat), "" if r.height is None else repr(r.height), r.source.value,
-            repr(r.accuracy_m), r.use, _safe(r.source_name)]  # fmt: skip
+            repr(r.accuracy_m), r.use.value, _safe(r.source_name)]  # fmt: skip
 
 
 def gcp_csv(rows: list[GcpRow]) -> str:
@@ -85,17 +85,26 @@ def _is_gcp_file(path: Path) -> bool:
     return {"id", "image", "line", "sample"} <= {h.strip() for h in header}
 
 
-def _as_lon_lat(row: dict[str, str]) -> dict[str, str]:
-    """``row`` with a position given as x, y and epsg read as lon and lat; unchanged if it
-    has lon or lat, or its x, y and epsg do not make a position."""
-    if row["lon"].strip() or row["lat"].strip():
-        return row
-    try:
-        x, y, epsg = (float(row.get(k) or "") for k in ("x", "y", "epsg"))
-        lon, lat = _to_wgs84(np.array([x]), np.array([y]), int(epsg))
-    except ValueError:
-        return row
-    return {**row, "lon": repr(float(lon[0])), "lat": repr(float(lat[0]))}
+def _as_lon_lat(rows: list[dict[str, str]]) -> None:
+    """Rows with no lon or lat but an x, y and epsg get the lon and lat they make, one
+    transform per CRS; a row whose x, y and epsg make no position is left for the operator."""
+    by_crs: dict[int, list[tuple[dict[str, str], float, float]]] = {}
+    for row in rows:
+        if row["lon"].strip() or row["lat"].strip():
+            continue
+        try:
+            x, y, epsg = (float(row.get(k) or "") for k in ("x", "y", "epsg"))
+            by_crs.setdefault(int(epsg), []).append((row, x, y))
+        except ValueError:
+            continue
+    for epsg, group in by_crs.items():
+        try:
+            lon, lat = _to_wgs84(np.array([g[1] for g in group]), np.array([g[2] for g in group]),
+                                 epsg)  # fmt: skip
+        except ValueError:  # an unknown CRS
+            continue
+        for (row, _, _), x, y in zip(group, lon.tolist(), lat.tolist(), strict=True):
+            row["lon"], row["lat"] = repr(x), repr(y)
 
 
 def load(path: Path) -> list[dict[str, str]]:
@@ -109,7 +118,6 @@ def load(path: Path) -> list[dict[str, str]]:
         for row in csv.DictReader(f):
             if len(rows) >= min(MAX_EDITOR_ROWS, MAX_ROWS):
                 raise ValueError(f"{path.name} holds over {MAX_EDITOR_ROWS} points")
-            cells = {k: (row.get(k) or "") for k in (*COLUMNS, "x", "y", "epsg")}
-            ground = _as_lon_lat(cells)
-            rows.append({k: ground[k] for k in COLUMNS})
-    return rows
+            rows.append({k: (row.get(k) or "") for k in (*COLUMNS, "x", "y", "epsg")})
+    _as_lon_lat(rows)
+    return [{k: row[k] for k in COLUMNS} for row in rows]

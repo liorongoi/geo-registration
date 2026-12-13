@@ -79,21 +79,24 @@ function details(body: unknown): string[] {
   return [];
 }
 
+/** A refused request as an ApiError, with the server's reasons when it gave them. */
+async function failure(r: Response): Promise<ApiError> {
+  let body: unknown = null;
+  try {
+    body = await r.json();
+  } catch {
+    // not JSON: the status says enough
+  }
+  const found = details(body);
+  return new ApiError(r.status, found.length ? found : [`${r.status} ${r.statusText}`]);
+}
+
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await fetch(path, {
     ...init,
     headers: { "content-type": "application/json", ...init?.headers },
   });
-  if (!r.ok) {
-    let body: unknown = null;
-    try {
-      body = await r.json();
-    } catch {
-      // not JSON: the status says enough
-    }
-    const found = details(body);
-    throw new ApiError(r.status, found.length ? found : [`${r.status} ${r.statusText}`]);
-  }
+  if (!r.ok) throw await failure(r);
   return (r.status === 204 ? undefined : await r.json()) as T;
 }
 
@@ -248,28 +251,31 @@ const q = (params: Record<string, string | number>) =>
 
 async function chip(path: string, header: string): Promise<{ url: string; header: string }> {
   const r = await fetch(path);
-  if (!r.ok) {
-    let body: unknown = null;
-    try {
-      body = await r.json();
-    } catch {
-      // not JSON
-    }
-    const found = details(body);
-    throw new ApiError(r.status, found.length ? found : [`${r.status} ${r.statusText}`]);
-  }
+  if (!r.ok) throw await failure(r);
   return { url: URL.createObjectURL(await r.blob()), header: r.headers.get(header) ?? "" };
 }
 
 export const pointApi = {
-  imageChip: async (path: string, line: number, sample: number, size: number, zoom: number) => {
+  imageChip: async (
+    path: string,
+    line: number,
+    sample: number,
+    size: number,
+    zoom: number,
+  ): Promise<Chip> => {
     const c = await chip(`/chips/image?${q({ path, line, sample, size, zoom })}`, "X-Chip-Origin");
-    return { url: c.url, origin: c.header.split(",").map(Number) as Chip["origin"] } as Chip;
+    return { url: c.url, origin: c.header.split(",").map(Number) as [number, number, number] };
   },
-  orthoChip: async (path: string, lon: number, lat: number, size: number, zoom: number) => {
+  orthoChip: async (
+    path: string,
+    lon: number,
+    lat: number,
+    size: number,
+    zoom: number,
+  ): Promise<Chip> => {
     const c = await chip(`/chips/ortho?${q({ path, lon, lat, size, zoom })}`, "X-Chip-Corners");
     const corners = c.header.split(";").map((p) => p.split(",").map(Number) as [number, number]);
-    return { url: c.url, corners } as Chip;
+    return { url: c.url, corners };
   },
   locate: (path: string, lon: number, lat: number) =>
     call<{ line: number; sample: number }>(`/locate?${q({ path, lon, lat })}`),

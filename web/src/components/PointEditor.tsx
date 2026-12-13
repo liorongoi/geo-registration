@@ -23,6 +23,8 @@ import {
 import { FolderBrowser, type Purpose } from "./FolderBrowser";
 
 const SIZE = 256; // each view, screen pixels
+const MIN_ZOOM = 0.125; // file pixels per screen pixel, as georeg.coordinator.chips allows
+const MAX_ZOOM = 16;
 export const GCP_FILE = "control_points.csv";
 
 export interface Spot {
@@ -67,7 +69,7 @@ function View(props: {
             type="button"
             className="tool"
             aria-label={t("pts.zoomIn")}
-            onClick={() => props.onZoom(Math.max(0.125, props.zoom / 2))}
+            onClick={() => props.onZoom(Math.max(MIN_ZOOM, props.zoom / 2))}
           >
             +
           </button>
@@ -75,14 +77,14 @@ function View(props: {
             type="button"
             className="tool"
             aria-label={t("pts.zoomOut")}
-            onClick={() => props.onZoom(Math.min(16, props.zoom * 2))}
+            onClick={() => props.onZoom(Math.min(MAX_ZOOM, props.zoom * 2))}
           >
             −
           </button>
         </span>
       </figcaption>
       <div
-        className={`chip${props.busy ? " busy" : ""}`}
+        className={`view-pic${props.busy ? " busy" : ""}`}
         style={{ width: SIZE, height: SIZE }}
         onClick={(e) => {
           const r = e.currentTarget.getBoundingClientRect();
@@ -90,7 +92,7 @@ function View(props: {
         }}
       >
         {props.chip ? <img src={props.chip.url} alt="" draggable={false} /> : null}
-        {!props.chip && <p className="chip-hint">{props.hint}</p>}
+        {!props.chip && <p className="view-pic-hint">{props.hint}</p>}
         {props.chip && <span className="aim" aria-hidden="true" />}
         {props.marks
           .filter((m) => m.x >= 0 && m.y >= 0 && m.x <= SIZE && m.y <= SIZE)
@@ -109,14 +111,39 @@ function View(props: {
   );
 }
 
+/** A view's picture for ``key`` (empty: none), fetched when the key changes; the last one
+ *  stays shown, as busy, until the next arrives, and an old picture's URL is let go. */
+function useChip(key: string, fetch: () => Promise<Chip>, onError: (e: unknown) => void) {
+  const [shown, setShown] = useState<{ chip: Chip; key: string } | null>(null);
+  const latest = useRef({ fetch, onError });
+  useEffect(() => {
+    latest.current = { fetch, onError };
+  });
+  useEffect(() => {
+    if (!key) return;
+    let live = true; // a newer key wins over a late answer
+    latest.current.fetch().then(
+      (chip) => {
+        if (!live) return URL.revokeObjectURL(chip.url);
+        setShown((old) => {
+          if (old) URL.revokeObjectURL(old.chip.url);
+          return { chip, key };
+        });
+      },
+      (e: unknown) => live && latest.current.onError(e),
+    );
+    return () => {
+      live = false;
+    };
+  }, [key]);
+  return { chip: shown?.chip ?? null, busy: !!key && shown?.key !== key };
+}
+
 export function PointEditor(p: Props) {
   const { images, ortho, points, setPoints, selected, onSelect, spot } = p;
   const [image, setImage] = useState(images[0]);
   const current = image && images.includes(image) ? image : images[0];
   const name = current ? imageName(current) : "";
-  // Each view's picture, with the request it answers: a newer request shows as busy.
-  const [imgShown, setImgShown] = useState<{ chip: Chip; key: string } | null>(null);
-  const [orthoShown, setOrthoShown] = useState<{ chip: Chip; key: string } | null>(null);
   const [imgAt, setImgAt] = useState<{ line: number; sample: number } | null>(null);
   const [groundAtCentre, setGroundAtCentre] = useState<{ lon: number; lat: number } | null>(null);
   const [imgZoom, setImgZoom] = useState(1);
@@ -126,12 +153,6 @@ export function PointEditor(p: Props) {
     ortho && groundAtCentre
       ? `${ortho}|${groundAtCentre.lon}|${groundAtCentre.lat}|${orthoZoom}`
       : "";
-  const imgChip = imgShown?.chip ?? null;
-  const orthoChip = orthoShown?.chip ?? null;
-  const busy = {
-    img: !!imgKey && imgShown?.key !== imgKey,
-    ortho: !!orthoKey && orthoShown?.key !== orthoKey,
-  };
   // A map click brings both views there (the image's through its RPC, below).
   const [seenSpot, setSeenSpot] = useState(spot);
   if (spot !== seenSpot) {
@@ -168,41 +189,26 @@ export function PointEditor(p: Props) {
     );
   }, [p.file, points.length, setPoints]);
 
-  // The views follow their centres; an old picture's URL is let go.
-  useEffect(() => {
-    if (!current || !imgAt) return;
-    let live = true;
-    pointApi.imageChip(current, imgAt.line, imgAt.sample, SIZE, imgZoom).then(
-      (chip) => {
-        if (!live) return URL.revokeObjectURL(chip.url);
-        setImgShown((old) => {
-          if (old) URL.revokeObjectURL(old.chip.url);
-          return { chip, key: imgKey };
-        });
-      },
-      (e: unknown) => live && setError(why(e)),
-    );
-    return () => {
-      live = false;
-    };
-  }, [current, imgAt, imgZoom, imgKey]);
-  useEffect(() => {
-    if (!ortho || !groundAtCentre) return;
-    let live = true;
-    pointApi.orthoChip(ortho, groundAtCentre.lon, groundAtCentre.lat, SIZE, orthoZoom).then(
-      (chip) => {
-        if (!live) return URL.revokeObjectURL(chip.url);
-        setOrthoShown((old) => {
-          if (old) URL.revokeObjectURL(old.chip.url);
-          return { chip, key: orthoKey };
-        });
-      },
-      (e: unknown) => live && setError(why(e)),
-    );
-    return () => {
-      live = false;
-    };
-  }, [ortho, groundAtCentre, orthoZoom, orthoKey]);
+  // The views follow their centres.
+  const img = useChip(
+    imgKey,
+    () => pointApi.imageChip(current ?? "", imgAt?.line ?? 0, imgAt?.sample ?? 0, SIZE, imgZoom),
+    (e) => setError(why(e)),
+  );
+  const orthoView = useChip(
+    orthoKey,
+    () =>
+      pointApi.orthoChip(
+        ortho ?? "",
+        groundAtCentre?.lon ?? 0,
+        groundAtCentre?.lat ?? 0,
+        SIZE,
+        orthoZoom,
+      ),
+    (e) => setError(why(e)),
+  );
+  const imgChip = img.chip;
+  const orthoChip = orthoView.chip;
 
   // A map click brings both views there; the image's through its RPC.
   useEffect(() => {
@@ -413,7 +419,7 @@ export function PointEditor(p: Props) {
             hint={t("pts.mapFirst")}
             zoom={imgZoom}
             onZoom={setImgZoom}
-            busy={busy.img}
+            busy={img.busy}
             onClick={(x, y) => {
               if (!imgChip?.origin) return;
               const at = imageAt(imgChip.origin, x, y);
@@ -430,7 +436,7 @@ export function PointEditor(p: Props) {
             hint={ortho ? t("pts.mapFirst") : t("pts.noOrthoHint")}
             zoom={orthoZoom}
             onZoom={setOrthoZoom}
-            busy={busy.ortho}
+            busy={orthoView.busy}
             onClick={(x, y) => {
               if (!orthoChip?.corners) return;
               const at = groundAt(orthoChip.corners, SIZE, x, y);

@@ -120,10 +120,10 @@ def submit_mission(ctx: BenchContext) -> Workload:
 
 
 def _gets(
-    library: GcpLibrary,
+    library: GcpLibrary | None,
     roots: StorageRoots | None,
     requests: list[tuple[str, dict[str, str]]],
-    points: int,
+    params: dict[str, object],
     close: object = None,
 ) -> Workload:
     """A workload that sends ``requests`` (path, query) to the HTTP app over ``library``."""
@@ -135,8 +135,8 @@ def _gets(
                         base_url="http://127.0.0.1:8000")  # fmt: skip
 
     def run() -> object:
-        for path, params in requests:
-            client.get(path, params=params).raise_for_status()
+        for path, query in requests:
+            client.get(path, params=query).raise_for_status()
         return len(requests)
 
     def done() -> None:
@@ -144,8 +144,7 @@ def _gets(
         if callable(close):
             close()
 
-    return Workload(run, items=len(requests), unit="requests", close=done,
-                    params={"points": points})  # fmt: skip
+    return Workload(run, items=len(requests), unit="requests", close=done, params=params)
 
 
 def _gcp_box(library: GcpLibrary, ctx: BenchContext, close: object = None) -> Workload:
@@ -162,7 +161,7 @@ def _gcp_box(library: GcpLibrary, ctx: BenchContext, close: object = None) -> Wo
     span = side * 1e-3 / 10
     boxes = [(35.0 + (c % 9) * span, 31.0) for c in range(calls)]
     return _gets(library, None, [("/gcp-library/bench", {"box": f"{w},{s},{w + span},{s + span}"})
-                                 for w, s in boxes], points, close)  # fmt: skip
+                                 for w, s in boxes], {"points": points}, close)  # fmt: skip
 
 
 @register(
@@ -233,7 +232,7 @@ def gcp_proposals(ctx: BenchContext) -> Workload:
         library,
         StorageRoots({"bench": folder}),
         [request] * calls,
-        points,
+        {"points": points},
         lambda: shutil.rmtree(folder, ignore_errors=True),
     )
 
@@ -313,9 +312,7 @@ def image_chip(ctx: BenchContext) -> Workload:
     from pathlib import Path  # noqa: PLC0415
 
     import numpy as np  # noqa: PLC0415
-    from fastapi.testclient import TestClient  # noqa: PLC0415 (server-side only)
 
-    from georeg.coordinator.api import create_app  # noqa: PLC0415
     from georeg.geometry.synthetic import open_rpc_image, scene_model  # noqa: PLC0415
     from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
 
@@ -324,21 +321,11 @@ def image_chip(ctx: BenchContext) -> Workload:
     tmp = tempfile.TemporaryDirectory()
     pixels = np.random.default_rng(7).integers(0, 2048, (1, side, side), dtype=np.uint16)
     open_rpc_image(Path(tmp.name) / "scene.tif", scene_model(), pixels).close()
-    roots = StorageRoots({"inputs": tmp.name})
-    client = TestClient(create_app(MemoryOrchestrator(), roots), base_url="http://127.0.0.1:8000")
     spots = np.random.default_rng(8).uniform(300, side - 300, (calls, 2))
-
-    def run() -> object:
-        for line, sample in spots:
-            at = {"path": "inputs:scene.tif", "line": line, "sample": sample, "zoom": 2}
-            client.get("/chips/image", params=at).raise_for_status()
-        return calls
-
-    def done() -> None:
-        client.close()
-        tmp.cleanup()
-
-    return Workload(run, items=calls, unit="requests", close=done, params={"side": side})
+    requests = [("/chips/image", {"path": "inputs:scene.tif", "line": str(line),
+                                  "sample": str(sample), "zoom": "2"})
+                for line, sample in spots]  # fmt: skip
+    return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"side": side}, tmp.cleanup)
 
 
 @register(
@@ -352,10 +339,8 @@ def ortho_chip(ctx: BenchContext) -> Workload:
     import numpy as np  # noqa: PLC0415
     import rasterio  # noqa: PLC0415
     import rasterio.warp  # noqa: PLC0415
-    from fastapi.testclient import TestClient  # noqa: PLC0415 (server-side only)
     from rasterio.transform import from_origin  # noqa: PLC0415
 
-    from georeg.coordinator.api import create_app  # noqa: PLC0415
     from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
 
     side = 1000 if ctx.quick else 4000
@@ -366,24 +351,13 @@ def ortho_chip(ctx: BenchContext) -> Workload:
                        height=side, count=3, dtype="uint8", crs="EPSG:32636",
                        transform=from_origin(700000.0, 3520000.0, 0.5, 0.5)) as dst:  # fmt: skip
         dst.write(pixels)
-    roots = StorageRoots({"inputs": tmp.name})
-    client = TestClient(create_app(MemoryOrchestrator(), roots), base_url="http://127.0.0.1:8000")
     east, north = np.random.default_rng(8).uniform(150, side * 0.5 - 150, (2, calls))
     lons, lats = rasterio.warp.transform(
         "EPSG:32636", "EPSG:4326", list(700000.0 + east), list(3520000.0 - north)
     )
-
-    def run() -> object:
-        for lon, lat in zip(lons, lats, strict=True):
-            at = {"path": "inputs:ortho.tif", "lon": lon, "lat": lat}
-            client.get("/chips/ortho", params=at).raise_for_status()
-        return calls
-
-    def done() -> None:
-        client.close()
-        tmp.cleanup()
-
-    return Workload(run, items=calls, unit="requests", close=done, params={"side": side})
+    requests = [("/chips/ortho", {"path": "inputs:ortho.tif", "lon": str(lon), "lat": str(lat)})
+                for lon, lat in zip(lons, lats, strict=True)]  # fmt: skip
+    return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"side": side}, tmp.cleanup)
 
 
 @register(
@@ -395,9 +369,7 @@ def locate(ctx: BenchContext) -> Workload:
     from pathlib import Path  # noqa: PLC0415
 
     import numpy as np  # noqa: PLC0415
-    from fastapi.testclient import TestClient  # noqa: PLC0415 (server-side only)
 
-    from georeg.coordinator.api import create_app  # noqa: PLC0415
     from georeg.geometry.synthetic import open_rpc_image, scene_model  # noqa: PLC0415
     from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
 
@@ -405,19 +377,9 @@ def locate(ctx: BenchContext) -> Workload:
     model = scene_model()
     tmp = tempfile.TemporaryDirectory()
     open_rpc_image(Path(tmp.name) / "scene.tif", model, np.zeros((1, 64, 64), np.uint8)).close()
-    roots = StorageRoots({"inputs": tmp.name})
-    client = TestClient(create_app(MemoryOrchestrator(), roots), base_url="http://127.0.0.1:8000")
     lines, samples = np.random.default_rng(8).uniform(0, 1000, (2, calls))
     ground = model.image_to_ground(lines, samples, model.height_off)
-
-    def run() -> object:
-        for lon, lat in zip(ground.lon.tolist(), ground.lat.tolist(), strict=True):
-            at: dict[str, str | float] = {"path": "inputs:scene.tif", "lon": lon, "lat": lat}
-            client.get("/locate", params=at).raise_for_status()
-        return calls
-
-    def done() -> None:
-        client.close()
-        tmp.cleanup()
-
-    return Workload(run, items=calls, unit="requests", close=done, params={"calls": calls})
+    spots = zip(ground.lon.tolist(), ground.lat.tolist(), strict=True)
+    requests = [("/locate", {"path": "inputs:scene.tif", "lon": str(lon), "lat": str(lat)})
+                for lon, lat in spots]  # fmt: skip
+    return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"calls": calls}, tmp.cleanup)

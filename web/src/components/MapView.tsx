@@ -92,29 +92,25 @@ function aoiStyle(f: FeatureLike): Style[] {
   return style;
 }
 
-// A control point on the map: a ring, orange when picked in the editor's table.
-const pinStyles = new Map<string, Style>();
+// A control point on the map: a ring, orange when picked in the editor's table. Two
+// shared styles; the label is set as each point is drawn (OpenLayers draws it at once).
+const pin = (on: boolean) =>
+  new Style({
+    image: new CircleStyle({
+      radius: on ? 7 : 5,
+      fill: new Fill({ color: on ? "#ff4f00" : "#ffffff" }),
+      stroke: new Stroke({ color: "#0e0f11", width: 2 }),
+    }),
+    text: new Text({
+      font: "600 12px 'Geist Variable', system-ui, sans-serif",
+      offsetY: -15,
+      ...AOI_LABEL,
+    }),
+  });
+const PINS = [pin(false), pin(true)] as const;
 function pinStyle(f: FeatureLike): Style {
-  const on = !!f.get("on");
-  const key = `${on ? 1 : 0}${f.get("name") as string}`;
-  let s = pinStyles.get(key);
-  if (!s) {
-    s = new Style({
-      image: new CircleStyle({
-        radius: on ? 7 : 5,
-        fill: new Fill({ color: on ? "#ff4f00" : "#ffffff" }),
-        stroke: new Stroke({ color: "#0e0f11", width: 2 }),
-      }),
-      text: new Text({
-        text: f.get("name") as string,
-        font: "600 12px 'Geist Variable', system-ui, sans-serif",
-        offsetY: -15,
-        ...AOI_LABEL,
-      }),
-    });
-    if (pinStyles.size > 2000) pinStyles.clear(); // names change as they are typed
-    pinStyles.set(key, s);
-  }
+  const s = PINS[f.get("on") ? 1 : 0];
+  s.getText()?.setText(f.get("name") as string);
   return s;
 }
 

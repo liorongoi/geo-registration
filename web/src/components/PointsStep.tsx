@@ -2,6 +2,7 @@
 // the way into the point editor.
 import { t } from "../i18n";
 import { base } from "../mission";
+import { Seg } from "./Seg";
 
 interface Props {
   gcps: { path: string; mode: "with_auto" | "only" } | undefined;
@@ -41,22 +42,14 @@ export function PointsStep({ gcps, count, onMode, onOpen, onRemove }: Props) {
         </div>
       </div>
       {gcps && (
-        <div className="field inline">
-          <span id="points-mode">{t("points.mode")}</span>
-          <div className="seg" role="radiogroup" aria-labelledby="points-mode">
-            {(["with_auto", "only"] as const).map((m) => (
-              <label key={m}>
-                <input
-                  type="radio"
-                  name="points-mode"
-                  checked={gcps.mode === m}
-                  onChange={() => onMode(m)}
-                />
-                <span>{t(`points.mode.${m}`)}</span>
-              </label>
-            ))}
-          </div>
-        </div>
+        <Seg
+          name="points-mode"
+          label={t("points.mode")}
+          options={["with_auto", "only"] as const}
+          value={gcps.mode}
+          text={(m) => t(`points.mode.${m}`)}
+          onChange={onMode}
+        />
       )}
     </>
   );

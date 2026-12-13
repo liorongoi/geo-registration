@@ -18,39 +18,34 @@ export const imageName = (stored: string) => base(stored).replace(/\.[^.]*$/, ""
 let next = 0;
 export const newKey = () => `p${++next}`;
 
-/** The (line, sample) a click at (x, y) screen pixels in an image view measures. The view's
- *  origin is in pixel-edge coordinates; an RPC counts 0 at the first pixel's centre. */
+/** The (line, sample) a click at (x, y) screen pixels in an image view measures. */
 export function imageAt(origin: NonNullable<Chip["origin"]>, x: number, y: number) {
   const [line0, sample0, zoom] = origin;
-  return { line: line0 + y * zoom - 0.5, sample: sample0 + x * zoom - 0.5 };
+  return { line: line0 + y * zoom, sample: sample0 + x * zoom };
 }
 
 /** Where (line, sample) shows in an image view, in screen pixels. */
 export function imageXY(origin: NonNullable<Chip["origin"]>, line: number, sample: number) {
   const [line0, sample0, zoom] = origin;
-  return { x: (sample + 0.5 - sample0) / zoom, y: (line + 0.5 - line0) / zoom };
+  return { x: (sample - sample0) / zoom, y: (line - line0) / zoom };
 }
 
-/** The (lon, lat) a click at (x, y) in an orthophoto view of side ``size`` measures: the
- *  view's corners interpolated (a map projection is affine to well under a centimetre over
- *  a view's few hundred metres). */
+type Corners = [[number, number], [number, number], unknown, [number, number]];
+
+/** The (lon, lat) a click at (x, y) in an orthophoto view of side ``size`` measures: affine
+ *  from the view's top-left, top-right and bottom-left corners (over a view's few hundred
+ *  metres a map projection is affine to well under a centimetre), as ``groundXY`` inverts. */
 export function groundAt(corners: [number, number][], size: number, x: number, y: number) {
-  const [tl, tr, br, bl] = corners as [
-    [number, number],
-    [number, number],
-    [number, number],
-    [number, number],
-  ];
+  const [tl, tr, , bl] = corners as Corners;
   const u = x / size;
   const v = y / size;
-  const mix = (k: 0 | 1) =>
-    (1 - u) * (1 - v) * tl[k] + u * (1 - v) * tr[k] + u * v * br[k] + (1 - u) * v * bl[k];
-  return { lon: mix(0), lat: mix(1) };
+  const at = (k: 0 | 1) => tl[k] + u * (tr[k] - tl[k]) + v * (bl[k] - tl[k]);
+  return { lon: at(0), lat: at(1) };
 }
 
 /** Where (lon, lat) shows in an orthophoto view of side ``size``, in screen pixels. */
 export function groundXY(corners: [number, number][], size: number, lon: number, lat: number) {
-  const [tl, tr, , bl] = corners as [[number, number], [number, number], unknown, [number, number]];
+  const [tl, tr, , bl] = corners as Corners;
   const ax = tr[0] - tl[0], ay = tr[1] - tl[1]; // prettier-ignore
   const bx = bl[0] - tl[0], by = bl[1] - tl[1]; // prettier-ignore
   const dx = lon - tl[0], dy = lat - tl[1]; // prettier-ignore

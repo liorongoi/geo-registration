@@ -220,7 +220,7 @@ describe("the point editor", () => {
   it("turns a click in an image view into (line, sample) and back", () => {
     const origin: [number, number, number] = [100, 200, 2];
     const at = imageAt(origin, 10, 20);
-    expect(at).toEqual({ line: 139.5, sample: 219.5 });
+    expect(at).toEqual({ line: 140, sample: 220 });
     expect(imageXY(origin, at.line, at.sample)).toEqual({ x: 10, y: 20 });
   });
 
@@ -233,8 +233,8 @@ describe("the point editor", () => {
     ];
     const g = groundAt(corners, 256, 64, 128);
     const back = groundXY(corners, 256, g.lon, g.lat);
-    expect(back.x).toBeCloseTo(64, 0);
-    expect(back.y).toBeCloseTo(128, 0);
+    expect(back.x).toBeCloseTo(64, 9); // the same model both ways
+    expect(back.y).toBeCloseTo(128, 9);
     expect(groundAt(corners, 256, 0, 0)).toEqual({ lon: 34, lat: 32 });
   });
 

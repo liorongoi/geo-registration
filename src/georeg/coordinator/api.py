@@ -44,6 +44,7 @@ from georeg.coordinator import chips, gcp_files
 from georeg.coordinator.browse import list_folder
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
 from georeg.coordinator.web import mount_web
+from georeg.gcp import Use
 from georeg.gcp_library import (
     AREA_PATTERN,
     MAX_ADD,
@@ -533,7 +534,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                                 f"{path} cannot be written") from exc  # fmt: skip
         log.record(body.by, "gcp.file", subject={"path": path},
                    detail={"points": len(body.rows),
-                           "off": sum(r.use == "off" for r in body.rows)})  # fmt: skip
+                           "off": sum(r.use is Use.OFF for r in body.rows)})  # fmt: skip
 
     @app.get("/qa")
     def qa_report(path: StoredQuery) -> Response:
