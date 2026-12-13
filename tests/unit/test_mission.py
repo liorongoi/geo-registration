@@ -1015,7 +1015,9 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
     ) -> None:
         seen["settings"] = settings
         seen["roots"] = roots
-        seen["threads"] = [t.name for t in threading.enumerate() if "/" in t.name]
+        # The workers themselves, not a worker's heartbeat thread (started once it runs)
+        seen["threads"] = [t.name for t in threading.enumerate()
+                           if "/" in t.name and not t.name.endswith("-heartbeat")]  # fmt: skip
 
     monkeypatch.setattr("georeg.coordinator.api.serve", fake_serve)
     monkeypatch.setattr("socket.gethostname", lambda: "node1")
