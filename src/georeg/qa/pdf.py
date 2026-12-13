@@ -365,13 +365,12 @@ class _Picture(Flowable):
                 path.lineTo(px, py) if k else path.moveTo(px, py)
             path.close()
             c.drawPath(path, stroke=1, fill=0)
-        for x0, y0, x1, y1, text in m.boxes:
+        for x0, y0, x1, y1, _ in m.boxes:
             (a, b), (d, e) = self._pt(x0, y0), self._pt(x1, y1)
             for width, col in ((2.5, colors.white), (1.2, colors.black)):
                 c.setStrokeColor(col)
                 c.setLineWidth(width)
                 c.rect(min(a, d), min(b, e), abs(d - a), abs(e - b), stroke=1, fill=0)
-            _label(c, min(a, d) + 3, max(b, e) - 12, text, size=9)
         for x, y, colour in m.dots:
             c.setFillColor(colour)
             c.circle(*self._pt(x, y), 1.4, stroke=0, fill=1)
@@ -390,6 +389,11 @@ class _Picture(Flowable):
         if m.ground_px:
             self._scale_bar(m.ground_px / self.scale)
             self._north()
+        for x0, y0, x1, y1, text in m.boxes:  # last, over the scale bar and north arrow
+            (a, b), (d, e) = self._pt(x0, y0), self._pt(x1, y1)
+            x = min(max(min(a, d) + 3, 2), self.w - 12)
+            y = min(max(max(b, e) - 12, 2), self.h - 12)
+            _label(c, x, y, text, size=9)
         if m.key:
             length, text = m.key
             n = length * self.scale
