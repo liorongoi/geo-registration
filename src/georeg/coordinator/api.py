@@ -47,7 +47,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from georeg.aoi_library import Aoi, AoiLibrary, MemoryAoiLibrary
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
 from georeg.coordinator import chips, gcp_files, review
-from georeg.coordinator.auth import COOKIE, MAX_S, Sessions, User
+from georeg.coordinator.auth import COOKIE, MAX_S, Sessions, Throttle, User
 from georeg.coordinator.browse import list_folder
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
 from georeg.coordinator.web import mount_web
@@ -225,6 +225,7 @@ class Access:
     hosts: tuple[str, ...] = ()
     secure: bool = True
     proxies: tuple[str, ...] = ()
+    throttle: Throttle = dataclasses.field(default_factory=Throttle)
 
 
 class _FromProxies:
@@ -241,6 +242,8 @@ class _FromProxies:
             address = ipaddress.ip_address(client)
         except ValueError:  # not an address (a test client): no network holds it
             return False
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped  # an IPv4 proxy on a dual-stack listener
         return address.is_loopback or any(address in n for n in self.networks)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -269,7 +272,8 @@ class _SignedIn:
         if scope["type"] == "http":
             path: str = scope["path"]
             cookies = Request(scope).cookies
-            user = self.sessions.user(cookies.get(COOKIE))
+            # the live job list's reconnects are not the user at work: no idle reset
+            user = self.sessions.user(cookies.get(COOKIE), touch=path != "/jobs/stream")
             scope.setdefault("state", {})["user"] = user
             if user is None and path != "/" and not path.startswith(_OPEN):
                 response = JSONResponse({"detail": "sign in first"}, 401)
@@ -348,10 +352,14 @@ class _JobFeed:
         return self.version > seen
 
     async def stream(
-        self, request: Request, view: Callable[[list[JobStatus]], str] | None = None
+        self,
+        request: Request,
+        view: Callable[[list[JobStatus]], str] | None = None,
+        alive: Callable[[], bool] | None = None,
     ) -> AsyncIterator[str]:
         """Server-sent events: the list now, then each change, until the stream's time
-        is up or the page goes. ``view``: the list as this listener may see it."""
+        is up, the page goes or (``alive``) its session ends. ``view``: the list as this
+        listener may see it."""
         if self._changed is None:
             self._changed = asyncio.Condition()
         changed = self._changed
@@ -363,13 +371,16 @@ class _JobFeed:
         try:
             yield "retry: 2000\n\n"
             while time.monotonic() < ends and not await request.is_disconnected():
+                if alive is not None and not alive():
+                    return  # signed out or timed out: no more of their list
                 async with changed:
                     with contextlib.suppress(TimeoutError):
                         wait = min(STREAM_KEEPALIVE_S, max(ends - time.monotonic(), 0))
                         await asyncio.wait_for(changed.wait_for(partial(self._newer, seen)), wait)
-                    frame, now = self.frame, self.version
-                    if view is not None and self.event == "jobs":
-                        frame = f"event: jobs\ndata: {view(self.statuses)}\n\n"
+                    frame, now, statuses = self.frame, self.version, self.statuses
+                    personal = view is not None and self.event == "jobs" and now > seen
+                if personal and view is not None:  # made outside the lock, only on a change
+                    frame = f"event: jobs\ndata: {view(statuses)}\n\n"
                 if now > seen:
                     seen = now
                     yield frame
@@ -550,12 +561,24 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     def login(body: LoginIn, request: Request, response: Response) -> dict[str, object]:
         if access is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "sign-in is not on")
-        user = access.sign_in(body.name, body.password)
+        throttle = access.throttle
+        if throttle.blocked(body.name):
+            log.record(body.name, "auth.signin", "refused", detail={"why": "too many failures"})
+            raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
+                                "too many failed sign-ins: try again in 15 minutes")  # fmt: skip
+        if not throttle.checks.acquire(timeout=10):
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "busy: try again")
+        try:
+            user = access.sign_in(body.name, body.password)
+        finally:
+            throttle.checks.release()
         # The name tried is logged, never the password; a failure says nothing more.
         log.record(body.name if user is None else user.name, "auth.signin",
                    "ok" if user is not None else "refused")  # fmt: skip
         if user is None:
+            throttle.failed(body.name)
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "wrong name or password")
+        throttle.passed(body.name)
         access.sessions.close(request.cookies.get(COOKIE))  # a new session, never the old
         response.set_cookie(COOKIE, access.sessions.open(user), httponly=True,
                             secure=access.secure, samesite="strict", path="/",
@@ -611,8 +634,13 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     @app.get("/jobs/stream")
     async def jobs_stream(request: Request) -> StreamingResponse:
         """The job list as server-sent events: now, then on every change."""
-        view = None if access is None else partial(visible, user_of(request))
-        return StreamingResponse(feed.stream(request, view), media_type="text/event-stream",
+        view = alive = None
+        if access is not None:
+            view = partial(visible, user_of(request))
+            token = request.cookies.get(COOKIE)
+            alive = partial(lambda t: access.sessions.user(t, touch=False) is not None, token)
+        return StreamingResponse(feed.stream(request, view, alive),
+                                 media_type="text/event-stream",
                                  headers={"cache-control": "no-store",
                                           "x-accel-buffering": "no"})  # fmt: skip
 
@@ -693,7 +721,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         return {"settings": change.settings, "defaults": Settings()}
 
     @app.get("/settings/history")
-    def settings_history(limit: Annotated[int, Query(ge=1, le=1000)] = 100) -> Response:
+    def settings_history(
+        request: Request, limit: Annotated[int, Query(ge=1, le=1000)] = 100
+    ) -> Response:
+        admin_only(request)
         return _json([{"at": c.at, "by": c.by, "settings": c.settings.model_dump()}
                       for c in store.history(limit)])  # fmt: skip
 

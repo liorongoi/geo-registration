@@ -3,6 +3,7 @@ administrator, and what a signed-in user may see and do (NFR-SEC-001/002)."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import ClassVar
@@ -13,12 +14,15 @@ from fastapi.testclient import TestClient
 from georeg.coordinator import api
 from georeg.coordinator.auth import (
     COOKIE,
+    FAILED_WINDOW_S,
     IDLE_S,
     LOCAL_ADMIN,
+    MAX_FAILED,
     MAX_S,
     LocalAdmin,
     Sessions,
     SignIn,
+    Throttle,
     User,
     set_admin_password,
 )
@@ -255,3 +259,63 @@ def test_listening_beyond_this_machine_needs_a_named_proxy() -> None:
     with pytest.raises(ValueError, match="trusted-proxy"):
         api.check_local("0.0.0.0")  # noqa: S104
     api.check_local("127.0.0.1")
+
+
+def test_failed_sign_ins_are_throttled(served: tuple) -> None:
+    client, _, _ = served
+    for _ in range(MAX_FAILED):
+        assert client.post("/login", json={"name": "dana", "password": "x"}).status_code == 401
+    r = client.post("/login", json={"name": "Dana", "password": "dana-pw"})
+    assert r.status_code == 429  # even the right password, until the window passes
+    _sign_in(client, "noa", "noa-pw")  # other names are not held up
+
+
+def test_a_throttle_forgets_old_failures() -> None:
+    clock = Clock()
+    throttle = Throttle(clock)
+    for _ in range(MAX_FAILED):
+        throttle.failed("dana")
+    assert throttle.blocked("dana")
+    clock.now += FAILED_WINDOW_S + 1
+    assert not throttle.blocked("dana")
+    throttle.failed("noa")
+    throttle.passed("noa")
+    assert not throttle.blocked("noa")
+
+
+def test_the_live_list_does_not_keep_a_session_awake() -> None:
+    clock = Clock()
+    sessions = Sessions(clock)
+    token = sessions.open(User("dana", "Dana"))
+    clock.now += IDLE_S - 1
+    assert sessions.user(token, touch=False) is not None
+    clock.now += 2
+    assert sessions.user(token, touch=False) is None  # idle all along
+
+
+def test_the_settings_history_is_for_administrators(served: tuple) -> None:
+    client, _, _ = served
+    _sign_in(client, "dana", "dana-pw")
+    assert client.get("/settings/history").status_code == 403
+    _sign_in(client, "root", "root-pw")
+    assert client.get("/settings/history").status_code == 200
+
+
+def test_an_ipv4_proxy_on_a_dual_stack_listener_is_known() -> None:
+    gate = api._FromProxies(None, ("10.0.0.0/24",))  # type: ignore[arg-type]
+    assert gate.allowed("::ffff:10.0.0.5")
+    assert not gate.allowed("::ffff:10.0.1.5")
+    assert gate.allowed("::1")
+
+
+def test_a_live_list_ends_with_its_session() -> None:
+    feed = api._JobFeed(MemoryOrchestrator())
+
+    class Page:
+        async def is_disconnected(self) -> bool:
+            return False
+
+    async def frames() -> list[str]:
+        return [f async for f in feed.stream(Page(), alive=lambda: False)]  # type: ignore[arg-type]
+
+    assert asyncio.run(frames()) == ["retry: 2000\n\n"]

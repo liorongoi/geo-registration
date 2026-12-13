@@ -19,16 +19,24 @@ if TYPE_CHECKING:
     from georeg.jobs.storage import StorageRoots
 
 
-def _list_jobs(q: Orchestrator, ctx: BenchContext, close: object = None) -> Workload:
+def _list_jobs(
+    q: Orchestrator, ctx: BenchContext, close: object = None, *, signed_in: bool = False
+) -> Workload:
     from fastapi.testclient import TestClient  # noqa: PLC0415 (server-side only)
 
-    from georeg.coordinator.api import create_app  # noqa: PLC0415
+    from georeg.coordinator.api import Access, create_app  # noqa: PLC0415
+    from georeg.coordinator.auth import Sessions, User  # noqa: PLC0415
 
     jobs, images = (2, 5) if ctx.quick else (10, 50)
     calls = 20 if ctx.quick else 200
     for spec in full_load(jobs, images, 160):
         q.submit(spec)
-    client = TestClient(create_app(q), base_url="http://127.0.0.1:8000")
+    # Signed in as a user owning none of the jobs: every row is made anonymous.
+    access = Access(lambda name, _: User(name, name), Sessions(), secure=False)
+    app = create_app(q, access=access if signed_in else None)
+    client = TestClient(app, base_url="http://127.0.0.1:8000")
+    if signed_in:
+        client.post("/login", json={"name": "bench", "password": "-"}).raise_for_status()
 
     def run() -> object:
         for _ in range(calls):
@@ -51,6 +59,16 @@ def _list_jobs(q: Orchestrator, ctx: BenchContext, close: object = None) -> Work
 def list_jobs(ctx: BenchContext) -> Workload:
     jobs = 2 if ctx.quick else 10
     return _list_jobs(MemoryOrchestrator(max_admitted=jobs), ctx)
+
+
+@register(
+    "coordinator.list_jobs_signed_in",
+    "GET /jobs as a signed-in user on a full in-memory queue (10 jobs of 50 images, none "
+    "theirs): the session check and each row made anonymous.",
+)
+def list_jobs_signed_in(ctx: BenchContext) -> Workload:
+    jobs = 2 if ctx.quick else 10
+    return _list_jobs(MemoryOrchestrator(max_admitted=jobs), ctx, signed_in=True)
 
 
 def _pg_missing() -> str | None:

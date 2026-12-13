@@ -121,6 +121,42 @@ class _Session:
     seen: float
 
 
+#: Sign-in attempts checked at once (each local one costs scrypt's 128 MB), and how many
+#: failures a name may have in :data:`FAILED_WINDOW_S` before it must wait that long.
+CHECKS_AT_ONCE: Final = 4
+MAX_FAILED: Final = 5
+FAILED_WINDOW_S: Final = 15 * 60
+
+
+class Throttle:
+    """Limits sign-in attempts: a few checked at once, and a name refused for a while
+    after :data:`MAX_FAILED` failures (guessing, or an AD account locked out by them)."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._failed: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+        self.checks = threading.BoundedSemaphore(CHECKS_AT_ONCE)
+
+    def blocked(self, name: str) -> bool:
+        now = self._clock()
+        with self._lock:
+            recent = [t for t in self._failed.get(name.lower(), []) if now - t < FAILED_WINDOW_S]
+            if recent:
+                self._failed[name.lower()] = recent
+            else:
+                self._failed.pop(name.lower(), None)
+            return len(recent) >= MAX_FAILED
+
+    def failed(self, name: str) -> None:
+        with self._lock:
+            self._failed.setdefault(name.lower(), []).append(self._clock())
+
+    def passed(self, name: str) -> None:
+        with self._lock:
+            self._failed.pop(name.lower(), None)
+
+
 class Sessions:
     """Open sessions, by the SHA-256 of their token. In memory: a coordinator restart signs
     everyone out."""
@@ -143,8 +179,9 @@ class Sessions:
             self._by_key[self._key(token)] = _Session(user, now, now)
         return token
 
-    def user(self, token: str | None) -> User | None:
-        """The session's user, when it is open; marks it used."""
+    def user(self, token: str | None, *, touch: bool = True) -> User | None:
+        """The session's user, when it is open; marks it used unless not ``touch`` (a
+        page's background requests, which are not the user at work)."""
         if not token or len(token) > 100:
             return None
         now, key = self._clock(), self._key(token)
@@ -155,7 +192,8 @@ class Sessions:
             if now - s.seen > IDLE_S or now - s.started > MAX_S:
                 del self._by_key[key]
                 return None
-            s.seen = now
+            if touch:
+                s.seen = now
             return s.user
 
     def close(self, token: str | None) -> None:
