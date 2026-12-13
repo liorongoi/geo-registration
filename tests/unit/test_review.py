@@ -24,7 +24,6 @@ from georeg.jobs.memory import MemoryOrchestrator
 from georeg.jobs.storage import StorageRoots
 from georeg.parsers.rpc import rpc_to_text
 from georeg.parsers.rpc_write import parse_rpb, read_rpc_file, rpc_to_rpb
-from georeg.qa import pdf
 
 MODEL = scene_model(scene=SMALL_SCENE)
 #: The scene's centre as a zoom 17 tile (about 300 m: a third of the 1 km scene).
@@ -268,8 +267,3 @@ def test_a_finished_image_has_a_pdf_report(share: Path) -> None:
     assert client.post(f"/jobs/{job_id}/stop").status_code == 204
     last = client.get(url, params={"unit": "raw"}).content
     assert client.get(url, params={"unit": "raw"}).content == last
-
-
-@pytest.mark.parametrize(("width_m", "side"), [(300, 50), (800, 100), (12_000, 250), (60, 10)])
-def test_the_reports_squares_fit_the_area(width_m: float, side: int) -> None:
-    assert pdf.square_for(width_m) == side

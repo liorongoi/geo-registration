@@ -6,11 +6,11 @@ It holds:
 
 - the grade and its reasons, the key figures (CE90, how far the correction moved the
   image, tie and check points), the image's metadata and the job's provenance;
-- the footprint and AOI over the orthophoto, with the close-ups marked, and the
-  checkerboard of the image against the orthophoto before (the supplier's RPC) and after
-  (the corrected one);
-- close-ups of a few places at the image's own resolution, before and after, spread over
-  the area where the check points (or tie points) are;
+- the footprint and AOI over the orthophoto, with the close-ups marked;
+- close-ups of a few places at the image's own resolution: checkerboards of the image
+  against the orthophoto before (the supplier's RPC) and after (the corrected one), spread
+  over the area where the check points (or tie points) are, where long straight edges
+  cross the squares and the offset measured in the pictures agrees with the run;
 - the correction as arrows (where the corrected RPC moves the image against the
   supplier's), the error left at each check point as arrows, and the predicted error over
   the image from the check points (Lior, 13 Dec): each place gets the error measured at
@@ -21,9 +21,9 @@ It holds:
 - the QA, GCP and audit details and the last entries of the processing log.
 
 The pictures are drawn with the review's own tiles (:mod:`georeg.coordinator.review`), so
-the report shows what the review screen shows. The checkerboard's squares fit the area
-shown: about eight across, rounded to the viewer's sizes (Lior, 13 Dec). For an AOI the
-checkerboard covers the AOI and a margin of a fifth of its size on each side.
+the report shows what the review screen shows. A whole-area checkerboard is too small to
+show a shift of a few metres, so the close-ups carry it (Lior, 13 Dec), with squares of
+at least 30 m and four times the supplier's error, about four across.
 """
 
 from __future__ import annotations
@@ -66,11 +66,8 @@ from georeg.geometry.height import M_PER_DEG
 from georeg.geometry.rpc import RpcModel, corners_to_ground
 from georeg.parsers.rpc import open_image
 from georeg.qa.report import atomic_write
+from georeg.qa.verify import _parabola
 
-#: The checkerboard's square sides on the ground, metres: the viewer's (FR-CHK-004).
-SQUARES: Final = (10, 25, 50, 100, 250)
-#: Squares across the area shown, about.
-ACROSS: Final = 8
 #: The widest a picture is drawn, pixels.
 PICTURE_PX: Final = 768
 #: The margin around an AOI, as a part of its larger side.
@@ -119,12 +116,6 @@ def area_rings(geometry: dict[str, Any] | None) -> list[Ring]:
     if geometry is None:
         return []
     return [ring for g in Aoi.from_geojson(geometry).geometries for ring in outer_rings(g)]
-
-
-def square_for(width_m: float) -> int:
-    """The square side, metres, that puts about :data:`ACROSS` squares across ``width_m``."""
-    want = width_m / ACROSS
-    return min(SQUARES, key=lambda s: abs(math.log(s / want)) if want > 0 else s)
 
 
 def _nice(x: float) -> float:
@@ -229,8 +220,7 @@ def _over(top: np.ndarray, base: np.ndarray, where: np.ndarray | None = None) ->
 
 def _edges(rgba: np.ndarray) -> np.ndarray:
     """True on the picture's edges (Canny, thresholds from its median), two pixels wide."""
-    grey = cv2.GaussianBlur(cv2.cvtColor(np.ascontiguousarray(rgba[..., :3]),
-                                         cv2.COLOR_RGB2GRAY), (5, 5), 0)  # fmt: skip
+    grey = cv2.GaussianBlur(_grey(rgba).astype(np.uint8), (5, 5), 0)
     med = float(np.median(grey[rgba[..., 3] > 0])) if (rgba[..., 3] > 0).any() else 128.0
     edges = cv2.Canny(grey, max(10.0, 0.5 * med), max(30.0, 1.0 * med))
     edges[rgba[..., 3] == 0] = 0
@@ -246,13 +236,12 @@ MIN_EDGES: Final = 0.02
 LINE_M: Final = 20.0
 
 
-def _lines_m(rgba: np.ndarray, gp: float) -> float:
+def _lines_m(edges: np.ndarray, gp: float) -> float:
     """How much long straight edge the picture has: the sum of the squares of the lengths
     (metres) of its straight edges at least LINE_M long, so a track or road that crosses
     several squares outweighs many short roof edges."""
-    edges = _edges(rgba).astype(np.uint8) * 255
-    lines = cv2.HoughLinesP(edges, 1, math.pi / 180, 30, minLineLength=LINE_M / gp,
-                            maxLineGap=2.0 / gp)  # fmt: skip
+    lines = cv2.HoughLinesP(edges.astype(np.uint8) * 255, 1, math.pi / 180, 30,
+                            minLineLength=LINE_M / gp, maxLineGap=2.0 / gp)  # fmt: skip
     if lines is None:
         return 0.0
     x0, y0, x1, y1 = lines.reshape(-1, 4).T.astype(np.float64)
@@ -326,8 +315,8 @@ def _soft_as(image: np.ndarray, ortho: np.ndarray) -> float:
 #: sharp image against a soft orthophoto still correlates.
 _MEASURE_M: Final = 1.0
 _SMOOTH_M: Final = 1.5
-#: The farthest offset looked for, metres, and the least normalised correlation that
-#: counts as found.
+#: The farthest offset looked for, metres (more if the supplier's error is larger), and
+#: the least normalised correlation that counts as found.
 _SEARCH_M: Final = 25.0
 _MIN_NCC: Final = 0.25
 #: How far, metres, a close-up's measured offsets may stray from what the run says (the
@@ -336,7 +325,8 @@ _MIN_NCC: Final = 0.25
 _AGREE_M: Final = 3.0
 
 
-def _offset(image: np.ndarray, ortho: np.ndarray, gp: float) -> tuple[float, float] | None:
+def _offset(image: np.ndarray, ortho: np.ndarray, gp: float,
+            search_m: float = _SEARCH_M) -> tuple[float, float] | None:  # fmt: skip
     """Where ``image`` sits against ``ortho`` (east and north, metres; ``gp`` metres a
     pixel), by normalised cross-correlation of the two drawings resampled and smoothed
     alike: the image's middle searched for in the orthophoto. A check, independent of the
@@ -347,7 +337,7 @@ def _offset(image: np.ndarray, ortho: np.ndarray, gp: float) -> tuple[float, flo
     scale = min(1.0, gp / _MEASURE_M)
     size = (max(8, round(both.shape[1] * scale)), max(8, round(both.shape[0] * scale)))
     m_px = gp * both.shape[1] / size[0]
-    reach = round(_SEARCH_M / m_px)
+    reach = round(search_m / m_px)
     if min(size) <= 2 * reach + 8:
         return None
     mask = cv2.resize(both.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0
@@ -355,9 +345,10 @@ def _offset(image: np.ndarray, ortho: np.ndarray, gp: float) -> tuple[float, flo
     found = cv2.matchTemplate(ortho_g, image_g[reach:-reach, reach:-reach],
                               cv2.TM_CCOEFF_NORMED)  # fmt: skip
     _, peak, _, (x, y) = cv2.minMaxLoc(found)
-    if not peak >= _MIN_NCC:
-        return None
-    fx, fy = x + _vertex(found[y, x - 1 : x + 2]), y + _vertex(found[y - 1 : y + 2, x])
+    if not peak >= _MIN_NCC or not (0 < x < found.shape[1] - 1 and 0 < y < found.shape[0] - 1):
+        return None  # no peak, or one cut off at the search's edge
+    fx = x + _parabola(*map(float, found[y, x - 1 : x + 2]))
+    fy = y + _parabola(*map(float, found[y - 1 : y + 2, x]))
     # the image's (reach, reach) shows the orthophoto's (fx, fy): the image sits that far
     # the other way
     return (reach - fx) * m_px, (fy - reach) * m_px
@@ -369,15 +360,6 @@ def _smoothed(rgba: np.ndarray, size: tuple[int, int], sigma: float,
                          (0, 0), sigma)  # fmt: skip
     g[~mask] = g[mask].mean()
     return g
-
-
-def _vertex(three: np.ndarray) -> float:
-    """The sub-pixel offset of a peak from its two neighbours (none at an edge)."""
-    if len(three) != 3:
-        return 0.0
-    a, b, c = (float(t) for t in three)
-    d = a - 2 * b + c
-    return 0.5 * (a - c) / d if d < 0 else 0.0
 
 
 def _bordered(rgb: np.ndarray, board: np.ndarray) -> np.ndarray:
@@ -944,7 +926,7 @@ _ORANGE: Final = colors.HexColor("#ff5a00")
 _BLUE: Final = colors.HexColor("#0066ff")
 _GREEN: Final = colors.HexColor("#0b8a3e")
 _RED: Final = colors.HexColor("#d0021b")
-#: The supplier's error in a close-up: apart from the magenta and cyan edges.
+#: The supplier's error in a close-up: apart from the grey picture.
 _YELLOW: Final = colors.HexColor("#f5c400")
 _RULE: Final = colors.HexColor("#dddddd")
 _GREY: Final = colors.HexColor("#666666")
@@ -1118,6 +1100,29 @@ def _memo(tile: Tile) -> Tile:
 
 
 @dataclass(slots=True)
+class _Place:
+    """A close-up: its view, the orthophoto and the image before and after there, and the
+    offsets measured in the pictures (before, then after if there is one)."""
+
+    v: _View
+    ortho: np.ndarray
+    before: np.ndarray
+    after: np.ndarray | None = None
+    offsets: tuple[tuple[float, float] | None, ...] = ()
+
+    def measure(self, after: Tile | None,
+                search: float) -> tuple[tuple[float, float] | None, ...]:  # fmt: skip
+        """The offsets, measured once: before, and after through ``after``'s tiles."""
+        gp = self.v.ground_px()
+        if not self.offsets:
+            self.offsets = (_offset(self.before, self.ortho, gp, search),)
+        if after is not None and self.after is None:
+            self.after = self.v.draw(after)
+            self.offsets = (self.offsets[0], _offset(self.after, self.ortho, gp, search))
+        return self.offsets
+
+
+@dataclass(slots=True)
 class _Scene:
     """What the pictures share, each made once: the run, its footprint, the whole image's
     view and its drawing (the orthophoto, else the image), the close-ups' places and the
@@ -1129,14 +1134,16 @@ class _Scene:
     shift: _Shift | None
     footprint: Ring = ()
     whole: Box = (0.0, 0.0, 0.0, 0.0)
-    shown: Box = (0.0, 0.0, 0.0, 0.0)  # the checkerboard's: the AOI's, else the whole
+    shown: Box = (0.0, 0.0, 0.0, 0.0)  # the close-ups': the AOI's, else the whole
     side: float = 0.0  # a close-up's, metres
     square: float = 0.0  # a close-up's checkerboard squares, metres
+    search: float = _SEARCH_M  # how far a close-up's offset is looked for, metres
+    #: Whether the close-ups passed the checks for detail and agreement (else the best
+    #: of those that did not).
+    screened: bool = True
     spots: list[tuple[float, float]] = field(default_factory=list)
-    #: Each close-up's view, the orthophoto and the image before, by its place.
-    drawn: dict[tuple[float, float], tuple[_View, np.ndarray, np.ndarray]] = field(
-        default_factory=dict
-    )
+    #: Each close-up's drawings and measured offsets, by its place.
+    drawn: dict[tuple[float, float], _Place] = field(default_factory=dict)
     v: _View | None = None
     base: np.ndarray | None = None
     faded: np.ndarray | None = None
@@ -1171,6 +1178,7 @@ class _Scene:
             mid = ((self.shown[0] + self.shown[2]) / 2, (self.shown[1] + self.shown[3]) / 2)
             error = math.hypot(*self.shift.at(*mid)) if self.shift is not None else math.nan
             error = error if math.isfinite(error) else 0.0
+            self.search = max(_SEARCH_M, 1.5 * error)
             self.square = 5.0 * math.ceil(max(CLOSE_SQUARE_M,
                                               CLOSE_SQUARE_ERRORS * error) / 5)  # fmt: skip
             # at least CLOSE_M and CLOSE_ACROSS squares, at most a third of the area shown,
@@ -1196,43 +1204,46 @@ class _Scene:
         good: list[tuple[float, tuple[float, float]]] = []
         for spot in spots:
             v = _View.around(_around(*spot, self.side))
-            ortho, before = v.draw(self.ortho_tile), v.draw(self.before)
-            self.drawn[spot] = (v, ortho, before)
-            share = min(_edge_share(_edges(ortho), ortho), _edge_share(_edges(before), before))
-            if share >= MIN_EDGES and self._agrees(spot, v, ortho, before):
-                good.append((_lines_m(ortho, v.ground_px()), spot))
+            p = self.drawn[spot] = _Place(v, v.draw(self.ortho_tile), v.draw(self.before))
+            edges = _edges(p.ortho)
+            share = min(_edge_share(edges, p.ortho), _edge_share(_edges(p.before), p.before))
+            if share >= MIN_EDGES and self._agrees(spot, p):
+                good.append((_lines_m(edges, v.ground_px()), spot))
             elif share > most:
                 best, most = [spot], share
         top = {spot for _, spot in sorted(good, reverse=True)[:CLOSE_UPS]}
-        return [spot for _, spot in good if spot in top] or best
+        self.screened = bool(good)
+        chosen = [spot for _, spot in good if spot in top] or best
+        self.drawn = {spot: self.drawn[spot] for spot in chosen}  # the rest is not shown
+        for p in self.drawn.values():
+            p.measure(self.after, self.search)
+        return chosen
 
-    def _agrees(self, spot: tuple[float, float], v: _View, ortho: np.ndarray,
-                before: np.ndarray) -> bool:  # fmt: skip
+    def _agrees(self, spot: tuple[float, float], p: _Place) -> bool:
         """Whether the offsets measured at ``spot`` are real: found, before near the
         supplier's error there and after near the nearest check point's error."""
-        gp = v.ground_px()
-        off = _offset(before, ortho, gp)
+        p.measure(None, self.search)
         move = self.shift.at(*spot) if self.shift is not None else (math.nan, math.nan)
+        off = p.offsets[0]
         if off is None or (all(map(math.isfinite, move)) and math.dist(off, (-move[0], -move[1]))
                            > max(_AGREE_M, math.hypot(*move) / 2)):  # fmt: skip
             return False
         if self.after is None:
             return True
-        after = _offset(v.draw(self.after), ortho, gp)
-        check = self._check_near(spot)
-        return after is not None and (check is None or math.dist(after, check) <= _AGREE_M)
+        after = p.measure(self.after, self.search)[1]
+        b = self.check_near(spot)
+        return after is not None and (
+            b is None or math.dist(after, (b["east_m"], b["north_m"])) <= _AGREE_M
+        )
 
-    def _check_near(self, spot: tuple[float, float]) -> tuple[float, float] | None:
-        """The error (east, north) of the kept check point nearest ``spot`` within the
-        close-up, if any."""
+    def check_near(self, spot: tuple[float, float]) -> dict[str, Any] | None:
+        """The kept check point nearest ``spot`` within its close-up, if any."""
         blocks = _blocks(self.qa, kept=True)
         if not blocks:
             return None
         x, y = _east_north(*spot, [b["lon"] for b in blocks], [b["lat"] for b in blocks])
         near = int(np.argmin(np.hypot(x, y)))
-        b = blocks[near]
-        return ((b["east_m"], b["north_m"]) if math.hypot(x[near], y[near]) <= self.side / 2
-                else None)  # fmt: skip
+        return blocks[near] if math.hypot(x[near], y[near]) <= self.side / 2 else None
 
     def marks(self, v: _View, **more: Any) -> _Marks:
         """Marks with the image's outline and the AOI, a scale bar and a north arrow."""
@@ -1255,7 +1266,7 @@ def _overview(s: _Scene) -> list[Flowable]:
     caption += " over the orthophoto" if f.ortho is not None else ""
     story: list[Flowable] = [
         Paragraph("Footprint" + (" and area of interest" if s.area else ""), _H2),
-        _Picture(_over(base, base), 170 * mm, marks, caption, max_h=200 * mm),
+        _Picture(_over(base, base), 165 * mm, marks, caption, max_h=200 * mm),
     ]
     return story
 
@@ -1278,53 +1289,48 @@ def _close_ups(s: _Scene) -> list[Flowable]:
     spots, side_m = s.spots, s.side
     if not spots:
         return []
-    blocks = _blocks(s.qa, kept=True)
-    squares = s.square
     story: list[Flowable] = [
-        Paragraph(f"Close-ups: checkerboard against the orthophoto ({squares:g} m squares)",
+        Paragraph(f"Close-ups: checkerboard against the orthophoto ({s.square:g} m squares)",
                   _H2),
         Paragraph(f"{_plural(len(spots), 'place')} {_distance(side_m)} across at the image's "
                   "own resolution, numbered as on the footprint map: the image through the "
                   "supplier's RPC (before) and the corrected RPC (after) in alternating "
                   "squares with the orthophoto. An offset shows as roads and edges that break "
-                  "at the square borders; after the correction they run straight on. Only "
-                  "places with detail in both are shown; the image is softened to the "
+                  "at the square borders; after the correction they run straight on. "
+                  + ("Only places with detail in both, where the offset measured in the "
+                     "pictures agrees with the run, are shown; " if s.screened else
+                     "No place had enough detail in both, or an offset measured in the "
+                     "pictures that agrees with the run, so this is the most detailed and "
+                     "may show little; ")
+                  + "the image is softened to the "
                   "orthophoto's sharpness and the orthophoto takes the image's tones, so that "
                   "only an offset shows at the borders. The yellow arrow "
                   "is the supplier's error there, which way and how far it put the image; "
                   "the green one is the error left at the nearest check point. Each is "
-                  "drawn longer than life, by one factor for the page, in the keys.", _BODY),
+                  "drawn longer than life, by one factor for the page, in the keys."
+                  + ("" if s.after is not None else " No corrected RPC was exported for this "
+                     "grade, so there is no after picture."), _BODY),
     ]  # fmt: skip
     moves = [s.shift.at(*spot) if s.shift is not None else (math.nan, math.nan)
              for spot in spots]  # fmt: skip
-    checks: list[dict[str, Any] | None] = []
-    for lon, lat in spots:
-        b = None
-        if blocks:
-            x, y = _east_north(lon, lat, [b["lon"] for b in blocks], [b["lat"] for b in blocks])
-            near = int(np.argmin(np.hypot(x, y)))
-            b = blocks[near] if math.hypot(x[near], y[near]) <= side_m / 2 else None
-        checks.append(b)
+    checks = [s.check_near(spot) for spot in spots]
     # one exaggeration for each kind of arrow on the page, so close-ups compare
     errors = [math.hypot(*m) for m in moves if all(map(math.isfinite, m))]
     lefts = [math.hypot(b["east_m"], b["north_m"]) for b in checks if b is not None]
     # one softening for the page: the orthophoto's sharpness is its resolution's, the same
     # everywhere, though one place's ground may read sharper or softer
-    soft = float(np.median([_soft_as(s.drawn[spot][2], s.drawn[spot][1]) for spot in spots]))
+    soft = float(np.median([_soft_as(p.before, p.ortho) for p in s.drawn.values()]))
     for k, ((lon, lat), move, b) in enumerate(zip(spots, moves, checks, strict=True), 1):
-        v, ortho, drawn = s.drawn[lon, lat]
-        board = v.checker(squares, lat)
+        p = s.drawn[lon, lat]
+        v = p.v
+        board = v.checker(s.square, lat)
+        measured = [f"{when} {math.hypot(*off):.1f} m {_towards(*off)}" if off is not None
+                    else f"{when} not measurable"
+                    for when, off in zip(("before", "after"), p.offsets, strict=False)]  # fmt: skip
         # the image as soft as the orthophoto and in its tones: only an offset shows
-        later = None if s.after is None else v.draw(s.after)
-        measured = []  # on the pictures as drawn: _offset smooths both alike
-        for when, picture in (("before", drawn), ("after", later)):
-            if picture is not None:
-                off = _offset(picture, ortho, v.ground_px())
-                measured.append(f"{when} {math.hypot(*off):.1f} m {_towards(*off)}"
-                                if off is not None else f"{when} not measurable")  # fmt: skip
-        drawn = _blurred(drawn, soft)
-        later = None if later is None else _blurred(later, soft)
-        ortho = _matched(ortho, drawn)
+        drawn = _blurred(p.before, soft)
+        later = None if p.after is None else _blurred(p.after, soft)
+        ortho = _matched(p.ortho, drawn)
         gp = v.ground_px()
         notes = [f"{abs(lat):.5f}°{'N' if lat >= 0 else 'S'} "
                  f"{abs(lon):.5f}°{'E' if lon >= 0 else 'W'}"]  # fmt: skip
@@ -1659,5 +1665,5 @@ def write_report(qa_path: Path, resolve: Callable[[str], Path], *,
     return path
 
 
-__all__ = ["SQUARES", "Inputs", "area_rings", "build", "inputs", "logged", "outer_rings",
-           "report_path", "square_for", "write_report"]  # fmt: skip
+__all__ = ["Inputs", "area_rings", "build", "inputs", "logged", "outer_rings", "report_path",
+           "write_report"]  # fmt: skip
