@@ -1,0 +1,221 @@
+"""The Windows MSI's set-up step (georeg.deploy.windows), on any system: the commands it
+would run are recorded, not run."""
+
+from __future__ import annotations
+
+import xml.etree.ElementTree as ET
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from georeg.cli import build_parser
+from georeg.deploy.windows import (
+    COORDINATOR,
+    DEFAULT_ACCOUNT,
+    WORKER,
+    Layout,
+    Options,
+    setup,
+)
+from georeg.jobs.postgres import read_password
+
+ACCOUNT = r"EXAMPLE\svc-georeg"
+
+
+@pytest.fixture
+def layout(tmp_path: Path) -> Layout:
+    return Layout(tmp_path / "Program Files" / "georeg", tmp_path / "ProgramData" / "georeg")
+
+
+class Recorder:
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: Sequence[str]) -> None:
+        self.calls.append(list(argv))
+
+
+def _setup(layout: Layout, options: Options, run: Recorder,
+           grant: Callable[[str], None]) -> list[Path]:  # fmt: skip
+    return setup(layout, options, run, grant, lambda paths, account: [])
+
+
+def _refuse(account: str) -> None:
+    raise AssertionError(f"{account} needs no grant")
+
+
+def _root(xml: Path) -> ET.Element:
+    return ET.parse(xml).getroot()  # noqa: S314 (a file this test wrote)
+
+
+def _arguments(xml: Path) -> str:
+    text = _root(xml).findtext("arguments")
+    assert text is not None
+    return text
+
+
+def test_a_coordinator_gets_a_database_a_password_and_its_service(layout: Layout) -> None:
+    run, granted = Recorder(), list[str]()
+    roots = (r"work=\\server\share\work", "dem=D:\\height data")
+    (xml,) = _setup(layout, Options(account=ACCOUNT, roots=roots), run, granted.append)
+    assert xml == layout.services / f"{COORDINATOR}.xml"
+    assert granted == [ACCOUNT]  # the AD account may log on as a service
+    password = read_password(layout.password_file)
+    assert len(password) >= 40
+    initdb = next(c for c in run.calls if c[0].endswith("initdb.exe"))
+    assert f"--pwfile={layout.password_file}" in initdb
+    assert "--auth=scram-sha-256" in initdb
+    assert all(password not in " ".join(c) for c in run.calls)  # never on a command line
+    acl = {c[1]: c for c in run.calls if c[0] == "icacls"}
+    assert f"{ACCOUNT}:(OI)(CI)RX" in acl[str(layout.password_file.parent)]
+    assert f"{ACCOUNT}:(OI)(CI)M" in acl[str(layout.pgdata)]
+    assert all("/inheritance:r" in c for c in acl.values())
+
+    root = _root(xml)
+    assert root.findtext("id") == COORDINATOR
+    assert root.findtext("depend") == "georeg-postgres"
+    assert root.findtext("executable") == str(layout.python)
+    args = _arguments(xml)
+    assert args.startswith("-I -m georeg.cli serve --host 127.0.0.1 --port 8000 --workers auto")
+    assert "--dsn georeg@127.0.0.1:55433/postgres" in args
+    assert '--root "dem=D:\\height data"' in args
+    assert r"--root work=\\server\share\work" in args
+    assert root.find("serviceaccount") is None  # set by the MSI, with its password
+    assert password not in xml.read_text(encoding="utf-8")
+    weights = root.find("env[@name='GEOREG_WEIGHTS']")
+    assert weights is not None
+    assert weights.get("value") == str(layout.home / "weights")
+
+
+def test_running_it_again_keeps_the_database_and_its_password(layout: Layout) -> None:
+    _setup(layout, Options(), Recorder(), _refuse)  # Network Service needs no grant
+    first = read_password(layout.password_file)
+    (layout.pgdata / "PG_VERSION").parent.mkdir(parents=True, exist_ok=True)
+    (layout.pgdata / "PG_VERSION").write_text("16\n")
+    run = Recorder()
+    _setup(layout, Options(port=8080, basemap=False), run, _refuse)
+    assert read_password(layout.password_file) == first
+    assert not any(c[0].endswith("initdb.exe") for c in run.calls)
+    assert "*S-1-5-20:(OI)(CI)M" in run.calls[-1]  # Network Service, by its SID
+    args = _arguments(layout.services / f"{COORDINATOR}.xml")
+    assert "--port 8080" in args
+    assert "--no-basemap" in args
+
+
+def test_a_worker_uses_the_coordinators_database(layout: Layout) -> None:
+    options = Options(role="worker", dsn="georeg@coord.example:55433/postgres",
+                      account=ACCOUNT)  # fmt: skip
+    with pytest.raises(ValueError, match="DBPASSWORDFILE"):
+        _setup(layout, options, Recorder(), lambda _: None)
+    copied = layout.data.parent / "admin-only" / "db.txt"
+    copied.parent.mkdir()
+    copied.write_bytes("\ufeffs3cret\r\n".encode())  # as Notepad saves it
+    run = Recorder()
+    (xml,) = _setup(layout, replace(options, password_source=copied), run, lambda _: None)
+    assert read_password(layout.password_file) == "s3cret"
+    assert xml.name == f"{WORKER}.xml"
+    args = _arguments(xml)
+    assert args.startswith("-I -m georeg.cli worker --dsn georeg@coord.example:55433/postgres")
+    assert _root(xml).find("depend") is None
+    assert not any(c[0].endswith("initdb.exe") for c in run.calls)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"role": "router"}, "role"),
+        ({"role": "worker"}, "--dsn"),
+        ({"roots": ("work",)}, "name=folder"),
+        ({"roots": ("work=relative",)}, "absolute"),
+        ({"roots": ("Work=C:\\w",)}, "lower-case"),
+        ({"roots": ("w=C:\\a", "w=C:\\b")}, "twice"),
+        ({"role": "worker", "dsn": "not-a-dsn"}, "user@host"),
+        ({"port": 0}, "ports"),
+    ],
+)
+def test_bad_choices_are_refused(kwargs: dict[str, object], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        Options(**kwargs)  # type: ignore[arg-type]
+
+
+def test_an_empty_password_file_is_refused(tmp_path: Path) -> None:
+    (tmp_path / "db.txt").write_text("\n")
+    with pytest.raises(ValueError, match="no password"):
+        read_password(tmp_path / "db.txt")
+    (tmp_path / "db.txt").write_bytes("pw\r\n".encode("utf-16"))  # Windows PowerShell 5.1's >
+    assert read_password(tmp_path / "db.txt") == "pw"
+
+
+def test_the_data_folder_is_closed_before_anything_is_written_in_it(layout: Layout) -> None:
+    run = Recorder()
+    _setup(layout, Options(account=".\\georegsvc"), run, lambda _: None)
+    assert run.calls[0][:3] == ["icacls", str(layout.data), "/setowner"]
+    assert run.calls[1][:3] == ["icacls", str(layout.data), "/reset"]
+    first_grant = run.calls[2]
+    assert first_grant[1] == str(layout.data)
+    assert first_grant[-1].endswith(":(OI)(CI)RX")  # the services' account reads only
+    assert not first_grant[-1].startswith(".")  # .\\user named by this computer
+    restricted = [c[1] for c in run.calls if "/grant:r" in c]
+    assert restricted.index(str(layout.password_file.parent)) < restricted.index(str(layout.pgdata))
+
+
+@pytest.mark.parametrize(
+    ("account", "sid"),
+    [("LocalSystem", "*S-1-5-18"), ("NT AUTHORITY\\Network Service", "*S-1-5-20")],
+)
+def test_built_in_accounts_are_named_by_sid(layout: Layout, account: str, sid: str) -> None:
+    run = Recorder()
+    _setup(layout, Options(account=account), run, _refuse)
+    assert all(c[-1].startswith(sid) for c in run.calls if "/grant:r" in c)
+
+
+def test_the_cli_reads_the_password_file() -> None:
+    args = build_parser().parse_args(["worker", "--dsn", "u@h:1/d", "--password-file", "p"])
+    assert args.password_file == Path("p")
+    setup_args = build_parser().parse_args(
+        ["setup-windows", "--home", "h", "--data", "d", "--roots", "a=x; b=y"]
+    )
+    assert setup_args.account == DEFAULT_ACCOUNT
+
+
+def test_a_data_folder_another_user_made_is_refused(layout: Layout) -> None:
+    """Any user may create folders in ProgramData: a planted database, password or
+    service configuration must not be taken over."""
+    planted = layout.data / "secrets" / "db.txt"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("chosen-by-someone-else\n")
+    run = Recorder()
+    with pytest.raises(ValueError, match="owned by other users"):
+        setup(layout, Options(), run, _refuse,
+              lambda paths, account: [p for p in paths if p == planted])  # fmt: skip
+    assert run.calls == []  # nothing changed
+
+
+def test_every_explicit_right_under_the_data_folder_is_reset(layout: Layout) -> None:
+    run = Recorder()
+    _setup(layout, Options(), run, _refuse)
+    assert ["icacls", str(layout.data), "/reset", "/T", "/C", "/Q"] in run.calls
+
+
+def test_a_closed_data_folder_is_checked_only_at_the_top(layout: Layout) -> None:
+    """Every file is checked and every right reset the first time; afterwards, inside a
+    folder only administrators may write to, the top and the marker suffice (a large
+    database is not walked on every upgrade)."""
+    seen: list[list[Path]] = []
+
+    def foreign(paths: list[Path], account: str) -> list[Path]:
+        seen.append(paths)
+        return []
+
+    layout.data.mkdir(parents=True)
+    (layout.data / "old.log").write_text("x")
+    first = Recorder()
+    setup(layout, Options(), first, _refuse, foreign)
+    assert layout.data / "old.log" in seen[0]
+    assert any("/reset" in c for c in first.calls)
+    again = Recorder()
+    setup(layout, Options(), again, _refuse, foreign)
+    assert seen[1] == [layout.data, layout.data / ".closed"]
+    assert not any("/reset" in c or "/setowner" in c for c in again.calls)

@@ -18,7 +18,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Final
 
-_ROOT_NAME: Final = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+ROOT_NAME: Final = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _CONTROL: Final = re.compile(r"[\x00-\x1f]")
 #: Longest stored path, in characters (Windows long paths reach 32,767).
 MAX_STORED: Final = 4096
@@ -54,7 +54,7 @@ def split(stored: str) -> tuple[str, str]:
     if len(stored) > MAX_STORED:
         raise StorageError(f"a stored path holds at most {MAX_STORED} characters")
     root, sep, rel = stored.partition(":")
-    if not sep or not _ROOT_NAME.fullmatch(root):
+    if not sep or not ROOT_NAME.fullmatch(root):
         raise StorageError(f"expected root:path with a lower-case root name, got {stored!r}")
     return root, "/".join(_parts(rel))
 
@@ -71,7 +71,7 @@ class StorageRoots:
     def __init__(self, roots: Mapping[str, str | Path] | None = None) -> None:
         self._roots: dict[str, Path] = {}
         for name, folder in (roots or {}).items():
-            if not _ROOT_NAME.fullmatch(name):
+            if not ROOT_NAME.fullmatch(name):
                 raise StorageError(f"a root name is lower-case letters, digits, - and _: "
                                    f"{name!r}")  # fmt: skip
             path = Path(folder)

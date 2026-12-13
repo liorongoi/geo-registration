@@ -25,6 +25,8 @@ dependencies = [
     "pg8000>=1.31",
     "fastapi>=0.168",
     "uvicorn>=0.32",
+    # The coordinator draws the review screen's chips and the report's pictures.
+    "pillow>=13.0.0",
 ]
 
 [project.optional-dependencies]
@@ -46,7 +48,6 @@ dev = [
     "mypy>=1.15",
     "pre-commit>=4.0",
     "pytest-xdist>=3.6",
-    "pillow>=13.0.0",
     "httpx2>=2.18.1",
 ]
 

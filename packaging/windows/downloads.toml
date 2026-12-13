@@ -1,0 +1,31 @@
+# Third-party programs the Windows MSI bundles, fetched by the build (never by a site) and
+# checked against these checksums. packaging/windows/build.ps1 fetches them with
+#
+#   georeg-data fetch packaging/windows/downloads.toml --root <dir>
+#
+# A new version: change the url, run `georeg-data freeze` on it, review, commit.
+# Checksummed by the Windows MSI CI job on 2026-12-13.
+
+[dataset]
+name = "windows-bundle"
+version = "1.0.0"
+description = "The Windows service wrapper and the PostgreSQL server the MSI installs."
+frozen = true
+
+[[item]]
+id = "winsw"
+role = "program"
+url = "https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe"
+licence = "MIT (c) Next Turn, Kohsuke Kawaguchi and CloudBees"
+source = "WinSW v2.12.0 official release, github.com/winsw/winsw"
+sha256 = "05b82d46ad331cc16bdc00de5c6332c1ef818df8ceefcd49c726553209b3a0da"
+size = 18243033
+
+[[item]]
+id = "postgresql"
+role = "program"
+url = "https://get.enterprisedb.com/postgresql/postgresql-16.16-1-windows-x64-binaries.zip"
+licence = "PostgreSQL Licence; bundled libraries under their own licences (see the zip)"
+source = "EDB's PostgreSQL 16.16 binaries for Windows, linked from postgresql.org/download/windows"
+sha256 = "5c0d06f3d26a929ecb36dd931409f1e51a4181355794a259b90aae8bffc57a9f"
+size = 378078504

@@ -1,0 +1,374 @@
+"""The Windows MSI's set-up step: ``georeg setup-windows`` (ADR 0007).
+
+The MSI copies the files and registers the services itself, under the account the
+installer was given (an AD service account, else Network Service), so that account's
+password goes only to Windows. This step does what the MSI cannot:
+
+* **coordinator**: makes the database's password (a random one, kept in
+  ``<data>\\secrets\\db.txt``, readable by SYSTEM, Administrators and the service account
+  only), initialises PostgreSQL's data folder for it if there is none yet, and writes the
+  coordinator service's configuration (``georeg serve`` with its workers in the process);
+* **worker**: writes the worker service's configuration (``georeg worker``), against the
+  coordinator's database, with the password file copied from the coordinator.
+
+Each service is a WinSW wrapper the MSI puts at ``<data>\\services\\<id>.exe``, reading the
+``<id>.xml`` written here beside it. An AD account is also given the right to log on as a
+service (Network Service has it already). Run again, the step keeps the data folder and
+the password and rewrites the configuration, so an upgrade or a change of storage roots
+is the same command.
+"""
+
+from __future__ import annotations
+
+import functools
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from html import escape  # XML-safe: & < > " ' (writing only; nothing is parsed)
+from pathlib import Path, PureWindowsPath
+from typing import Any, Final
+
+from georeg.jobs.postgres import connect_from_dsn, read_password
+from georeg.jobs.storage import ROOT_NAME
+from georeg.qa.report import atomic_write
+
+#: The services the MSI registers; their WinSW configurations are written here.
+COORDINATOR: Final = "georeg-coordinator"
+WORKER: Final = "georeg-worker"
+POSTGRES: Final = "georeg-postgres"
+#: The database role and the database the queue, settings, libraries and audit log live in.
+DB_USER: Final = "georeg"
+DB_NAME: Final = "postgres"
+#: The coordinator's PostgreSQL listens on this machine only.
+PG_HOST: Final = "127.0.0.1"
+DEFAULT_PG_PORT: Final = 55433
+DEFAULT_ACCOUNT: Final = r"NT AUTHORITY\NetworkService"
+
+SYSTEM: Final = "S-1-5-18"
+ADMINS: Final = "S-1-5-32-544"
+#: Accounts Windows gives the right to log on as a service already.
+_BUILT_IN: Final = ("NT AUTHORITY\\", "NT SERVICE\\", "LOCALSYSTEM")
+
+
+def local_account(account: str) -> str:
+    """``account`` with a local ``.\\user`` named by this computer, as Windows' account
+    lookups want it."""
+    if account.startswith(".\\"):
+        return f"{socket.gethostname()}\\{account[2:]}"
+    return account
+
+
+#: Well-known accounts by SID, for icacls.
+_WELL_KNOWN: Final = {"LOCALSYSTEM": "*S-1-5-18", "NT AUTHORITY\\SYSTEM": "*S-1-5-18",
+                      "NT AUTHORITY\\NETWORKSERVICE": "*S-1-5-20",
+                      "NT AUTHORITY\\NETWORK SERVICE": "*S-1-5-20",
+                      "NT AUTHORITY\\LOCALSERVICE": "*S-1-5-19",
+                      "NT AUTHORITY\\LOCAL SERVICE": "*S-1-5-19"}  # fmt: skip
+
+Run = Callable[[Sequence[str]], None]
+
+
+@dataclass(frozen=True, slots=True)
+class Layout:
+    """Where things are: ``home`` is the install folder (read-only to the services:
+    ``python``, ``pgsql``, ``weights``); ``data`` is the site's data folder
+    (``pgdata``, ``secrets``, ``services``, ``logs``), usually under ProgramData."""
+
+    home: Path
+    data: Path
+
+    @property
+    def python(self) -> Path:
+        return self.home / "python" / "python.exe"
+
+    @property
+    def pgdata(self) -> Path:
+        return self.data / "pgdata"
+
+    @property
+    def password_file(self) -> Path:
+        return self.data / "secrets" / "db.txt"
+
+    @property
+    def services(self) -> Path:
+        return self.data / "services"
+
+    @property
+    def logs(self) -> Path:
+        return self.data / "logs"
+
+    @property
+    def numba(self) -> Path:
+        return self.data / "numba"
+
+
+@dataclass(frozen=True, slots=True)
+class Options:
+    """The installer's choices. ``roots`` are ``NAME=FOLDER`` storage roots; ``dsn``
+    (worker only) names the coordinator's database as ``user@host:port/database``."""
+
+    role: str = "coordinator"
+    account: str = DEFAULT_ACCOUNT
+    port: int = 8000
+    pg_port: int = DEFAULT_PG_PORT
+    roots: tuple[str, ...] = ()
+    dsn: str = ""
+    basemap: bool = True
+    #: Worker only: where the coordinator's password file was copied (an admin-only place);
+    #: it is copied into the closed secrets folder. None: it is there already.
+    password_source: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.role not in {"coordinator", "worker"}:
+            raise ValueError(f"role must be coordinator or worker, got {self.role!r}")
+        if self.role == "worker":
+            if not self.dsn:
+                raise ValueError("a worker needs --dsn, the coordinator's database")
+            connect_from_dsn(self.dsn)  # checks its form; connects to nothing
+        names = [r.partition("=")[0] for r in self.roots]
+        for r in self.roots:  # the service's own rules (StorageRoots), for Windows folders
+            name, sep, folder = r.partition("=")
+            if not (sep and ROOT_NAME.fullmatch(name) and PureWindowsPath(folder).is_absolute()):
+                raise ValueError(f"a storage root is name=folder, with a lower-case name and "
+                                 f"an absolute folder, got {r!r}")  # fmt: skip
+            if names.count(name) > 1:
+                raise ValueError(f"root {name} given twice")
+        if not (0 < self.port < 65536 and 0 < self.pg_port < 65536):
+            raise ValueError("ports must be between 1 and 65535")
+
+
+Foreign = Callable[[list[Path], str], list[Path]]
+
+
+def setup(layout: Layout, options: Options, run: Run | None = None,
+          grant: Callable[[str], None] | None = None,
+          foreign: Foreign | None = None) -> list[Path]:  # fmt: skip
+    """Prepares this machine for the services the MSI registers; returns the files
+    written. ``run`` runs a command (``subprocess.run(check=True)`` by default); ``grant``
+    gives an account the right to log on as a service (the Windows LSA by default);
+    ``foreign`` picks, from the paths given, those owned by anyone but SYSTEM,
+    Administrators and the account (read from Windows by default)."""
+    run = run or _run
+    account = local_account(options.account)
+    # Any user may create folders in ProgramData, so a data folder this step has not
+    # closed before could hold a planted database, password, cache or configuration:
+    # every file in it is checked, and every right below it reset. Once closed (the
+    # marker, in a folder only administrators may write to), only the top is checked.
+    marker = layout.data / ".closed"
+    deep = not marker.exists()
+    if layout.data.exists():
+        paths = _walk(layout.data) if deep else [layout.data, marker]
+        if odd := (foreign or foreign_owned)(paths, account):
+            shown = ", ".join(str(p) for p in odd[:5])
+            raise ValueError(f"{layout.data} holds files owned by other users ({shown}); "
+                             "check and remove them, then install again")  # fmt: skip
+    if not account.upper().startswith(_BUILT_IN):
+        (grant or grant_service_logon)(account)
+    layout.data.mkdir(parents=True, exist_ok=True)
+    if deep:
+        run(["icacls", str(layout.data), "/setowner", f"*{ADMINS}", "/T", "/C", "/Q"])
+        run(["icacls", str(layout.data), "/reset", "/T", "/C", "/Q"])
+    _restrict(layout.data, account, run, write=False)
+    marker.touch()
+    for d in (layout.logs, layout.numba):
+        d.mkdir(exist_ok=True)
+        _restrict(d, account, run, write=True)
+    layout.password_file.parent.mkdir(exist_ok=True)
+    _restrict(layout.password_file.parent, account, run, write=False)
+    if options.role == "coordinator":
+        if not layout.password_file.exists():
+            _new_password(layout.password_file)
+        layout.pgdata.mkdir(exist_ok=True)
+        _restrict(layout.pgdata, account, run, write=True)
+        if not (layout.pgdata / "PG_VERSION").exists():
+            run([str(layout.home / "pgsql" / "bin" / "initdb.exe"), "-D", str(layout.pgdata),
+                 "-U", DB_USER, "--auth=scram-sha-256", f"--pwfile={layout.password_file}",
+                 "-E", "UTF8", "--locale=C"])  # fmt: skip
+        dsn = f"{DB_USER}@{PG_HOST}:{options.pg_port}/{DB_NAME}"
+        argv = ["serve", "--host", "127.0.0.1", "--port", str(options.port),
+                "--workers", "auto"] + ([] if options.basemap else ["--no-basemap"])  # fmt: skip
+        service, depends = COORDINATOR, POSTGRES
+    else:
+        if options.password_source:  # into the closed folder, then checked
+            shutil.copyfile(options.password_source, layout.password_file)
+        if not layout.password_file.exists():
+            raise ValueError(f"give the coordinator's {layout.password_file.name} "
+                             "(DBPASSWORDFILE)")  # fmt: skip
+        read_password(layout.password_file)
+        dsn, argv, service, depends = options.dsn, ["worker"], WORKER, None
+    argv += ["--dsn", dsn, "--password-file", str(layout.password_file)]
+    for r in options.roots:
+        argv += ["--root", r]
+    layout.services.mkdir(exist_ok=True)  # the MSI's, with its WinSW copies
+    xml = layout.services / f"{service}.xml"
+    text = service_xml(layout, service, argv, depends)
+    atomic_write(xml, lambda p: p.write_text(text, encoding="utf-8"))
+    return [xml]
+
+
+def _walk(folder: Path) -> list[Path]:
+    """``folder`` and everything under it."""
+    return [folder] + [Path(d) / n for d, dirs, files in os.walk(folder) for n in dirs + files]
+
+
+def service_xml(layout: Layout, service: str, argv: Sequence[str], depends: str | None) -> str:
+    """The WinSW configuration of one service: ``python -m georeg.cli`` with ``argv``,
+    restarted after a failure, its output kept in rolled log files. The account is not
+    here: the MSI sets it on the service."""
+    title = service.replace("-", " ")
+    args = subprocess.list2cmdline(["-I", "-m", "georeg.cli", *argv])
+    dep = f"  <depend>{escape(depends)}</depend>\n" if depends else ""
+    return (
+        "<service>\n"
+        f"  <id>{escape(service)}</id>\n"
+        f"  <name>{escape(title)}</name>\n"
+        f"  <description>The {escape(title)} service</description>\n"
+        f"  <executable>{escape(str(layout.python))}</executable>\n"
+        f"  <arguments>{escape(args)}</arguments>\n"
+        f"  <workingdirectory>{escape(str(layout.data))}</workingdirectory>\n"
+        f'  <env name="GEOREG_WEIGHTS" value="{escape(str(layout.home / "weights"))}"/>\n'
+        f'  <env name="NUMBA_CACHE_DIR" value="{escape(str(layout.numba))}"/>\n'
+        f"{dep}"
+        "  <stoptimeout>60 sec</stoptimeout>\n"
+        '  <onfailure action="restart" delay="10 sec"/>\n'
+        '  <onfailure action="restart" delay="60 sec"/>\n'
+        f"  <logpath>{escape(str(layout.logs))}</logpath>\n"
+        '  <log mode="roll-by-size"><sizeThreshold>10240</sizeThreshold>'
+        "<keepFiles>10</keepFiles></log>\n"
+        "</service>\n"
+    )
+
+
+def _new_password(path: Path) -> None:
+    """A new random database password in ``path`` (created, never overwritten)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(secrets.token_urlsafe(32) + "\n")
+
+
+def _restrict(folder: Path, account: str, run: Run, *, write: bool) -> None:
+    """Only SYSTEM, Administrators and ``account`` may open ``folder`` (and what is in
+    it); ``account`` may change it only if ``write``."""
+    right = "(OI)(CI)M" if write else "(OI)(CI)RX"
+    who = _WELL_KNOWN.get(account.upper(), account)  # names differ by Windows language
+    run(["icacls", str(folder), "/inheritance:r",
+         "/grant:r", f"*{SYSTEM}:(OI)(CI)F", "/grant:r", f"*{ADMINS}:(OI)(CI)F",
+         "/grant:r", f"{who}:{right}"])  # fmt: skip
+
+
+def _run(argv: Sequence[str]) -> None:
+    subprocess.run(list(argv), check=True, stdout=subprocess.DEVNULL)  # noqa: S603 (no shell)
+
+
+@functools.cache
+def _advapi() -> Any:  # pragma: no cover (Windows only)
+    import ctypes  # noqa: PLC0415
+
+    return ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+
+
+def _local_free(p: object) -> None:  # pragma: no cover (Windows only)
+    import ctypes  # noqa: PLC0415
+
+    ctypes.windll.kernel32.LocalFree(p)  # type: ignore[attr-defined,unused-ignore]
+
+
+def _account_sid(account: str) -> bytes:  # pragma: no cover (Windows only; CI installs it)
+    """``account``'s SID, as Windows stores it."""
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    advapi = _advapi()
+    sid = ctypes.create_string_buffer(68)
+    sid_size, domain_size = wintypes.DWORD(68), wintypes.DWORD(256)
+    domain, use = ctypes.create_unicode_buffer(256), wintypes.DWORD()
+    if not advapi.LookupAccountNameW(None, account, sid, ctypes.byref(sid_size), domain,
+                                     ctypes.byref(domain_size), ctypes.byref(use)):  # fmt: skip
+        error = ctypes.get_last_error()  # type: ignore[attr-defined,unused-ignore]
+        raise OSError(f"no account {account!r} (error {error})")
+    return sid.raw[: sid_size.value]
+
+
+def _sid_text(sid: object) -> str:  # pragma: no cover (Windows only)
+    import ctypes  # noqa: PLC0415
+
+    advapi = _advapi()
+    text = ctypes.c_wchar_p()
+    if not advapi.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+        raise OSError("cannot read a SID")
+    try:
+        return str(text.value)
+    finally:
+        _local_free(text)
+
+
+def foreign_owned(paths: list[Path], account: str) -> list[Path]:  # pragma: no cover (Windows)
+    """Those of ``paths`` owned by anyone but SYSTEM, Administrators and ``account``."""
+    import ctypes  # noqa: PLC0415
+
+    if os.name != "nt":
+        raise OSError("reading file owners needs Windows")
+    advapi = _advapi()
+    known = _WELL_KNOWN.get(account.upper())
+    own = known[1:] if known else _sid_text(ctypes.create_string_buffer(_account_sid(account)))
+    allowed = {SYSTEM, ADMINS, own}
+    owner_info, se_file_object = 1, 1
+    found = []
+    for path in paths:
+        owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+        status = advapi.GetNamedSecurityInfoW(str(path), se_file_object, owner_info,
+                                              ctypes.byref(owner), None, None, None,
+                                              ctypes.byref(descriptor))  # fmt: skip
+        if status:
+            raise OSError(f"cannot read the owner of {path} (error {status})")
+        try:
+            if _sid_text(owner) not in allowed:
+                found.append(path)
+        finally:
+            _local_free(descriptor)
+    return found
+
+
+def grant_service_logon(account: str) -> None:  # pragma: no cover (Windows only; CI installs it)
+    """Gives ``account`` (``DOMAIN\\user``) the right to log on as a service
+    (SeServiceLogonRight), through the LSA: no password is needed or seen."""
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    if os.name != "nt":
+        raise OSError("granting a service logon right needs Windows")
+    advapi = _advapi()
+
+    class LsaString(ctypes.Structure):
+        _fields_ = [("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT),
+                    ("Buffer", wintypes.LPWSTR)]  # fmt: skip
+
+    class LsaAttributes(ctypes.Structure):
+        _fields_ = [("Length", wintypes.ULONG), ("RootDirectory", wintypes.HANDLE),
+                    ("ObjectName", ctypes.c_void_p), ("Attributes", wintypes.ULONG),
+                    ("SecurityDescriptor", ctypes.c_void_p),
+                    ("SecurityQualityOfService", ctypes.c_void_p)]  # fmt: skip
+
+    sid = ctypes.create_string_buffer(_account_sid(account))
+    policy = wintypes.HANDLE()
+    attrs = LsaAttributes()
+    attrs.Length = ctypes.sizeof(LsaAttributes)
+    policy_create_account, policy_lookup_names = 0x10, 0x800
+    status = advapi.LsaOpenPolicy(None, ctypes.byref(attrs),
+                                  policy_create_account | policy_lookup_names,
+                                  ctypes.byref(policy))  # fmt: skip
+    if status:
+        raise OSError(f"cannot open the local security policy (status {status:#x})")
+    try:
+        name = "SeServiceLogonRight"
+        right = LsaString(len(name) * 2, (len(name) + 1) * 2, name)
+        status = advapi.LsaAddAccountRights(policy, sid, ctypes.byref(right), 1)
+        if status:
+            raise OSError(f"cannot let {account} log on as a service (status {status:#x})")
+    finally:
+        advapi.LsaClose(policy)
