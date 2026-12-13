@@ -331,17 +331,30 @@ def cmd_worker(args: argparse.Namespace) -> int:
 
 def cmd_audit_verify(args: argparse.Namespace) -> int:
     """Check the audit log's hash chain: 0 when whole, 2 at a break."""
-    from georeg.audit import FileAuditLog, PostgresAuditLog  # noqa: PLC0415
+    from georeg.audit import (  # noqa: PLC0415
+        FileAuditLog,
+        PostgresAuditLog,
+        anchors_in_events,
+        anchors_in_reports,
+    )
 
     if (args.dsn is None) == (args.audit_file is None):
         raise ValueError("name the audit log: --dsn or --audit-file")
+    # The anchors: the QA reports named, and the queue's job events.
+    anchors = anchors_in_reports(args.reports)
+    if args.dsn:
+        queue = _queue(args)
+        try:
+            anchors |= anchors_in_events((j.job_id, j.events) for j in queue.jobs())
+        finally:
+            queue.close()  # type: ignore[attr-defined]
     audit: AuditLog = (_pg_store(args, PostgresAuditLog, "audit log") if args.dsn
                        else FileAuditLog(args.audit_file))  # fmt: skip
     try:
-        check = audit.verify()
+        check = audit.verify(anchors)
     finally:
         audit.close()
-    print(f"{check.entries} entries; head {check.head}")
+    print(f"{check.entries} entries; head {check.head}; {check.anchors} anchors found")
     if not check.intact:
         print(f"broken at {check.broken_at}: {check.reason}")
         return 2
@@ -460,6 +473,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--schema", default="georeg_jobs", help="the queue's schema")
     sp.add_argument("--audit-file", type=Path, metavar="PATH",
                     help="or the coordinator's audit file (and its numbered files)")  # fmt: skip
+    sp.add_argument("--reports", type=Path, nargs="*", default=[], metavar="PATH",
+                    help="QA reports, or folders of them, whose audit heads the log must "
+                         "hold")  # fmt: skip
     sp.set_defaults(fn=cmd_audit_verify)
     return p
 

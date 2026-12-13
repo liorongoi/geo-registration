@@ -22,8 +22,12 @@ removed (Lior, 13 Dec).
 The entries are hash-chained (Lior, 13 Dec): each carries the SHA-256 of its own content and
 the entry before it, from the first entry on and across the numbered files, so an entry
 edited, removed or put out of order, or a file taken away, breaks the chain where it was;
-:meth:`AuditLog.verify` finds the first break. The newest entries taken away leave a shorter
-chain that is whole: the chain's head (its last hash) noted elsewhere shows that.
+:meth:`AuditLog.verify` finds the first break.
+
+The newest entries taken away, or the whole log written again from the start, leave a chain
+that is whole. So the head (the newest entry's hash) is also kept outside the log, as an
+anchor (Lior, 13 Dec): in each image's QA report and in its job's events in the queue's
+database. :meth:`AuditLog.verify` given the anchors reports any it does not find in the chain.
 """
 
 from __future__ import annotations
@@ -41,7 +45,7 @@ import re
 import socket
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -173,14 +177,19 @@ class ChainCheck:
     entries: int
     #: The last good entry's hash: note it elsewhere to show later that none were removed.
     head: str
-    #: Where the chain breaks (a file and line, or the database's row), and how.
+    #: Where the chain breaks (a file and line, the database's row, or an anchor's place),
+    #: and how.
     broken_at: str | None = None
     reason: str | None = None
+    #: Anchors found in the chain.
+    anchors: int = 0
 
 
 class AuditLog:
     """Where entries are kept. Every store scrubs and stamps them here; a store gives
     ``_write`` and ``_read``."""
+
+    _head: str = GENESIS
 
     def __init__(self, wall: Callable[[], float] = time.time) -> None:
         self._wall = wall
@@ -211,9 +220,18 @@ class AuditLog:
         ``action``, at or after ``since``."""
         return self._read(max(0, min(limit, MAX_READ)), action, since)
 
-    def verify(self) -> ChainCheck:
+    def head(self) -> str:
+        """The newest entry's hash (:data:`GENESIS` when there is none)."""
+        return self._head
+
+    def verify(self, anchors: Mapping[str, str] | None = None) -> ChainCheck:
         """Walk the chain from its first entry; the first entry that does not follow from
-        the one before it, or whose content does not match its hash, is the break."""
+        the one before it, or whose content does not match its hash, is the break. Then any
+        of ``anchors`` (an entry's hash: where it was noted) not in the chain is one: the log
+        was cut short or written again."""
+        missing = dict(anchors or {})
+        missing.pop(GENESIS, None)  # noted before the first entry
+        expected = len(missing)
         prev, n = None, 0
         for where, e in self._chain():
             if e is None:
@@ -224,7 +242,14 @@ class AuditLog:
             if e.digest() != e.hash:
                 return ChainCheck(False, n, prev or GENESIS, where, "the entry was changed")
             prev, n = e.hash, n + 1
-        return ChainCheck(True, n, prev or GENESIS)
+            missing.pop(e.hash, None)
+        head = prev or GENESIS
+        if missing:
+            hash_, where = next(iter(missing.items()))
+            return ChainCheck(False, n, head, f"{where} (anchor {hash_[:12]})",
+                              f"{len(missing)} anchored entries are not in the log: it was cut "
+                              "short or written again", expected - len(missing))  # fmt: skip
+        return ChainCheck(True, n, head, anchors=expected)
 
     def _first_prev(self, first: Entry) -> str:
         """What the first entry kept must follow (memory drops its oldest)."""
@@ -420,6 +445,10 @@ class PostgresAuditLog(AuditLog):
                 b=json.dumps(asdict(entry)),
             )
 
+    def head(self) -> str:
+        last = self._db.run("SELECT body->>'hash' FROM {t} ORDER BY seq DESC LIMIT 1", read=True)
+        return str(last[0][0]) if last else GENESIS
+
     def _chain(self) -> Iterator[tuple[str, Entry | None]]:
         after, page = 0, 5000  # in pages, by the row number
         while True:
@@ -459,3 +488,33 @@ def _like_prefix(text: str) -> str:
 def worker_actor(name: str) -> str:
     """How a worker is named in the log: its resource, not the machine it runs on."""
     return "worker/" + name.rsplit("/", 1)[-1]
+
+
+#: How a job's event log notes the audit log's head (the hash follows).
+ANCHOR_EVENT: Final = "audit head "
+_HASH = re.compile(r"[0-9a-f]{64}")
+
+
+def anchors_in_events(jobs: Iterable[tuple[str, Iterable[str]]]) -> dict[str, str]:
+    """The anchors noted in jobs' event logs: ``(job id, events)`` pairs."""
+    found = {}
+    for job_id, events in jobs:
+        for ev in events:
+            if ev.startswith(ANCHOR_EVENT) and _HASH.fullmatch(h := ev[len(ANCHOR_EVENT) :]):
+                found[h] = f"job {job_id}"
+    return found
+
+
+def anchors_in_reports(paths: Iterable[Path]) -> dict[str, str]:
+    """The anchors in QA reports: each path a ``*_qa.json`` or a folder searched for them.
+    A report without one, or not JSON, is passed over."""
+    found = {}
+    for p in paths:
+        for qa in sorted(p.rglob("*_qa.json")) if p.is_dir() else [p]:
+            try:
+                h = json.loads(qa.read_text(encoding="utf-8"))["audit"]["head"]
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if isinstance(h, str) and _HASH.fullmatch(h):
+                found[h] = qa.name
+    return found

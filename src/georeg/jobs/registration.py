@@ -39,7 +39,7 @@ import numpy as np
 
 import georeg
 from georeg.aoi import Aoi, RpcScope
-from georeg.audit import AuditLog, NullAuditLog, worker_actor
+from georeg.audit import ANCHOR_EVENT, GENESIS, AuditLog, NullAuditLog, worker_actor
 from georeg.compute import ComputeDevice, select_device
 from georeg.gcp import Gcps, read_gcps
 from georeg.geometry.height import HeightService
@@ -476,6 +476,11 @@ class MissionTasks:
             "engine": f"georeg {georeg.__version__}",
             "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
+        # The audit log's head, kept outside it: a log later cut short or written again
+        # no longer holds it (Lior, 13 Dec).
+        if (head := self.audit.head()) != GENESIS:
+            out["audit"] = {"head": head}
+            self.orchestrator.log(lease.job_id, f"{ANCHOR_EVENT}{head}")
         ctx.check()
         atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
         self.audit.record(worker_actor(lease.worker), "image.exported",

@@ -13,9 +13,12 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from georeg.audit import (
+    ANCHOR_EVENT,
     REDACTED,
     FileAuditLog,
     MemoryAuditLog,
+    anchors_in_events,
+    anchors_in_reports,
     scrub,
     scrub_text,
     worker_actor,
@@ -278,3 +281,36 @@ def test_nothing_classified_reaches_the_log(client: TestClient, log: MemoryAudit
     host = socket.gethostname()
     if len(host) >= 3 and host != "localhost":
         assert host not in dump
+
+
+def test_anchors_are_read_from_events_and_reports(tmp_path: Path) -> None:
+    h1, h2 = "a" * 64, "b" * 64
+    events = [("j1", ["queued", f"{ANCHOR_EVENT}{h1}", f"{ANCHOR_EVENT}not-a-hash"]),
+              ("j2", [])]  # fmt: skip
+    assert anchors_in_events(events) == {h1: "job j1"}
+    runs = tmp_path / "runs" / "j1" / "eo"
+    runs.mkdir(parents=True)
+    (runs / "eo_qa.json").write_text(json.dumps({"audit": {"head": h2}}))
+    (runs / "old_qa.json").write_text(json.dumps({"grade": "A"}))  # from before anchors
+    (runs / "bad_qa.json").write_text("{not json")
+    (runs / "evil_qa.json").write_text(json.dumps({"audit": {"head": ["x"]}}))
+    assert anchors_in_reports([tmp_path / "runs"]) == {h2: "eo_qa.json"}
+    assert anchors_in_reports([runs / "eo_qa.json", tmp_path / "missing_qa.json"]) == {
+        h2: "eo_qa.json"
+    }
+
+
+def test_the_command_checks_the_reports_anchors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "audit.jsonl"
+    log = FileAuditLog(path)
+    log.record("lior", "job.submit")
+    qa = tmp_path / "eo_qa.json"
+    qa.write_text(json.dumps({"audit": {"head": log.head()}}))
+    assert main(["audit-verify", "--audit-file", str(path), "--reports", str(qa)]) == 0
+    assert "1 anchors found" in capsys.readouterr().out
+    path.unlink()  # the whole log written again from the start
+    FileAuditLog(path).record("lior", "job.submit")
+    assert main(["audit-verify", "--audit-file", str(path), "--reports", str(tmp_path)]) == 2
+    assert "eo_qa.json (anchor" in capsys.readouterr().out

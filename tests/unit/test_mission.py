@@ -21,7 +21,7 @@ from rasterio.errors import NotGeoreferencedWarning
 from rasterio.transform import from_origin
 
 from georeg import cli
-from georeg.audit import MemoryAuditLog
+from georeg.audit import MemoryAuditLog, anchors_in_events
 from georeg.coordinator.api import create_app, missing_files
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
@@ -335,6 +335,9 @@ def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path) -> None:
     # Embedded RPC: the standard .RPB carries the corrected RPC.
     qa = json.loads((out / "eo" / "eo_qa.json").read_text())
     assert (qa["grade"], qa["verified"], qa["matcher"]) == ("A", True, "sift")
+    # The audit log's head is anchored in the report and in the job's events, and found.
+    assert f"audit head {qa['audit']['head']}" in status.events
+    assert audit.verify(anchors_in_events([(job_id, status.events)])).anchors == 2
     assert qa["bias"]["line"][0] == pytest.approx(-3.0, abs=0.05)
     assert qa["rpc_out"]["native"] is None
     assert qa["rpc_out"]["rpb"]["path"] == f"outputs:runs/{job_id}/eo/eo.RPB"
