@@ -177,3 +177,28 @@ def test_connections_of_ended_threads_are_closed(pg_schema: tuple[Connect, str])
 def test_connect_from_dsn_refuses_a_malformed_dsn(dsn: str) -> None:
     with pytest.raises(ValueError, match="expected user@host:port/database"):
         connect_from_dsn(dsn)
+
+
+def test_images_queued_before_the_kept_counts_get_theirs(pg_schema: tuple[Connect, str]) -> None:
+    """A queue from before the images kept their task counts: the first coordinator of
+    this version counts them once, and the status reads as it did."""
+    connect, prefix = pg_schema
+    first = PostgresOrchestrator(connect, schema=prefix)
+    jid = first.submit(spec(tiles=3))
+    for _ in range(2):  # two of the three match tiles done, one running
+        lease = first.claim("g1", GPU)
+        assert lease is not None
+        first.complete(lease)
+    running = first.claim("g1", GPU)
+    assert running is not None
+    first.renew(running, 0.5)
+    before = first.status(jid)
+    first.close()
+    conn = connect()
+    conn.run(f'UPDATE "{prefix}".images SET total_tasks = 0, done_tasks = 0, '  # noqa: S608
+             "stage_tasks = 0, stage_kind = ''")  # fmt: skip
+    conn.close()
+    second = PostgresOrchestrator(connect, schema=prefix)
+    assert second.status(jid) == before
+    assert before.images[0].message == "match: 2 of 3 done"
+    second.close()
