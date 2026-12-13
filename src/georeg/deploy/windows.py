@@ -129,18 +129,28 @@ class Options:
 
 
 def setup(layout: Layout, options: Options, run: Run | None = None,
-          grant: Callable[[str], None] | None = None) -> list[Path]:  # fmt: skip
+          grant: Callable[[str], None] | None = None,
+          foreign: Callable[[Path, str], list[Path]] | None = None) -> list[Path]:  # fmt: skip
     """Prepares this machine for the services the MSI registers; returns the files
     written. ``run`` runs a command (``subprocess.run(check=True)`` by default); ``grant``
-    gives an account the right to log on as a service (the Windows LSA by default)."""
+    gives an account the right to log on as a service (the Windows LSA by default);
+    ``foreign`` lists what under a folder is owned by anyone but SYSTEM, Administrators
+    and the account (read from Windows by default)."""
     run = run or _run
     account = local_account(options.account)
+    # A data folder someone else made (any user may create folders in ProgramData) could
+    # hold a planted database, password, cache or service configuration: refuse it.
+    if layout.data.exists() and (odd := (foreign or foreign_owned)(layout.data, account)):
+        shown = ", ".join(str(p) for p in odd[:5])
+        raise ValueError(f"{layout.data} holds files owned by other users ({shown}); "
+                         "check and remove them, then install again")  # fmt: skip
     if not account.upper().startswith(_BUILT_IN):
         (grant or grant_service_logon)(account)
-    # The data folder first: owned by Administrators and closed to other users, so that
-    # nothing under it can be planted or read before its own rights are set.
+    # The data folder first: owned by Administrators, every explicit right below it reset,
+    # closed to other users, so that nothing under it can be planted or read.
     layout.data.mkdir(parents=True, exist_ok=True)
     run(["icacls", str(layout.data), "/setowner", "*S-1-5-32-544", "/T", "/C", "/Q"])
+    run(["icacls", str(layout.data), "/reset", "/T", "/C", "/Q"])
     _restrict(layout.data, account, run, write=False)
     for d in (layout.logs, layout.numba):
         d.mkdir(parents=True, exist_ok=True)
@@ -259,6 +269,64 @@ def read_password(path: Path) -> str:
     return text[0].strip()
 
 
+def _account_sid(account: str) -> bytes:  # pragma: no cover (Windows only; CI installs it)
+    """``account``'s SID, as Windows stores it."""
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    sid = ctypes.create_string_buffer(68)
+    sid_size, domain_size = wintypes.DWORD(68), wintypes.DWORD(256)
+    domain, use = ctypes.create_unicode_buffer(256), wintypes.DWORD()
+    if not advapi.LookupAccountNameW(None, account, sid, ctypes.byref(sid_size), domain,
+                                     ctypes.byref(domain_size), ctypes.byref(use)):  # fmt: skip
+        error = ctypes.get_last_error()  # type: ignore[attr-defined,unused-ignore]
+        raise OSError(f"no account {account!r} (error {error})")
+    return sid.raw[: sid_size.value]
+
+
+def _sid_text(sid: object) -> str:  # pragma: no cover (Windows only)
+    import ctypes  # noqa: PLC0415
+
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    text = ctypes.c_wchar_p()
+    if not advapi.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+        raise OSError("cannot read a SID")
+    try:
+        return str(text.value)
+    finally:
+        ctypes.windll.kernel32.LocalFree(text)  # type: ignore[attr-defined,unused-ignore]
+
+
+def foreign_owned(folder: Path, account: str) -> list[Path]:  # pragma: no cover (Windows)
+    """What under ``folder`` (itself included) is owned by anyone but SYSTEM,
+    Administrators and ``account``."""
+    import ctypes  # noqa: PLC0415
+
+    if os.name != "nt":
+        raise OSError("reading file owners needs Windows")
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    known = _WELL_KNOWN.get(account.upper())
+    own = known[1:] if known else _sid_text(ctypes.create_string_buffer(_account_sid(account)))
+    allowed = {"S-1-5-18", "S-1-5-32-544", own}
+    owner_info, se_file_object = 1, 1
+    found = []
+    paths = [folder] + [Path(d) / n for d, dirs, files in os.walk(folder) for n in dirs + files]
+    for path in paths:
+        owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+        status = advapi.GetNamedSecurityInfoW(str(path), se_file_object, owner_info,
+                                              ctypes.byref(owner), None, None, None,
+                                              ctypes.byref(descriptor))  # fmt: skip
+        if status:
+            raise OSError(f"cannot read the owner of {path} (error {status})")
+        try:
+            if _sid_text(owner) not in allowed:
+                found.append(path)
+        finally:
+            ctypes.windll.kernel32.LocalFree(descriptor)  # type: ignore[attr-defined,unused-ignore]
+    return found
+
+
 def grant_service_logon(account: str) -> None:  # pragma: no cover (Windows only; CI installs it)
     """Gives ``account`` (``DOMAIN\\user``) the right to log on as a service
     (SeServiceLogonRight), through the LSA: no password is needed or seen."""
@@ -279,13 +347,7 @@ def grant_service_logon(account: str) -> None:  # pragma: no cover (Windows only
                     ("SecurityDescriptor", ctypes.c_void_p),
                     ("SecurityQualityOfService", ctypes.c_void_p)]  # fmt: skip
 
-    sid = ctypes.create_string_buffer(68)
-    sid_size, domain_size = wintypes.DWORD(68), wintypes.DWORD(256)
-    domain, use = ctypes.create_unicode_buffer(256), wintypes.DWORD()
-    if not advapi.LookupAccountNameW(None, account, sid, ctypes.byref(sid_size), domain,
-                                     ctypes.byref(domain_size), ctypes.byref(use)):  # fmt: skip
-        error = ctypes.get_last_error()  # type: ignore[attr-defined,unused-ignore]
-        raise OSError(f"no account {account!r} (error {error})")
+    sid = ctypes.create_string_buffer(_account_sid(account))
     policy = wintypes.HANDLE()
     attrs = LsaAttributes()
     attrs.Length = ctypes.sizeof(LsaAttributes)

@@ -4,7 +4,7 @@ would run are recorded, not run."""
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -38,6 +38,11 @@ class Recorder:
         self.calls.append(list(argv))
 
 
+def _setup(layout: Layout, options: Options, run: Recorder,
+           grant: Callable[[str], None]) -> list[Path]:  # fmt: skip
+    return setup(layout, options, run, grant, lambda folder, account: [])
+
+
 def _refuse(account: str) -> None:
     raise AssertionError(f"{account} needs no grant")
 
@@ -55,7 +60,7 @@ def _arguments(xml: Path) -> str:
 def test_a_coordinator_gets_a_database_a_password_and_its_service(layout: Layout) -> None:
     run, granted = Recorder(), list[str]()
     roots = (r"work=\\server\share\work", "dem=D:\\height data")
-    (xml,) = setup(layout, Options(account=ACCOUNT, roots=roots), run, granted.append)
+    (xml,) = _setup(layout, Options(account=ACCOUNT, roots=roots), run, granted.append)
     assert xml == layout.services / f"{COORDINATOR}.xml"
     assert granted == [ACCOUNT]  # the AD account may log on as a service
     password = read_password(layout.password_file)
@@ -86,12 +91,12 @@ def test_a_coordinator_gets_a_database_a_password_and_its_service(layout: Layout
 
 
 def test_running_it_again_keeps_the_database_and_its_password(layout: Layout) -> None:
-    setup(layout, Options(), Recorder(), _refuse)  # Network Service needs no grant
+    _setup(layout, Options(), Recorder(), _refuse)  # Network Service needs no grant
     first = read_password(layout.password_file)
     (layout.pgdata / "PG_VERSION").parent.mkdir(parents=True, exist_ok=True)
     (layout.pgdata / "PG_VERSION").write_text("16\n")
     run = Recorder()
-    setup(layout, Options(port=8080, basemap=False), run, _refuse)
+    _setup(layout, Options(port=8080, basemap=False), run, _refuse)
     assert read_password(layout.password_file) == first
     assert not any(c[0].endswith("initdb.exe") for c in run.calls)
     assert "*S-1-5-20:(OI)(CI)M" in run.calls[-1]  # Network Service, by its SID
@@ -104,12 +109,12 @@ def test_a_worker_uses_the_coordinators_database(layout: Layout) -> None:
     options = Options(role="worker", dsn="georeg@coord.example:55433/postgres",
                       account=ACCOUNT)  # fmt: skip
     with pytest.raises(ValueError, match="DBPASSWORDFILE"):
-        setup(layout, options, Recorder(), lambda _: None)
+        _setup(layout, options, Recorder(), lambda _: None)
     copied = layout.data.parent / "admin-only" / "db.txt"
     copied.parent.mkdir()
     copied.write_bytes("\ufeffs3cret\r\n".encode())  # as Notepad saves it
     run = Recorder()
-    (xml,) = setup(layout, replace(options, password_source=copied), run, lambda _: None)
+    (xml,) = _setup(layout, replace(options, password_source=copied), run, lambda _: None)
     assert read_password(layout.password_file) == "s3cret"
     assert xml.name == f"{WORKER}.xml"
     args = _arguments(xml)
@@ -156,9 +161,10 @@ def test_an_empty_password_file_is_refused(tmp_path: Path) -> None:
 
 def test_the_data_folder_is_closed_before_anything_is_written_in_it(layout: Layout) -> None:
     run = Recorder()
-    setup(layout, Options(account=".\\georegsvc"), run, lambda _: None)
+    _setup(layout, Options(account=".\\georegsvc"), run, lambda _: None)
     assert run.calls[0][:3] == ["icacls", str(layout.data), "/setowner"]
-    first_grant = run.calls[1]
+    assert run.calls[1][:3] == ["icacls", str(layout.data), "/reset"]
+    first_grant = run.calls[2]
     assert first_grant[1] == str(layout.data)
     assert first_grant[-1].endswith(":(OI)(CI)RX")  # the services' account reads only
     assert not first_grant[-1].startswith(".")  # .\\user named by this computer
@@ -172,7 +178,7 @@ def test_the_data_folder_is_closed_before_anything_is_written_in_it(layout: Layo
 )
 def test_built_in_accounts_are_named_by_sid(layout: Layout, account: str, sid: str) -> None:
     run = Recorder()
-    setup(layout, Options(account=account), run, _refuse)
+    _setup(layout, Options(account=account), run, _refuse)
     assert all(c[-1].startswith(sid) for c in run.calls if "/grant:r" in c)
 
 
@@ -183,3 +189,21 @@ def test_the_cli_reads_the_password_file() -> None:
         ["setup-windows", "--home", "h", "--data", "d", "--roots", "a=x; b=y"]
     )
     assert setup_args.account == DEFAULT_ACCOUNT
+
+
+def test_a_data_folder_another_user_made_is_refused(layout: Layout) -> None:
+    """Any user may create folders in ProgramData: a planted database, password or
+    service configuration must not be taken over."""
+    planted = layout.data / "secrets" / "db.txt"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("chosen-by-someone-else\n")
+    run = Recorder()
+    with pytest.raises(ValueError, match="owned by other users"):
+        setup(layout, Options(), run, _refuse, lambda folder, account: [planted])
+    assert run.calls == []  # nothing changed
+
+
+def test_every_explicit_right_under_the_data_folder_is_reset(layout: Layout) -> None:
+    run = Recorder()
+    _setup(layout, Options(), run, _refuse)
+    assert ["icacls", str(layout.data), "/reset", "/T", "/C", "/Q"] in run.calls
