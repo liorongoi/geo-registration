@@ -51,9 +51,12 @@ from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
 from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc, rpc_to_text
 from georeg.parsers.rpc_write import RpcFormat, rpc_to_rpb
 from georeg.pipeline import RegisterParams
-from georeg.qa.grade import Grade
+from georeg.qa.grade import NOT_CHECKED, Grade
 from georeg.qa.metrics import CE90_PER_SIGMA, LE90_PER_SIGMA
 from georeg.settings import MemorySettings, Settings, SettingsStore
+
+# End-to-end runs: the coverage job runs these with compiled kernels (see ci.yml).
+pytestmark = pytest.mark.e2e
 
 # ------------------------------------------------------------------------ storage roots
 
@@ -367,6 +370,82 @@ def test_a_joint_mission(roots: StorageRoots, share: Path) -> None:
         assert qa["bias"]["samp"][0] == pytest.approx(2.0, abs=0.05)
     _assert_corrected(out / "side" / "side.RPB", share)
     assert any("eo: graded A (joint)" in e for e in status.events)
+
+
+def test_a_mission_with_no_orthophoto(roots: StorageRoots) -> None:
+    """With no orthophoto the images are adjusted to each other alone: graded C at best,
+    marked as not checked against an orthophoto, and their RPCs still corrected."""
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, adjustment=None, ortho=None)
+    _run(q, MissionTasks(q, roots))
+    assert [i.state for i in q.status(job_id).images] == [ImageState.SUCCEEDED] * 2
+    out = roots.resolve("outputs:runs") / job_id
+    for name in ("eo", "side"):
+        qa = json.loads((out / name / f"{name}_qa.json").read_text())
+        adj = qa["adjustment"]
+        assert (adj["mode"], adj["relative"], adj["images"]) == ("joint", True, 2)
+        assert adj["own_fit"]["grade"] == "F"
+        assert adj["vendor_ce90_m"] == 10
+        assert (qa["grade"], qa["verified"], qa["verifier"]) == ("C", False, None)
+        assert NOT_CHECKED in qa["reasons"]
+        assert qa["bias"]["shift_only"]
+        assert qa["ce90_m"] < 1.0  # the two agree; both share the vendor's shift
+        assert qa["tie_points"] > 100
+        assert qa["rpc_out"]["rpb"] is not None
+        assert qa["job"]["ortho"] is None
+
+
+def test_an_image_tied_to_nothing_stays_unregistered(
+    roots: StorageRoots, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no orthophoto, an image that matched no other is graded F: no RPC is written."""
+    monkeypatch.setattr(registration, "pair_grid", lambda *a: None)
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, adjustment="joint", ortho=None)
+    _run(q, MissionTasks(q, roots))
+    out = roots.resolve("outputs:runs") / job_id
+    qa = json.loads((out / "eo" / "eo_qa.json").read_text())
+    assert (qa["grade"], qa["rpc_out"], qa["adjustment"]["mode"]) == ("F", None, "image")
+    assert NOT_CHECKED in qa["reasons"]
+    assert any("tied to no other image of the block; it is not registered" in e
+               for e in q.status(job_id).events)  # fmt: skip
+
+
+def test_an_image_whose_ties_fell_away_stays_unregistered(
+    roots: StorageRoots, share: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no orthophoto, a third image tied to neither of two tied images is in the solve
+    (on its vendor prior alone) but is not graded from it: it stays F."""
+    shutil.copyfile(share / "inputs" / "eo.tif", share / "inputs" / "far.tif")
+    real = registration.pair_grid
+
+    def grid(a: Any, b: Any, h: Any) -> Any:
+        names = {Path(a.src.name).name, Path(b.src.name).name}
+        return None if "far.tif" in names else real(a, b, h)
+
+    monkeypatch.setattr(registration, "pair_grid", grid)
+    q = MemoryOrchestrator()
+    images = [{"path": "inputs:eo.tif"}, {"path": "inputs:side.tif"}, {"path": "inputs:far.tif"}]
+    job_id = _submit(q, roots, adjustment=None, ortho=None, images=images)
+    _run(q, MissionTasks(q, roots))
+    out = roots.resolve("outputs:runs") / job_id
+    grades = {n: json.loads((out / n / f"{n}_qa.json").read_text())["grade"]
+              for n in ("eo", "side", "far")}  # fmt: skip
+    assert grades == {"eo": "C", "side": "C", "far": "F"}
+    assert any("far: tied to no other image" in e for e in q.status(job_id).events)
+
+
+@pytest.mark.parametrize("kw", [{"images": [{"path": "inputs:eo.tif"}]},
+                                {"adjustment": "image"}])  # fmt: skip
+def test_a_mission_with_no_orthophoto_is_a_joint_one(kw: dict[str, Any]) -> None:
+    two = [{"path": "inputs:eo.tif"}, {"path": "inputs:side.tif"}]
+    with pytest.raises(ValidationError, match="without an orthophoto"):
+        Mission.model_validate(_mission(ortho=None, images=two) | kw)
+    m = Mission.model_validate(_mission(ortho=None, images=two))
+    assert m.joint
+    with pytest.raises(ValidationError, match="ortho"):  # left out: never by accident
+        Mission.model_validate({k: v for k, v in _mission(images=two).items() if k != "ortho"})
+    assert m.inputs() == ["inputs:eo.tif", "inputs:side.tif", "height:dem.tif"]
 
 
 def test_a_joint_correction_that_grades_worse_leaves_the_own_fit(
@@ -828,8 +907,9 @@ def test_serve_finds_the_machines_workers(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, gpu: bool, expected: list[str]
 ) -> None:
     seen: list[str] = []
+    before = set(threading.enumerate())  # a worker an earlier test started may still be ending
     monkeypatch.setattr("georeg.coordinator.api.serve", lambda *a: seen.extend(
-        t.name for t in threading.enumerate() if "/" in t.name))  # fmt: skip
+        t.name for t in set(threading.enumerate()) - before if "/" in t.name))  # fmt: skip
     monkeypatch.setattr("socket.gethostname", lambda: "node1")
     monkeypatch.setattr("georeg.compute.select_device",
                         type("D", (), {"is_gpu": gpu}))  # fmt: skip

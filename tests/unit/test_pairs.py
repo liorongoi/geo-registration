@@ -34,6 +34,9 @@ from georeg.pairs import (
     utm_crs,
 )
 
+# End-to-end runs: the coverage job runs these with compiled kernels (see ci.yml).
+pytestmark = pytest.mark.e2e
+
 BLOCK = synthetic_block(3, seed=1)
 H = BLOCK.true[0].height_off
 HEIGHTS = flat_heights(BLOCK.true[0])

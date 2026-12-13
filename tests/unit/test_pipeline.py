@@ -56,6 +56,9 @@ from georeg.qa.grade import Action, Grade, GradeInputs, grade
 from georeg.qa.report import MAX_FOLD_ERROR_PX
 from georeg.qa.verify import CheckBlocks
 
+# End-to-end runs: the coverage job runs these with compiled kernels (see ci.yml).
+pytestmark = pytest.mark.e2e
+
 MODEL = scene_model(scene=SMALL_SCENE)
 #: The vendor RPC is off by +3 lines and -2 samples: the run must find (-3, +2).
 BIASED = dataclasses.replace(MODEL, line_off=MODEL.line_off + 3.0, samp_off=MODEL.samp_off - 2.0)
