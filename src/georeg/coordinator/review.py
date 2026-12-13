@@ -223,6 +223,7 @@ def review(
         "unit": unit,
         "qa": store(qa_path),
         "grade": grade.get("grade") if isinstance(grade, dict) else grade,
+        "ce90_m": qa.get("ce90_m"),
         "before": {"image": job.get("image"), "rpc": rpc},
         "after": after,
         "ortho": job.get("ortho"),

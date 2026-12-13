@@ -970,8 +970,19 @@ dialog::backdrop {
 
 /* Finished work turns from the orange pointer to plain ink. */
 .job.done .bar i,
-.images li:has(.chip.succeeded) .bar i {
+.images li:has(.chip.succeeded, .result) .bar i {
   background: var(--ink);
+}
+
+.result {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.result .ce90 {
+  font-weight: 600;
 }
 
 /* ---------------------------------------------------------------- point editor */

@@ -24,7 +24,7 @@ export interface JobStatus {
   events: string[];
 }
 
-export type FileKind = "image" | "rpc" | "dem" | "gcp" | "other";
+export type FileKind = "raw" | "image" | "rpc" | "dem" | "gcp" | "other";
 
 export interface Entry {
   name: string;
@@ -303,6 +303,7 @@ export interface Review {
   unit: string; // the image, or <image>@<area>
   qa: string; // its QA JSON, stored
   grade: string | null;
+  ce90_m: number | null; // the graded CE90, metres
   before: { image: string; rpc: string | null }; // rpc: the supplier's sidecar, if given apart
   after: { image: string; rpc: string } | null; // null: graded D or F, nothing exported
   ortho: string | null;

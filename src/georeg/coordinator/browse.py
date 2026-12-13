@@ -18,12 +18,18 @@ from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
 #: The most entries one listing returns; a bigger folder says it was cut.
 MAX_ENTRIES: Final = 5000
 
-Kind = Literal["image", "rpc", "dem", "gcp", "other"]
+Kind = Literal["raw", "image", "rpc", "dem", "gcp", "other"]
 
 _IMAGE: Final = (".tif", ".tiff", ".ntf", ".nitf", ".jp2", ".j2k", ".vrt")
 _DEM: Final = (".dt0", ".dt1", ".dt2", ".gtx")
 #: The RPC sidecars a worker reads (georeg.jobs.registration._SIDECAR_ENDS).
 _RPC: Final = (".rpb", "_rpc.txt", ".rpc")
+#: Formats satellite images come in with their RPC inside: raw, never an orthophoto.
+_RAW: Final = (".ntf", ".nitf")
+
+
+def _is_rpc_xml(low: str) -> bool:
+    return low.startswith("rpc_") and low.endswith(".xml")
 
 
 class Entry(TypedDict):
@@ -44,7 +50,7 @@ class Listing(TypedDict):
 def kind(name: str) -> Kind:
     """What a file is likely to be, by its name alone (the screen's icons and filters)."""
     low = name.lower()
-    if low.endswith(_RPC) or (low.startswith("rpc_") and low.endswith(".xml")):
+    if low.endswith(_RPC) or _is_rpc_xml(low):
         return "rpc"
     if low.endswith(_DEM):
         return "dem"
@@ -53,6 +59,23 @@ def kind(name: str) -> Kind:
     if low.endswith(".csv"):
         return "gcp"
     return "other"
+
+
+def _kinds(names: list[str]) -> dict[str, Kind]:
+    """Each file's :func:`kind`, with the images of a folder told apart: ``raw`` for a
+    satellite image with its RPC (NITF, an RPC sidecar of its own name as GDAL reads it, or
+    a DIMAP folder's RPC_*.XML), so the orthophoto picker leaves them out. An image whose
+    RPC is inside a GeoTIFF cannot be told by its name and stays ``image``."""
+    kinds = {n: kind(n) for n in names}
+    lows = {n.lower() for n in names}
+    dimap = any(_is_rpc_xml(low) for low in lows)
+    for name, k in kinds.items():
+        low = name.lower()
+        stem = low.rsplit(".", 1)[0]
+        if k == "image" and (dimap or low.endswith(_RAW)
+                             or any(stem + end in lows for end in _RPC)):  # fmt: skip
+            kinds[name] = "raw"
+    return kinds
 
 
 def _inside(path: Path, base: Path) -> bool:
@@ -98,7 +121,7 @@ def list_folder(roots: StorageRoots, root: str, rel: str = "") -> Listing:
     for group in (folders, files):
         group.sort(key=lambda x: x["name"].casefold())
     return {"root": root, "path": rel, "folders": folders, "files": files,
-            "kinds": {f["name"]: kind(f["name"]) for f in files}, "cut": cut}  # fmt: skip
+            "kinds": _kinds([f["name"] for f in files]), "cut": cut}  # fmt: skip
 
 
 __all__ = ["MAX_ENTRIES", "Entry", "Listing", "kind", "list_folder"]

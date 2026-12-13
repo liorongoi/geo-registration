@@ -1,7 +1,7 @@
 // The queue and progress (SRS FR-PRG-001 to 004, FR-JOB-006): every job with its bar,
 // state, place in line, time taken and left, each image's step, and its controls.
 import { memo, useEffect, useState } from "react";
-import { api, ApiError, type ImageStatus, type JobStatus } from "../api";
+import { api, ApiError, reviewApi, type ImageStatus, type JobStatus, type Review } from "../api";
 import { duration, percent, remaining } from "../format";
 import { t, type Key } from "../i18n";
 import type { Feed, Sample } from "../useJobs";
@@ -89,6 +89,37 @@ interface JobProps {
   onReview: (jobId: string, unit: string) => void;
 }
 
+/** Finished images' results, fetched once per job and image (a result never changes). */
+const results = new Map<string, Promise<Review | null>>();
+
+/** A finished image's grade and CE90 (its QA JSON), in place of the "Succeeded" chip. */
+function Result({ jobId, unit }: { jobId: string; unit: string }) {
+  const [r, setR] = useState<Review | null>(null);
+  useEffect(() => {
+    const key = `${jobId}|${unit}`;
+    let got = results.get(key);
+    if (!got) {
+      got = reviewApi.get(jobId, unit).catch(() => {
+        results.delete(key); // a failed fetch is tried again next time, not kept
+        return null;
+      });
+      results.set(key, got);
+    }
+    let live = true;
+    void got.then((v) => live && setR(v));
+    return () => {
+      live = false;
+    };
+  }, [jobId, unit]);
+  if (!r?.grade) return <span className="chip succeeded">{t("state.succeeded")}</span>;
+  return (
+    <span className="result" title={t("queue.result")}>
+      <span className={`grade g${r.grade}`}>{r.grade}</span>
+      {r.ce90_m != null && <span className="ce90">{r.ce90_m.toFixed(2)} m</span>}
+    </span>
+  );
+}
+
 const Job = memo(function Job({ job, first, onError, onReview }: JobProps) {
   const [open, setOpen] = useState<boolean | null>(null);
   const showImages = open ?? (job.state === "running" || job.state === "paused");
@@ -160,7 +191,11 @@ const Job = memo(function Job({ job, first, onError, onReview }: JobProps) {
               <span className={`bar${i.state === "failed" ? " failed" : ""}`} aria-hidden="true">
                 <i style={{ width: percent(i.progress) }} />
               </span>
-              <span className={`chip ${i.state}`}>{t(`state.${i.state}` as Key)}</span>
+              {i.state === "succeeded" ? (
+                <Result jobId={job.job_id} unit={i.name} />
+              ) : (
+                <span className={`chip ${i.state}`}>{t(`state.${i.state}` as Key)}</span>
+              )}
               {i.state === "succeeded" ? (
                 <button
                   type="button"

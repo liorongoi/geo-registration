@@ -7,7 +7,7 @@ import { t, type Key } from "../i18n";
 export type Purpose = "images" | "ortho" | "dem" | "geoid" | "output" | "gcp" | "qa";
 
 const WANTS: Record<Purpose, { kinds: FileKind[]; many: boolean; folder: boolean }> = {
-  images: { kinds: ["image"], many: true, folder: false },
+  images: { kinds: ["raw", "image"], many: true, folder: false },
   ortho: { kinds: ["image"], many: false, folder: false },
   dem: { kinds: ["dem", "image"], many: true, folder: false },
   geoid: { kinds: ["dem", "image", "other"], many: false, folder: false },

@@ -123,7 +123,7 @@ def _qa(share: Path, job_id: str, unit: str, *, graded: bool) -> None:
     folder = share / "out" / job_id / unit
     folder.mkdir(parents=True)
     out = {"rpb": {"path": f"in:out/{job_id}/{unit}/{unit}.RPB"}, "clip": None} if graded else None
-    qa = {"image": unit, "grade": "B" if graded else "D", "rpc_out": out,
+    qa = {"image": unit, "grade": "B" if graded else "D", "ce90_m": 2.5, "rpc_out": out,
           "job": {"job_id": job_id, "image": "in:raw.tif", "ortho": "in:ortho.tif",
                   "dem": ["in:dem.tif"], "geoid": None, "area": None}}  # fmt: skip
     (folder / f"{unit}_qa.json").write_text(json.dumps(qa), encoding="utf-8")
@@ -145,7 +145,7 @@ def test_a_finished_images_review_through_the_api(share: Path) -> None:
     assert client.get(url, params={"unit": "other"}).status_code == 404
     _qa(share, job_id, "raw", graded=True)
     got = client.get(url, params={"unit": "raw"}).json()
-    assert got["grade"] == "B"
+    assert (got["grade"], got["ce90_m"]) == ("B", 2.5)
     assert got["before"] == {"image": "in:raw.tif", "rpc": None}
     assert got["after"] == {"image": "in:raw.tif", "rpc": f"in:out/{job_id}/raw/raw.RPB"}
     assert (got["ortho"], got["dem"]) == ("in:ortho.tif", ["in:dem.tif"])

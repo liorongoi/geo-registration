@@ -69,6 +69,21 @@ function Chosen(props: {
   );
 }
 
+const FOLDER_KEY = "georeg.folder";
+
+/** The folder last picked from for ``p``, or else for anything: where the browser opens
+ *  when the step has no file yet. */
+function lastFolder(p: Purpose): string | undefined {
+  return (
+    localStorage.getItem(`${FOLDER_KEY}.${p}`) ?? localStorage.getItem(FOLDER_KEY) ?? undefined
+  );
+}
+
+function keepFolder(p: Purpose, folder: string) {
+  localStorage.setItem(`${FOLDER_KEY}.${p}`, folder);
+  localStorage.setItem(FOLDER_KEY, folder);
+}
+
 export function MissionForm({ area, points, draft: d, aoi, setDraft, onSubmitted }: Props) {
   const [browsing, setBrowsing] = useState<Purpose | null>(null);
   const [state, setState] = useState<
@@ -81,6 +96,8 @@ export function MissionForm({ area, points, draft: d, aoi, setDraft, onSubmitted
   };
 
   const picked = (paths: string[]) => {
+    const first = paths[0];
+    if (browsing && first) keepFolder(browsing, browsing === "output" ? first : parent(first));
     if (browsing === "images") set({ images: [...new Set([...d.images, ...paths])] });
     if (browsing === "ortho") set({ ortho: paths[0] });
     if (browsing === "dem") set({ dem: [...new Set([...d.dem, ...paths])] });
@@ -95,8 +112,10 @@ export function MissionForm({ area, points, draft: d, aoi, setDraft, onSubmitted
       geoid: d.geoid,
       output: d.output,
     };
-    const near = nearby[p] ?? d.images[0];
-    return near ? (p === "output" && near === d.output ? near : parent(near)) : undefined;
+    const own = nearby[p];
+    if (own) return p === "output" ? own : parent(own);
+    const near = d.images[0];
+    return lastFolder(p) ?? (near ? parent(near) : undefined);
   };
 
   const submit = async () => {
@@ -267,7 +286,6 @@ export function MissionForm({ area, points, draft: d, aoi, setDraft, onSubmitted
                 id="vendor-ce90"
                 inputMode="decimal"
                 value={d.vendorCe90}
-                placeholder="5"
                 onChange={(e) => set({ vendorCe90: e.target.value })}
               />
               {t("vendor.unit")}

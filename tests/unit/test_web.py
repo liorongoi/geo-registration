@@ -185,7 +185,7 @@ def test_a_folder_lists_its_folders_and_files_by_stored_path(shared: Path) -> No
     assert [f["name"] for f in m1["files"]] == [
         "a.tif", "a_RPC.TXT", "b.TIF", "gcps.csv", "n32.dt1", "notes.txt"]  # fmt: skip
     assert m1["files"][0] == {"name": "a.tif", "path": "inputs:m1/a.tif", "size": 3}
-    assert m1["kinds"] == {"a.tif": "image", "a_RPC.TXT": "rpc", "b.TIF": "image",
+    assert m1["kinds"] == {"a.tif": "raw", "a_RPC.TXT": "rpc", "b.TIF": "image",
                            "gcps.csv": "gcp", "n32.dt1": "dem", "notes.txt": "other"}  # fmt: skip
     assert m1["cut"] is False
     assert str(shared) not in json.dumps(m1)  # stored paths only, never this machine's
@@ -271,3 +271,18 @@ def test_aois_are_saved_listed_and_removed_through_the_api() -> None:
     actions = [e.action for e in log.entries(10, None, None)]
     assert "aoi.add" in actions
     assert "aoi.remove" in actions
+
+
+@pytest.mark.parametrize(
+    ("names", "raw"),
+    [
+        (["s.NTF", "o.tif"], {"s.NTF"}),  # NITF carries its RPC
+        (["s.TIF", "s.RPB", "o.tif"], {"s.TIF"}),  # a sidecar of its own name
+        (["s.tif", "s_rpc.txt", "o.tif"], {"s.tif"}),
+        (["IMG_R1C1.JP2", "RPC_PHR1A.XML"], {"IMG_R1C1.JP2"}),  # a DIMAP folder
+        (["o.tif", "o2.tif"], set()),  # orthophotos
+    ],
+)
+def test_raw_images_are_told_from_georeferenced_ones(names: list[str], raw: set[str]) -> None:
+    kinds = browse._kinds(names)
+    assert {n for n, k in kinds.items() if k == "raw"} == raw
