@@ -106,7 +106,7 @@ describe("the workspace", () => {
     await user.click(within(dialog).getByRole("button", { name: "Add 2" }));
     expect(screen.getByRole("list", { name: "2 images" })).toHaveTextContent("a.tif×b.tif×");
 
-    await user.click(screen.getByRole("button", { name: "Run without one" }));
+    await user.click(screen.getByRole("button", { name: "Image to image" }));
     await user.type(screen.getByLabelText("Supplier CE90"), "4.5");
     expect(screen.getByText(/Still needed/).parentElement).toHaveTextContent(
       "DEM tiles · output folder",

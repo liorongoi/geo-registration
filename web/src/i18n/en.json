@@ -19,7 +19,7 @@
   "ortho.label": "Orthophoto",
   "choose": "Choose",
   "ortho.none": "No orthophoto: adjust the images to each other",
-  "ortho.none.short": "Run without one",
+  "ortho.none.short": "Image to image",
   "ortho.none.note": "Graded C at best, not checked against an orthophoto",
   "dem.label": "DEM",
   "dem.pick": "Choose tiles",
