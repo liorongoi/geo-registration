@@ -94,32 +94,38 @@ def list_folder(roots: StorageRoots, root: str, rel: str = "") -> Listing:
     base = roots.folder(root).resolve()
     if not folder.is_dir() or not _inside(folder, base):
         raise FileNotFoundError(f"no folder {root}:{rel}")
-    folders: list[Entry] = []
-    files: list[Entry] = []
-    cut = False
+    # Every name is read and sorted before the cut (Lior, 14 Dec 2026), so a big folder
+    # shows the same first entries each time; only those kept are looked at further (a
+    # file's size is a round trip on a share).
+    with os.scandir(folder) as found:
+        entries = sorted((e for e in found if not e.name.startswith(".")),
+                         key=lambda e: e.name.casefold())  # fmt: skip
+    dirs: list[os.DirEntry[str]] = []
+    plain: list[os.DirEntry[str]] = []
     prefix = f"{root}:{rel}/" if rel else f"{root}:"
-    with os.scandir(folder) as entries:
-        for e in entries:
-            if e.name.startswith("."):
+    for e in entries:
+        try:
+            stored = prefix + e.name
+            if normalize(stored) != stored:  # a name a stored path cannot carry
+                continue  # (such as a\b on Linux, stored as a/b): not offered
+            if e.is_symlink() and not _inside(Path(e.path), base):
                 continue
-            if len(folders) + len(files) >= MAX_ENTRIES:
-                cut = True
-                break
-            try:
-                stored = prefix + e.name
-                if normalize(stored) != stored:  # a name a stored path cannot carry
-                    continue  # (such as a\b on Linux, stored as a/b): not offered
-                if e.is_symlink() and not _inside(Path(e.path), base):
-                    continue
-                if e.is_dir():
-                    folders.append({"name": e.name, "path": stored, "size": 0})
-                elif e.is_file():
-                    size = e.stat().st_size
-                    files.append({"name": e.name, "path": stored, "size": size})
-            except (OSError, StorageError):  # or gone or unreadable while listed
-                continue
-    for group in (folders, files):
-        group.sort(key=lambda x: x["name"].casefold())
+            if e.is_dir():
+                dirs.append(e)
+            elif e.is_file():
+                plain.append(e)
+        except (OSError, StorageError):  # or gone or unreadable while listed
+            continue
+    # Folders first, as the screen shows them; then the files that fit.
+    folders: list[Entry] = [{"name": e.name, "path": prefix + e.name, "size": 0}
+                            for e in dirs[:MAX_ENTRIES]]  # fmt: skip
+    files: list[Entry] = []
+    for e in plain[: MAX_ENTRIES - len(folders)]:
+        try:
+            files.append({"name": e.name, "path": prefix + e.name, "size": e.stat().st_size})
+        except OSError:  # gone while listed
+            continue
+    cut = len(dirs) + len(plain) > MAX_ENTRIES
     return {"root": root, "path": rel, "folders": folders, "files": files,
             "kinds": _kinds([f["name"] for f in files]), "cut": cut}  # fmt: skip
 

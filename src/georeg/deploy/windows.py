@@ -8,6 +8,10 @@ password goes only to Windows. This step does what the MSI cannot:
   ``<data>\\secrets\\db.txt``, readable by SYSTEM, Administrators and the service account
   only), initialises PostgreSQL's data folder for it if there is none yet, and writes the
   coordinator service's configuration (``georeg serve`` with its workers in the process);
+  With sign-in (``ADCONFIG``, or a local administrator's password already set: see
+  :data:`ADMIN_HASH`) the coordinator can sit behind the site's NGINX on another server:
+  ``TRUSTEDPROXY`` names that server, the coordinator then listens on the network, and a
+  firewall rule lets that server alone reach its port;
 * **worker**: writes the worker service's configuration (``georeg worker``), against the
   coordinator's database, with the password file copied from the coordinator.
 
@@ -20,8 +24,11 @@ is the same command.
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import ipaddress
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -48,6 +55,10 @@ DB_NAME: Final = "postgres"
 PG_HOST: Final = "127.0.0.1"
 DEFAULT_PG_PORT: Final = 55433
 DEFAULT_ACCOUNT: Final = r"NT AUTHORITY\NetworkService"
+#: The Windows firewall rule that lets the named NGINX servers reach the coordinator.
+FIREWALL_RULE: Final = "georeg coordinator (from the site's NGINX)"
+#: A host name users reach the site by.
+_HOST_NAME: Final = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 
 SYSTEM: Final = "S-1-5-18"
 ADMINS: Final = "S-1-5-32-544"
@@ -101,6 +112,16 @@ class Layout:
         return self.data / "secrets" / "connections.key"
 
     @property
+    def ad_config(self) -> Path:
+        """The Active Directory settings the coordinator signs users in with."""
+        return self.data / "secrets" / "ad.json"
+
+    @property
+    def admin_hash(self) -> Path:
+        """The local administrator's password hash: ``georeg admin-password`` writes it."""
+        return self.data / "secrets" / "admin.hash"
+
+    @property
     def services(self) -> Path:
         return self.data / "services"
 
@@ -116,7 +137,10 @@ class Layout:
 @dataclass(frozen=True, slots=True)
 class Options:
     """The installer's choices. ``roots`` are ``NAME=FOLDER`` storage roots; ``dsn``
-    (worker only) names the coordinator's database as ``user@host:port/database``."""
+    (worker only) names the coordinator's database as ``user@host:port/database``.
+    Coordinator only: ``ad_config``, the Active Directory settings to copy in (sign-in);
+    ``public_hosts``, the names users reach the site by; ``proxies``, the addresses or
+    networks of the NGINX servers in front of it."""
 
     role: str = "coordinator"
     account: str = DEFAULT_ACCOUNT
@@ -128,6 +152,9 @@ class Options:
     #: Worker only: where the coordinator's password file was copied (an admin-only place);
     #: it is copied into the closed secrets folder. None: it is there already.
     password_source: Path | None = None
+    ad_config: Path | None = None
+    public_hosts: tuple[str, ...] = ()
+    proxies: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.role not in {"coordinator", "worker"}:
@@ -146,6 +173,23 @@ class Options:
                 raise ValueError(f"root {name} given twice")
         if not (0 < self.port < 65536 and 0 < self.pg_port < 65536):
             raise ValueError("ports must be between 1 and 65535")
+        for host in self.public_hosts:
+            if not _HOST_NAME.fullmatch(host):
+                raise ValueError(f"a public host is a host name, got {host!r}")
+        for proxy in self.proxies:
+            try:
+                ipaddress.ip_network(proxy, strict=False)
+            except ValueError:
+                raise ValueError(f"a trusted proxy is an address or a network such as "
+                                 f"10.0.0.0/24, got {proxy!r}") from None  # fmt: skip
+
+
+def listed(text: str) -> tuple[str, ...]:
+    """The installer's ``;``-separated items; ``none`` clears a choice the last install
+    made (the MSI keeps a property's last value when it is given none)."""
+    if text.strip(" ;").lower() == "none":
+        return ()
+    return tuple(r.strip() for r in text.split(";") if r.strip())
 
 
 Foreign = Callable[[list[Path], str], list[Path]]
@@ -197,9 +241,13 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
                  "-E", "UTF8", "--locale=C"])  # fmt: skip
         dsn = f"{DB_USER}@{PG_HOST}:{options.pg_port}/{DB_NAME}"
         load_or_create_key(layout.secret_key_file)
-        argv = ["serve", "--host", "127.0.0.1", "--port", str(options.port),
+        sign_in = _sign_in(layout, options)
+        host = "0.0.0.0" if options.proxies else "127.0.0.1"  # noqa: S104 (behind NGINX)
+        argv = ["serve", "--host", host, "--port", str(options.port),
                 "--workers", "auto", "--secret-key-file", str(layout.secret_key_file)
                 ] + ([] if options.basemap else ["--no-basemap"])  # fmt: skip
+        argv += sign_in
+        _firewall(options, run)
         service, depends = COORDINATOR, POSTGRES
     else:
         if options.password_source:  # into the closed folder, then checked
@@ -217,6 +265,44 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
     text = service_xml(layout, service, argv, depends)
     atomic_write(xml, lambda p: p.write_text(text, encoding="utf-8"))
     return [xml]
+
+
+def _sign_in(layout: Layout, options: Options) -> list[str]:
+    """The coordinator's sign-in arguments: the AD settings copied into the secrets folder
+    (and checked), the local administrator's hash where it may be set, the public names
+    and the trusted proxies. None without AD settings or an administrator's password."""
+    if options.ad_config is not None:
+        from georeg.coordinator.ldap import LdapSettings  # noqa: PLC0415 (sign-in only)
+
+        LdapSettings.read(options.ad_config)  # its form, before it replaces a good copy
+        given = options.ad_config
+        atomic_write(layout.ad_config, lambda p: shutil.copyfile(given, p))
+    ad = layout.ad_config.exists()
+    if not (ad or layout.admin_hash.exists()):
+        if options.proxies or options.public_hosts:
+            raise ValueError("TRUSTEDPROXY and PUBLICHOST need sign-in: give ADCONFIG, or "
+                             f"set the local administrator's password first "
+                             f"(georeg admin-password \"{layout.admin_hash}\")")  # fmt: skip
+        return []
+    argv = ["--admin-password-file", str(layout.admin_hash)]
+    if ad:
+        argv += ["--ad-config", str(layout.ad_config)]
+    for host in options.public_hosts:
+        argv += ["--public-host", host]
+    for proxy in options.proxies:
+        argv += ["--trusted-proxy", proxy]
+    return argv
+
+
+def _firewall(options: Options, run: Run) -> None:
+    """Let the named NGINX servers alone reach the coordinator's port; with none, no rule
+    (the coordinator then listens on this machine only)."""
+    with contextlib.suppress(subprocess.CalledProcessError):  # none yet
+        run(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={FIREWALL_RULE}"])
+    if options.proxies:
+        run(["netsh", "advfirewall", "firewall", "add", "rule", f"name={FIREWALL_RULE}",
+             "dir=in", "action=allow", "protocol=TCP", f"localport={options.port}",
+             f"remoteip={','.join(options.proxies)}"])  # fmt: skip
 
 
 def _walk(folder: Path) -> list[Path]:

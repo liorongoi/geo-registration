@@ -2,7 +2,7 @@ import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
-import type { JobStatus, Listing } from "./api";
+import type { JobStatus, Listing, Question } from "./api";
 
 // OpenLayers needs a real canvas; the map is checked in the browser, not here.
 vi.mock("./components/MapView", () => ({ MapView: () => null }));
@@ -49,6 +49,8 @@ const listings: Record<string, Listing> = {
 };
 
 let posted: unknown[] = [];
+let questions: Question[] = [];
+let answers: { url: string; body: unknown }[] = [];
 
 function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
   const url = new URL(input, "http://127.0.0.1");
@@ -59,6 +61,12 @@ function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
     const key = `${url.pathname.slice(9)}:${url.searchParams.get("path") ?? ""}`;
     return json(listings[key] ?? { detail: "no folder" }, listings[key] ? 200 : 404);
   }
+  if (url.pathname === "/questions") return json(questions);
+  if (url.pathname.includes("/questions/") && init?.method === "POST") {
+    answers.push({ url: url.pathname, body: JSON.parse(String(init.body)) });
+    questions = [];
+    return Promise.resolve(new Response(null, { status: 204 }));
+  }
   if (url.pathname === "/missions") {
     posted.push(JSON.parse(String(init?.body)));
     return json({ detail: ["inputs:m1/b.tif: no such file"] }, 422);
@@ -68,6 +76,8 @@ function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
 
 beforeEach(() => {
   posted = [];
+  questions = [];
+  answers = [];
   localStorage.clear();
   vi.stubGlobal("EventSource", FakeSource);
   vi.stubGlobal("fetch", vi.fn(fakeFetch));
@@ -182,5 +192,65 @@ describe("the workspace", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Live");
     act(() => FakeSource.last?.emit("unavailable", { detail: "x" }));
     expect(screen.getByRole("status")).toHaveTextContent("cannot be read");
+  });
+
+  it("asks the user what a job cannot decide, and sends the answer", async () => {
+    const user = userEvent.setup();
+    questions = [
+      {
+        id: "q1",
+        job_id: "0123456789abcdef",
+        owner: "dana",
+        image: "WV3_P001",
+        key: "bands",
+        text: "The image has 8 bands. Which bands should be matched?",
+        options: ["5,3,2", "3,2,1"],
+        suggestion: "5,3,2",
+        evidence: '{"bands": 8}',
+        free: true,
+        asked_at: Date.now() / 1000 - 60,
+        state: "open",
+        answer: "",
+        answered_by: "",
+      },
+    ];
+    render(<App />);
+    await user.type(screen.getByLabelText("Your name"), "dana");
+    const job: JobStatus = {
+      job_id: "0123456789abcdef",
+      owner: "dana",
+      state: "running",
+      submitted_at: Date.now() / 1000 - 90,
+      position: 0,
+      progress: 0.1,
+      images: [
+        {
+          name: "WV3_P001",
+          state: "needs-input",
+          stage: 0,
+          tasks_done: 0,
+          tasks_total: 2,
+          progress: 0,
+          message: "",
+        },
+      ],
+      events: [],
+    };
+    act(() => FakeSource.last?.emit("jobs", [job]));
+    const inbox = await screen.findByRole("region", { name: "Needs your input (1)" });
+    expect(inbox).toHaveTextContent("Which bands should be matched?");
+    expect(inbox).toHaveTextContent("bands8");
+    const card = screen.getByRole("listitem", { name: "dana 01234567" });
+    expect(card).toHaveTextContent("1 need your input");
+    await user.click(within(inbox).getByRole("button", { name: "5,3,2 suggested" }));
+    expect(answers).toEqual([
+      {
+        url: "/jobs/0123456789abcdef/questions/q1",
+        body: { answer: "5,3,2", by: "dana" },
+      },
+    ]);
+    await vi.waitFor(() =>
+      expect(screen.queryByRole("region", { name: /Needs your input/ })).toBeNull(),
+    );
   });
 });

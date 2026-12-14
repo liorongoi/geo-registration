@@ -43,7 +43,7 @@ _PAIR: Final = "pair_{}.npz"
 _LEFT: Final = "left_to_{}"
 _GOOD: Final = frozenset("ABC")
 #: Changed whenever what the block cache holds changes.
-_CACHE_FORMAT: Final = b"block cache 3\0"
+_CACHE_FORMAT: Final = b"block cache 4\0"
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,12 +93,13 @@ def keep_member(
 
 
 def clear_member(work: Path) -> None:
-    """Remove the image's part of the block (an earlier try's), and its own report."""
+    """Remove the image's part of the block (an earlier try's), and its own report. The
+    pairs it left to others stay left until it matches them itself: a partner registering
+    meanwhile still matches them (if both do, the block takes the pair once)."""
     for name in (OWN_REPORT, _META, _CONTROL, _VENDOR):
         (work / name).unlink(missing_ok=True)
-    for pattern in (_PAIR, _LEFT):
-        for old in work.glob(pattern.format("*")):
-            old.unlink()
+    for old in work.glob(_PAIR.format("*")):
+        old.unlink()
 
 
 def leave_pair(work: Path, other: str) -> None:
@@ -113,9 +114,10 @@ def left_to(work: Path, other: str) -> bool:
 
 
 def keep_pair(work: Path, other: str, ties: PairTies) -> None:
-    """Keep the tie points between the image and ``other``."""
+    """Keep the tie points between the image and ``other``: no longer left to ``other``."""
     columns = {f.name: getattr(ties, f.name) for f in fields(PairTies)}
     atomic_write(work / _PAIR.format(other), lambda p: save_columns(p, columns))
+    (work / _LEFT.format(other)).unlink(missing_ok=True)
 
 
 def member(name: str, work: Path) -> Member | None:
@@ -178,8 +180,15 @@ def solve(block: Sequence[Member], *, huber_px: float) -> JointResult | None:
     """The joint adjustment of ``block``; None when no two of its images are tied (each
     image's own fit is then the answer). ValueError when the block cannot be solved."""
     index = {m.name: k for k, m in enumerate(block)}
-    pairs = [(index[m.name], index[o], t) for m in block for o, t in m.pairs.items()
-             if o in index and t.count]  # fmt: skip
+    # Each pair once: both its images can hold it (one matched it after the other's band
+    # answer, then the other's register task was tried again and matched it too).
+    pairs: list[tuple[int, int, PairTies]] = []
+    seen: set[frozenset[str]] = set()
+    for m in block:
+        for o, t in m.pairs.items():
+            if o in index and t.count and (key := frozenset((m.name, o))) not in seen:
+                seen.add(key)
+                pairs.append((index[m.name], index[o], t))
     if not pairs:
         return None
     sigma = float(np.median([m.height_sigma_m for m in block]))

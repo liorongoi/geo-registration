@@ -433,7 +433,8 @@ class MissionTasks:
                         if grid is None:
                             continue
                         keep_pair(work, other.name, match_pair(me, them, heights, grid, route))
-                except UnknownBandsError:  # it asks the user, then matches the pair itself
+                except BandError:  # it asks the user (again, for an answer it cannot use),
+                    # then matches the pair itself
                     leave_pair(work, other.name)
                     self.orchestrator.log(job_id, f"{img.name}: the tie points with "
                                           f"{other.name} wait for its band answer")  # fmt: skip
@@ -444,7 +445,8 @@ class MissionTasks:
 
     def _band_of(self, job_id: str, image: str, src: DatasetReader) -> Band:
         """The band to match of the job's ``image``: from its file and metadata, or else
-        from the user's answer, if it was asked (raises UnknownBandsError if not yet)."""
+        from the user's answer, if it was asked (raises BandError if not yet, or if the
+        answer cannot be used: the image asks again)."""
         meta = read_metadata(src)
         try:
             return image_band(src.count, meta)
@@ -452,7 +454,11 @@ class MissionTasks:
             told = self.orchestrator.answers(job_id, image).get(BANDS)
             if told is None:
                 raise
-            return image_band(src.count, meta, parse_band(told))
+            try:
+                override = parse_band(told)
+            except ValueError:
+                raise UnknownBandsError(src.count) from None
+            return image_band(src.count, meta, override)
 
     # ---------------------------------------------------------------------------- adjust
 
