@@ -570,7 +570,9 @@ def _gate_parsers(sub: Any) -> None:
     run.add_argument("--output", type=Path, help="and the folder its output root names")
     run.add_argument("--url", default="http://127.0.0.1:8000", help="the coordinator's API")
     run.add_argument("--poll", type=float, default=1.0, metavar="S")
-    run.add_argument("--report", type=Path, help="also write the report (JSON) here")
+    run.add_argument(
+        "--report", type=Path, help="write the report (JSON) here, and print only its totals"
+    )
     run.add_argument("--summary", type=Path, help="and append its totals (Markdown) here")
     run.set_defaults(fn=cmd_gate_run)
 
@@ -583,7 +585,7 @@ def cmd_gate_make(args: argparse.Namespace) -> int:
 
 
 def cmd_gate_run(args: argparse.Namespace) -> int:
-    from georeg.gate import check, follow, http, summary  # noqa: PLC0415
+    from georeg.gate import EARLY_SLACK_S, check, follow, http, summary  # noqa: PLC0415
     from georeg.jobs.mission import Mission  # noqa: PLC0415
 
     folder: Path | None = args.folder
@@ -596,15 +598,19 @@ def cmd_gate_run(args: argparse.Namespace) -> int:
             raise ValueError("give a folder 'gate make' wrote, or --mission and --output")
         mission, output, truth = args.mission, args.output, None
     body = json.loads(mission.read_text())
-    target = Mission.model_validate(body).target_ce90_m
-    report = check(follow(http(args.url), body, poll_s=args.poll), output, truth, target)
+    m = Mission.model_validate(body)
+    job = follow(http(args.url), body, poll_s=args.poll, output=output if m.joint else None)
+    slack = EARLY_SLACK_S + args.poll  # an early export is seen at the next poll
+    report = check(job, output, truth, m.target_ce90_m, joint=m.joint, slack_s=slack)
     text = json.dumps(report, indent=1)
-    if args.report is not None:
-        args.report.write_text(text)
     if args.summary is not None:  # appended: a CI summary page gathers several steps
         with args.summary.open("a", encoding="utf-8") as f:
             f.write(summary(report))
-    print(text)
+    if args.report is not None:  # the whole report there, its totals here
+        args.report.write_text(text)
+        print(summary(report))
+    else:
+        print(text)
     return 0 if report["passed"] else 2
 
 

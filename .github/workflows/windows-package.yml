@@ -145,7 +145,7 @@ jobs:
         if: ${{ env.GATE != '' }}
         run: |
           uv run --no-dev georeg gate run $env:GATE --url http://127.0.0.1:8000 `
-            --report "$env:RUNNER_TEMP\gate-report.json" --summary $env:GITHUB_STEP_SUMMARY | Out-Null
+            --report "$env:RUNNER_TEMP\gate-report.json" --summary $env:GITHUB_STEP_SUMMARY
           if ($LASTEXITCODE -ne 0) { throw "the gate failed or did not finish ($LASTEXITCODE)" }
       - name: Uninstall
         run: |

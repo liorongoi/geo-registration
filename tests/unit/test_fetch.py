@@ -112,7 +112,8 @@ def test_stale_cached_file_is_downloaded_again(tmp_path: Path) -> None:
     m = _manifest()
     [res] = fx.fetch_manifest(m, tmp_path, client=Server().client())
     st = res.path.stat()
-    res.path.write_bytes(b"x" + PAYLOAD[1:])  # same size, new mtime
+    # same size, new mtime; the first byte flipped (PAYLOAD is random: it may start with any)
+    res.path.write_bytes(bytes([PAYLOAD[0] ^ 0xFF]) + PAYLOAD[1:])
     # The rewrite can land in the same mtime tick (seen on macOS), and a file system may keep
     # whole seconds only (the Mac runner's): move it on by more than one.
     os.utime(res.path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))

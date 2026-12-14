@@ -81,7 +81,7 @@ jobs:
       - name: Run the mission through the API
         run: |
           uv run georeg gate run "$GATE" --url http://127.0.0.1:8700 \
-            --report "$RUNNER_TEMP/gate-report.json" --summary "$GITHUB_STEP_SUMMARY" > /dev/null
+            --report "$RUNNER_TEMP/gate-report.json" --summary "$GITHUB_STEP_SUMMARY"
       - name: Stop the coordinator
         if: always()
         run: |

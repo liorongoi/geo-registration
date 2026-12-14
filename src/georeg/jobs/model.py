@@ -21,6 +21,9 @@ MAX_STAGES = 32
 MAX_TASKS = 100_000
 #: Largest payload a job carries, in bytes of UTF-8 (a 10,000-image mission is about 3 MB).
 MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
+#: A joint mission's early export of an image (its provisional RPC and QA JSON), in the
+#: image's output folder until its final export replaces it.
+PROVISIONAL = "provisional"
 
 
 class Resource(StrEnum):

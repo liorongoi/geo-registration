@@ -72,7 +72,7 @@ from georeg.jobs.mission import (
     MissionImage,
     OrthoExport,
 )
-from georeg.jobs.model import MAX_OPTIONS, Ask, Lease, Resource
+from georeg.jobs.model import MAX_OPTIONS, PROVISIONAL, Ask, Lease, Resource
 from georeg.jobs.orchestrator import Orchestrator
 from georeg.jobs.storage import StorageRoots
 from georeg.jobs.worker import Handler, NeedsAnswerError, PermanentTaskError, TaskContext
@@ -121,8 +121,6 @@ _log = logging.getLogger(__name__)
 #: The ends of sidecar names GDAL reads an RPC from: .RPB, _RPC.TXT, KOMPSAT and EROS .RPC
 #: (other .txt files, such as Maxar's README, are not RPCs).
 _SIDECAR_ENDS: Final = (".rpb", "_rpc.txt", ".rpc")
-#: An image's provisional export, inside its output folder.
-PROVISIONAL: Final = "provisional"
 _WORK: Final = ".work"
 #: Where the job's joint adjustment is kept, in the work folder (no image is named so: an
 #: image's name starts with a letter, a digit or "_").
