@@ -58,6 +58,14 @@ def _describe(saved: SavedConnection) -> dict[str, object]:
             "url": redact(saved.source.connection.url)}  # fmt: skip
 
 
+def user_view(kept: Kept) -> dict[str, Any]:
+    """A saved connection as a user who is not an administrator sees it: no address, no
+    sign-in."""
+    return {"id": kept.id, "name": kept.body["name"],
+            "kind": kept.body["source"]["layer"]["kind"],
+            "terms_acknowledged": kept.terms_acknowledged_by is not None}  # fmt: skip
+
+
 def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
     app: FastAPI,
     store: ConnectionStore,
@@ -91,9 +99,7 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
     def connection_list(request: Request) -> list[dict[str, Any]]:
         if is_admin(request):
             return [public_view(k) for k in store.all()]
-        return [{"id": k.id, "name": k.body["name"], "kind": k.body["source"]["layer"]["kind"],
-                 "terms_acknowledged": k.terms_acknowledged_by is not None}
-                for k in store.all()]  # fmt: skip
+        return [user_view(k) for k in store.all()]
 
     @app.post("/connections", status_code=status.HTTP_201_CREATED)
     def connection_add(body: SavedConnection, request: Request) -> dict[str, Any]:

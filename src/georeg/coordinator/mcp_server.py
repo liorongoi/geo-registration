@@ -49,6 +49,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 import georeg
 from georeg.audit import AuditLog, Outcome
 from georeg.coordinator.auth import User
+from georeg.coordinator.mcp_jobs import SCOPE_USER, JobSources, add_job_tools, token_of
 from georeg.coordinator.review import load_qa
 from georeg.coordinator.tokens import McpToken, TokenIn, Tokens
 from georeg.jobs.mission import Mission, StoredPath
@@ -71,7 +72,6 @@ from georeg.transforms import (
 PATH: Final = "/mcp"
 #: The most bytes one request body may hold: 10,000 points with room to spare.
 MAX_BODY: Final = 2_000_000
-_SCOPE_USER: Final = "mcp_token"
 
 
 class _In(BaseModel):
@@ -278,9 +278,7 @@ def camera_for(ref: ImageRef, token: McpToken, s: Sources) -> tuple[Camera, RpcU
         raise TransformError("the image or its RPC cannot be read") from None
 
 
-def _token(ctx: Context) -> McpToken:
-    token: McpToken = ctx.request_context.request.scope[_SCOPE_USER]  # type: ignore[union-attr]
-    return token
+_token = token_of
 
 
 _REF_KEYS: Final = frozenset(ImageRef.model_fields)
@@ -296,6 +294,13 @@ def _error_text(result: Any) -> str | None:
     content = result.get("content") or [{}]
     text = content[0].get("text", "error") if isinstance(content[0], dict) else "error"
     return str(text).removeprefix("Error executing tool ")[:200]
+
+
+def _subject(args: dict[str, Any], image: object) -> dict[str, Any]:
+    """What a tool call names, for the audit log: the image, the job or the path."""
+    found = {k: v for k, v in image.items() if k in _REF_KEYS} if isinstance(image, dict) else {}
+    found |= {k: args[k][:300] for k in ("job_id", "path") if isinstance(args.get(k), str)}
+    return found
 
 
 def _call_audit(log: AuditLog) -> Callable[..., Any]:
@@ -325,11 +330,10 @@ def _call_audit(log: AuditLog) -> Callable[..., Any]:
             args = args if isinstance(args, dict) else {}
             image = args.get("image")
             points = args.get("points")
-            token: McpToken = ctx.request.scope[_SCOPE_USER]  # type: ignore[union-attr]
+            token: McpToken = ctx.request.scope[SCOPE_USER]  # type: ignore[union-attr]
             await run_in_threadpool(
                 log.record, token.owner, f"mcp.{str(params.get('name'))[:60]}", outcome,
-                subject={k: v for k, v in image.items() if k in _REF_KEYS}
-                if isinstance(image, dict) else {},
+                subject=_subject(args, image),
                 detail={"agent": token.name, "grant": token.id,
                         "points": len(points) if isinstance(points, list) else 0,
                         **({"error": why} if why else {})},
@@ -361,8 +365,8 @@ def _refusing[T](fn: Callable[[], T]) -> T:
         raise ToolError(str(exc)) from None
 
 
-def build_server(s: Sources, log: AuditLog) -> MCPServer:
-    """The MCP server and its tools."""
+def build_server(s: Sources, log: AuditLog, jobs: JobSources | None = None) -> MCPServer:
+    """The MCP server: the point transforms, and with ``jobs`` the job tools."""
     server: MCPServer = MCPServer(
         "georeg",
         title="georeg geo-registration",
@@ -371,7 +375,8 @@ def build_server(s: Sources, log: AuditLog) -> MCPServer:
             "Point transforms through satellite images' RPCs. Name an image by job and "
             "unit (its corrected RPC) or by path (its supplier's RPC). Heights are in the "
             "vertical datum you name; call height_datums for the list. Leave a height out "
-            "to use the terrain."
+            "to use the terrain. Jobs: list_folder_contents and image_info to find images, "
+            "submit_job, job_status, job_results and fetch_result for the files."
         ),
     )
     read_only = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
@@ -434,6 +439,8 @@ def build_server(s: Sources, log: AuditLog) -> MCPServer:
 
         return _refusing(run)
 
+    if jobs is not None:
+        add_job_tools(server, jobs)
     return server
 
 
@@ -490,7 +497,7 @@ class _Gate:
                                     headers={"WWW-Authenticate": "Bearer"})  # fmt: skip
             await response(scope, receive, send)
             return
-        scope[_SCOPE_USER] = token
+        scope[SCOPE_USER] = token
         await self.app(scope, receive, send)
 
 

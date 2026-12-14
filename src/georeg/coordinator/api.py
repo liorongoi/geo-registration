@@ -53,8 +53,9 @@ from georeg.connectors.vault import Vault
 from georeg.coordinator import chips, gcp_files, review
 from georeg.coordinator.auth import COOKIE, MAX_S, Sessions, Throttle, User
 from georeg.coordinator.browse import list_folder
-from georeg.coordinator.connections import mount_connections
+from georeg.coordinator.connections import mount_connections, user_view
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
+from georeg.coordinator.mcp_jobs import JobSources, RefusedError
 from georeg.coordinator.mcp_server import PATH as MCP_PATH
 from georeg.coordinator.mcp_server import Sources, build_server, mount_mcp, mount_tokens
 from georeg.coordinator.tokens import McpToken, MemoryTokenStore, Tokens, TokenStore
@@ -1182,7 +1183,21 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     sources = Sources(orchestrator, roots, heights or HeightShare(None, roots, None),
                       sees_job=sees_job, may_read=token_reads)  # fmt: skip
-    mount_mcp(app, build_server(sources, log), issued, allow=mcp_allow,
+
+    def mcp_submit(token: McpToken, mission: Mission) -> str:
+        """Queue an agent's mission as the API queues the user's (queue_mission)."""
+        if access is not None and (path := foreign(token.owner, *mission.inputs())):
+            raise RefusedError(f"no file {path}")
+        try:
+            return queue_mission(mission)
+        except MissionRefusedError as exc:
+            why = exc.detail if isinstance(exc.detail, str) else "; ".join(exc.detail)
+            raise RefusedError(why) from None
+
+    job_sources = JobSources(orchestrator, roots, sees_job=sees_job, may_read=token_reads,
+                      submit=mcp_submit,
+                      connections=lambda: [user_view(k) for k in links.all()])  # fmt: skip
+    mount_mcp(app, build_server(sources, log, job_sources), issued, allow=mcp_allow,
               proxies=access.proxies if access else ())  # fmt: skip
 
     mount_web(app, basemaps=basemaps)
