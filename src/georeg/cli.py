@@ -384,7 +384,6 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
     from georeg.jobs.nodes import (  # noqa: PLC0415
         MemoryNodeStore,
         PostgresNodeStore,
-        stamped,
     )
     from georeg.settings import MemorySettings, PostgresSettings, SettingsStore  # noqa: PLC0415
     from georeg.watch import PostgresWatchStore, WatchStore  # noqa: PLC0415
@@ -452,7 +451,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
         if args.workers is not None:  # the engine loads into this process
             resources = args.workers or _local_resources()
             stop, _ = _start_workers(orchestrator, roots, resources, socket.gethostname(), audit,
-                                     send=stamped(nodes))  # fmt: skip
+                                     send=nodes.report)  # fmt: skip
         serve(orchestrator, args.host, args.port, roots, settings=settings, library=library,
               audit=audit, basemaps=not args.no_basemap, aois=aois,
               access=access, connections=connections, watch=watch, tokens=tokens,
@@ -503,10 +502,10 @@ def cmd_worker(args: argparse.Namespace) -> int:
         if args.dsn is None:
             raise ValueError("give --coordinator (another machine's queue) or --dsn")
         from georeg.audit import PostgresAuditLog  # noqa: PLC0415
-        from georeg.jobs.nodes import PostgresNodeStore, stamped  # noqa: PLC0415
+        from georeg.jobs.nodes import PostgresNodeStore  # noqa: PLC0415
 
         queue, audit = _queue(args), _pg_store(args, PostgresAuditLog, "audit log")
-        send = stamped(_pg_store(args, PostgresNodeStore, "worker machines"))
+        send = _pg_store(args, PostgresNodeStore, "worker machines").report
     stop, threads = _start_workers(queue, roots, resources, args.name, audit, send=send)
     print(f"worker {args.name}: running {', '.join(resources)} tasks; Ctrl+C stops",
           file=sys.stderr)  # fmt: skip

@@ -37,7 +37,6 @@ import os
 import re
 import ssl
 import threading
-import time
 from collections.abc import Callable, Mapping
 from concurrent import futures
 from pathlib import Path
@@ -165,10 +164,9 @@ class WorkerService:
         check: Callable[[str | None], str | None],
         audit: AuditLog,
         nodes: NodeStore | None = None,
-        clock: Callable[[], float] = time.time,
     ) -> None:
         self.queue, self._check, self.audit = queue, check, audit
-        self.nodes, self._clock = nodes or MemoryNodeStore(), clock
+        self.nodes = nodes or MemoryNodeStore()
 
     # Each method takes the request's JSON object and the caller's machine.
 
@@ -254,7 +252,7 @@ class WorkerService:
             raise _MalformedError(str(exc)) from None
         if report.machine != machine:
             raise _not_theirs(machine, report.machine)
-        self.nodes.report(report, self._clock())
+        self.nodes.report(report)
         return None
 
     def _call(self, method: Callable[[str, Mapping[str, Any]], object],

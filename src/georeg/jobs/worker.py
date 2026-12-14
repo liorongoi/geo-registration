@@ -185,8 +185,7 @@ class Worker:
             self._settle(ctx, partial(self.orchestrator.fail, error=missing))
             self._audit_failure(lease, missing, retry=True)
             return True
-        self._beat_for(ctx)
-        started = time.monotonic()
+        self._beat_for(ctx)  # the task's start, for its time
         outcome: Callable[[Lease], object]
         error: str | None = None
         retry = True  # whether the queue tries the task again
@@ -194,7 +193,7 @@ class Worker:
         try:
             handler(ctx)
             outcome = self.orchestrator.complete
-            self.speeds.add(lease.kind, time.monotonic() - started)
+            self.speeds.add(lease.kind, time.monotonic() - self._started)
         except NeedsAnswerError as exc:  # not a failure: the image waits for the user
             outcome = partial(self.orchestrator.ask, ask=exc.ask)
             asked = exc.ask.key

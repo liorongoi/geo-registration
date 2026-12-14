@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from georeg.audit import AuditLog
 from georeg.coordinator.tokens import _digest
+from georeg.jobs.nodes import MACHINE
 
 if TYPE_CHECKING:
     import pg8000.native
@@ -39,9 +40,7 @@ MAX_TOKENS: Final = 1000
 #: worker's heartbeats do not each read the database, and a removed token stops working
 #: within this time.
 CHECK_CACHE_S: Final = 30.0
-#: A machine's name, as workers are named after it (``<machine>/gpu``, ``<machine>/cpu``).
-MACHINE = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$"  # pydantic's pattern; checked with fullmatch
-_MACHINE: Final = re.compile(MACHINE)
+_MACHINE: Final = re.compile(MACHINE)  # the name its workers report under (georeg.jobs.nodes)
 
 
 class WorkerTokenIn(BaseModel):

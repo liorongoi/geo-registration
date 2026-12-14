@@ -18,11 +18,11 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import functools
 import json
 import logging
 import math
 import os
-import platform
 import re
 import shutil
 import sys
@@ -131,7 +131,6 @@ class NodeReport:
         for k, mb in self.disk_free_mb.items():
             if not _NAME.fullmatch(k) or not _whole(mb):
                 raise ValueError(f"a report's free disk on {k!r} is not a whole number of MiB")
-        object.__setattr__(self, "workers", tuple(self.workers))
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -165,8 +164,8 @@ class Node:
 
 
 class NodeStore(Protocol):
-    def report(self, report: NodeReport, now: float) -> None:
-        """Keep ``report`` as its machine's latest, seen at ``now``."""
+    def report(self, report: NodeReport) -> None:
+        """Keep ``report`` as its machine's latest, seen now by the coordinator's clock."""
         ...
 
     def nodes(self) -> list[Node]:
@@ -179,13 +178,14 @@ class NodeStore(Protocol):
 
 
 class MemoryNodeStore:
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
         self._nodes: dict[str, Node] = {}
+        self._clock = clock
         self._lock = threading.Lock()
 
-    def report(self, report: NodeReport, now: float) -> None:
+    def report(self, report: NodeReport) -> None:
         with self._lock:
-            self._nodes[report.machine] = Node(report, now)
+            self._nodes[report.machine] = Node(report, self._clock())
 
     def nodes(self) -> list[Node]:
         with self._lock:
@@ -210,10 +210,12 @@ class PostgresNodeStore:
 
         self._t = PgTable(connect, schema, "nodes", (_TABLE,))
 
-    def report(self, report: NodeReport, now: float) -> None:
-        self._t.run("INSERT INTO {t} (machine, seen_at, body) VALUES (:m, :s, CAST(:b AS jsonb)) "
+    def report(self, report: NodeReport) -> None:
+        # The database's clock: the same for every coordinator.
+        self._t.run("INSERT INTO {t} (machine, seen_at, body) VALUES (:m, "
+                    "extract(epoch FROM clock_timestamp()), CAST(:b AS jsonb)) "
                     "ON CONFLICT (machine) DO UPDATE SET seen_at = EXCLUDED.seen_at, "
-                    "body = EXCLUDED.body", m=report.machine, s=now,
+                    "body = EXCLUDED.body", m=report.machine,
                     b=json.dumps(report.to_json()))  # fmt: skip
 
     def nodes(self) -> list[Node]:
@@ -293,13 +295,14 @@ def _windows_ram() -> tuple[int | None, int | None]:  # pragma: no cover (Window
 
 
 def gpu_mb() -> tuple[str, int | None, int | None]:
-    """The GPU's name, its memory and the memory in use, in MiB, when this process has
-    loaded PyTorch (a worker has); ("", None, None) without a GPU."""
+    """The GPU's name, its memory and the memory in use, in MiB, once this process uses
+    the GPU (never starting CUDA itself, which would take GPU memory); ("", None, None)
+    without one."""
     torch = sys.modules.get("torch")
     if torch is None:
         return "", None, None
     try:
-        if torch.cuda.is_available():
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
             free, total = torch.cuda.mem_get_info()
             return str(torch.cuda.get_device_name()), total // _MB, (total - free) // _MB
         if torch.backends.mps.is_available():
@@ -329,17 +332,24 @@ def gather(
     speeds: Speeds,
 ) -> NodeReport:
     """This machine's report now."""
+    cpu, threads, budget = _fixed()
+    gpu, gpu_total, gpu_used = gpu_mb()
+    total, available = ram_mb()
+    return NodeReport(machine, georeg.__version__, cpu, threads, gpu[:200], gpu_total, gpu_used,
+                      total, available, budget, disk_free_mb(roots),
+                      tuple(w.state() for w in workers), speeds.snapshot())  # fmt: skip
+
+
+@functools.cache
+def _fixed() -> tuple[str, int, int | None]:
+    """What does not change while the process runs: the CPU, the worker's threads and its
+    RAM budget (MiB), read once (the CPU's name takes a subprocess on a Mac)."""
     from georeg.compute.device import cpu_model  # noqa: PLC0415 (loads torch)
     from georeg.compute.limits import detect_limits  # noqa: PLC0415
 
     limits = detect_limits()
-    gpu, gpu_total, gpu_used = gpu_mb()
-    total, available = ram_mb()
     budget = None if limits.memory_bytes is None else limits.memory_bytes // _MB
-    return NodeReport(machine, georeg.__version__, cpu_model()[:200] or platform.machine(),
-                      limits.threads, gpu[:200], gpu_total, gpu_used, total, available, budget,
-                      disk_free_mb(roots), tuple(w.state() for w in workers),
-                      speeds.snapshot())  # fmt: skip
+    return cpu_model()[:200], limits.threads, budget
 
 
 class Reporter:
@@ -378,13 +388,6 @@ class Reporter:
         return t
 
 
-def stamped(
-    store: NodeStore, clock: Callable[[], float] = time.time
-) -> Callable[[NodeReport], None]:
-    """A sender for a machine on the coordinator's database: into ``store``, now."""
-    return lambda report: store.report(report, clock())
-
-
 __all__ = ["MACHINE", "MAX_TEXT", "OFFLINE_S", "REPORT_S", "MemoryNodeStore", "Node",
            "NodeReport", "NodeStore", "PostgresNodeStore", "Reporter", "Speeds", "WorkerState",
-           "disk_free_mb", "gather", "gpu_mb", "ram_mb", "stamped"]  # fmt: skip
+           "disk_free_mb", "gather", "gpu_mb", "ram_mb"]  # fmt: skip

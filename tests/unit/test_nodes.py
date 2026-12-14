@@ -31,7 +31,6 @@ from georeg.jobs.nodes import (
     Speeds,
     WorkerState,
     gather,
-    stamped,
 )
 from georeg.jobs.remote import RemoteError, RemoteQueue, WorkerService, serve_workers
 from georeg.jobs.storage import StorageRoots
@@ -144,9 +143,9 @@ def test_the_reporter_sends_until_stopped_and_survives_failures() -> None:
     assert sent[0].machine == "m"
 
 
-def test_stamped_reports_carry_the_coordinators_time() -> None:
-    store = MemoryNodeStore()
-    stamped(store, clock=lambda: 42.0)(NodeReport("m", "1", "cpu", 4))
+def test_reports_carry_the_coordinators_time() -> None:
+    store = MemoryNodeStore(clock=lambda: 42.0)
+    store.report(NodeReport("m", "1", "cpu", 4))
     assert store.nodes()[0].seen_at == 42.0
 
 
@@ -157,9 +156,8 @@ def test_a_node_is_off_line_once_unheard_of() -> None:
 
 
 def test_reports_through_the_coordinator_are_held_to_the_tokens_machine() -> None:
-    store = MemoryNodeStore()
-    service = WorkerService(MemoryOrchestrator(), lambda t: t, NullAuditLog(), store,
-                            clock=lambda: 7.0)  # fmt: skip
+    store = MemoryNodeStore(clock=lambda: 7.0)
+    service = WorkerService(MemoryOrchestrator(), lambda t: t, NullAuditLog(), store)
     server, port = serve_workers(service, "127.0.0.1:0", threads=2)
     try:
         remote = RemoteQueue(f"http://127.0.0.1:{port}", "vm-01")
@@ -174,8 +172,8 @@ def test_reports_through_the_coordinator_are_held_to_the_tokens_machine() -> Non
 
 
 def test_administrators_see_and_forget_machines() -> None:
-    audit, store = MemoryAuditLog(), MemoryNodeStore()
-    store.report(NodeReport("vm-01", "1", "cpu", 8), 1.0)
+    audit, store = MemoryAuditLog(), MemoryNodeStore(clock=lambda: 1.0)
+    store.report(NodeReport("vm-01", "1", "cpu", 8))
     client = TestClient(api.create_app(MemoryOrchestrator(), audit=audit, nodes=store),
                         base_url="http://127.0.0.1:8000")  # fmt: skip
     [node] = client.get("/admin/nodes").json()
