@@ -49,8 +49,8 @@ from georeg.jobs import (
 )
 from georeg.jobs import joint as joint_mod
 from georeg.jobs import mission as mission_mod
-from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission
-from georeg.jobs.model import Lease
+from georeg.jobs.mission import ADJUST, EXPORT, MATCH, REGISTER, Mission
+from georeg.jobs.model import MAX_IMAGES, MAX_TASKS, Lease
 from georeg.jobs.registration import MissionTasks, _device, bands_question, native_rpc
 from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
 from georeg.pairs import PairTies
@@ -371,6 +371,70 @@ def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path, tmp_path: P
                                                               "side_report.pdf"]  # fmt: skip
     _assert_corrected(out / "side" / "side.RPB", share)
     assert any("eo: graded A, CE90" in e and "(cpu route, sift)" in e for e in status.events)
+
+
+def test_images_are_matched_in_tile_batches_when_the_coordinator_asks() -> None:
+    m = Mission.model_validate(_mission(match_batches=4))
+    stages = m.job_spec().images[0].stages
+    assert [(s.kind, s.tasks) for s in stages] == [(MATCH, 4), (REGISTER, 1), (EXPORT, 1)]
+    assert stages[0].resource is stages[1].resource is Resource.GPU_PREFERRED
+    # Not split: no orthophoto, an AOI, or a fit to the GCPs alone.
+    for kw in ({"ortho": None, "images": [{"path": "inputs:a.tif"}, {"path": "inputs:b.tif"}]},
+               {"aoi": {"areas": [_area("a", 35.2, 31.7, 35.3, 31.8)]}},
+               {"gcps": {"path": "inputs:g.csv", "mode": "only"}}):  # fmt: skip
+        split = Mission.model_validate(_mission(match_batches=4) | kw)
+        assert split.match_batches_of() == 1
+        assert MATCH not in [s.kind for s in split.job_spec().images[0].stages]
+    with_auto = _mission(match_batches=4, gcps={"path": "inputs:g.csv"})
+    assert Mission.model_validate(with_auto).match_batches_of() == 4
+    # Within the job's task limit.
+    many = [{"path": f"inputs:{i}.tif"} for i in range(MAX_IMAGES)]
+    big = Mission.model_validate(_mission(images=many, adjustment="image", match_batches=256))
+    assert big.match_batches_of() == 7
+    assert sum(s.tasks for i in big.job_spec().images for s in i.stages) <= MAX_TASKS
+    with pytest.raises(ValidationError, match="less than or equal"):
+        Mission.model_validate(_mission(match_batches=257))
+
+
+def test_tile_batches_on_several_machines_give_the_single_task_result(
+    roots: StorageRoots, tmp_path: Path
+) -> None:
+    """The Phase 5 gate in a mission: an image's tile batches run by workers on three
+    machines, joined for one fit, give the result of one register task."""
+    q = MemoryOrchestrator()
+    whole = _submit(q, roots, images=EO_ONLY)
+    split = _submit(q, roots, images=EO_ONLY, match_batches=3)
+    audit = MemoryAuditLog()
+    tasks = MissionTasks(q, roots, audit)
+    workers = [Worker(q, f"m{i}/cpu", Resource.CPU, tasks.handlers()) for i in range(3)]
+    ran: list[str] = []
+    while True:  # round robin: each machine takes the next ready task
+        took = [w.name for w in workers if w.run_once()]
+        ran += took
+        if not took:
+            break
+    for w in workers:
+        w.close()
+    for job_id in (whole, split):
+        assert q.status(job_id).state is JobState.DONE
+    [image] = q.status(split).images
+    assert image.tasks_total == 5  # three tile batches, register, export
+    assert len(set(ran)) == 3
+    out = roots.resolve("outputs:runs")
+    qa = {j: json.loads((out / j / "eo" / "eo_qa.json").read_text()) for j in (whole, split)}
+    assert qa[split]["bias"] == qa[whole]["bias"]
+    assert qa[split]["tie_points"] == qa[whole]["tie_points"]
+    assert qa[split]["grade"] == qa[whole]["grade"] == "A"
+    assert sorted(p.name for p in (out / split).iterdir()) == ["eo"]  # the tie points went
+
+
+def test_a_tile_batch_task_of_an_unsplit_mission_fails_for_good(roots: StorageRoots) -> None:
+    q = MemoryOrchestrator()
+    job_id = _submit(q, roots, images=EO_ONLY, aoi={"areas": [_area("a", 35.2, 31.7, 35.3,
+                                                                     31.8)]})  # fmt: skip
+    lease = Lease("t", job_id, "eo@a", 0, MATCH, 0, Resource.CPU, "w", 0.0, 1, 60.0)
+    with pytest.raises(PermanentTaskError, match="not matched in tile batches"):
+        MissionTasks(q, roots).match(TaskContext(lease, Resource.CPU))
 
 
 def test_a_joint_mission(roots: StorageRoots, share: Path) -> None:
@@ -1176,6 +1240,18 @@ def test_a_mission_through_the_api(roots: StorageRoots, share: Path) -> None:
     _assert_corrected(roots.resolve("outputs:runs") / job_id / "eo" / "eo.RPB", share)
 
 
+def test_the_coordinator_sets_the_tile_batches(roots: StorageRoots) -> None:
+    roots.folder("outputs").mkdir()
+    q = MemoryOrchestrator()
+    client = TestClient(create_app(q, roots, match_batches=2), base_url="http://127.0.0.1:8000")
+    body = _mission(images=[{"path": "inputs:eo.tif"}], match_batches=50)  # not the user's
+    r = client.post("/missions", json=body)
+    assert r.status_code == 201, r.text
+    job_id = r.json()["job_id"]
+    assert Mission.model_validate_json(q.payload(job_id)).match_batches == 2
+    assert q.status(job_id).images[0].tasks_total == 4  # two batches, register, export
+
+
 def test_the_api_refuses_a_mission_with_missing_files(roots: StorageRoots) -> None:
     client = TestClient(create_app(MemoryOrchestrator(), roots),
                         base_url="http://127.0.0.1:8000")  # fmt: skip
@@ -1299,8 +1375,10 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
         downloads: object = None,
         worker_tokens: object = None,
         nodes: object = None,
+        match_batches: object = 1,
     ) -> None:
         seen["settings"] = settings
+        seen["match_batches"] = match_batches
         seen["reference_cache"] = reference_cache
         seen["restricted"] = restricted
         seen["roots"] = roots
@@ -1312,7 +1390,8 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
     monkeypatch.setattr("georeg.coordinator.api.serve", fake_serve)
     monkeypatch.setattr("socket.gethostname", lambda: "node1")
     assert cli.main(["serve", "--root", f"inputs={tmp_path}", "--workers", "gpu,cpu",
-                     "--reference-cache", "inputs:refs"]) == 0  # fmt: skip
+                     "--reference-cache", "inputs:refs", "--match-batches", "8"]) == 0  # fmt: skip
+    assert seen["match_batches"] == 8
     assert seen["roots"].names == ("inputs",)
     assert seen["reference_cache"] == "inputs:refs"
     assert seen["restricted"] is None

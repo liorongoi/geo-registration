@@ -21,6 +21,12 @@ image runs two or three stages,
    image, also a copy of the image carrying the corrected one; and when the mission asks
    for it, an orthorectified copy of the image (:mod:`georeg.geometry.ortho_export`).
 
+With the coordinator's ``--match-batches`` above 1, an image registered against an
+orthophoto, with no AOI and no GCPs-alone fit, first runs a ``match`` stage: its tiles,
+split into that many batches, each a task any worker may run, matched and kept in the
+work folder; ``register`` then joins their tie points and fits once (Phase 5: the same
+result as one task over every tile).
+
 The mission travels with the job as its payload, in JSON, so every worker reads the same
 mission from the queue.
 """
@@ -45,7 +51,7 @@ from pydantic import (
     model_validator,
 )
 
-from georeg.jobs.model import MAX_IMAGES, ImageSpec, JobSpec, Resource, StageSpec
+from georeg.jobs.model import MAX_IMAGES, MAX_TASKS, ImageSpec, JobSpec, Resource, StageSpec
 from georeg.jobs.storage import normalize
 from georeg.qa.targets import TARGET_RANGE_M
 from georeg.settings import NoData, OrthoFormat, Outside, Settings
@@ -59,7 +65,10 @@ _WINDOWS_RESERVED: Final = re.compile(r"(?i)con|prn|aux|nul|com[0-9¹²³]|lpt[0
 #: The DEM tiles one mission may name.
 MAX_DEM_TILES: Final = 10_000
 
+MATCH: Final = "match"
 REGISTER: Final = "register"
+#: The most tile batches one image's matching is split into.
+MAX_MATCH_BATCHES: Final = 256
 ADJUST: Final = "adjust"
 EXPORT: Final = "export"
 
@@ -278,6 +287,10 @@ class Mission(MissionModel):
     #: The classification marking of every output (restricted mode, NFR-SEC-005): set by
     #: the coordinator from its deployment, whatever the request says.
     marking: LicenceText | None = None
+    #: Tile batches each image's matching is split into: set by the coordinator from its
+    #: deployment (serve --match-batches), whatever the request says. See
+    #: :meth:`match_batches_of`.
+    match_batches: Annotated[int, Field(ge=1, le=MAX_MATCH_BATCHES)] = 1
 
     _by_name: dict[str, Unit] = PrivateAttr(default_factory=dict)
 
@@ -372,6 +385,22 @@ class Mission(MissionModel):
         default = "joint" if len(self.images) > 1 and self.aoi is None else "image"
         return (self.adjustment or default) == "joint"
 
+    @property
+    def tiled(self) -> bool:
+        """Whether the images' matching may be split into tile batches: against an
+        orthophoto, on whole images, and with automatic matching (a GCPs-alone fit has
+        none to split)."""
+        return (self.has_ortho and self.aoi is None
+                and (self.gcps is None or self.gcps.mode != "only"))  # fmt: skip
+
+    def match_batches_of(self) -> int:
+        """The tile batches each image's matching runs in (1: within ``register``): as
+        many as asked, within the job's task limit."""
+        if not self.tiled:
+            return 1
+        per_image = MAX_TASKS // len(self._by_name) - 3  # register, adjust, export
+        return max(1, min(self.match_batches, per_image))
+
     def job_spec(self) -> JobSpec:
         """The queue's job for this mission, carrying the mission as its payload."""
         if not self.dem:  # the coordinator fills them from the height share first
@@ -388,6 +417,8 @@ class Mission(MissionModel):
                       StageSpec(EXPORT, Resource.CPU, whole_job=True))  # fmt: skip
         else:
             stages = (StageSpec(REGISTER, where), StageSpec(EXPORT, Resource.CPU))
+        if (n := self.match_batches_of()) > 1:
+            stages = (StageSpec(MATCH, where, tasks=n), *stages)
         images = tuple(ImageSpec(u.name, stages) for u in self.units())
         # Every field, defaults included: a worker of a later version reads the same mission.
         return JobSpec(self.owner, images, self.model_dump_json())

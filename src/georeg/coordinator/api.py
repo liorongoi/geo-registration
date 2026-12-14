@@ -606,6 +606,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     downloads: DownloadsFolder | None = None,
     worker_tokens: WorkerTokens | None = None,
     nodes: NodeStore | None = None,
+    match_batches: int = 1,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
@@ -626,7 +627,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     where held products found by image search are downloaded (None: search only);
     ``worker_tokens``, the worker machines' tokens for the queue's gRPC service (None: in
     memory), at ``app.state.worker_tokens``; ``nodes``, the worker machines' latest
-    reports (None: in memory), at ``app.state.nodes``."""
+    reports (None: in memory), at ``app.state.nodes``; ``match_batches``, the tile
+    batches each image's matching is split into, for workers to share (1: none)."""
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()
@@ -824,7 +826,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     def queue_mission(mission: Mission) -> str:
         """Check ``mission``'s files and limits, queue it and log it; returns its job id."""
-        mission = mission.model_copy(update={"marking": restricted and restricted.marking})
+        mission = mission.model_copy(update={"marking": restricted and restricted.marking,
+                                             "match_batches": match_batches})  # fmt: skip
         if not mission.dem or mission.ortho_connection:  # the images are read for them:
             images = mission.model_copy(update={"dem": (), "geoid": None, "ortho": None,
                                                 "gcps": None})  # fmt: skip
@@ -1503,6 +1506,7 @@ def serve(
     downloads: DownloadsFolder | None = None,
     worker_tokens: WorkerTokens | None = None,
     nodes: NodeStore | None = None,
+    match_batches: int = 1,
 ) -> None:
     """Run the API until interrupted: on this machine only unless sign-in is on and the
     NGINX in front is named."""
@@ -1515,7 +1519,7 @@ def serve(
                      mcp_allow=mcp_allow, deliveries=deliveries, mcc_allow=mcc_allow,
                      reference_cache=reference_cache, restricted=restricted,
                      downloads=downloads, worker_tokens=worker_tokens,
-                     nodes=nodes)  # fmt: skip
+                     nodes=nodes, match_batches=match_batches)  # fmt: skip
     app.state.watch.start()  # scans the watch folders that are due
     app.state.delivery.start()  # sends results to MCP targets, when client mode is on
     try:

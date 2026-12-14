@@ -66,6 +66,7 @@ from georeg.jobs.joint import (
 from georeg.jobs.mission import (
     ADJUST,
     EXPORT,
+    MATCH,
     REGISTER,
     Mission,
     MissionArea,
@@ -103,6 +104,7 @@ from georeg.pipeline import (
     RegisterResult,
     TiePoints,
     footprint_heights,
+    match_batch,
     prepare,
     register,
     regrade,
@@ -237,7 +239,8 @@ class MissionTasks:
         self._lock = threading.Lock()
 
     def handlers(self) -> dict[str, Handler]:
-        return {REGISTER: _input_errors_final(self.register),
+        return {MATCH: _input_errors_final(self.match),
+                REGISTER: _input_errors_final(self.register),
                 ADJUST: _input_errors_final(self.adjust),
                 EXPORT: _input_errors_final(self.export)}  # fmt: skip
 
@@ -282,15 +285,60 @@ class MissionTasks:
         return job / image, job / _WORK / image
 
     def _ties(self, m: Mission, job_id: str, image: str) -> Path | None:
-        """Where an image's tie points are kept for its other areas (aoi-focus matches the
-        whole image for each area, so it matches once), else None."""
-        if m.aoi is None or RpcScope(m.aoi.scope) is not RpcScope.AOI_FOCUS:
+        """Where an image's tie points are kept: by its tile batches (``match``), or for
+        its other areas (aoi-focus matches the whole image for each area, so it matches
+        once); else None."""
+        focus = m.aoi is not None and RpcScope(m.aoi.scope) is RpcScope.AOI_FOCUS
+        if not focus and m.match_batches_of() == 1:
             return None
         return self._folders(m, job_id, image)[1] / "ties"
 
+    def _prepare(
+        self, ctx: TaskContext, image: Path, m: Mission, rpc: Path | None
+    ) -> tuple[RpcModel, Band, HeightService]:
+        """The image's RPC, band and heights; asks which bands when they are not known
+        (FR-ASK-001), or the user's answer cannot be used."""
+        resolve = self.roots.resolve
+        geoid = resolve(m.geoid) if m.geoid else None
+        dem = [resolve(d) for d in m.dem]
+        given = ctx.answer(BANDS)
+        try:
+            told = None if given is None else parse_band(given)
+        except ValueError:  # an answer the image cannot use: asked again
+            with open_image(image) as src:
+                raise NeedsAnswerError(bands_question(src.count, given)) from None
+        try:
+            return prepare(image, dem, geoid, rpc, told)
+        except BandError as exc:  # ask, don't guess (FR-ASK-001)
+            unusable = None if isinstance(exc, UnknownBandsError) else given
+            raise NeedsAnswerError(bands_question(exc.count, unusable)) from None
+
+    # ----------------------------------------------------------------------------- match
+
+    def match(self, ctx: TaskContext) -> None:
+        """Match one tile batch of the image against the orthophoto and keep its tie
+        points for ``register`` (:func:`georeg.pipeline.match_batch`)."""
+        lease = ctx.lease
+        m = self.mission(lease.job_id)
+        img = m.image(lease.image)
+        ties = self._ties(m, lease.job_id, lease.image)
+        if ties is None or m.ortho is None:  # the job's stages say otherwise: never queued
+            raise PermanentTaskError("the mission's images are not matched in tile batches")
+        n = m.match_batches_of()
+        ctx.report(0.0, f"reading the image, its RPC and the heights (tile batch "
+                   f"{lease.index + 1} of {n})")  # fmt: skip
+        resolve = self.roots.resolve
+        image = resolve(img.path)
+        model, band, heights = self._prepare(ctx, image, m, resolve(img.rpc) if img.rpc else None)
+        ctx.check()
+        ctx.report(0.1, f"orthorectifying and matching tile batch {lease.index + 1} of {n}")
+        match_batch(image, resolve(m.ortho), heights, model, ties, (lease.index, n),
+                    params=_params(m, band), device=_device(ctx.resource), route=m.route,
+                    matcher=m.matcher)  # fmt: skip
+
     # -------------------------------------------------------------------------- register
 
-    def register(self, ctx: TaskContext) -> None:  # noqa: PLR0915 (the whole run, in order)
+    def register(self, ctx: TaskContext) -> None:
         lease = ctx.lease
         m = self.mission(lease.job_id)
         unit = m.unit(lease.image)
@@ -301,21 +349,9 @@ class MissionTasks:
         _, work = self._folders(m, lease.job_id, lease.image)
         resolve = self.roots.resolve
         image = resolve(img.path)
-        rpc = resolve(img.rpc) if img.rpc else None
-        geoid = resolve(m.geoid) if m.geoid else None
-        dem = [resolve(d) for d in m.dem]
         ctx.report(0.0, "reading the image, its RPC and the heights")
         given = ctx.answer(BANDS)
-        try:
-            told = None if given is None else parse_band(given)
-        except ValueError:  # an answer the image cannot use: asked again
-            with open_image(image) as src:
-                raise NeedsAnswerError(bands_question(src.count, given)) from None
-        try:
-            model, band, heights = prepare(image, dem, geoid, rpc, told)
-        except BandError as exc:  # ask, don't guess (FR-ASK-001)
-            unusable = None if isinstance(exc, UnknownBandsError) else given
-            raise NeedsAnswerError(bands_question(exc.count, unusable)) from None
+        model, band, heights = self._prepare(ctx, image, m, resolve(img.rpc) if img.rpc else None)
         ctx.check()
         target = m.target_ce90_m
         params = _params(m, band)

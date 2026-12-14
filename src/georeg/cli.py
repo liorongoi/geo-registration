@@ -353,6 +353,15 @@ def _serve_workers(
     return server
 
 
+def _match_batches(text: str) -> int:
+    from georeg.jobs.mission import MAX_MATCH_BATCHES  # noqa: PLC0415
+
+    n = int(text)
+    if not 1 <= n <= MAX_MATCH_BATCHES:
+        raise argparse.ArgumentTypeError(f"from 1 to {MAX_MATCH_BATCHES}")
+    return n
+
+
 def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one store after another)
     from georeg.aoi_library import (  # noqa: PLC0415
         AoiLibrary,
@@ -460,7 +469,8 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
               reference_cache=args.reference_cache, restricted=restricted,
               downloads=None if args.downloads is None else DownloadsFolder(
                   args.downloads, int(args.download_max_gb * 2**30)),
-              worker_tokens=worker_tokens, nodes=nodes)  # fmt: skip
+              worker_tokens=worker_tokens, nodes=nodes,
+              match_batches=args.match_batches)  # fmt: skip
     finally:
         if rpc is not None:
             rpc.stop(grace=5.0)
@@ -682,6 +692,10 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
                          "no NGINX in front terminates it")  # fmt: skip
     sp.add_argument("--worker-tls-key", type=Path, metavar="PEM",
                     help="the key of --worker-tls-cert")  # fmt: skip
+    sp.add_argument("--match-batches", type=_match_batches, default=1, metavar="N",
+                    help="split each image's matching into N tile batches, tasks any "
+                         "worker may run, joined for one fit per image: the same result "
+                         "(default 1: matched within the image's register task)")  # fmt: skip
     sp.add_argument("--mcc-allow", action="append", default=[], metavar="NETWORK",
                     help="turns MCP client mode on: a site network (10.30.0.0/16) result "
                          "targets may be on; others are refused. Repeatable")  # fmt: skip
