@@ -9,12 +9,14 @@ from georeg.jobs.mission import Licence, MissionImage, licence_tag
 from georeg.qa.pdf import _licence
 
 
-def test_the_supplier_order_id_fills_only_a_gap() -> None:
-    assert licence_tag(None, None) is None
-    assert licence_tag(None, "SUP-1") == {"provider": None, "licence": None, "order_id": "SUP-1"}
+def test_the_supplier_files_fill_only_a_gap() -> None:
+    assert licence_tag(None, {}) is None
+    supplier = {"order_id": "SUP-1", "licence": "archive", "satellite": "WV03"}
+    assert licence_tag(None, supplier) == {"provider": None, "licence": "archive",
+                                           "order_id": "SUP-1"}  # fmt: skip
     given = Licence(provider="Example Imaging", order_id="PO-7")
-    assert licence_tag(given, "SUP-1") == {"provider": "Example Imaging", "licence": None,
-                                           "order_id": "PO-7"}  # fmt: skip
+    assert licence_tag(given, supplier) == {"provider": "Example Imaging", "licence": "archive",
+                                            "order_id": "PO-7"}  # fmt: skip
 
 
 @pytest.mark.parametrize("bad", ["", "a\nb", "x" * 201, "tab\there"])

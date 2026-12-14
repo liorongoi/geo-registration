@@ -133,7 +133,24 @@ class ArcGisLayer(_Model):
     max_piece_px: int = Field(default=DEFAULT_PIECE_PX, ge=64, le=16384)
 
 
-Layer = Annotated[WmsLayer | WmtsLayer | XyzLayer | ArcGisLayer, Field(discriminator="kind")]
+class StacLayer(_Model):
+    """A STAC API 1.0 catalogue of images to register (SRS FR-SRC-001), not an orthophoto:
+    searched by area, dates, cloud, angle and sensor, in ``collections`` (all when
+    empty)."""
+
+    kind: Literal["stac"] = "stac"
+    collections: tuple[Annotated[str, Field(min_length=1, max_length=200)], ...] = Field(
+        default=(), max_length=50
+    )
+    #: The catalogue lists only products the account already holds (a provider's
+    #: delivered orders or storage), so its products may be downloaded (FR-SRC-002, 003).
+    #: Off: search only, with footprints and previews.
+    held: bool = False
+
+
+Layer = Annotated[
+    WmsLayer | WmtsLayer | XyzLayer | ArcGisLayer | StacLayer, Field(discriminator="kind")
+]
 
 
 class ReferenceSource(_Model):
@@ -535,6 +552,9 @@ def open_provider(client: ServiceClient, layer: Layer) -> Provider:
     ArcGIS reads its description to tell a MapServer from an ImageServer)."""
     url = str(client.connection.url)
     match layer:
+        case StacLayer():
+            raise ConnectorError("a STAC catalogue gives images to register, not an "
+                                 "orthophoto: choose a map service")  # fmt: skip
         case WmsLayer():
             return WmsProvider(url.split("?", maxsplit=1)[0], layer)
         case WmtsLayer():
@@ -725,6 +745,12 @@ def describe_service(client: ServiceClient, layer: Layer) -> dict[str, Any]:
             return dataclasses.asdict(arcgis_info(client))
         case XyzLayer():
             return {"note": "an XYZ service has no capabilities to list"}
+        case StacLayer():
+            found = client.get_json(urljoin(str(client.connection.url).rstrip("/") + "/",
+                                            "collections"))  # fmt: skip
+            got = found.get("collections", []) if isinstance(found, dict) else []
+            return {"collections": [{"id": c.get("id"), "title": c.get("title")}
+                                    for c in got if isinstance(c, dict)][:500]}  # fmt: skip
 
 
 # ----------------------------------------------------------- the connection test
@@ -760,6 +786,10 @@ def probe(source: ReferenceSource, point: tuple[float, float] | None = None, *,
     transport = transport or inside.transport(source.connection, site)
     with ServiceClient(source.connection, transport=transport, retries=0) as client:
         t0 = time.perf_counter()
+        if isinstance(source.layer, StacLayer):  # a catalogue: its landing page answers
+            client.get_json(str(source.connection.url))
+            return Probe((time.perf_counter() - t0) * 1000, 0.0, None, "STAC catalogue",
+                         point or (0.0, 0.0), client.quota_remaining)  # fmt: skip
         provider = open_provider(client, source.layer)
         t1 = time.perf_counter()
         if point is None:

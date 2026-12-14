@@ -1,0 +1,296 @@
+"""Image search on a STAC catalogue (SRS FR-SRC-001 to 004): find images to register by
+area, dates, cloud cover, off-nadir angle and sensor; show their footprints and previews;
+download a product the account already holds.
+
+A catalogue is a saved connection whose layer is a :class:`~georeg.connectors.reference.
+StacLayer`: Earth Search, a vendor's STAC API (Vantor, UP42) or a site's own. The search is
+the STAC API's ``POST /search`` with the area, the dates and the collections; cloud, angle
+and sensor are matched here, on each item's ``eo:cloud_cover``, ``view:off_nadir`` and
+``platform`` or ``constellation``, so a catalogue without the filter extension serves too.
+An item that does not state a value is kept, with the value shown as unknown.
+
+Nothing is ever ordered (FR-SRC-003): a product is downloaded only from a catalogue the
+administrator marked as listing held products (``held``), through the asset links the
+catalogue gives, with the connection's credentials only on its own origin
+(:class:`~georeg.connectors.http.ServiceClient`).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from typing import Annotated, Any, Final
+from urllib.parse import quote, urljoin
+
+from pydantic import Field, model_validator
+
+from georeg.connectors.http import ConnectorError, ServiceClient, _Model, redact
+from georeg.connectors.reference import StacLayer
+from georeg.connectors.stac import StacError, StacItem, search_pages
+from georeg.parsers.metadata import LICENCE_FILE
+
+#: Items asked for per page, and the most a search reads before it stops looking.
+PAGE: Final = 100
+MAX_SCANNED: Final = 2000
+#: The largest preview passed on.
+MAX_PREVIEW_BYTES: Final = 5 * 2**20
+PREVIEW_TYPES: Final = ("image/png", "image/jpeg", "image/webp")
+#: Asset roles that are not the product: pictures of it.
+_PICTURES: Final = frozenset({"thumbnail", "overview", "visual"})
+_SAFE: Final = re.compile(r"[^A-Za-z0-9._-]+")
+
+Degrees = Annotated[float, Field(allow_inf_nan=False)]
+
+
+class SearchRequest(_Model):
+    """A search: an area (a bounding box or a GeoJSON polygon), dates, and limits."""
+
+    connection: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+    #: west, south, east, north in degrees.
+    bbox: tuple[Degrees, Degrees, Degrees, Degrees] | None = None
+    #: A GeoJSON Polygon or MultiPolygon (an AOI).
+    intersects: dict[str, Any] | None = None
+    start: date | None = None
+    end: date | None = None
+    max_cloud: Annotated[float, Field(ge=0, le=100)] | None = None
+    max_off_nadir: Annotated[float, Field(ge=0, le=90)] | None = None
+    #: Platforms or constellations, any case ("worldview-3", "pleiades-neo").
+    sensors: tuple[Annotated[str, Field(min_length=1, max_length=100)], ...] = Field(
+        default=(), max_length=20
+    )
+    #: Within the connection's own collections, when it names some.
+    collections: tuple[Annotated[str, Field(min_length=1, max_length=200)], ...] = Field(
+        default=(), max_length=50
+    )
+    limit: Annotated[int, Field(ge=1, le=500)] = 100
+
+    @model_validator(mode="after")
+    def _area(self) -> SearchRequest:
+        if (self.bbox is None) == (self.intersects is None):
+            raise ValueError("give the area as bbox or intersects (one of them)")
+        if self.bbox is not None:
+            w, s, e, n = self.bbox
+            if not (-180 <= w <= 180 and -180 <= e <= 180 and -90 <= s < n <= 90):
+                raise ValueError("bbox is west, south, east, north in degrees")
+        if self.intersects is not None:
+            if self.intersects.get("type") not in ("Polygon", "MultiPolygon"):
+                raise ValueError("intersects must be a GeoJSON Polygon or MultiPolygon")
+            if len(json.dumps(self.intersects)) > 1_000_000:
+                raise ValueError("the area has too many points")
+        if self.start and self.end and self.start > self.end:
+            raise ValueError("start is after end")
+        return self
+
+    def body(self, layer: StacLayer) -> dict[str, Any]:
+        """The STAC search body (one page)."""
+        body: dict[str, Any] = {"limit": PAGE}
+        mine = set(layer.collections)
+        if self.collections and mine and not set(self.collections) <= mine:
+            raise ConnectorError("a collection asked for is not one of this catalogue's")
+        if wanted := self.collections or layer.collections:
+            body["collections"] = list(wanted)
+        if self.bbox is not None:
+            body["bbox"] = list(self.bbox)
+        else:
+            body["intersects"] = self.intersects
+        if self.start or self.end:
+            start = f"{self.start}T00:00:00Z" if self.start else ".."
+            end = f"{self.end}T23:59:59Z" if self.end else ".."
+            body["datetime"] = f"{start}/{end}"
+        return body
+
+
+def _number(value: object) -> float | None:
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
+def _sensor(item: StacItem) -> str | None:
+    p = item.properties
+    value = p.get("platform") or p.get("constellation")
+    return str(value) if value else None
+
+
+def _matches(item: StacItem, req: SearchRequest) -> bool:
+    cloud = _number(item.properties.get("eo:cloud_cover"))
+    if req.max_cloud is not None and cloud is not None and cloud > req.max_cloud:
+        return False
+    angle = _number(item.properties.get("view:off_nadir"))
+    if req.max_off_nadir is not None and angle is not None and abs(angle) > req.max_off_nadir:
+        return False
+    if req.sensors:
+        names = {str(item.properties.get(k, "")).lower() for k in ("platform", "constellation")}
+        if not names & {s.lower() for s in req.sensors}:
+            return False
+    return True
+
+
+def _preview(item: StacItem) -> str | None:
+    """The key of ``item``'s small picture, if it has one."""
+    for key, asset in item.assets.items():
+        if "thumbnail" in asset.roles or key == "thumbnail":
+            return key
+    return None
+
+
+def product_assets(item: StacItem) -> list[str]:
+    """The keys of the assets that make up ``item``'s product (its image files, RPC and
+    metadata), not its pictures; only those on http(s)."""
+    return [k for k, a in item.assets.items()
+            if not _PICTURES & set(a.roles) and k != "thumbnail"
+            and a.href.startswith(("https://", "http://"))]  # fmt: skip
+
+
+def licence_of(item: StacItem, catalogue: str) -> dict[str, str | None]:
+    """``item``'s licence tag from its STAC fields (FR-SRC-004): the provider the item
+    names (a ``producer`` or ``licensor`` first), else the catalogue's name; its
+    ``license``; and an order ID only where the item states one."""
+    providers = item.properties.get("providers")
+    named = [p for p in providers if isinstance(p, dict) and p.get("name")] if isinstance(
+        providers, list) else []  # fmt: skip
+    first = next((p for p in named if {"producer", "licensor"} & set(p.get("roles") or ())),
+                 named[0] if named else None)  # fmt: skip
+    licence = item.properties.get("license")
+    order = item.properties.get("order:id")
+    return {
+        "provider": str(first["name"])[:200] if first else catalogue[:200],
+        "licence": str(licence)[:200] if licence else None,
+        "order_id": str(order)[:200] if order else None,
+    }
+
+
+def summary(item: StacItem, *, held: bool) -> dict[str, Any]:
+    """What a search shows of ``item``: its footprint and the values searched on."""
+    return {
+        "id": item.id,
+        "collection": item.collection,
+        "datetime": item.datetime,
+        "footprint": item.geometry,
+        "bbox": list(item.bbox) if item.bbox else None,
+        "cloud_cover": _number(item.properties.get("eo:cloud_cover")),
+        "off_nadir": _number(item.properties.get("view:off_nadir")),
+        "gsd": _number(item.properties.get("gsd")),
+        "sensor": _sensor(item),
+        "preview": _preview(item) is not None,
+        "downloadable": held and bool(product_assets(item)),
+    }
+
+
+def _root(client: ServiceClient) -> str:
+    return str(client.connection.url).rstrip("/") + "/"
+
+
+def search(client: ServiceClient, layer: StacLayer, req: SearchRequest) -> Iterator[StacItem]:
+    """The items of ``layer``'s catalogue that match ``req``, at most ``req.limit``; at
+    most :data:`MAX_SCANNED` items read."""
+
+    def send(method: str, url: str, body: dict[str, Any] | None) -> object:
+        return client.post_json(url, body) if body is not None else client.get_json(url)
+
+    found = 0
+    try:
+        pages = search_pages(send, _root(client), req.body(layer), max_items=MAX_SCANNED)
+        for item in pages:
+            if _matches(item, req):
+                yield item
+                found += 1
+                if found >= req.limit:
+                    return
+    except (StacError, KeyError, TypeError, ValueError, AttributeError) as e:
+        raise ConnectorError(f"{redact(client.connection.url)}: not a STAC search answer "
+                             f"({type(e).__name__})") from None  # fmt: skip
+
+
+def item(client: ServiceClient, layer: StacLayer, collection: str, item_id: str) -> StacItem:
+    """One item of the catalogue, read again from it (never from the caller)."""
+    if layer.collections and collection not in layer.collections:
+        raise ConnectorError(f"{collection} is not one of this catalogue's collections")
+    path = f"collections/{quote(collection, safe='')}/items/{quote(item_id, safe='')}"
+    url = urljoin(_root(client), path)
+    try:
+        found = StacItem.from_json(_dict(client.get_json(url)), base_url=url)
+    except (StacError, KeyError, TypeError, ValueError, AttributeError) as e:
+        raise ConnectorError(f"{redact(url)}: not a STAC item ({type(e).__name__})") from None
+    if found.id != item_id:
+        raise ConnectorError(f"{redact(url)}: the catalogue answered another item")
+    return found
+
+
+def _dict(value: object) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise TypeError("not an object")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class Preview:
+    content: bytes
+    media_type: str
+
+
+def preview(client: ServiceClient, found: StacItem) -> Preview:
+    """``found``'s small picture, as the catalogue serves it (PNG, JPEG or WebP)."""
+    key = _preview(found)
+    if key is None:
+        raise ConnectorError(f"{found.id} has no preview")
+    href = found.assets[key].href
+    if not href.startswith(("https://", "http://")):
+        raise ConnectorError(f"{found.id}: its preview is not on the web")
+    r = client.get(href)
+    media = r.headers.get("content-type", "").split(";")[0].strip().lower()
+    if r.status_code != 200 or media not in PREVIEW_TYPES:
+        raise ConnectorError(f"{redact(href)}: no preview picture")
+    if len(r.content) > MAX_PREVIEW_BYTES:
+        raise ConnectorError(f"{redact(href)}: the preview is too large")
+    return Preview(r.content, media)
+
+
+def safe_name(text: str) -> str:
+    """``text`` as one file or folder name: letters, digits, ``.``, ``_`` and ``-``,
+    never hidden, never empty."""
+    name = _SAFE.sub("_", text).strip("._")[:120]
+    return name or "_"
+
+
+def _file_name(key: str, href: str, taken: set[str]) -> str:
+    base = safe_name(href.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1])
+    if base.lower() in taken or base == LICENCE_FILE:
+        base = safe_name(f"{key}-{base}")
+    while base.lower() in taken:
+        base = "_" + base
+    taken.add(base.lower())
+    return base
+
+
+def download(
+    client: ServiceClient,
+    found: StacItem,
+    folder: Path,
+    *,
+    catalogue: str,
+    max_bytes: int,
+    progress: Callable[[int], None] | None = None,
+) -> list[str]:
+    """Download ``found``'s product files into ``folder`` (made, and empty), with its
+    licence tag in :data:`LICENCE_FILE`; the file names written. At most ``max_bytes`` in
+    all; ConnectorError otherwise, the files written so far left for the caller to
+    remove. ``progress(bytes_so_far)`` is called after each file."""
+    keys = product_assets(found)
+    if not keys:
+        raise ConnectorError(f"{found.id} has no files to download")
+    folder.mkdir(parents=True, exist_ok=False)
+    taken: set[str] = set()
+    written, names = 0, []
+    for key in keys:
+        href = found.assets[key].href
+        name = _file_name(key, href, taken)
+        written += client.download(href, folder / name, max_bytes - written)
+        names.append(name)
+        if progress is not None:
+            progress(written)
+    tag = licence_of(found, catalogue) | {"item": found.id, "collection": found.collection}
+    (folder / LICENCE_FILE).write_text(json.dumps(tag, indent=2), encoding="utf-8")
+    return names

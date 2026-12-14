@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Final, Literal, NamedTuple, Self
 
@@ -93,11 +94,12 @@ class Licence(MissionModel):
     order_id: LicenceText | None = None
 
 
-def licence_tag(given: Licence | None, order_id: str | None) -> dict[str, str | None] | None:
-    """An image's licence tag as outputs carry it: what was given, the supplier's order
-    ID where none was; None when nothing is known."""
+def licence_tag(given: Licence | None, supplier: Mapping[str, Any]) -> dict[str, str | None] | None:
+    """An image's licence tag as outputs carry it: each field as given, else as the
+    supplier's files state it (``supplier``: the sensor metadata, with ``provider``,
+    ``licence`` and ``order_id``); None when nothing is known."""
     tag = (given or Licence()).model_dump()
-    tag["order_id"] = tag["order_id"] or order_id
+    tag = {k: v or supplier.get(k) for k, v in tag.items()}
     return tag if any(tag.values()) else None
 
 

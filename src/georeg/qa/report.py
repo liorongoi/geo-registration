@@ -212,6 +212,8 @@ def _sensor(result: RegisterResult) -> dict[str, Any]:
         "gsd_m": finite(m.gsd_m),
         "bands": None if m.bands is None else list(m.bands),
         "order_id": m.order_id,
+        "provider": m.provider,
+        "licence": m.licence,
     }
 
 

@@ -58,6 +58,7 @@ from georeg.coordinator.connections import mount_connections, user_view
 from georeg.coordinator.delivery import DeliveryService, DeliveryStore, MemoryDeliveryStore
 from georeg.coordinator.delivery_api import mount_delivery
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
+from georeg.coordinator.image_search import DownloadsFolder, mount_image_search
 from georeg.coordinator.mcp_jobs import JobSources, RefusedError
 from georeg.coordinator.mcp_server import PATH as MCP_PATH
 from georeg.coordinator.mcp_server import Sources, build_server, mount_mcp, mount_tokens
@@ -595,6 +596,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     mcc_allow: tuple[str, ...] = (),
     reference_cache: str | None = None,
     restricted: Restricted | None = None,
+    downloads: DownloadsFolder | None = None,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
@@ -611,7 +613,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     ``app.state.delivery`` once it is started, to targets on the ``mcc_allow`` networks
     only (none: client mode off); ``reference_cache``, the stored folder that orthophotos
     fetched from saved connections go in (None: missions cannot name a connection);
-    ``restricted``, the restricted security mode (None: the standard mode)."""
+    ``restricted``, the restricted security mode (None: the standard mode); ``downloads``,
+    where held products found by image search are downloaded (None: search only)."""
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()
@@ -1190,6 +1193,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     mount_watch(app, watcher, log, owner_of=owner_of, actor=actor, readable=readable)
 
+    # Image search (FR-SRC-001 to 004): STAC catalogues searched, held products downloaded.
+    mount_image_search(app, refs, log, roots=roots, downloads=downloads, site=site,
+                       actor=actor, owner_of=owner_of)  # fmt: skip
+
     # The AOI library (FR-AOI-013): areas of interest saved for anyone to pick again.
 
     @app.get("/aois")
@@ -1470,6 +1477,7 @@ def serve(
     mcc_allow: tuple[str, ...] = (),
     reference_cache: str | None = None,
     restricted: Restricted | None = None,
+    downloads: DownloadsFolder | None = None,
 ) -> None:
     """Run the API until interrupted: on this machine only unless sign-in is on and the
     NGINX in front is named."""
@@ -1480,7 +1488,8 @@ def serve(
                      basemaps=basemaps, aois=aois, access=access,
                      connections=connections, watch=watch, tokens=tokens, heights=heights,
                      mcp_allow=mcp_allow, deliveries=deliveries, mcc_allow=mcc_allow,
-                     reference_cache=reference_cache, restricted=restricted)  # fmt: skip
+                     reference_cache=reference_cache, restricted=restricted,
+                     downloads=downloads)  # fmt: skip
     app.state.watch.start()  # scans the watch folders that are due
     app.state.delivery.start()  # sends results to MCP targets, when client mode is on
     try:

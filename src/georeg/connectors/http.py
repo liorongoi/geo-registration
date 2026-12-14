@@ -32,6 +32,7 @@ import xml.etree.ElementTree as ET
 import xml.parsers.expat  # nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
 from collections.abc import Callable, Generator, Mapping
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Annotated, Final, Literal
 from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit, urlunsplit
 
@@ -270,6 +271,24 @@ class ServiceClient:
         override it, and an add-on never overrides either (OGC keys are compared without
         case). Retries 429, 503 and dropped connections. Raises :class:`ConnectorError`
         for any other status but 200 and 404 (a missing tile)."""
+        return self._send("GET", url, params, None)
+
+    def post_json(self, url: str, body: Mapping[str, object]) -> object:
+        """POST ``body`` as JSON (a STAC search) and parse the JSON answer, with the
+        connection's add-ons and credentials as :meth:`get` adds them; the same retries.
+        ConnectorError for any status but 200."""
+        r = self._send("POST", url, None, body)
+        if r.status_code != 200:
+            raise ConnectorError(f"{redact(url)}: {_status_words(r.status_code)}")
+        return _json(r, url)
+
+    def _send(
+        self,
+        method: str,
+        url: str,
+        params: Mapping[str, str | int | float] | None,
+        body: Mapping[str, object] | None,
+    ) -> httpx.Response:
         own = self.own(url)
         query = _merge_query(
             dict(httpx.URL(url).params), {k: str(v) for k, v in (params or {}).items()}
@@ -279,7 +298,8 @@ class ServiceClient:
         where = redact(url)
         for attempt in range(self._retries + 1):
             try:
-                r = self._http.get(url, params=query or None, auth=self._auth if own else None)
+                r = self._http.request(method, url, params=query or None, json=body,
+                                       auth=self._auth if own else None)  # fmt: skip
             except httpx.RequestError as e:
                 if attempt == self._retries or isinstance(e, httpx.TooManyRedirects):
                     raise ConnectorError(f"{where}: {_plain(e)}") from None
@@ -300,6 +320,35 @@ class ServiceClient:
             raise ConnectorError(f"{where}: {_status_words(r.status_code)}")
         raise AssertionError("unreachable")  # pragma: no cover
 
+    def download(self, url: str, out: Path, max_bytes: int) -> int:
+        """Stream ``url`` into ``out`` (credentials only on the connection's own origin);
+        the bytes written. ConnectorError, with ``out`` removed, past ``max_bytes`` or on
+        any status but 200."""
+        own = self.own(url)
+        query = _merge_query(self.connection.add_ons, {}) if own else {}
+        where, written = redact(url), 0
+        try:
+            with (
+                self._http.stream("GET", url, params=query or None,
+                                  auth=self._auth if own else None) as r,
+                out.open("wb") as f,
+            ):  # fmt: skip
+                self._note_quota(r)
+                if r.status_code != 200:
+                    raise ConnectorError(f"{where}: {_status_words(r.status_code)}")
+                for chunk in r.iter_bytes(1 << 20):
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise ConnectorError(f"{where}: larger than {max_bytes >> 20} MB")
+                    f.write(chunk)
+        except httpx.RequestError as e:
+            out.unlink(missing_ok=True)
+            raise ConnectorError(f"{where}: {_plain(e)}") from None
+        except BaseException:
+            out.unlink(missing_ok=True)
+            raise
+        return written
+
     def get_xml(
         self, url: str, params: Mapping[str, str | int | float] | None = None
     ) -> ET.Element:
@@ -307,13 +356,7 @@ class ServiceClient:
         return parse_xml(self._get_document(url, params).content, redact(url))
 
     def get_json(self, url: str, params: Mapping[str, str | int | float] | None = None) -> object:
-        r = self._get_document(url, params)
-        if len(r.content) > MAX_DOCUMENT_BYTES:
-            raise ConnectorError(f"{redact(url)}: the answer is too large")
-        try:
-            return r.json()
-        except ValueError:
-            raise ConnectorError(f"{redact(url)}: the answer is not JSON") from None
+        return _json(self._get_document(url, params), url)
 
     def _get_document(
         self, url: str, params: Mapping[str, str | int | float] | None
@@ -336,6 +379,15 @@ class ServiceClient:
                 with self._quota_lock:
                     self.quota_remaining = int(v)
                 return
+
+
+def _json(r: httpx.Response, url: str) -> object:
+    if len(r.content) > MAX_DOCUMENT_BYTES:
+        raise ConnectorError(f"{redact(url)}: the answer is too large")
+    try:
+        return r.json()
+    except ValueError:
+        raise ConnectorError(f"{redact(url)}: the answer is not JSON") from None
 
 
 def _merge_query(base: Mapping[str, str], over: Mapping[str, str]) -> dict[str, str]:
