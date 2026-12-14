@@ -165,6 +165,11 @@ class OneAtlasLayer(_Model):
         """Whether delivered products may be downloaded."""
         return self.deliveries_url is not None
 
+    @property
+    def collections(self) -> tuple[str, ...]:
+        """Its one pseudo-collection (the routes name items by collection, as STAC does)."""
+        return ("oneatlas",)
+
 
 #: The image catalogues (FR-SRC-001): images to register, not orthophotos.
 Catalogue = StacLayer | OneAtlasLayer

@@ -32,12 +32,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator, Mapping
+from dataclasses import replace
 from typing import Any, Final
 from urllib.parse import urljoin
 
 from georeg.connectors.http import ConnectorError, ServiceClient, redact
 from georeg.connectors.reference import OneAtlasLayer
-from georeg.connectors.stac import StacItem
+from georeg.connectors.stac import Asset, StacItem
 
 #: The pseudo-collection every OneAtlas item belongs to (the routes name items by
 #: collection and ID, as STAC does).
@@ -45,8 +46,8 @@ COLLECTION: Final = "oneatlas"
 PAGE: Final = 100
 #: The most pages of deliveries read.
 MAX_DELIVERY_PAGES: Final = 50
-#: The most search pages read (the search route scans at most MAX_SCANNED items).
-MAX_PAGES: Final = 2000 // PAGE + 1
+#: Airbus, as every item's provider.
+PROVIDERS: Final = ({"name": "Airbus", "roles": ["producer", "licensor"]},)
 
 log = logging.getLogger(__name__)
 
@@ -97,7 +98,7 @@ def to_item(feature: Mapping[str, Any], base: str) -> StacItem | None:
     for key in ("license", "order:id"):  # none known; kept should a provider give them
         if key in p:
             props[key] = p[key]
-    props["providers"] = [{"name": "Airbus", "roles": ["producer", "licensor"]}]
+    props["providers"] = list(PROVIDERS)
     assets: dict[str, dict[str, Any]] = {}
     if look := _href(_links(feature), "quicklook", "thumbnail"):
         assets["thumbnail"] = {"href": urljoin(base, look), "roles": ["thumbnail"]}
@@ -141,12 +142,8 @@ def deliveries(client: ServiceClient, layer: OneAtlasLayer) -> dict[str, str]:
 
 def with_download(found: StacItem, href: str) -> StacItem:
     """``found`` with its delivered product as its one file to download."""
-    assets = {k: {"href": a.href, "roles": list(a.roles)} for k, a in found.assets.items()}
-    assets["product"] = {"href": href, "roles": ["data", "archive"]}
-    return StacItem.from_json({
-        "type": "Feature", "id": found.id, "collection": found.collection,
-        "geometry": found.geometry, "properties": found.properties, "assets": assets,
-    })  # fmt: skip
+    product = Asset(key="product", href=href, media_type=None, roles=("data", "archive"))
+    return replace(found, assets=found.assets | {"product": product})
 
 
 def _held(client: ServiceClient, layer: OneAtlasLayer) -> dict[str, str]:
@@ -159,10 +156,12 @@ def _held(client: ServiceClient, layer: OneAtlasLayer) -> dict[str, str]:
         return {}
 
 
-def search(client: ServiceClient, layer: OneAtlasLayer, req: Any) -> Iterator[StacItem]:
+def search(
+    client: ServiceClient, layer: OneAtlasLayer, req: Any, *, max_items: int
+) -> Iterator[StacItem]:
     """The archive's items over ``req``'s area and dates, page by page (not yet matched
     on cloud, angle or sensor); a delivered one carries its download link. At most
-    :data:`MAX_PAGES` pages."""
+    ``max_items`` read."""
     held = _held(client, layer)
     url = urljoin(client.base, layer.search_path)
     body: dict[str, Any] = {"itemsPerPage": PAGE, "geometry": _polygon(req)}
@@ -170,7 +169,7 @@ def search(client: ServiceClient, layer: OneAtlasLayer, req: Any) -> Iterator[St
         start = f"{req.start}T00:00:00.000Z" if req.start else ""
         end = f"{req.end}T23:59:59.999Z" if req.end else ""
         body["acquisitionDate"] = f"[{start},{end}]"
-    for number in range(1, MAX_PAGES + 1):
+    for number in range(1, -(-max_items // PAGE) + 1):
         page = client.post_json(url, body | {"startPage": number})
         features = page.get("features") if isinstance(page, dict) else None
         if not isinstance(features, list):
@@ -188,8 +187,6 @@ def item(client: ServiceClient, layer: OneAtlasLayer, item_id: str) -> StacItem:
     href = deliveries(client, layer).get(item_id)
     if href is None:
         raise ConnectorError(f"{item_id} is not among the account's delivered products")
-    bare = StacItem.from_json({"type": "Feature", "id": item_id, "collection": COLLECTION,
-                               "properties": {"providers": [{"name": "Airbus",
-                                                             "roles": ["producer"]}]},
-                               "assets": {}})  # fmt: skip
+    bare = StacItem(id=item_id, collection=COLLECTION, bbox=None, geometry=None,
+                    properties={"providers": list(PROVIDERS)}, assets={})  # fmt: skip
     return with_download(bare, href)

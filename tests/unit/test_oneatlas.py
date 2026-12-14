@@ -287,13 +287,12 @@ def test_a_search_serves_when_the_deliveries_fail() -> None:
     assert "product" not in found[0].assets
 
 
-def test_the_search_reads_at_most_max_pages() -> None:
+def test_the_search_reads_at_most_max_items() -> None:
     import georeg.connectors.oneatlas as oa  # noqa: PLC0415
 
     server = Airbus([feature(n) for n in range(4)], page=2)
     with pytest.MonkeyPatch.context() as m:
         m.setattr(oa, "PAGE", 2)
-        m.setattr(oa, "MAX_PAGES", 1)
         with client(server) as c:
-            found = list(search(c, OneAtlasLayer(), req()))
+            found = list(oa.search(c, OneAtlasLayer(), req(), max_items=2))
     assert len(found) == 2  # one page at most

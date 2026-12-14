@@ -90,13 +90,17 @@ class SearchRequest(_Model):
             raise ValueError("start is after end")
         return self
 
+    def within(self, layer: Catalogue) -> None:
+        """ValueError for a collection the catalogue does not offer."""
+        mine = set(layer.collections)
+        if self.collections and mine and not set(self.collections) <= mine:
+            raise ValueError("a collection asked for is not one of this catalogue's")
+
     def body(self, layer: StacLayer) -> dict[str, Any]:
         """The STAC search body (one page); ValueError for a collection the catalogue
         does not offer."""
         body: dict[str, Any] = {"limit": PAGE}
-        mine = set(layer.collections)
-        if self.collections and mine and not set(self.collections) <= mine:
-            raise ValueError("a collection asked for is not one of this catalogue's")
+        self.within(layer)
         if wanted := self.collections or layer.collections:
             body["collections"] = list(wanted)
         if self.bbox is not None:
@@ -120,14 +124,18 @@ def _sensor(item: StacItem) -> str | None:
     return str(value) if value else None
 
 
+def _angle(item: StacItem) -> float | None:
+    """The off-nadir angle; OneAtlas gives the incidence angle instead (a little larger, so
+    a limit on it is, if anything, stricter)."""
+    angle = _number(item.properties.get("view:off_nadir"))
+    return _number(item.properties.get("view:incidence_angle")) if angle is None else angle
+
+
 def _matches(item: StacItem, req: SearchRequest, sensors: frozenset[str]) -> bool:
     cloud = _number(item.properties.get("eo:cloud_cover"))
     if req.max_cloud is not None and cloud is not None and cloud > req.max_cloud:
         return False
-    # OneAtlas gives the incidence angle instead: a little larger, so a stricter limit.
-    angle = _number(item.properties.get("view:off_nadir"))
-    if angle is None:
-        angle = _number(item.properties.get("view:incidence_angle"))
+    angle = _angle(item)
     if req.max_off_nadir is not None and angle is not None and abs(angle) > req.max_off_nadir:
         return False
     if req.sensors:
@@ -180,7 +188,7 @@ def summary(item: StacItem, *, held: bool) -> dict[str, Any]:
         "footprint": item.geometry,
         "bbox": list(item.bbox) if item.bbox else None,
         "cloud_cover": _number(item.properties.get("eo:cloud_cover")),
-        "off_nadir": _number(item.properties.get("view:off_nadir")),
+        "off_nadir": _angle(item),
         "gsd": _number(item.properties.get("gsd")),
         "sensor": _sensor(item),
         "preview": _preview(item) is not None,
@@ -199,9 +207,8 @@ def search(client: ServiceClient, layer: Catalogue, req: SearchRequest) -> Itera
     sensors = frozenset(s.lower() for s in req.sensors)
     pages: Iterator[StacItem]
     if isinstance(layer, OneAtlasLayer):
-        if set(req.collections) - {oneatlas.COLLECTION}:
-            raise ValueError("a collection asked for is not one of this catalogue's")
-        pages = itertools.islice(oneatlas.search(client, layer, req), MAX_SCANNED)
+        req.within(layer)
+        pages = oneatlas.search(client, layer, req, max_items=MAX_SCANNED)
     else:
         pages = search_pages(send, client.base, req.body(layer), max_items=MAX_SCANNED)
     try:
@@ -216,12 +223,10 @@ def item(client: ServiceClient, layer: Catalogue, collection: str, item_id: str)
     OneAtlas, a product the account's orders delivered."""
     if {collection, item_id} & {".", ".."}:  # a path step, not an ID
         raise ConnectorError("not a STAC collection or item ID")
-    if isinstance(layer, OneAtlasLayer):
-        if collection != oneatlas.COLLECTION:
-            raise ConnectorError(f"{collection} is not one of this catalogue's collections")
-        return oneatlas.item(client, layer, item_id)
     if layer.collections and collection not in layer.collections:
         raise ConnectorError(f"{collection} is not one of this catalogue's collections")
+    if isinstance(layer, OneAtlasLayer):
+        return oneatlas.item(client, layer, item_id)
     path = f"collections/{quote(collection, safe='')}/items/{quote(item_id, safe='')}"
     url = urljoin(client.base, path)
     try:
@@ -295,7 +300,7 @@ def unpack(archive: Path, folder: Path, max_bytes: int, taken: set[str]) -> tupl
         for member in z.infolist():
             parts = [p for p in member.filename.replace("\\", "/").split("/") if p]
             if member.filename.startswith(("/", "\\")) or any(
-                p.startswith(".") or ":" in p for p in parts
+                p.startswith(".") or p[-1] in " ." or ":" in p for p in parts
             ):
                 raise ConnectorError(f"{archive.name}: {member.filename!r} is hidden or outside")
             if member.is_dir() or not parts:

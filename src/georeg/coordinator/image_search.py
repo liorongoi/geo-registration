@@ -26,7 +26,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Annotated, Any, Final, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from georeg.audit import AuditLog
 from georeg.connectors import image_search
@@ -34,7 +34,7 @@ from georeg.connectors.http import ConnectorError, ServiceClient
 from georeg.connectors.image_search import SearchRequest, folder_name
 from georeg.connectors.inside import Networks, transport
 from georeg.connectors.library import SavedConnection
-from georeg.connectors.reference import Catalogue, OneAtlasLayer, StacLayer
+from georeg.connectors.reference import Catalogue, Layer, OneAtlasLayer
 from georeg.connectors.stac import StacItem
 from georeg.coordinator.connections import ConnectionId
 from georeg.coordinator.references import OrthoRefusedError, References
@@ -42,8 +42,7 @@ from georeg.jobs.storage import StorageError, StorageRoots
 
 #: The most search results kept for their previews.
 MAX_RECENT: Final = 20_000
-#: The layer kinds that are image catalogues.
-CATALOGUES: Final = ("stac", "oneatlas")
+LAYER: Final = TypeAdapter(Layer)
 #: Downloads run at once; the most kept in the list (the oldest ended ones go first).
 WORKERS: Final = 2
 MAX_KEPT: Final = 1000
@@ -231,7 +230,7 @@ def mount_image_search(  # noqa: PLR0915 (the routes, a few statements each)
             saved = refs.connection(cid)
         except OrthoRefusedError as exc:
             raise ValueError(str(exc)) from None
-        if not isinstance(saved.source.layer, StacLayer | OneAtlasLayer):
+        if not isinstance(saved.source.layer, Catalogue):
             raise ValueError(f"{saved.name} is a map service, not an image catalogue")
         return saved, saved.source.layer
 
@@ -251,12 +250,11 @@ def mount_image_search(  # noqa: PLR0915 (the routes, a few statements each)
     @app.get("/image-search/catalogues")
     def image_search_catalogues() -> dict[str, Any]:
         """The image catalogues, by name, and whether products may be downloaded."""
-        found = [{"id": k.id, "name": k.body["name"],
-                  "held": bool(layer.get("held") or layer.get("deliveries_url"))
-                  and jobs is not None,
+        found = [{"id": k.id, "name": k.body["name"], "held": layer.held and jobs is not None,
                   "terms_acknowledged": k.terms_acknowledged_by is not None}
                  for k in refs.store.all()
-                 if (layer := k.body["source"]["layer"])["kind"] in CATALOGUES]  # fmt: skip
+                 if isinstance(layer := LAYER.validate_python(k.body["source"]["layer"]),
+                               Catalogue)]  # fmt: skip
         return {"catalogues": found, "downloads": jobs is not None}
 
     @app.post("/image-search")
