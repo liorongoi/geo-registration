@@ -259,8 +259,9 @@ def test_users_see_only_their_own_results(site: Site) -> None:
     assert all(r.is_error for r in by_noa)
     assert "no job" in by_noa[0].content[0].text
     assert "no file" in by_noa[1].content[0].text
-    by_root = run(site, root, work)
-    assert not by_root[0].is_error
+    by_root = run(site, root, work)  # an administrator's agent: never admin rights
+    assert all(r.is_error for r in by_root)
+    assert "no job" in by_root[0].content[0].text
 
 
 def test_tokens_and_the_allow_list(tmp_path: Path) -> None:

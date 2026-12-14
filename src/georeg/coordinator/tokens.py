@@ -47,19 +47,20 @@ class McpToken:
     sha256: str
     owner: str
     display: str
-    admin: bool
     name: str
     created_at: float
     expires_at: float
 
     def view(self) -> dict[str, object]:
         """What the API shows: never the hash."""
-        return {"id": self.id, "owner": self.owner, "name": self.name, "admin": self.admin,
+        return {"id": self.id, "owner": self.owner, "name": self.name,
                 "created_at": self.created_at, "expires_at": self.expires_at}  # fmt: skip
 
     @property
     def user(self) -> User:
-        return User(self.owner, self.display, admin=self.admin)
+        """Who the agent acts as: its owner, never with administrator rights, even an
+        administrator's token (Lior, 14 Dec 2026)."""
+        return User(self.owner, self.display)
 
 
 class TokenStore(Protocol):
@@ -173,7 +174,7 @@ class Tokens:
         secret = PREFIX + secrets.token_urlsafe(32)
         now = self._clock()
         token = McpToken(uuid.uuid4().hex, _digest(secret), user.name, user.display,
-                         user.admin, spec.name, now, now + spec.days * _DAY_S)  # fmt: skip
+                         spec.name, now, now + spec.days * _DAY_S)  # fmt: skip
         self.store.add(token, now=now)
         return secret, token
 

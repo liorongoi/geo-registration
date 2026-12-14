@@ -31,13 +31,13 @@ def store(request: pytest.FixtureRequest) -> Iterator[TokenStore]:
 def test_tokens_are_kept_found_listed_and_removed(store: TokenStore) -> None:
     now = [100.0]
     tokens = Tokens(store, clock=lambda: now[0])
-    dana, root = User("dana", "Dana"), User("root", "Root", admin=True)
+    dana, root = User("dana", "Dana"), User("root", "Root", admin=True)  # admin: not by token
     s1, t1 = tokens.issue(dana, TokenIn(name="first", days=1))
     now[0] += 1
     s2, t2 = tokens.issue(root, TokenIn(name="second"))
     assert tokens.check(s1) == t1
     assert tokens.check(s2) == t2
-    assert tokens.check(s2).user == root  # type: ignore[union-attr]
+    assert tokens.check(s2).user == User("root", "Root")  # type: ignore[union-attr]
     assert [t.id for t in store.tokens(None)] == [t2.id, t1.id]
     assert store.tokens("dana") == [t1]
     assert store.remove(t1.id)
