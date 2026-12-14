@@ -6,11 +6,14 @@ jobs and read one, pause, resume or stop a job or one of its images, re-run and 
 API holds no state of its own; everything lives in the queue, so several coordinators can
 serve one PostgreSQL queue.
 
-Protection (decided by Lior, 12 Dec 2026): until AD sign-in arrives in Phase 3 the API has
-no authentication and listens only on the machine itself (:func:`serve` refuses any other
-address). The job's owner is therefore taken from the request as given. So that a web page
-open in a browser on that machine cannot drive it either, a request must name a local host
-(no DNS rebinding) and, if it comes from a page, a local origin (no cross-site requests).
+Protection. Without sign-in (decided by Lior, 12 Dec 2026) the API listens only on the
+machine itself (:func:`serve` refuses any other address) and takes the job's owner from the
+request as given. With sign-in (:class:`Access`; SRS NFR-SEC-001/002) every request but the
+sign-in itself and the web app's files needs a session; the owner is the signed-in user;
+users see and change only their own jobs, and others' jobs only as anonymous rows of the
+queue (Lior, 13 Dec 2026); settings and the audit log are for administrators. Either way a
+request must name a host the server answers to (no DNS rebinding) and, if it comes from a
+page, an origin among them (no cross-site requests).
 """
 
 from __future__ import annotations
@@ -18,11 +21,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import functools
+import hashlib
+import ipaddress
 import json
 import os
+import re
 import time
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Concatenate, Final, Literal
@@ -41,6 +49,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from georeg.aoi_library import Aoi, AoiLibrary, MemoryAoiLibrary
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
 from georeg.coordinator import chips, gcp_files, review
+from georeg.coordinator.auth import COOKIE, MAX_S, Sessions, Throttle, User
 from georeg.coordinator.browse import list_folder
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
 from georeg.coordinator.web import mount_web
@@ -110,6 +119,11 @@ class ImageIn(_Model):
     stages: Annotated[list[StageIn], Field(max_length=MAX_STAGES)]
 
 
+class LoginIn(_Model):
+    name: Annotated[str, Field(min_length=1, max_length=256)]
+    password: Annotated[str, Field(min_length=1, max_length=256)]
+
+
 class SettingsIn(_Model):
     settings: Settings
     by: ChangedBy = "local"
@@ -142,6 +156,10 @@ class GcpFileIn(_Model):
     rows: Annotated[list[gcp_files.GcpRow], Field(max_length=gcp_files.MAX_EDITOR_ROWS)]
     by: ChangedBy = "local"
 
+
+#: A job's folder under a mission's output (its id), and what splits a stored path.
+_JOB_DIR: Final = re.compile(r"[0-9a-f]{32}", re.IGNORECASE)
+_PARTS: Final = re.compile(r"[\\/:]")
 
 StoredQuery = Annotated[str, Query(description="a file, as root:path", max_length=MAX_STORED)]
 OptionalStored = Annotated[str | None, Query(max_length=MAX_STORED)]
@@ -176,6 +194,24 @@ def _question(q: Question) -> dict[str, Any]:
             "state": q.state, "answer": q.answer, "answered_by": q.answered_by}  # fmt: skip
 
 
+@functools.lru_cache(maxsize=4096)
+def _stand_in(job_id: str) -> str:
+    """Another user's job id as the queue shows it: the same each time, not the real one."""
+    return "other-" + hashlib.sha256(job_id.encode()).hexdigest()[:16]
+
+
+def _anonymous(s: JobStatus) -> dict[str, Any]:
+    """Another user's job as the queue shows it to a user (Lior, 13 Dec 2026): its place,
+    state and progress, no owner, files or log. Its id is a stand-in, the same each time."""
+    return {"job_id": _stand_in(s.job_id), "owner": None, "anonymous": True, "state": s.state,
+            "submitted_at": s.submitted_at, "position": s.position, "progress": s.progress,
+            "images": [{"name": f"{k + 1}", "state": i.state, "stage": i.stage,
+                        "tasks_done": i.tasks_done, "tasks_total": i.tasks_total,
+                        "progress": i.progress, "message": ""}
+                       for k, i in enumerate(s.images)],
+            "events": []}  # fmt: skip
+
+
 def _status(s: JobStatus) -> dict[str, Any]:
     # By hand: dataclasses.asdict deep-copies every value (1.5 ms against 0.4 ms on a full
     # queue's list, the most polled request).
@@ -187,17 +223,88 @@ def _status(s: JobStatus) -> dict[str, Any]:
             "events": list(s.events)}  # fmt: skip
 
 
+@dataclass(frozen=True, slots=True)
+class Access:
+    """Sign-in: ``sign_in`` checks a name and password, ``sessions`` keeps who is signed in,
+    ``hosts`` are the names the server is reached by besides this machine's (the site's
+    NGINX), ``secure`` marks the cookie HTTPS-only (off only for a test on this machine),
+    ``proxies`` the addresses or networks of the NGINX servers in front of it: when given,
+    a connection from any other machine is refused, so nobody goes round the proxy."""
+
+    sign_in: Callable[[str, str], User | None]
+    sessions: Sessions
+    hosts: tuple[str, ...] = ()
+    secure: bool = True
+    proxies: tuple[str, ...] = ()
+    throttle: Throttle = dataclasses.field(default_factory=Throttle)
+
+
+class _FromProxies:
+    """Refuses a connection from neither this machine nor one of ``proxies`` (addresses or
+    networks, as ``10.0.0.5`` or ``10.0.0.0/24``). A plain ASGI layer, as
+    :class:`_LocalOrigin`."""
+
+    def __init__(self, app: ASGIApp, proxies: tuple[str, ...]) -> None:
+        self.app = app
+        self.networks = [ipaddress.ip_network(p, strict=False) for p in proxies]
+
+    def allowed(self, client: str) -> bool:
+        try:
+            address = ipaddress.ip_address(client)
+        except ValueError:  # not an address (a test client): no network holds it
+            return False
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped  # an IPv4 proxy on a dual-stack listener
+        return address.is_loopback or any(address in n for n in self.networks)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in {"http", "websocket"}:
+            client = scope.get("client")
+            if client is None or not self.allowed(client[0]):
+                response = JSONResponse({"detail": "reach georeg through its proxy"}, 403)
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+#: What answers without a session: the sign-in, the web app's files and what they need.
+_OPEN: Final = ("/health", "/login", "/logout", "/me", "/web-config", "/app/", "/favicon")
+
+
+class _SignedIn:
+    """Refuses a request without an open session (401), and puts the session's user in the
+    request's state. A plain ASGI layer, as :class:`_LocalOrigin`."""
+
+    def __init__(self, app: ASGIApp, sessions: Sessions) -> None:
+        self.app = app
+        self.sessions = sessions
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            path: str = scope["path"]
+            cookies = Request(scope).cookies
+            # the live job list's reconnects are not the user at work: no idle reset
+            user = self.sessions.user(cookies.get(COOKIE), touch=path != "/jobs/stream")
+            scope.setdefault("state", {})["user"] = user
+            if user is None and path != "/" and not path.startswith(_OPEN):
+                response = JSONResponse({"detail": "sign in first"}, 401)
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 class _LocalOrigin:
     """Refuses a request sent by a page from another site (its Origin header). A plain
     ASGI layer: Starlette's decorator middleware costs about 1 ms on every request."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, hosts: tuple[str, ...] = LOCAL_HOSTS) -> None:
         self.app = app
+        self.hosts = hosts
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
             origin = Headers(scope=scope).get("origin")
-            if origin is not None and urlsplit(origin).hostname not in LOCAL_HOSTS:
+            if origin is not None and urlsplit(origin).hostname not in self.hosts:
                 response = JSONResponse({"detail": "cross-site requests are refused"}, 403)
                 await response(scope, receive, send)
                 return
@@ -225,22 +332,28 @@ class _JobFeed:
         self.event, self.body, self.version = "jobs", "[]", 0
         self.frame = ""  # the last list as one server-sent event, shared by the streams
         self.listeners = 0
+        self.statuses: list[JobStatus] = []  # the list the body was made from
         self._changed: asyncio.Condition | None = None
         self._task: asyncio.Task[None] | None = None
+        self._views: dict[str, tuple[int, str]] = {}  # per user: (version, frame)
 
-    def _read(self) -> tuple[str, str]:
+    def _read(self) -> tuple[str, str, list[JobStatus] | None]:
         try:
-            return "jobs", _dumps([_status(s) for s in self.orchestrator.jobs()])
+            found = self.orchestrator.jobs()
+            return "jobs", _dumps([_status(s) for s in found]), found
         except Exception as exc:  # the screens say so, and the feed keeps trying
             return "unavailable", _dumps({"detail": f"the queue cannot be read: "
-                                                    f"{type(exc).__name__}"})  # fmt: skip
+                                                    f"{type(exc).__name__}"}), None  # fmt: skip
 
     async def _poll(self, changed: asyncio.Condition) -> None:
         while self.listeners:
-            event, body = await run_in_threadpool(self._read)
+            event, body, found = await run_in_threadpool(self._read)
             if (event, body) != (self.event, self.body) or not self.version:
                 async with changed:
                     self.event, self.body = event, body
+                    if found is not None:
+                        self.statuses = found
+                    self._views.clear()
                     self.frame = f"event: {event}\ndata: {body}\n\n"
                     self.version += 1
                     changed.notify_all()
@@ -250,9 +363,23 @@ class _JobFeed:
     def _newer(self, seen: int) -> bool:
         return self.version > seen
 
-    async def stream(self, request: Request) -> AsyncIterator[str]:
+    def _view(self, key: str, view: Callable[[list[JobStatus]], str]) -> str:
+        """The list as ``key``'s listeners see it, made once per change for all of them."""
+        made = self._views.get(key)
+        if made is None or made[0] != self.version:
+            made = self.version, f"event: jobs\ndata: {view(self.statuses)}\n\n"
+            self._views[key] = made
+        return made[1]
+
+    async def stream(
+        self,
+        request: Request,
+        view: tuple[str, Callable[[list[JobStatus]], str]] | None = None,
+        alive: Callable[[], bool] | None = None,
+    ) -> AsyncIterator[str]:
         """Server-sent events: the list now, then each change, until the stream's time
-        is up or the page goes."""
+        is up, the page goes or (``alive``) its session ends. ``view``: who listens and
+        the list as they may see it; without, the list as it is."""
         if self._changed is None:
             self._changed = asyncio.Condition()
         changed = self._changed
@@ -264,11 +391,15 @@ class _JobFeed:
         try:
             yield "retry: 2000\n\n"
             while time.monotonic() < ends and not await request.is_disconnected():
+                if alive is not None and not alive():
+                    return  # signed out or timed out: no more of their list
                 async with changed:
                     with contextlib.suppress(TimeoutError):
                         wait = min(STREAM_KEEPALIVE_S, max(ends - time.monotonic(), 0))
                         await asyncio.wait_for(changed.wait_for(partial(self._newer, seen)), wait)
                     frame, now = self.frame, self.version
+                    if view is not None and self.event == "jobs" and now > seen:
+                        frame = self._view(*view)
                 if now > seen:
                     seen = now
                     yield frame
@@ -368,20 +499,27 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     audit: AuditLog | None = None,
     basemaps: bool = True,
     aois: AoiLibrary | None = None,
+    access: Access | None = None,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
     ``library`` keeps the GCPs of each area; ``audit`` records every change made through
     the API and every request it refuses; ``basemaps`` lets the map use online basemaps;
-    ``aois`` keeps the saved AOIs."""
+    ``aois`` keeps the saved AOIs; ``access``, sign-in (None: this machine only, no
+    sign-in)."""
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()
     log: AuditLog = audit or MemoryAuditLog()
     areas: AoiLibrary = aois or MemoryAoiLibrary()
     app = FastAPI(title="georeg coordinator", version="1", docs_url=None, redoc_url=None)
-    app.add_middleware(_LocalOrigin)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(LOCAL_HOSTS))
+    hosts = LOCAL_HOSTS + (access.hosts if access else ())
+    if access is not None:
+        app.add_middleware(_SignedIn, sessions=access.sessions)
+    app.add_middleware(_LocalOrigin, hosts=hosts)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(hosts))
+    if access is not None and access.proxies:
+        app.add_middleware(_FromProxies, proxies=access.proxies)
     app.add_middleware(_AuditRefusals, log=log)  # outermost: it sees the others' refusals
 
     @app.exception_handler(UnknownJobError)
@@ -399,8 +537,112 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    # Sign-in (NFR-SEC-001). Without it every request is the machine's own user.
+
+    def user_of(request: Request) -> User | None:
+        user: User | None = getattr(request.state, "user", None)
+        return user
+
+    def actor(request: Request, given: str = ANYONE) -> str:
+        """Who the audit log names: the signed-in user, else what the request says."""
+        user = user_of(request)
+        return given if user is None else user.name
+
+    def sees_all(user: User | None) -> bool:
+        """Whether every job is theirs to see and change: an administrator, or anyone
+        without sign-in."""
+        return access is None or (user is not None and user.admin)
+
+    def admin_only(request: Request) -> None:
+        if not sees_all(user_of(request)):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "for administrators only")
+
+    def mine(request: Request, job_id: str) -> JobStatus:
+        """The job, when the user may see it: their own, or any for an administrator. Not
+        found otherwise, so that another user's job ids are not confirmed."""
+        found = orchestrator.status(job_id)
+        user = user_of(request)
+        if not sees_all(user) and (user is None or found.owner != user.name):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"no job {job_id}")
+        return found
+
+    owners: dict[str, str] = {}  # job id: its owner, which never changes
+
+    def readable(request: Request, *stored: str | None) -> None:
+        """Refuse a file in another user's job folder (``<output>/<job id>/``) as not found:
+        a user opens only their own results (Lior, 14 Dec 2026). Input data stays open to
+        everyone, and so does a folder whose job is gone."""
+        user = user_of(request)
+        if sees_all(user):
+            return
+        for path in stored:
+            for part in _PARTS.split(path or ""):
+                if not _JOB_DIR.fullmatch(part):
+                    continue
+                job_id = part.lower()
+                owner = owners.get(job_id)
+                if owner is None:
+                    try:
+                        owner = owners[job_id] = orchestrator.status(job_id).owner
+                    except UnknownJobError:
+                        continue
+                if user is None or owner != user.name:
+                    raise HTTPException(status.HTTP_404_NOT_FOUND, f"no file {path}")
+
+    def visible(user: User | None, statuses: list[JobStatus]) -> str:
+        if sees_all(user):
+            return _dumps([_status(s) for s in statuses])
+        name = None if user is None else user.name
+        return _dumps([_status(s) if s.owner == name else _anonymous(s) for s in statuses])
+
+    @app.get("/me")
+    def me(request: Request) -> dict[str, object]:
+        """Whether sign-in is on, and who is signed in."""
+        user = user_of(request)
+        return {"sign_in": access is not None,
+                "user": None if user is None else {"name": user.name, "display": user.display,
+                                                   "admin": user.admin}}  # fmt: skip
+
+    @app.post("/login")
+    def login(body: LoginIn, request: Request, response: Response) -> dict[str, object]:
+        if access is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "sign-in is not on")
+        throttle = access.throttle
+        if throttle.blocked(body.name):
+            log.record(body.name, "auth.signin", "refused", detail={"why": "too many failures"})
+            raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
+                                "too many failed sign-ins: try again in 15 minutes")  # fmt: skip
+        if not throttle.checks.acquire(timeout=10):
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "busy: try again")
+        try:
+            user = access.sign_in(body.name, body.password)
+        finally:
+            throttle.checks.release()
+        # The name tried is logged, never the password; a failure says nothing more.
+        log.record(body.name if user is None else user.name, "auth.signin",
+                   "ok" if user is not None else "refused")  # fmt: skip
+        if user is None:
+            throttle.failed(body.name)
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "wrong name or password")
+        throttle.passed(body.name)
+        access.sessions.close(request.cookies.get(COOKIE))  # a new session, never the old
+        response.set_cookie(COOKIE, access.sessions.open(user), httponly=True,
+                            secure=access.secure, samesite="strict", path="/",
+                            max_age=MAX_S)  # fmt: skip
+        return {"name": user.name, "display": user.display, "admin": user.admin}
+
+    @app.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+    def logout(request: Request, response: Response) -> None:
+        if access is not None:
+            user = user_of(request)
+            access.sessions.close(request.cookies.get(COOKIE))
+            if user is not None:
+                log.record(user.name, "auth.signout")
+        response.delete_cookie(COOKIE, path="/")
+
     @app.post("/jobs", status_code=status.HTTP_201_CREATED)
-    def submit(job: JobIn) -> dict[str, str]:
+    def submit(job: JobIn, request: Request) -> dict[str, str]:
+        job = job.model_copy(update={"owner": actor(request, job.owner)})
         try:
             spec = job.spec()
         except ValueError as exc:  # the model's rules (limits, unique image names)
@@ -411,7 +653,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         return {"job_id": job_id}
 
     @app.post("/missions", status_code=status.HTTP_201_CREATED)
-    def submit_mission(mission: Mission) -> dict[str, str]:
+    def submit_mission(mission: Mission, request: Request) -> dict[str, str]:
+        readable(request, *mission.inputs())
+        if (user := user_of(request)) is not None:
+            mission = mission.model_copy(update={"owner": user.name})
         if problems := missing_files(mission, roots):
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, problems[:50])
         try:
@@ -427,28 +672,40 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         return {"job_id": job_id}
 
     @app.get("/jobs")
-    def jobs() -> Response:
-        return _json([_status(s) for s in orchestrator.jobs()])
+    def jobs(request: Request) -> Response:
+        return Response(visible(user_of(request), orchestrator.jobs()),
+                        media_type="application/json")  # fmt: skip
 
     feed = _JobFeed(orchestrator)
 
     @app.get("/jobs/stream")
     async def jobs_stream(request: Request) -> StreamingResponse:
         """The job list as server-sent events: now, then on every change."""
-        return StreamingResponse(feed.stream(request), media_type="text/event-stream",
+        view: tuple[str, Callable[[list[JobStatus]], str]] | None = None
+        alive: Callable[[], bool] | None = None
+        if access is not None:
+            user = user_of(request)
+            if not sees_all(user):  # an administrator's list is everyone's: shared
+                view = ("" if user is None else user.name, partial(visible, user))
+            token, sessions = request.cookies.get(COOKIE), access.sessions
+            alive = lambda: sessions.user(token, touch=False) is not None  # noqa: E731
+        return StreamingResponse(feed.stream(request, view, alive),
+                                 media_type="text/event-stream",
                                  headers={"cache-control": "no-store",
                                           "x-accel-buffering": "no"})  # fmt: skip
 
     @app.get("/jobs/{job_id}")
-    def job(job_id: str) -> Response:
-        return _json(_status(orchestrator.status(job_id)))
+    def job(job_id: str, request: Request) -> Response:
+        return _json(_status(mine(request, job_id)))
 
     @app.post("/jobs/{job_id}/{action}", status_code=status.HTTP_204_NO_CONTENT)
     def control(
         job_id: str,
         action: Literal["pause", "resume", "stop", "rerun"],
+        request: Request,
         image: Annotated[str | None, Query()] = None,
     ) -> None:
+        mine(request, job_id)
         if action == "rerun":
             if image is not None:
                 raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -456,37 +713,44 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             orchestrator.rerun(job_id)
         else:
             getattr(orchestrator, action)(job_id, image)
-        log.record(ANYONE, f"job.{action}", subject={"job_id": job_id, "image": image})
+        log.record(actor(request), f"job.{action}", subject={"job_id": job_id, "image": image})
 
     # Ask, don't guess (FR-ASK-001 to 005): the "needs your input" inbox and its answers.
-    # Each user sees the questions of their own jobs (FR-ASK-004): until sign-in (Phase 3)
-    # the owner and who answers are taken from the request, as a job's owner is, and
-    # anyone on this machine may answer; sign-in will tie both to the signed-in user.
+    # Each user sees and answers the questions of their own jobs (FR-ASK-004), an
+    # administrator any; without sign-in the owner and who answers are the request's.
 
     @app.get("/questions")
     def questions(
+        request: Request,
         owner: Annotated[str | None, Query(pattern=_NAME)] = None,
         job_id: Annotated[str | None, Query(max_length=64)] = None,
         include_closed: bool = False,
     ) -> Response:
         """Open questions, oldest first; with ``include_closed``, answered and withdrawn
         ones too."""
+        user = user_of(request)
+        if not sees_all(user):
+            owner = None if user is None else user.name  # only their own
         found = orchestrator.questions(job_id, open_only=not include_closed)
         return _json([_question(q) for q in found if owner is None or q.owner == owner])
 
     @app.post("/jobs/{job_id}/questions/{question_id}", status_code=status.HTTP_204_NO_CONTENT)
-    def answer(job_id: str, question_id: Annotated[str, QuestionId], body: AnswerIn) -> None:
+    def answer(job_id: str, question_id: Annotated[str, QuestionId], body: AnswerIn,
+               request: Request) -> None:  # fmt: skip
+        mine(request, job_id)
+        by = actor(request, body.by)
         try:
-            orchestrator.answer(job_id, question_id, body.answer, body.by)
+            orchestrator.answer(job_id, question_id, body.answer, by)
         except ValueError as exc:  # not one of the options
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
-        log.record(body.by, "job.answer", subject={"job_id": job_id},
+        log.record(by, "job.answer", subject={"job_id": job_id},
                    detail={"question": question_id})  # fmt: skip
 
     @app.delete("/jobs/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
-    def delete(job_id: str) -> None:
+    def delete(job_id: str, request: Request) -> None:
+        mine(request, job_id)
         orchestrator.delete(job_id)
-        log.record(ANYONE, "job.delete", subject={"job_id": job_id})
+        log.record(actor(request), "job.delete", subject={"job_id": job_id})
 
     # The settings screen (Phase 3): the values now and their defaults; a change, noted
     # with who made it (anyone on this machine until sign-in, then administrators only).
@@ -496,7 +760,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         return {"settings": store.get(), "defaults": Settings()}
 
     @app.put("/settings")
-    def change_settings(change: SettingsIn) -> dict[str, Settings]:
+    def change_settings(change: SettingsIn, request: Request) -> dict[str, Settings]:
+        admin_only(request)
+        change = change.model_copy(update={"by": actor(request, change.by)})
         old, new = store.get().model_dump(mode="json"), change.settings.model_dump(mode="json")
         store.put(change.settings, change.by)
         log.record(change.by, "settings.change",
@@ -505,7 +771,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         return {"settings": change.settings, "defaults": Settings()}
 
     @app.get("/settings/history")
-    def settings_history(limit: Annotated[int, Query(ge=1, le=1000)] = 100) -> Response:
+    def settings_history(
+        request: Request, limit: Annotated[int, Query(ge=1, le=1000)] = 100
+    ) -> Response:
+        admin_only(request)
         return _json([{"at": c.at, "by": c.by, "settings": c.settings.model_dump()}
                       for c in store.history(limit)])  # fmt: skip
 
@@ -517,8 +786,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     @app.get("/storage/{root}")
     def storage_folder(
-        root: str, path: Annotated[str, Query(max_length=MAX_STORED)] = ""
+        root: str, request: Request, path: Annotated[str, Query(max_length=MAX_STORED)] = ""
     ) -> Response:
+        readable(request, path)
         try:
             return _json(list_folder(roots, root, path))
         except StorageError as exc:
@@ -530,9 +800,11 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     @app.get("/footprints")
     def file_footprints(
         path: Annotated[list[str], Query(max_length=MAX_FOOTPRINTS)],
+        request: Request,
     ) -> Response:
         """Where each file (root:path) lies, for the map: its outline in WGS 84, or why it
         has none."""
+        readable(request, *path)
         files: dict[str, Path] = {}
         for stored in path:
             try:
@@ -548,7 +820,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     @app.get("/chips/image")
     def image_chip(path: StoredQuery, line: Coord, sample: Coord, size: ChipSize = 256,
-                   zoom: ChipZoom = 1.0) -> Response:  # fmt: skip
+                   zoom: ChipZoom = 1.0, *, request: Request) -> Response:  # fmt: skip
+        readable(request, path)
         chip = _read_file(roots, path, chips.image_chip, line, sample, size, zoom)
         line0, sample0, z = chip.origin or (0.0, 0.0, zoom)
         return Response(chip.png, media_type="image/png",
@@ -556,22 +829,27 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     @app.get("/chips/ortho")
     def ortho_chip(path: StoredQuery, lon: Lon, lat: Lat, size: ChipSize = 256,
-                   zoom: ChipZoom = 1.0) -> Response:  # fmt: skip
+                   zoom: ChipZoom = 1.0, *, request: Request) -> Response:  # fmt: skip
+        readable(request, path)
         chip = _read_file(roots, path, chips.ortho_chip, lon, lat, size, zoom)
         corners = ";".join(f"{x!r},{y!r}" for x, y in chip.corners or ())
         return Response(chip.png, media_type="image/png", headers={"X-Chip-Corners": corners})
 
     @app.get("/locate")
-    def locate(path: StoredQuery, lon: Lon, lat: Lat) -> dict[str, float]:
+    def locate(path: StoredQuery, lon: Lon, lat: Lat, request: Request) -> dict[str, float]:
+        readable(request, path)
         line, sample = _read_file(roots, path, chips.locate, lon, lat)
         return {"line": line, "sample": sample}
 
     @app.get("/gcp-file")
-    def gcp_file(path: StoredQuery) -> Response:
+    def gcp_file(path: StoredQuery, request: Request) -> Response:
+        readable(request, path)
         return _json(_read_file(roots, path, gcp_files.load))
 
     @app.put("/gcp-file", status_code=status.HTTP_204_NO_CONTENT)
-    def gcp_file_save(path: StoredQuery, body: GcpFileIn) -> None:
+    def gcp_file_save(path: StoredQuery, body: GcpFileIn, request: Request) -> None:
+        readable(request, path)
+        by = actor(request, body.by)
         try:
             target = roots.resolve(path)
             gcp_files.save(target, body.rows)
@@ -580,22 +858,26 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         except OSError as exc:  # its message names this machine's folders
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 f"{path} cannot be written") from exc  # fmt: skip
-        log.record(body.by, "gcp.file", subject={"path": path},
+        log.record(by, "gcp.file", subject={"path": path},
                    detail={"points": len(body.rows),
                            "off": sum(r.use is Use.OFF for r in body.rows)})  # fmt: skip
 
     @app.get("/qa")
-    def qa_report(path: StoredQuery) -> Response:
+    def qa_report(path: StoredQuery, request: Request) -> Response:
         """An image's QA JSON from a run (``<image>_qa.json``): its grade and its GCPs'
         residuals and outlier flags, for the point editor."""
+        readable(request, path)
         return _json(_read_file(roots, path, _qa_summary))
 
     # The before/after review (FR-REV-002): a finished image through the supplier's RPC
     # and through the corrected one, over the orthophoto, as web-map tiles.
 
     @app.get("/jobs/{job_id}/review")
-    def job_review(job_id: str, unit: Annotated[str, Query(max_length=300)]) -> Response:
+    def job_review(
+        job_id: str, unit: Annotated[str, Query(max_length=300)], request: Request
+    ) -> Response:
         """What the review of one image (or ``<image>@<area>``) of the job shows."""
+        mine(request, job_id)
         try:
             mission = Mission.model_validate_json(orchestrator.payload(job_id))
         except ValueError as exc:  # a job submitted as tasks, not as a mission
@@ -620,9 +902,12 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                                 f"{unit}'s results cannot be read") from exc  # fmt: skip
 
     @app.get("/jobs/{job_id}/report")
-    def job_report(job_id: str, unit: Annotated[str, Query(max_length=300)]) -> Response:
+    def job_report(
+        job_id: str, unit: Annotated[str, Query(max_length=300)], request: Request
+    ) -> Response:
         """One finished image's PDF report (FR-OUT-007): ``<image>_report.pdf`` beside its
         QA JSON, made now when the run did not make it or its QA JSON is newer."""
+        job = mine(request, job_id)
         try:
             mission = Mission.model_validate_json(orchestrator.payload(job_id))
         except ValueError as exc:
@@ -638,7 +923,6 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             if not qa.is_file():
                 raise ValueError("it has no results yet")
             path = pdf.report_path(qa)
-            job = orchestrator.status(job_id)
             # Made again while the job still runs, so its log is the latest, and once more
             # if it was made before the log's end (the copy the run wrote); kept after.
             ended = job.state in {JobState.DONE, JobState.STOPPED}
@@ -668,10 +952,11 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     @app.get("/tiles/image/{z}/{x}/{y}.png")
     def image_tile(z: TileZ, x: TileXY, y: TileXY, *, image: StoredQuery, dem: DemQuery,
-                   rpc: OptionalStored = None, geoid: OptionalStored = None,
+                   request: Request, rpc: OptionalStored = None, geoid: OptionalStored = None,
                    whole: OptionalStored = None) -> Response:  # fmt: skip
         """A tile of ``image`` orthorectified through ``rpc`` (its own RPC if not given) over
         the DEM; ``whole``, the image a clip was cut from, sets its stretch."""
+        readable(request, image, rpc, geoid, whole, *dem)
         if not dem:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "give the DEM tiles")
         files = {"rpc": rpc, "geoid": geoid, "whole": whole}
@@ -682,8 +967,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         return _tile(png)
 
     @app.get("/tiles/geo/{z}/{x}/{y}.png")
-    def geo_tile(z: TileZ, x: TileXY, y: TileXY, path: StoredQuery) -> Response:
+    def geo_tile(z: TileZ, x: TileXY, y: TileXY, path: StoredQuery, request: Request) -> Response:
         """A tile of a georeferenced file: the orthophoto."""
+        readable(request, path)
         return _tile(_read_file(roots, path, review.geo_tile, z, x, y))
 
     # The AOI library (FR-AOI-013): areas of interest saved for anyone to pick again.
@@ -694,20 +980,21 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         return Response(f"[{text}]", media_type="application/json")
 
     @app.post("/aois", status_code=status.HTTP_201_CREATED)
-    def aoi_add(body: AoiIn) -> dict[str, str]:
+    def aoi_add(body: AoiIn, request: Request) -> dict[str, str]:
+        by = actor(request, body.by)
         try:
-            aoi_id = areas.add(body.aoi, body.by)
+            aoi_id = areas.add(body.aoi, by)
         except ValueError as exc:  # the library is full
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
-        log.record(body.by, "aoi.add", subject={"aoi_id": aoi_id},
+        log.record(by, "aoi.add", subject={"aoi_id": aoi_id},
                    detail={"name": body.aoi.name, "polygons": len(body.aoi.polygons)})  # fmt: skip
         return {"id": aoi_id}
 
     @app.delete("/aois/{aoi_id}", status_code=status.HTTP_204_NO_CONTENT)
-    def aoi_remove(aoi_id: Annotated[str, AoiId]) -> None:
+    def aoi_remove(aoi_id: Annotated[str, AoiId], request: Request) -> None:
         if not areas.remove(aoi_id):
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"no AOI {aoi_id}")
-        log.record(ANYONE, "aoi.remove", subject={"aoi_id": aoi_id})
+        log.record(actor(request), "aoi.remove", subject={"aoi_id": aoi_id})
 
     # The GCP library: each area's points, kept for later images (Lior, 12 Dec).
 
@@ -725,13 +1012,16 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                        "added_by": k.added_by} for k in kept])  # fmt: skip
 
     @app.post("/gcp-library/{area}", status_code=status.HTTP_201_CREATED)
-    def gcp_add(area: Annotated[str, AreaPath], body: PointsIn) -> dict[str, list[str]]:
+    def gcp_add(
+        area: Annotated[str, AreaPath], body: PointsIn, request: Request
+    ) -> dict[str, list[str]]:
+        by = actor(request, body.by)
         try:
-            ids = gcps.add(area, body.points, body.by)
+            ids = gcps.add(area, body.points, by)
         except ValueError as exc:  # the area is full
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
         names = [p.name for p in body.points][:100]
-        log.record(body.by, "gcp.add", subject={"area": area},
+        log.record(by, "gcp.add", subject={"area": area},
                    detail={"points": len(ids), "names": names})  # fmt: skip
         return {"ids": ids}
 
@@ -749,34 +1039,43 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         ] = None,
         dem: Annotated[list[str] | None, Query(description="DEM tiles, as root:path")] = None,
         geoid: Annotated[str | None, Query(max_length=MAX_STORED)] = None,
+        *,
+        request: Request,
     ) -> Response:
+        readable(request, image, geoid, *(dem or []))
         response, found = _proposals(gcps, roots, area, image, csv_as=csv_as, dem=dem or [],
                                      geoid=geoid)  # fmt: skip
-        log.record(ANYONE, "gcp.propose", subject={"area": area, "image": image.rsplit("/", 1)[-1]},
+        log.record(actor(request), "gcp.propose",
+                   subject={"area": area, "image": image.rsplit("/", 1)[-1]},
                    detail={"points": found, "as": "csv" if csv_as else "json"})  # fmt: skip
         return response
 
     @app.delete("/gcp-library/{area}/{point_id}", status_code=status.HTTP_204_NO_CONTENT)
-    def gcp_remove(area: Annotated[str, AreaPath], point_id: Annotated[str, PointId]) -> None:
+    def gcp_remove(
+        area: Annotated[str, AreaPath], point_id: Annotated[str, PointId], request: Request
+    ) -> None:
         if not gcps.remove(area, point_id):
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"no point {point_id} in {area}")
-        log.record(ANYONE, "gcp.remove", subject={"area": area, "point_id": point_id})
+        log.record(actor(request), "gcp.remove", subject={"area": area, "point_id": point_id})
 
     # The audit log (an administrator's screen after sign-in, Phase 3).
 
     @app.get("/audit")
     def audit_entries(
+        request: Request,
         limit: Annotated[int, Query(ge=1, le=MAX_READ)] = 100,
         action: Annotated[str | None, Query(max_length=100)] = None,
         since: Annotated[float | None, Query(description="seconds since the epoch")] = None,
     ) -> Response:
+        admin_only(request)
         return _json([e.as_json() for e in log.entries(limit, action, since)])
 
     @app.get("/audit/verify")
-    def audit_verify() -> dict[str, object]:
+    def audit_verify(request: Request) -> dict[str, object]:
         """Whether the log's hash chain is whole, and where it first breaks if not."""
+        admin_only(request)
         check = log.verify()
-        log.record(ANYONE, "audit.verify", "ok" if check.intact else "failed",
+        log.record(actor(request), "audit.verify", "ok" if check.intact else "failed",
                    detail={"entries": check.entries, "intact": check.intact,
                            "broken_at": check.broken_at,
                            "anchors": check.anchors})  # fmt: skip
@@ -861,14 +1160,16 @@ def _box(text: str) -> Box:
     return w, s, e, n
 
 
-def check_local(host: str) -> None:
-    """Refuse any address but the machine's own (the API has no sign-in until Phase 3):
-    one of the host names a request may carry (:data:`LOCAL_HOSTS`), so that every request
-    to the address it listens on is accepted."""
+def check_local(host: str, access: Access | None = None) -> None:
+    """Refuse any address but the machine's own unless sign-in is on and the NGINX in
+    front is named: one of the host names a request may carry (:data:`LOCAL_HOSTS`), so
+    that every request to the address it listens on is accepted."""
+    if access is not None and access.proxies:
+        return  # beyond this machine only behind a named NGINX
     if host not in LOCAL_HOSTS or host == "[::1]":
         raise ValueError(
-            f"the job API has no sign-in until Phase 3, so it listens only on this machine "
-            f"(127.0.0.1, ::1 or localhost), not on {host!r}"
+            f"the job API listens only on this machine (127.0.0.1, ::1 or localhost), not "
+            f"on {host!r}, unless sign-in is on and --trusted-proxy names the NGINX in front"
         )
 
 
@@ -883,11 +1184,13 @@ def serve(
     audit: AuditLog | None = None,
     basemaps: bool = True,
     aois: AoiLibrary | None = None,
+    access: Access | None = None,
 ) -> None:
-    """Run the API until interrupted."""
-    check_local(host)
+    """Run the API until interrupted: on this machine only unless sign-in is on and the
+    NGINX in front is named."""
+    check_local(host, access)
     import uvicorn  # noqa: PLC0415 (only the server needs it)
 
     app = create_app(orchestrator, roots, settings, library=library, audit=audit,
-                     basemaps=basemaps, aois=aois)  # fmt: skip
+                     basemaps=basemaps, aois=aois, access=access)  # fmt: skip
     uvicorn.run(app, host=host, port=port, log_level="info")

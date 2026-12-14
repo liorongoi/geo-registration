@@ -1,6 +1,6 @@
 // The job list, pushed by the coordinator (/jobs/stream) as it changes (FR-PRG-002).
 import { useEffect, useState } from "react";
-import type { JobStatus } from "./api";
+import { authApi, SIGNED_OUT, type JobStatus } from "./api";
 
 export type Feed = "connecting" | "live" | "offline" | "unavailable";
 /** A running job's progress when this screen first saw it run: the time left is
@@ -38,7 +38,16 @@ export function useJobs(): State & { feed: Feed } {
     source.onerror = () => {
       clearTimeout(late);
       late = setTimeout(() => {
-        if (source.readyState !== EventSource.OPEN) setFeed("offline");
+        if (source.readyState === EventSource.OPEN) return;
+        setFeed("offline");
+        // A stream refused because the session ended (401) does not reconnect, and an
+        // EventSource cannot see the status: ask the server who is signed in.
+        authApi
+          .me()
+          .then((me) => {
+            if (me.sign_in && me.user === null) window.dispatchEvent(new Event(SIGNED_OUT));
+          })
+          .catch(() => undefined); // the server is down: "offline" says so
       }, 3000);
     };
     return () => {

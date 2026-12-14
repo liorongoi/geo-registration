@@ -15,7 +15,8 @@ export interface ImageStatus {
 
 export interface JobStatus {
   job_id: string;
-  owner: string;
+  owner: string | null; // null: another user's job, shown without its owner
+  anonymous?: boolean;
   state: JobState;
   submitted_at: number; // seconds since the epoch
   position: number | null;
@@ -95,14 +96,33 @@ async function failure(r: Response): Promise<ApiError> {
   return new ApiError(r.status, found.length ? found : [`${r.status} ${r.statusText}`]);
 }
 
+/** Sent when the server says the session has ended, so the sign-in screen comes back. */
+export const SIGNED_OUT = "georeg:signed-out";
+
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await fetch(path, {
     ...init,
     headers: { "content-type": "application/json", ...init?.headers },
   });
+  if (r.status === 401 && path !== "/login") window.dispatchEvent(new Event(SIGNED_OUT));
   if (!r.ok) throw await failure(r);
   return (r.status === 204 ? undefined : await r.json()) as T;
 }
+
+export interface Me {
+  sign_in: boolean; // whether this server asks for a sign-in
+  user: { name: string; display: string; admin: boolean } | null;
+}
+
+export const authApi = {
+  me: () => call<Me>("/me"),
+  login: (name: string, password: string) =>
+    call<NonNullable<Me["user"]>>("/login", {
+      method: "POST",
+      body: JSON.stringify({ name, password }),
+    }),
+  logout: () => call<undefined>("/logout", { method: "POST" }),
+};
 
 export const api = {
   roots: () => call<{ roots: string[] }>("/storage").then((r) => r.roots),

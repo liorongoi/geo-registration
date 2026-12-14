@@ -1,7 +1,7 @@
 // The one screen (SRS NFR-UI-002): the mission on the left, the map in the middle, the
 // queue with live progress on the right; nothing important behind a menu or a tab.
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { aoiApi, type Box, type Polygons, type SavedAoi } from "./api";
+import { aoiApi, type Box, type Me, type Polygons, type SavedAoi } from "./api";
 import { AreaStep } from "./components/AreaStep";
 import { MapView } from "./components/MapView";
 import { MissionForm } from "./components/MissionForm";
@@ -18,12 +18,20 @@ import { useJobs } from "./useJobs";
 const OWNER_KEY = "georeg.owner";
 const NO_AOIS: SavedAoi[] = [];
 
-export function App() {
+interface Props {
+  user?: Me["user"]; // signed in; null when the server asks for no sign-in
+  onSignOut?: () => void;
+}
+
+export function App({ user = null, onSignOut }: Props) {
   const { jobs, first, feed } = useJobs();
+  // Signed in, the jobs are the user's; without sign-in, the name typed here.
   const [draft, setDraft] = useState<Draft>(() =>
-    emptyDraft(localStorage.getItem(OWNER_KEY) ?? ""),
+    emptyDraft(user?.name ?? localStorage.getItem(OWNER_KEY) ?? ""),
   );
-  useEffect(() => localStorage.setItem(OWNER_KEY, draft.owner), [draft.owner]);
+  useEffect(() => {
+    if (!user) localStorage.setItem(OWNER_KEY, draft.owner);
+  }, [user, draft.owner]);
   const [aois, setAois] = useState<SavedAoi[]>([]);
   const [sketch, setSketch] = useState<Polygons | null>(null);
   const [drawing, setDrawing] = useState(false);
@@ -87,16 +95,26 @@ export function App() {
             </label>
           ))}
         </div>
-        <div className="owner">
-          <label htmlFor="owner">{t("owner.label")}</label>
-          <input
-            id="owner"
-            value={draft.owner}
-            autoComplete="name"
-            placeholder={t("owner.hint")}
-            onChange={(e) => setDraft((d) => ({ ...d, owner: e.target.value }))}
-          />
-        </div>
+        {user ? (
+          <div className="owner">
+            <span title={user.name}>{user.display}</span>
+            {user.admin && <span className="role">{t("signin.admin")}</span>}
+            <button type="button" className="btn small" onClick={onSignOut}>
+              {t("signin.out")}
+            </button>
+          </div>
+        ) : (
+          <div className="owner">
+            <label htmlFor="owner">{t("owner.label")}</label>
+            <input
+              id="owner"
+              value={draft.owner}
+              autoComplete="name"
+              placeholder={t("owner.hint")}
+              onChange={(e) => setDraft((d) => ({ ...d, owner: e.target.value }))}
+            />
+          </div>
+        )}
       </header>
       <main className="work">
         <section className="pane" aria-labelledby="mission-title">

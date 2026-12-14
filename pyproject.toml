@@ -28,6 +28,7 @@ dependencies = [
     "reportlab>=5.1",
     # The coordinator draws the review screen's chips and the report's pictures.
     "pillow>=13.0.0",
+    "ldap3>=2.9",
 ]
 
 [project.optional-dependencies]
@@ -51,6 +52,7 @@ dev = [
     "pytest-xdist>=3.6",
     "httpx2>=2.18.1",
     "types-reportlab>=5.1.0.20261204",
+    "types-ldap3>=2.9.13.20261122",
 ]
 
 [build-system]
@@ -122,7 +124,11 @@ markers = [
     "network: reaches the internet; skipped unless GEOREG_NETWORK_TESTS=1",
     "e2e: runs the pipeline end to end; the coverage job runs these with compiled kernels",
 ]
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    # ldap3 2.9.1 (its latest) imports pyasn1's old names; harmless, and not ours to fix.
+    "ignore:(tagMap|typeMap) is deprecated:DeprecationWarning:ldap3.utils.asn1",
+]
 
 # ---------------------------------------------------------------- coverage
 [tool.coverage.run]

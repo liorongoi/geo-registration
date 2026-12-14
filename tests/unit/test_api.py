@@ -224,8 +224,8 @@ def test_the_cli_serves_an_in_memory_queue_on_this_machine(
     monkeypatch.setattr(
         api,
         "serve",
-        lambda q, host, port, roots, settings, library, audit, basemaps, aois: served.append(
-            (q, host, port)
+        lambda q, host, port, roots, settings, library, audit, basemaps, aois, access: (
+            served.append((q, host, port))
         ),
     )
     assert main(["serve", "--port", "8124"]) == 0
@@ -329,7 +329,9 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(aoi_library, "PostgresAoiLibrary", FakeAois)
     monkeypatch.setattr(audit, "PostgresAuditLog", FakeAudit)
     monkeypatch.setattr(
-        api, "serve", lambda q, host, port, roots, settings, library, audit, basemaps, aois: None
+        api,
+        "serve",
+        lambda q, host, port, roots, settings, library, audit, basemaps, aois, access: None,
     )
     monkeypatch.setenv("PGPASSWORD", "x")
     assert main(["serve", "--dsn", "u@h:1/d", "--schema", "s1"]) == 0
