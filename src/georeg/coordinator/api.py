@@ -26,7 +26,7 @@ from collections.abc import AsyncIterator, Callable
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Concatenate, Final, Literal
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi import Path as PathParam
@@ -67,6 +67,7 @@ from georeg.jobs.model import (
     MAX_STAGES,
     ImageSpec,
     JobSpec,
+    JobState,
     JobStatus,
     Question,
     Resource,
@@ -74,6 +75,7 @@ from georeg.jobs.model import (
 )
 from georeg.jobs.orchestrator import JobStateError, Orchestrator, UnknownJobError
 from georeg.jobs.storage import MAX_STORED, StorageError, StorageRoots, split
+from georeg.qa import pdf
 from georeg.settings import ChangedBy, MemorySettings, Settings, SettingsStore
 
 #: Host names a request may carry (TrustedHostMiddleware compares them without the port).
@@ -616,6 +618,53 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         except OSError as exc:  # its message names this machine's folders
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 f"{unit}'s results cannot be read") from exc  # fmt: skip
+
+    @app.get("/jobs/{job_id}/report")
+    def job_report(job_id: str, unit: Annotated[str, Query(max_length=300)]) -> Response:
+        """One finished image's PDF report (FR-OUT-007): ``<image>_report.pdf`` beside its
+        QA JSON, made now when the run did not make it or its QA JSON is newer."""
+        try:
+            mission = Mission.model_validate_json(orchestrator.payload(job_id))
+        except ValueError as exc:
+            why = "the job is not a mission: it has no report"
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, why) from exc
+        try:
+            found = mission.unit(unit)
+        except KeyError:
+            raise HTTPException(status.HTTP_404_NOT_FOUND,
+                                f"the job has no image {unit}") from None  # fmt: skip
+        try:
+            qa = roots.resolve(mission.output) / job_id / unit / f"{unit}_qa.json"
+            if not qa.is_file():
+                raise ValueError("it has no results yet")
+            path = pdf.report_path(qa)
+            job = orchestrator.status(job_id)
+            # Made again while the job still runs, so its log is the latest, and once more
+            # if it was made before the log's end (the copy the run wrote); kept after.
+            ended = job.state in {JobState.DONE, JobState.STOPPED}
+            current = (ended and path.is_file()
+                       and path.stat().st_mtime_ns >= qa.stat().st_mtime_ns)  # fmt: skip
+            data = path.read_bytes() if current else b""
+            if not current or pdf.logged(data) != len(job.events):
+                path = pdf.write_report(qa, roots.resolve, supplier_rpc=found.image.rpc,
+                                        area=None if found.area is None else found.area.geometry,
+                                        events=job.events)  # fmt: skip
+                data = path.read_bytes()
+        except (StorageError, ValueError, KeyError, UnicodeDecodeError) as exc:
+            readable = isinstance(exc, ValueError) and not isinstance(exc, StorageError)
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                f"{unit}: {exc}" if readable
+                                else f"{unit}'s report cannot be made") from exc  # fmt: skip
+        except OSError as exc:  # its message names this machine's folders
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                f"{unit}'s report cannot be made") from exc  # fmt: skip
+        # A header is Latin-1: a name in another script goes in filename* (RFC 6266).
+        name = path.name
+        plain = name.encode("ascii", "replace").decode("ascii").replace('"', "_")
+        disposition = f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name)}"
+        return Response(data, media_type="application/pdf",
+                        headers={"content-disposition": disposition,
+                                 "cache-control": "private, no-cache"})  # fmt: skip
 
     @app.get("/tiles/image/{z}/{x}/{y}.png")
     def image_tile(z: TileZ, x: TileXY, y: TileXY, *, image: StoredQuery, dem: DemQuery,

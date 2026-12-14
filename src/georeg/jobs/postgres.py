@@ -385,7 +385,7 @@ class PostgresOrchestrator:
                 "WHERE i.job_id = :j AND i.idx = c.image_idx",
                 j=job_id,
             )
-            t.event(job_id, f"submitted by {spec.owner} with {len(spec.images)} images")
+            t.event(job_id, spec.submitted())
             self._admit(t)
             return job_id
 

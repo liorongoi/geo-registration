@@ -331,6 +331,17 @@ export function imageTiles(
 export const geoTiles = (path: string) =>
   `/tiles/geo/{z}/{x}/{y}.png?${new URLSearchParams({ path }).toString()}`;
 
+/** Where an image's PDF report is downloaded from (FR-OUT-007). */
+export const reportUrl = (jobId: string, unit: string) =>
+  `/jobs/${encodeURIComponent(jobId)}/report?${new URLSearchParams({ unit })}`;
+
+/** An image's PDF report, as a file; ApiError saying why when it cannot be made. */
+export async function fetchReport(jobId: string, unit: string): Promise<Blob> {
+  const r = await fetch(reportUrl(jobId, unit));
+  if (!r.ok) throw await failure(r);
+  return r.blob();
+}
+
 export const reviewApi = {
   get: (jobId: string, unit: string) =>
     call<Review>(`/jobs/${encodeURIComponent(jobId)}/review?${new URLSearchParams({ unit })}`),

@@ -125,6 +125,13 @@ def _drawn(image: Path, rpc: Path | None, dem: tuple[Path, ...], geoid: Path | N
     return _Drawn(model, box, HeightService.from_files(list(dem), geoid, box))
 
 
+def drawn(image: Path, rpc: Path | None, dem: tuple[Path, ...], geoid: Path | None) -> _Drawn:
+    """``image`` as its tiles draw it, through ``rpc`` (None: its own RPC)."""
+    files = (image, rpc, *dem, geoid)
+    stamp = tuple(f.stat().st_mtime_ns for f in files if f is not None)
+    return _drawn(image, rpc, dem, geoid, stamp)
+
+
 def image_tile(
     image: Path,
     z: int,
@@ -139,13 +146,11 @@ def image_tile(
     """The tile of ``image`` orthorectified through ``rpc`` (a sidecar; None: the image's
     own RPC) over the DEM; None where the image is not. ``whole``: the image a clip was
     cut from, whose stretch it keeps so the two halves match."""
-    files = (image, rpc, *dem, geoid)
-    stamp = tuple(f.stat().st_mtime_ns for f in files if f is not None)
-    drawn = _drawn(image, rpc, tuple(dem), geoid, stamp)
+    d = drawn(image, rpc, tuple(dem), geoid)
     w, _, e, n = tile_bounds(z, x, y)
     # Only ground inside the image's box shows it: far from the image an RPC's
     # polynomials fold back into it. In Web Mercator the box is a rectangle of pixels.
-    bw, bs, be, bn = rasterio.warp.transform_bounds("EPSG:4326", _MERCATOR, *drawn.box)
+    bw, bs, be, bn = rasterio.warp.transform_bounds("EPSG:4326", _MERCATOR, *d.box)
     px = (e - w) / TILE
     c0, c1 = max(0, int((bw - w) / px)), min(TILE, int(np.ceil((be - w) / px)))
     r0, r1 = max(0, int((n - bn) / px)), min(TILE, int(np.ceil((n - bs) / px)))
@@ -153,7 +158,7 @@ def image_tile(
         return None
     grid = TargetGrid(_MERCATOR, from_origin(w, n, px, px), TILE, TILE)
     with open_image(image) as src:
-        made = orthorectify(src, drawn.model, drawn.heights, grid)
+        made = orthorectify(src, d.model, d.heights, grid)
     valid = np.zeros_like(made.valid)
     valid[r0:r1, c0:c1] = made.valid[r0:r1, c0:c1]
     if not valid.any():
