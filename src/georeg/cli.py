@@ -654,29 +654,28 @@ def _height_parsers(sub: Any) -> None:
     """``georeg height index`` and ``georeg height plan`` (see :mod:`georeg.connectors.height`)."""
     sp = sub.add_parser("height", help="height tiles (GeoTIFF, DTED) from folders on the share")
     hp = sp.add_subparsers(dest="height", required=True)
-    for name, help_, fn in (
-        ("index", "read the tiles' headers into the kept index (changed files only)",
-         cmd_height_index),
-        ("plan", "the sources an area reads, and the parts no tile covers (exit 3 if any)",
-         cmd_height_plan),
-    ):  # fmt: skip
-        cp = hp.add_parser(name, help=help_)
-        cp.add_argument(
-            "config",
-            type=Path,
-            help="a JSON file: {folders: [{name, folder, datum}], geoids: {...}}",
-        )
-        cp.add_argument(
-            "--root",
-            action="append",
-            default=[],
-            metavar="NAME=FOLDER",
-            help="a storage root the folders are named under (repeat for each)",
-        )
-        cp.add_argument("--cache", type=Path, required=True, help="where the indexes are kept")
-        cp.set_defaults(fn=fn)
-        if name == "plan":
-            cp.add_argument("--box", required=True, metavar="W,S,E,N", help="degrees, WGS 84")
+    ix = hp.add_parser("index", help="read the tiles' headers into the kept index (changed files)")
+    _height_common(ix)
+    ix.set_defaults(fn=cmd_height_index)
+    pl = hp.add_parser("plan", help="the sources an area reads, and the parts no tile covers "
+                                    "(exit 3 if any)")  # fmt: skip
+    _height_common(pl)
+    pl.add_argument("--box", required=True, metavar="W,S,E,N", help="degrees, WGS 84")
+    pl.set_defaults(fn=cmd_height_plan)
+
+
+def _height_common(cp: argparse.ArgumentParser) -> None:
+    cp.add_argument(
+        "config", type=Path, help="a JSON file: {folders: [{name, folder, datum}], geoids: {...}}"
+    )
+    cp.add_argument(
+        "--root",
+        action="append",
+        default=[],
+        metavar="NAME=FOLDER",
+        help="a storage root the folders are named under (repeat for each)",
+    )
+    cp.add_argument("--cache", type=Path, required=True, help="where the indexes are kept")
 
 
 def _height_config(args: argparse.Namespace) -> tuple[Any, StorageRoots]:
@@ -702,11 +701,7 @@ def cmd_height_plan(args: argparse.Namespace) -> int:
     from georeg.connectors.height import load_index, plan_heights  # noqa: PLC0415
 
     config, _ = _height_config(args)
-    indexes = {}
-    for folder in config.folders:
-        index = load_index(args.cache, folder)
-        if index is not None:
-            indexes[folder.name] = index
+    indexes = {f.name: i for f in config.folders if (i := load_index(args.cache, f)) is not None}
     plan = plan_heights(config, indexes, _box(args.box))
     print(json.dumps(plan.to_json(), indent=1))
     return 0 if plan.complete else 3

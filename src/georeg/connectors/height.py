@@ -32,7 +32,8 @@ import rasterio
 import rasterio.errors
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from georeg.geometry.height import Bounds, HeightSource
+from georeg.geometry.height import Bounds, HeightSource, check_geographic
+from georeg.jobs.mission import StoredPath
 from georeg.jobs.storage import ROOT_NAME, StorageRoots, normalize
 from georeg.qa.report import atomic_write
 
@@ -56,14 +57,9 @@ class HeightFolder(BaseModel):
     #: The source's name, as reports show it (for example glo30, srtm, dted).
     name: SourceName
     #: The folder, as a stored path (``root:path``).
-    folder: str
+    folder: StoredPath
     #: What the heights are above: a geoid model, or the WGS 84 ellipsoid.
     datum: Datum
-
-    @model_validator(mode="after")
-    def _stored(self) -> HeightFolder:
-        object.__setattr__(self, "folder", normalize(self.folder))
-        return self
 
 
 class HeightConfig(BaseModel):
@@ -72,7 +68,7 @@ class HeightConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     folders: Annotated[tuple[HeightFolder, ...], Field(min_length=1, max_length=16)]
-    geoids: Mapping[Literal["egm2008", "egm96"], str] = {}
+    geoids: Mapping[Literal["egm2008", "egm96"], StoredPath] = {}
 
     @model_validator(mode="after")
     def _check(self) -> HeightConfig:
@@ -82,7 +78,6 @@ class HeightConfig(BaseModel):
         missing = sorted({f.datum for f in self.folders} - {"ellipsoid", *self.geoids})
         if missing:
             raise ValueError(f"no geoid grid given for {', '.join(missing)}")
-        object.__setattr__(self, "geoids", {k: normalize(v) for k, v in self.geoids.items()})
         return self
 
 
@@ -130,17 +125,14 @@ class FolderIndex:
 
 
 def _read_tile(path: Path, stored: str, st: os.stat_result) -> Tile:
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", rasterio.errors.NotGeoreferencedWarning)
-        with rasterio.open(path) as src:
-            if src.crs is None or not src.crs.is_geographic:
-                raise ValueError(f"not in geographic coordinates ({src.crs})")
-            t = src.transform
-            if t.b or t.d:
-                raise ValueError("the grid is rotated")
-            if t.a <= 0 or t.e >= 0:
-                raise ValueError("the grid is not north-up")
-            w, s, e, n = src.bounds
+    with rasterio.open(path) as src:
+        check_geographic(src.crs, path.name)
+        t = src.transform
+        if t.b or t.d:
+            raise ValueError("the grid is rotated")
+        if t.a <= 0 or t.e >= 0:
+            raise ValueError("the grid is not north-up")
+        w, s, e, n = src.bounds
     if not (-180.5 <= w < e <= 180.5 and -90.5 <= s < n <= 90.5):
         raise ValueError(f"bounds out of range: {w}, {s}, {e}, {n}")
     return Tile(stored, st.st_size, st.st_mtime_ns, (w, s, e, n), max(abs(t.a), abs(t.e)))
@@ -167,27 +159,30 @@ def index_folder(
         rel = Path(exc.filename).relative_to(base).as_posix() if exc.filename else ""
         problems.append((f"{folder.folder}/{rel}".rstrip("/"), exc.strerror or str(exc)))
 
-    for dirpath, dirnames, filenames in os.walk(base, onerror=unreadable):
-        dirnames.sort()
-        for name in sorted(filenames):
-            if not name.lower().endswith(SUFFIXES):
-                continue
-            path = Path(dirpath, name)
-            stored = f"{folder.folder}/{path.relative_to(base).as_posix()}"
-            try:
-                if normalize(stored) != stored:
-                    raise ValueError("the file name cannot be a stored path")
-                st = path.stat()
-                old = known.get(stored)
-                if old and (old.size, old.mtime_ns) == (st.st_size, st.st_mtime_ns):
-                    tiles.append(old)
-                    reused += 1
-                else:
-                    tiles.append(_read_tile(path, stored, st))
-            except (OSError, ValueError, rasterio.errors.RasterioError) as exc:
-                problems.append(
-                    (stored, str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
-                )
+    # Only headers are read: GDAL need not list each tile's folder for side files.
+    with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", rasterio.errors.NotGeoreferencedWarning)
+        for dirpath, dirnames, filenames in os.walk(base, onerror=unreadable):
+            dirnames.sort()
+            for name in sorted(filenames):
+                if not name.lower().endswith(SUFFIXES):
+                    continue
+                path = Path(dirpath, name)
+                stored = f"{folder.folder}/{path.relative_to(base).as_posix()}"
+                try:
+                    if normalize(stored) != stored:
+                        raise ValueError("the file name cannot be a stored path")
+                    st = path.stat()
+                    old = known.get(stored)
+                    if old and (old.size, old.mtime_ns) == (st.st_size, st.st_mtime_ns):
+                        tiles.append(old)
+                        reused += 1
+                    else:
+                        tiles.append(_read_tile(path, stored, st))
+                except (OSError, ValueError, rasterio.errors.RasterioError) as exc:
+                    problems.append(
+                        (stored, str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
+                    )
     return FolderIndex(folder.folder, tuple(tiles), tuple(problems), reused)
 
 
@@ -199,13 +194,10 @@ def load_index(cache: Path, folder: HeightFolder) -> FolderIndex | None:
     """The index kept for ``folder``, or None when there is none for that folder."""
     try:
         data = json.loads(index_path(cache, folder).read_text("utf-8"))
+        index = FolderIndex.from_json(data)
     except FileNotFoundError:
         return None
-    except ValueError:  # not JSON: index again
-        return None
-    try:
-        index = FolderIndex.from_json(data)
-    except (KeyError, TypeError, ValueError, IndexError, AttributeError):  # damaged
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):  # damaged: again
         return None
     return index if index is not None and index.folder == folder.folder else None
 
@@ -273,8 +265,6 @@ class HeightPlan:
 
 def _check_bounds(bounds: Bounds) -> None:
     w, s, e, n = bounds
-    if not all(math.isfinite(v) for v in bounds):
-        raise ValueError("the area's bounds must be numbers")
     if not (-180.0 <= w < e <= 180.0 and -90.0 <= s < n <= 90.0):
         raise ValueError(f"expected W < E within +-180 and S < N within +-90, got {bounds}")
 

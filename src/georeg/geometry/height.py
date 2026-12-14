@@ -163,7 +163,7 @@ class Grid:
         return out.reshape(shape)
 
 
-def _check_geographic(crs: CRS | None, name: str) -> None:
+def check_geographic(crs: CRS | None, name: str) -> None:
     if crs is None or not crs.is_geographic:
         raise ValueError(f"{name}: expected geographic WGS 84 coordinates, got {crs}")
 
@@ -196,7 +196,7 @@ def read_grid(paths: Sequence[Path], bounds: Bounds) -> Grid:
     with ExitStack() as stack:
         srcs = [stack.enter_context(rasterio.open(p)) for p in paths]
         for p, s in zip(paths, srcs, strict=True):
-            _check_geographic(s.crs, p.name)
+            check_geographic(s.crs, p.name)
         t0 = srcs[0].transform
         c0, c1, r0, r1 = _pixel_span(t0, bounds, pad=1)
         (w, n), (e, s_) = t0 @ (c0, r0), t0 @ (c1, r1)
@@ -216,7 +216,7 @@ def read_geoid(path: Path, bounds: Bounds) -> Grid:
     across the antimeridian as one window whose longitudes continue past 180.
     """
     with rasterio.open(path) as src:
-        _check_geographic(src.crs, path.name)
+        check_geographic(src.crs, path.name)
         t = src.transform
         cols = round(360.0 / t.a)
         is_global = src.width in (cols, cols + 1) and abs(cols * t.a - 360.0) < 1e-6
@@ -231,6 +231,15 @@ def read_geoid(path: Path, bounds: Bounds) -> Grid:
             window = Window(c0, r0, c1 - c0, r1 - r0)
             values = src.read(1, window=window, out_dtype="float32", masked=True).filled(np.nan)
     return Grid(values, t @ Affine.translation(c0, r0))
+
+
+def _post_area(tiles: Sequence[Path]) -> float:
+    """Square degrees per post of the grid :func:`read_grid` makes from ``tiles`` (the
+    first tile's), from its header alone."""
+    if not tiles:
+        raise ValueError("no rasters given")
+    with rasterio.open(tiles[0]) as src:
+        return float(abs(src.transform.a * src.transform.e))
 
 
 #: :attr:`HeightService.source` value for a post no source covers.
@@ -304,22 +313,28 @@ class HeightService:
         names = tuple(s.name for s in sources)
         if len(set(names)) != len(names):
             raise ValueError(f"height source names repeat: {', '.join(names)}")
-        grids = [cls.from_files(s.tiles, s.geoid, bounds).grid for s in sources]
-        base = min(range(len(grids)),
-                   key=lambda i: grids[i].transform.a * -grids[i].transform.e)  # fmt: skip
-        target = grids[base]
-        out = np.full(target.values.shape, np.nan, np.float32)
-        source = np.full(target.values.shape, NO_SOURCE, np.uint8)
+        # The finest source sets the grid; a source is read only while posts lack data.
+        base = min(range(len(sources)), key=lambda i: _post_area(sources[i].tiles))
+        target = cls.from_files(sources[base].tiles, sources[base].geoid, bounds).grid
         lon, lat = target.centres()
-        for i, g in enumerate(grids):
+        if base == 0:  # the usual case: the first source's posts, as they are
+            out = target.values.copy()
+            source = np.where(np.isnan(out), np.uint8(NO_SOURCE), np.uint8(0))
+        else:
+            out = np.full(target.values.shape, np.nan, np.float32)
+            source = np.full(target.values.shape, NO_SOURCE, np.uint8)
+        for i, src in enumerate(sources):
+            if i == 0 == base or not np.isnan(out).any():
+                continue
             if i == base:  # the same posts: copied, never interpolated
-                take = np.isnan(out) & ~np.isnan(g.values)
-                out[take] = g.values[take]
+                take = np.isnan(out) & ~np.isnan(target.values)
+                out[take] = target.values[take]
                 source[take] = i
-            else:
-                t = g.transform
-                with np.errstate(all="ignore"):
-                    _fill(out, source, i, lon, lat, g.values, t.c, t.f, t.a, t.e)
+                continue
+            g = cls.from_files(src.tiles, src.geoid, bounds).grid
+            t = g.transform
+            with np.errstate(all="ignore"):
+                _fill(out, source, i, lon, lat, g.values, t.c, t.f, t.a, t.e)
         source.flags.writeable = False
         return cls(Grid(out, target.transform), source, names)
 
