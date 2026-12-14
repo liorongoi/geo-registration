@@ -265,7 +265,7 @@ def wmts_capabilities(client: ServiceClient) -> WmtsCapabilities:
     """The layers and tile matrix sets a WMTS offers. ``client``'s URL is either the KVP
     endpoint or the REST ``WMTSCapabilities.xml`` document."""
     url = str(client.connection.url)
-    rest = url.lower().split("?")[0].endswith(".xml")
+    rest = url.lower().endswith(".xml")  # Connection URLs carry no query
     params = {} if rest else {"SERVICE": "WMTS", "REQUEST": "GetCapabilities", "VERSION": "1.0.0"}
     root = client.get_xml(url, params)
     if (err := _service_exception(root)) is not None:
@@ -317,14 +317,14 @@ def _wmts_layer(el: ET.Element) -> WmtsLayerInfo:
         for r in _children(el, "ResourceURL")
         if r.get("resourceType") == "tile" and r.get("template")
     }
-    bbox = None
+    bbox: tuple[float, float, float, float] | None = None
     if (b := _child(el, "WGS84BoundingBox")) is not None:
         try:
             lo = [float(v) for v in _text(_child(b, "LowerCorner")).split()]
             hi = [float(v) for v in _text(_child(b, "UpperCorner")).split()]
             bbox = (lo[0], lo[1], hi[0], hi[1])
         except (ValueError, IndexError):
-            bbox = None
+            pass  # an unreadable box is left out
     links = tuple(_text(_child(lk, "TileMatrixSet")) for lk in _children(el, "TileMatrixSetLink"))
     ident = _text(_child(el, "Identifier"))
     return WmtsLayerInfo(
@@ -404,12 +404,10 @@ def exception_text(data: bytes) -> str | None:
     head = data.lstrip()[:1]
     if head == b"<":
         try:
-            root = parse_xml(data, "")
+            found = _service_exception(parse_xml(data, ""))
         except ConnectorError:
-            return "the service answered with a document instead of a picture"
-        return (
-            _service_exception(root) or "the service answered with a document instead of a picture"
-        )
+            found = None
+        return found or "the service answered with a document instead of a picture"
     if head == b"{":
         try:
             d = json.loads(data)

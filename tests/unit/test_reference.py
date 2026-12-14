@@ -742,7 +742,8 @@ def test_cli_fetch_and_layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     assert cli.main(["reference", "layers", str(xyz)]) == 0
 
     bad = tmp_path / "bad.json"
-    bad.write_text(json.dumps({"connection": {"url": "https://x.test/", "auth": {}},
+    bad.write_text(json.dumps({"connection": {"url": "https://x.test/",
+                                              "auth": {"kind": "token", "token": "t"}},
                                "layer": {"kind": "xyz", "template": "{z}/{x}/{y}"}}))  # fmt: skip
     assert cli.main(["reference", "layers", str(bad)]) == 1
     monkeypatch.delenv("GEOREG_SOURCE_PASSWORD")

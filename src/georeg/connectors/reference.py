@@ -28,15 +28,15 @@ renamed into place only when complete.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import io
+import itertools
 import json
 import math
-import os
 import uuid
-from collections import deque
 from collections.abc import Callable, Iterator, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -49,13 +49,13 @@ import rasterio
 import rasterio.shutil
 from numpy.typing import NDArray
 from PIL import Image
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 from rasterio.enums import ColorInterp
 from rasterio.transform import Affine
 from rasterio.warp import transform_bounds
 from rasterio.windows import Window
 
-from georeg.connectors.http import Connection, ConnectorError, ServiceClient, redact
+from georeg.connectors.http import Connection, ConnectorError, ServiceClient, _Model, redact
 from georeg.connectors.ogc import (
     CrsInfo,
     TileMatrix,
@@ -65,6 +65,7 @@ from georeg.connectors.ogc import (
     parse_crs,
     wmts_capabilities,
 )
+from georeg.qa.report import atomic_write
 
 #: The largest reference, in pixels, one fetch writes (a 50 km square at 1 m).
 MAX_PIXELS: Final = 2_500_000_000
@@ -72,13 +73,22 @@ MAX_PIXELS: Final = 2_500_000_000
 _QUEUE_PER_WORKER: Final = 4
 #: The edge, in pixels, of a WMS or ArcGIS piece unless the service allows less.
 DEFAULT_PIECE_PX: Final = 2048
+#: The COG a reference is written as. ZSTD level 1: lossless, and the copy takes 1.35 s
+#: against DEFLATE's 2.43 s on a 7400-pixel square (connectors.xyz_fetch), for a slightly
+#: smaller file.
+_COG: Final = {
+    "driver": "COG",
+    "compress": "ZSTD",
+    "level": 1,
+    "predictor": 2,
+    "blocksize": 512,
+    "bigtiff": "IF_SAFER",
+    "overview_resampling": "average",
+    "num_threads": "ALL_CPUS",
+}
 #: Web Mercator's half-width and the scale denominator of its zoom level 0 (256 px tiles).
 _MERCATOR_HALF: Final = 20037508.342789244
 _MERCATOR_Z0_SCALE: Final = 559082264.0287178
-
-
-class _Model(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
 
 
 class WmsLayer(_Model):
@@ -237,6 +247,21 @@ def _check_size(width: int, height: int, level: str) -> None:
         )
 
 
+PieceRequest = Callable[
+    [int, int, tuple[float, float, float, float]], tuple[str, dict[str, str | int | float]]
+]
+
+
+def _map_plan(info: CrsInfo, area: Area, max_px: int, request: PieceRequest) -> Plan:
+    """A WMS or ArcGIS plan: a snapped grid at the GSD asked for, cut into pieces of at
+    most ``max_px``; ``request(width, height, box)`` gives each piece's URL and parameters."""
+    res = area.gsd_m / info.ground_m(1.0, area.mid_lat)
+    transform, width, height = _snapped_grid(info, area, res)
+    pieces = [Piece(*request(w, h, box), col, row, w, h)
+              for col, row, w, h, box in _map_pieces(transform, width, height, max_px)]  # fmt: skip
+    return Plan(Grid(info, transform, width, height), pieces, f"{area.gsd_m:g} m")
+
+
 def _map_pieces(
     transform: Affine, width: int, height: int, size: int
 ) -> Iterator[tuple[int, int, int, int, tuple[float, float, float, float]]]:
@@ -256,29 +281,27 @@ class WmsProvider:
 
     def plan(self, area: Area) -> Plan:
         info = parse_crs(self.spec.crs)
-        res = area.gsd_m / info.ground_m(1.0, area.mid_lat)
-        transform, width, height = _snapped_grid(info, area, res)
         new = self.spec.version == "1.3.0"
-        pieces = []
-        for col, row, w, h, (x0, y0, x1, y1) in _map_pieces(
-            transform, width, height, self.spec.max_piece_px
-        ):
-            box = (y0, x0, y1, x1) if new and info.north_first else (x0, y0, x1, y1)
-            params = {
+
+        def request(w: int, h: int, box: tuple[float, float, float, float]
+                    ) -> tuple[str, dict[str, str | int | float]]:  # fmt: skip
+            x0, y0, x1, y1 = box
+            bbox = (y0, x0, y1, x1) if new and info.north_first else box
+            return self.url, {
                 "SERVICE": "WMS",
                 "REQUEST": "GetMap",
                 "VERSION": self.spec.version,
                 "LAYERS": self.spec.layer,
                 "STYLES": self.spec.style,
                 "CRS" if new else "SRS": self.spec.crs,
-                "BBOX": ",".join(repr(v) for v in box),
+                "BBOX": ",".join(repr(v) for v in bbox),
                 "WIDTH": w,
                 "HEIGHT": h,
                 "FORMAT": self.spec.format,
                 "TRANSPARENT": "TRUE",
             }
-            pieces.append(Piece(self.url, params, col, row, w, h))
-        return Plan(Grid(info, transform, width, height), pieces, f"{area.gsd_m:g} m")
+
+        return _map_plan(info, area, self.spec.max_piece_px, request)
 
     def identity(self) -> dict[str, str]:
         s = self.spec
@@ -303,11 +326,10 @@ class ArcGisProvider:
         epsg = info.crs.to_epsg()
         if epsg is None:
             raise ConnectorError(f"ArcGIS needs an EPSG code, not {self.spec.crs!r}")
-        res = area.gsd_m / info.ground_m(1.0, area.mid_lat)
-        transform, width, height = _snapped_grid(info, area, res)
-        op = "exportImage" if self.image_server else "export"
-        pieces = []
-        for col, row, w, h, box in _map_pieces(transform, width, height, self.spec.max_piece_px):
+        url = f"{self.url.rstrip('/')}/{'exportImage' if self.image_server else 'export'}"
+
+        def request(w: int, h: int, box: tuple[float, float, float, float]
+                    ) -> tuple[str, dict[str, str | int | float]]:  # fmt: skip
             params: dict[str, str | int | float] = {
                 "bbox": ",".join(repr(v) for v in box),
                 "bboxSR": epsg,
@@ -319,8 +341,9 @@ class ArcGisProvider:
             }
             if self.spec.layers and not self.image_server:
                 params["layers"] = self.spec.layers
-            pieces.append(Piece(f"{self.url.rstrip('/')}/{op}", params, col, row, w, h))
-        return Plan(Grid(info, transform, width, height), pieces, f"{area.gsd_m:g} m")
+            return url, params
+
+        return _map_plan(info, area, self.spec.max_piece_px, request)
 
     def identity(self) -> dict[str, str]:
         kind = "ImageServer" if self.image_server else "MapServer"
@@ -336,18 +359,15 @@ class ArcGisProvider:
 TileUrl = Callable[[TileMatrix, int, int], tuple[str, dict[str, str]]]
 
 
-def pick_matrix(
-    tms: TileMatrixSet, area: Area, matrices: tuple[TileMatrix, ...] | None = None
-) -> TileMatrix:
+def pick_matrix(tms: TileMatrixSet, area: Area) -> TileMatrix:
     """The coarsest matrix whose ground pixel is not coarser than ``area.gsd_m``, or the
     finest when all are coarser."""
-    info = tms.crs
-    sized = sorted(
-        ((info.ground_m(tms.pixel_size(m), area.mid_lat), m) for m in matrices or tms.matrices),
-        key=lambda t: t[0],
-    )
-    fine_enough = [m for g, m in sized if g <= area.gsd_m * (1 + 1e-9)]
-    return fine_enough[-1] if fine_enough else sized[0][1]
+
+    def ground(m: TileMatrix) -> float:
+        return tms.crs.ground_m(tms.pixel_size(m), area.mid_lat)
+
+    fine_enough = [m for m in tms.matrices if ground(m) <= area.gsd_m * (1 + 1e-9)]
+    return max(fine_enough, key=ground) if fine_enough else min(tms.matrices, key=ground)
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,11 +377,9 @@ class TileProvider:
     tms: TileMatrixSet
     tile_url: TileUrl
     ident: dict[str, str]
-    #: Matrices that may be used (XYZ's zoom range); None for all.
-    usable: tuple[TileMatrix, ...] | None = None
 
     def plan(self, area: Area) -> Plan:
-        m = pick_matrix(self.tms, area, self.usable)
+        m = pick_matrix(self.tms, area)
         info = self.tms.crs
         px = self.tms.pixel_size(m)
         x0, y0, x1, y1 = transform_bounds(
@@ -481,7 +499,8 @@ def web_mercator_tms() -> TileMatrixSet:
 def _xyz_provider(base: str, spec: XyzLayer) -> TileProvider:
     if spec.min_zoom > spec.max_zoom:
         raise ConnectorError("the lowest zoom is above the highest")
-    tms = web_mercator_tms()
+    full = web_mercator_tms()
+    tms = dataclasses.replace(full, matrices=full.matrices[spec.min_zoom : spec.max_zoom + 1])
 
     def tile_url(m: TileMatrix, row: int, col: int) -> tuple[str, dict[str, str]]:
         z = int(m.identifier)
@@ -502,7 +521,7 @@ def _xyz_provider(base: str, spec: XyzLayer) -> TileProvider:
         "template_sha256": hashlib.sha256(spec.template.encode()).hexdigest()[:16],
         "crs": "EPSG:3857",
     }
-    return TileProvider(tms, tile_url, ident, tms.matrices[spec.min_zoom : spec.max_zoom + 1])
+    return TileProvider(tms, tile_url, ident)
 
 
 def open_provider(client: ServiceClient, layer: Layer) -> Provider:
@@ -530,9 +549,7 @@ def _decode(r: httpx.Response, piece: Piece, client: ServiceClient) -> NDArray[n
     """The piece as (4, height, width) RGBA, or None for a tile the service does not have."""
     if r.status_code == 404:
         return None
-    if (
-        text := exception_text(r.content[:65536] if len(r.content) > 65536 else r.content)
-    ) is not None:
+    if (text := exception_text(r.content[:65536])) is not None:
         raise ConnectorError(f"{redact(piece.url)}: {client.scrub(text)}")
     try:
         with Image.open(io.BytesIO(r.content)) as img:
@@ -547,30 +564,27 @@ def _decode(r: httpx.Response, piece: Piece, client: ServiceClient) -> NDArray[n
     return np.ascontiguousarray(rgba.transpose(2, 0, 1))
 
 
-def _fetch_one(client: ServiceClient, piece: Piece) -> NDArray[np.uint8] | None:
-    return _decode(client.get(piece.url, piece.params), piece, client)
-
-
 def _bounded(
     pool: ThreadPoolExecutor,
     fn: Callable[[Piece], NDArray[np.uint8] | None],
     pieces: list[Piece],
     depth: int,
 ) -> Iterator[tuple[Piece, NDArray[np.uint8] | None]]:
-    """``fn`` of each piece, in order, with at most ``depth`` waiting at once."""
-    waiting: deque[tuple[Piece, Future[NDArray[np.uint8] | None]]] = deque()
-    it = iter(pieces)
+    """``fn`` of each piece as it finishes, with at most ``depth`` in flight, so one
+    slow piece (a retry) does not hold the others back."""
+    todo = iter(pieces)
+    running: dict[Future[NDArray[np.uint8] | None], Piece] = {}
     try:
-        for p in it:
-            waiting.append((p, pool.submit(fn, p)))
-            if len(waiting) >= depth:
-                q, f = waiting.popleft()
-                yield q, f.result()
-        while waiting:
-            q, f = waiting.popleft()
-            yield q, f.result()
+        while True:
+            for p in itertools.islice(todo, depth - len(running)):
+                running[pool.submit(fn, p)] = p
+            if not running:
+                return
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for f in done:
+                yield running.pop(f), f.result()
     finally:
-        for _, f in waiting:
+        for f in running:
             f.cancel()
 
 
@@ -608,49 +622,30 @@ def fetch_with(client: ServiceClient, provider: Provider, area: Area, folder: Pa
     g = plan.grid
     folder.mkdir(parents=True, exist_ok=True)
     out = folder / f"ref-{request_key(provider, plan, client.connection)}.tif"
-    if out.exists():
+    cached = out.exists()
+    if cached:
         with rasterio.open(out) as ds:
             missing = int(ds.tags().get("GEOREG_MISSING_PIECES", "0"))
-        return Reference(
-            out, True, g, plan.level, len(plan.pieces), missing, client.quota_remaining
-        )
-    tmp = folder / f".{out.stem}.{uuid.uuid4().hex}.part.tif"
-    cog = folder / f".{out.stem}.{uuid.uuid4().hex}.cog.tif"
-    try:
-        missing = _mosaic(client, plan, tmp)
-        tags = provider.identity() | {
-            "level": plan.level,
-            "gsd_m": f"{area.gsd_m:g}",
-            "fetched_at": datetime.now(UTC).isoformat(timespec="seconds"),
-            "request_polygon": area.polygon_wkt(),
-            "missing_pieces": str(missing),
-        }
-        with rasterio.open(tmp, "r+") as ds:
-            ds.update_tags(**{f"GEOREG_{k.upper()}": v for k, v in tags.items()})
-        rasterio.shutil.copy(
-            tmp,
-            cog,
-            driver="COG",
-            # ZSTD level 1: lossless, and the copy takes 1.35 s against DEFLATE's 2.43 s on
-            # a 7400-pixel square (connectors.xyz_fetch), for a slightly smaller file.
-            compress="ZSTD",
-            level=1,
-            predictor=2,
-            blocksize=512,
-            bigtiff="IF_SAFER",
-            overview_resampling="average",
-            num_threads="ALL_CPUS",
-        )
-        os.replace(cog, out)
-    finally:
-        tmp.unlink(missing_ok=True)
-        cog.unlink(missing_ok=True)
-    return Reference(out, False, g, plan.level, len(plan.pieces), missing, client.quota_remaining)
+    else:
+        tmp = folder / f".{out.stem}.{uuid.uuid4().hex}.part.tif"
+        try:
+            tags = provider.identity() | {
+                "level": plan.level,
+                "gsd_m": f"{area.gsd_m:g}",
+                "fetched_at": datetime.now(UTC).isoformat(timespec="seconds"),
+                "request_polygon": area.polygon_wkt(),
+            }
+            missing = _mosaic(client, plan, tmp, tags)
+            atomic_write(out, lambda cog: rasterio.shutil.copy(tmp, cog, **_COG))
+        finally:
+            tmp.unlink(missing_ok=True)
+    return Reference(out, cached, g, plan.level, len(plan.pieces), missing, client.quota_remaining)
 
 
-def _mosaic(client: ServiceClient, plan: Plan, path: Path) -> int:
+def _mosaic(client: ServiceClient, plan: Plan, path: Path, tags: dict[str, str]) -> int:
     """Fetch every piece into an uncompressed tiled RGBA GeoTIFF at ``path`` (a piece is
-    written as soon as it arrives); returns the number of pieces the service lacked."""
+    written as soon as it arrives), tagged with ``tags`` and the count of pieces the
+    service lacked, which it returns."""
     g = plan.grid
     profile = {
         "driver": "GTiff",
@@ -676,7 +671,10 @@ def _mosaic(client: ServiceClient, plan: Plan, path: Path) -> int:
     ):
         ds.colorinterp = (ColorInterp.red, ColorInterp.green, ColorInterp.blue, ColorInterp.alpha)
         fetched = _bounded(
-            pool, lambda p: _fetch_one(client, p), plan.pieces, workers * _QUEUE_PER_WORKER
+            pool,
+            lambda p: _decode(client.get(p.url, p.params), p, client),
+            plan.pieces,
+            workers * _QUEUE_PER_WORKER,
         )
         for piece, rgba in fetched:
             if rgba is None:
@@ -688,4 +686,6 @@ def _mosaic(client: ServiceClient, plan: Plan, path: Path) -> int:
             if c1 > c0 and r1 > r0:
                 part = rgba[:, r0 - piece.row : r1 - piece.row, c0 - piece.col : c1 - piece.col]
                 ds.write(part, window=Window(c0, r0, c1 - c0, r1 - r0))
+        tags = tags | {"missing_pieces": str(missing)}
+        ds.update_tags(**{f"GEOREG_{k.upper()}": v for k, v in tags.items()})
     return missing

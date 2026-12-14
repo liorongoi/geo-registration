@@ -36,7 +36,6 @@ import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
 
 from rasterio.errors import RasterioError
 
@@ -583,12 +582,13 @@ def _reference_parsers(sub: Any) -> None:
 
 def _reference_source(args: argparse.Namespace) -> Any:
     """The source file, with the credentials from the environment."""
+    from pydantic import SecretStr  # noqa: PLC0415
+
+    from georeg.connectors.http import BasicAuth, TokenAuth  # noqa: PLC0415
     from georeg.connectors.reference import ReferenceSource  # noqa: PLC0415
 
-    body = json.loads(args.source.read_text(encoding="utf-8"))
-    conn = body.get("connection", {}) if isinstance(body, dict) else {}
-    url = conn.get("url") if isinstance(conn, dict) else None
-    if "auth" in conn or (isinstance(url, str) and "@" in urlsplit(url.strip()).netloc):
+    source = ReferenceSource.model_validate_json(args.source.read_bytes())
+    if source.connection.auth is not None:  # also a user:password@ in the URL
         raise ValueError("keep credentials out of the source file (auth, or user:password@ "
                          "in the URL): use --user and GEOREG_SOURCE_PASSWORD, or "
                          "GEOREG_SOURCE_TOKEN")  # fmt: skip
@@ -596,13 +596,15 @@ def _reference_source(args: argparse.Namespace) -> Any:
         os.environ.get("GEOREG_SOURCE_PASSWORD"),
         os.environ.get("GEOREG_SOURCE_TOKEN"),
     )
+    auth: BasicAuth | TokenAuth | None = None
     if args.user:
         if not password:
             raise ValueError("--user needs the password in GEOREG_SOURCE_PASSWORD")
-        conn["auth"] = {"kind": "basic", "username": args.user, "password": password}
+        auth = BasicAuth(username=args.user, password=SecretStr(password))
     elif token:
-        conn["auth"] = {"kind": "token", "token": token}
-    return ReferenceSource.model_validate(body)
+        auth = TokenAuth(token=SecretStr(token))
+    conn = source.connection.model_copy(update={"auth": auth})
+    return source.model_copy(update={"connection": conn})
 
 
 def cmd_reference_layers(args: argparse.Namespace) -> int:
@@ -636,7 +638,10 @@ def cmd_reference_layers(args: argparse.Namespace) -> int:
 def cmd_reference_fetch(args: argparse.Namespace) -> int:
     from georeg.connectors.reference import Area, fetch_reference  # noqa: PLC0415
 
-    w, s, e, n = (float(v) for v in args.box.split(","))
+    try:
+        w, s, e, n = (float(v) for v in args.box.split(","))
+    except ValueError:
+        raise ValueError(f"--box: four numbers W,S,E,N expected, got {args.box!r}") from None
     ref = fetch_reference(_reference_source(args), Area(w, s, e, n, args.gsd), args.out)
     g = ref.grid
     print(json.dumps({"path": str(ref.path), "cached": ref.cached, "level": ref.level,

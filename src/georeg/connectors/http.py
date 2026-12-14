@@ -33,7 +33,7 @@ import xml.parsers.expat  # nosemgrep: python.lang.security.use-defused-xml.use-
 from collections.abc import Callable, Generator, Mapping
 from email.utils import parsedate_to_datetime
 from typing import Annotated, Final, Literal
-from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit, urlunsplit
 
 import httpx
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr, model_validator
@@ -126,10 +126,7 @@ class Connection(_Model):
                     raise ValueError(f"add-on {key!r} is given twice with different values")
                 add_ons[key] = value
             out["add_ons"] = add_ons
-        host = p.hostname or ""
-        host = f"[{host}]" if ":" in host else host
-        netloc = f"{host}:{p.port}" if p.port else host
-        out["url"] = urlunsplit((p.scheme, netloc, p.path or "/", "", ""))
+        out["url"] = urlunsplit((p.scheme, _netloc(p), p.path or "/", "", ""))
         return out
 
 
@@ -137,11 +134,14 @@ def redact(url: object) -> str:
     """``url`` without its query, fragment, user name or password: safe for messages,
     logs and stored metadata, since add-ons and keys travel in the query."""
     p = urlsplit(str(url))
+    return urlunsplit((p.scheme, _netloc(p), p.path, "", ""))
+
+
+def _netloc(p: SplitResult) -> str:
+    """Host and port, without any user name or password."""
     host = p.hostname or ""
-    if ":" in host:
-        host = f"[{host}]"
-    netloc = f"{host}:{p.port}" if p.port else host
-    return urlunsplit((p.scheme, netloc, p.path, "", ""))
+    host = f"[{host}]" if ":" in host else host
+    return f"{host}:{p.port}" if p.port else host
 
 
 def origin(url: str | httpx.URL) -> tuple[str, str, int | None]:
@@ -301,21 +301,24 @@ class ServiceClient:
         self, url: str, params: Mapping[str, str | int | float] | None = None
     ) -> ET.Element:
         """GET an XML document (capabilities) and parse it with entities refused."""
-        r = self.get(url, params)
-        if r.status_code == 404:
-            raise ConnectorError(f"{redact(url)}: not found (HTTP 404); check the URL")
-        return parse_xml(r.content, redact(url))
+        return parse_xml(self._get_document(url, params).content, redact(url))
 
     def get_json(self, url: str, params: Mapping[str, str | int | float] | None = None) -> object:
-        r = self.get(url, params)
-        if r.status_code == 404:
-            raise ConnectorError(f"{redact(url)}: not found (HTTP 404); check the URL")
+        r = self._get_document(url, params)
         if len(r.content) > MAX_DOCUMENT_BYTES:
             raise ConnectorError(f"{redact(url)}: the answer is too large")
         try:
             return r.json()
         except ValueError:
             raise ConnectorError(f"{redact(url)}: the answer is not JSON") from None
+
+    def _get_document(
+        self, url: str, params: Mapping[str, str | int | float] | None
+    ) -> httpx.Response:
+        r = self.get(url, params)
+        if r.status_code == 404:
+            raise ConnectorError(f"{redact(url)}: not found (HTTP 404); check the URL")
+        return r
 
     def scrub(self, text: str) -> str:
         """``text`` (a service's error message, which may echo the request) with every
