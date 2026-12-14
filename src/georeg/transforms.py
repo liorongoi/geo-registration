@@ -22,6 +22,7 @@ from georeg.connectors.height import (
     FolderIndex,
     HeightConfig,
     HeightFolder,
+    HeightPlan,
     index_path,
     load_index,
     plan_heights,
@@ -105,14 +106,7 @@ class HeightShare:
     def service(self, bounds: Bounds) -> HeightService:
         """Ellipsoidal heights over ``bounds``; TransformError when the share does not
         cover all of it."""
-        if self.config is None or self.cache is None:
-            raise TransformError("give a height for each point: no height share is set up")
-        indexes = {f.name: i for f in self.config.folders
-                   if (i := self._index(self.cache, f)) is not None}  # fmt: skip
-        try:
-            plan = plan_heights(self.config, indexes, bounds)
-        except ValueError as exc:
-            raise TransformError(str(exc)) from None
+        plan = self._plan(bounds, "give a height for each point")
         if not plan.sources:
             raise TransformError("the height share has no tiles where the points are")
         return HeightService.from_sources(plan.height_sources(self.roots), bounds)
@@ -121,14 +115,7 @@ class HeightShare:
         """A mission's DEM tiles over ``bounds`` (stored paths, in the config's order) and
         their geoid (None: above the ellipsoid); TransformError, in words a user can act
         on, when the share does not cover all of it on one datum."""
-        if self.config is None or self.cache is None:
-            raise TransformError("name the DEM tiles: no height share is set up")
-        indexes = {f.name: i for f in self.config.folders
-                   if (i := self._index(self.cache, f)) is not None}  # fmt: skip
-        try:
-            plan = plan_heights(self.config, indexes, bounds)
-        except ValueError as exc:
-            raise TransformError(str(exc)) from None
+        plan = self._plan(bounds, "name the DEM tiles")
         if not plan.complete:
             raise TransformError(f"the height share covers {plan.covered:.0%} of the images' "
                                  "area: name the DEM tiles")  # fmt: skip
@@ -138,6 +125,18 @@ class HeightShare:
                                  f"several datums ({', '.join(sorted(datums))}): name the "
                                  "DEM tiles")  # fmt: skip
         return tuple(t for s in plan.sources for t in s.tiles), plan.sources[0].geoid
+
+    def _plan(self, bounds: Bounds, without: str) -> HeightPlan:
+        """The share's plan over ``bounds``; TransformError starting ``without`` when no
+        share is set up."""
+        if self.config is None or self.cache is None:
+            raise TransformError(f"{without}: no height share is set up")
+        indexes = {f.name: i for f in self.config.folders
+                   if (i := self._index(self.cache, f)) is not None}  # fmt: skip
+        try:
+            return plan_heights(self.config, indexes, bounds)
+        except ValueError as exc:
+            raise TransformError(str(exc)) from None
 
     def _index(self, cache: Path, folder: HeightFolder) -> FolderIndex | None:
         """``folder``'s index, parsed again only when ``georeg height index`` rewrote it."""

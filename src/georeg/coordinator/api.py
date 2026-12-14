@@ -717,11 +717,16 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         lons = [pt[0] for r in rings.values() if not isinstance(r, str) for pt in r]
         lats = [pt[1] for r in rings.values() if not isinstance(r, str) for pt in r]
         m = 0.01  # degrees: the images' edges, with room for their errors
-        bounds = (min(lons) - m, min(lats) - m, max(lons) + m, max(lats) + m)
+        bounds = (max(min(lons) - m, -180.0), max(min(lats) - m, -90.0),
+                  min(max(lons) + m, 180.0), min(max(lats) + m, 90.0))  # fmt: skip
         try:
             tiles, geoid = share.mission_dem(bounds)
         except TransformError as exc:
             raise MissionRefusedError(str(exc)) from None
+        if len(tiles) > MAX_DEM_TILES:
+            raise MissionRefusedError(f"the height share has {len(tiles)} tiles over the "
+                                      f"images, more than a mission takes ({MAX_DEM_TILES}): "
+                                      "name the DEM tiles")  # fmt: skip
         return mission.model_copy(update={"dem": tiles, "geoid": geoid})
 
     def queue_mission(mission: Mission) -> str:
