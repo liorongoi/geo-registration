@@ -30,12 +30,14 @@ import numba
 import numpy as np
 import rasterio
 import rasterio.merge
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, NDArray
 from rasterio.crs import CRS
 from rasterio.transform import Affine
 from rasterio.windows import Window
 
 from georeg.geometry._kernels import F32, F64, JIT, JIT_INLINE, flatten_broadcast
+
+U8 = NDArray[np.uint8]
 
 #: Tolerance, in pixels, for points on the outermost posts (rounding in the transform must
 #: not turn the last post into NaN).
@@ -89,7 +91,22 @@ def _add_geoid_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments
     return gaps
 
 
+def _fill_kernel(  # noqa: PLR0917 (Numba kernels take positional arguments)
+    out: F32, source: U8, index: int, lon: F64, lat: F64, g: F32, x0: float, y0: float,
+    dx: float, dy: float,
+) -> None:  # fmt: skip
+    """Posts of ``out`` with no value take grid ``g``'s value there, if it has one."""
+    for r in numba.prange(out.shape[0]):
+        for c in range(out.shape[1]):
+            if math.isnan(out[r, c]):
+                v = _at(g, x0, y0, dx, dy, lon[c], lat[r])
+                if not math.isnan(v):
+                    out[r, c] = v
+                    source[r, c] = index
+
+
 _sample = cast(Callable[..., None], JIT(_sample_kernel))
+_fill = cast(Callable[..., None], JIT(_fill_kernel))
 _add_geoid = cast(Callable[..., int], JIT(_add_geoid_kernel))
 
 
@@ -216,14 +233,32 @@ def read_geoid(path: Path, bounds: Bounds) -> Grid:
     return Grid(values, t @ Affine.translation(c0, r0))
 
 
+#: :attr:`HeightService.source` value for a post no source covers.
+NO_SOURCE: Final = 255
+
+
+@dataclass(frozen=True, slots=True)
+class HeightSource:
+    """One height source: its tiles, and the geoid its heights are above (None for a
+    source whose heights are already ellipsoidal)."""
+
+    name: str
+    tiles: tuple[Path, ...]
+    geoid: Path | None
+
+
 @dataclass(frozen=True, slots=True)
 class HeightService:
     """Ellipsoidal terrain heights over one area.
 
-    Build it with :meth:`from_dem` or :meth:`from_files`; query with :meth:`heights`.
+    Build it with :meth:`from_dem`, :meth:`from_files` or :meth:`from_sources`; query with
+    :meth:`heights`. A service built from several sources keeps, per post, the index of
+    the source it came from (:attr:`source`, :data:`NO_SOURCE` where none has data).
     """
 
     grid: Grid
+    source: U8 | None = field(default=None, repr=False, compare=False)
+    sources: tuple[str, ...] = ()
 
     @classmethod
     def from_dem(cls, dem: Grid, geoid: Grid | None) -> HeightService:
@@ -253,6 +288,39 @@ class HeightService:
             dem = read_grid(dem_tiles, bounds)
             g = read_geoid(geoid, bounds) if geoid else None
         return cls.from_dem(dem, g)
+
+    @classmethod
+    def from_sources(cls, sources: Sequence[HeightSource], bounds: Bounds) -> HeightService:
+        """Heights from ``sources`` in priority order, each converted with its own geoid.
+
+        The result is on the pixel grid of the finest source (the first of equals). Each
+        post takes the first source with data there; a coarser source is interpolated at
+        the post, after its own geoid conversion, so sources above different geoids mix
+        without a step at their seams. ``ValueError`` when ``sources`` is empty or two
+        share a name.
+        """
+        if not sources or len(sources) > NO_SOURCE:
+            raise ValueError(f"give 1 to {NO_SOURCE} height sources, not {len(sources)}")
+        names = tuple(s.name for s in sources)
+        if len(set(names)) != len(names):
+            raise ValueError(f"height source names repeat: {', '.join(names)}")
+        grids = [cls.from_files(s.tiles, s.geoid, bounds).grid for s in sources]
+        base = min(range(len(grids)), key=lambda i: grids[i].transform.a)
+        target = grids[base]
+        out = np.full(target.values.shape, np.nan, np.float32)
+        source = np.full(target.values.shape, NO_SOURCE, np.uint8)
+        lon, lat = target.centres()
+        for i, g in enumerate(grids):
+            if i == base:  # the same posts: copied, never interpolated
+                take = np.isnan(out) & ~np.isnan(g.values)
+                out[take] = g.values[take]
+                source[take] = i
+            else:
+                t = g.transform
+                with np.errstate(all="ignore"):
+                    _fill(out, source, i, lon, lat, g.values, t.c, t.f, t.a, t.e)
+        source.flags.writeable = False
+        return cls(Grid(out, target.transform), source, names)
 
     def heights(self, lon: ArrayLike, lat: ArrayLike) -> F64:
         """Metres above the WGS 84 ellipsoid at (lon, lat) in degrees."""
