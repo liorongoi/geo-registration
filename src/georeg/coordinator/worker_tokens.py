@@ -11,7 +11,6 @@ removes it (taking a machine out of the fleet), which reaches the workers within
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import secrets
@@ -27,6 +26,7 @@ from fastapi import Path as PathParam
 from pydantic import BaseModel, ConfigDict, Field
 
 from georeg.audit import AuditLog
+from georeg.coordinator.tokens import _digest
 
 if TYPE_CHECKING:
     import pg8000.native
@@ -61,8 +61,7 @@ class WorkerToken:
 
     def view(self) -> dict[str, object]:
         """What the API shows: never the hash."""
-        return {"id": self.id, "machine": self.machine, "created_by": self.created_by,
-                "created_at": self.created_at}  # fmt: skip
+        return {k: v for k, v in asdict(self).items() if k != "sha256"}
 
 
 class WorkerTokenStore(Protocol):
@@ -85,26 +84,27 @@ def _full() -> ValueError:
 
 class MemoryWorkerTokenStore:
     def __init__(self) -> None:
-        self._by_id: dict[str, WorkerToken] = {}
+        self._by_sha: dict[str, WorkerToken] = {}  # found on every check; removed rarely
         self._lock = threading.Lock()
 
     def add(self, token: WorkerToken) -> None:
         with self._lock:
-            if len(self._by_id) >= MAX_TOKENS:
+            if len(self._by_sha) >= MAX_TOKENS:
                 raise _full()
-            self._by_id[token.id] = token
+            self._by_sha[token.sha256] = token
 
     def find(self, sha256: str) -> WorkerToken | None:
         with self._lock:
-            return next((t for t in self._by_id.values() if t.sha256 == sha256), None)
+            return self._by_sha.get(sha256)
 
     def tokens(self) -> list[WorkerToken]:
         with self._lock:
-            return sorted(self._by_id.values(), key=lambda t: -t.created_at)
+            return sorted(self._by_sha.values(), key=lambda t: -t.created_at)
 
     def remove(self, token_id: str) -> bool:
         with self._lock:
-            return self._by_id.pop(token_id, None) is not None
+            sha = next((h for h, t in self._by_sha.items() if t.id == token_id), None)
+            return sha is not None and self._by_sha.pop(sha, None) is not None
 
 
 _TABLE: Final = (
@@ -146,10 +146,6 @@ class PostgresWorkerTokenStore:
         self._t.close()
 
 
-def _digest(secret: str) -> str:
-    return hashlib.sha256(secret.encode()).hexdigest()
-
-
 class WorkerTokens:
     """Issues and checks worker tokens over ``store``."""
 
@@ -172,10 +168,12 @@ class WorkerTokens:
 
     def remove(self, token_id: str) -> bool:
         """Remove a token; its workers are refused within :data:`CHECK_CACHE_S` seconds."""
-        removed = self.store.remove(token_id)
+        token = next((t for t in self.store.tokens() if t.id == token_id), None)
+        if token is None or not self.store.remove(token_id):
+            return False
         with self._lock:  # after the removal: a check meanwhile must not keep it
-            self._checked.clear()
-        return removed
+            self._checked.pop(token.sha256, None)
+        return True
 
     def check(self, secret: str | None) -> WorkerToken | None:
         """The token ``secret`` is; None for any other string."""

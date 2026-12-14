@@ -53,6 +53,7 @@ from georeg.parsers.rpc_write import IMAGE_COPY, check_image_copy, format_for, w
 
 if TYPE_CHECKING:
     from georeg.coordinator.api import Access
+    from georeg.coordinator.worker_tokens import WorkerTokens
 
 from georeg.pipeline import (
     RegisterParams,
@@ -319,24 +320,23 @@ def cmd_admin_password(args: argparse.Namespace) -> int:
 
 
 def _serve_workers(
-    args: argparse.Namespace, queue: Orchestrator, tokens: Any, audit: AuditLog
+    args: argparse.Namespace, queue: Orchestrator, tokens: WorkerTokens, audit: AuditLog
 ) -> Any:
     """The queue's gRPC service for worker machines, started on ``--worker-port``."""
-    from georeg.jobs.remote import WorkerService, serve_workers  # noqa: PLC0415
+    from georeg.jobs.remote import WorkerService, host_port, serve_workers  # noqa: PLC0415
 
     def machine(secret: str | None) -> str | None:
         token = tokens.check(secret)
-        return None if token is None else str(token.machine)
+        return None if token is None else token.machine
 
     tls = None
     if (args.worker_tls_cert is None) != (args.worker_tls_key is None):
         raise ValueError("--worker-tls-cert and --worker-tls-key go together")
     if args.worker_tls_cert is not None:
         tls = (args.worker_tls_cert.read_bytes(), args.worker_tls_key.read_bytes())
-    host = f"[{args.host}]" if ":" in args.host else args.host
-    server, port = serve_workers(WorkerService(queue, machine, audit), f"{host}:{args.worker_port}",
-                                 tls=tls)  # fmt: skip
-    print(f"worker machines: gRPC on {host}:{port}{' with TLS' if tls else ''}",
+    address = host_port(args.host, args.worker_port)
+    server, port = serve_workers(WorkerService(queue, machine, audit), address, tls=tls)
+    print(f"worker machines: gRPC on {host_port(args.host, port)}{' with TLS' if tls else ''}",
           file=sys.stderr)  # fmt: skip
     return server
 

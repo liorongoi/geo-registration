@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import ipaddress
 import json
 import logging
 import os
@@ -47,6 +46,7 @@ from urllib.parse import urlsplit
 import grpc
 
 from georeg.audit import AuditLog, Outcome
+from georeg.connectors.inside import address_of
 from georeg.jobs.model import (
     Ask,
     ImageState,
@@ -145,6 +145,8 @@ _ERRORS: Final[tuple[tuple[type[Exception], grpc.StatusCode, str], ...]] = (
     (JobStateError, grpc.StatusCode.FAILED_PRECONDITION, "job-state"),
     (ValueError, grpc.StatusCode.INVALID_ARGUMENT, "invalid"),
 )
+_METHODS: Final = ("Claim", "Renew", "Complete", "Fail", "Ask", "Answers", "Payload", "Status",
+                   "Log", "Record", "Anchor")  # fmt: skip
 #: What workers record in the audit log; the service keeps nothing else from them.
 WORKER_ACTIONS: Final = frozenset(
     {"worker.start", "worker.stop", "task.failed", "task.ask", "image.graded", "image.exported"}
@@ -242,8 +244,8 @@ class WorkerService:
     def _call(self, method: Callable[[str, Mapping[str, Any]], object],
               request: Any, context: Context) -> object:  # fmt: skip
         metadata = dict(context.invocation_metadata())
-        auth = str(metadata.get("authorization", ""))
-        machine = self._check(auth.removeprefix("Bearer ") if auth.startswith("Bearer ") else None)
+        scheme, _, secret = str(metadata.get("authorization", "")).partition(" ")
+        machine = self._check(secret.strip() if scheme.lower() == "bearer" else None)
         if machine is None:
             _abort(
                 context,
@@ -275,7 +277,7 @@ class WorkerService:
             )
 
     def handler(self) -> grpc.GenericRpcHandler:
-        methods = {
+        methods = {  # the names in _METHODS
             "Claim": self.claim, "Renew": self.renew, "Complete": self.complete,
             "Fail": self.fail, "Ask": self.ask, "Answers": self.answers,
             "Payload": self.payload, "Status": self.status, "Log": self.log,
@@ -344,16 +346,19 @@ def _target(url: str) -> tuple[str, bool]:
     """``host:port`` and whether to use TLS, for a coordinator address: ``https://host``
     (port 443 unless given), or ``http://host:port`` for this machine only."""
     parts = urlsplit(url)
-    if parts.scheme not in ("https", "http") or not parts.hostname:
-        raise ValueError(f"the coordinator's address is https://host[:port], got {url!r}")
-    if parts.path not in ("", "/") or parts.query or parts.username:
+    if (parts.scheme not in ("https", "http") or not parts.hostname
+            or parts.path not in ("", "/") or parts.query or parts.username):  # fmt: skip
         raise ValueError(f"the coordinator's address is https://host[:port], got {url!r}")
     tls = parts.scheme == "https"
     if not tls and not _loopback(parts.hostname):
         raise ValueError("plain http reaches only this machine: give the coordinator's "
                          "https:// address (through the site's NGINX)")  # fmt: skip
-    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
-    return f"{host}:{parts.port or (443 if tls else 80)}", tls
+    return host_port(parts.hostname, parts.port or (443 if tls else 80)), tls
+
+
+def host_port(host: str, port: int) -> str:
+    """``host:port``, an IPv6 host in brackets."""
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
 def system_cas() -> bytes | None:
@@ -366,21 +371,15 @@ def system_cas() -> bytes | None:
     for f in (os.environ.get("SSL_CERT_FILE"), paths.cafile, paths.openssl_cafile):
         if f and Path(f).is_file():
             with contextlib.suppress(OSError):
-                pem = Path(f).read_bytes()
-                break
-    ctx = ssl.create_default_context()  # loads the Windows store on Windows
+                return Path(f).read_bytes()
+    ctx = ssl.create_default_context()  # no bundle file (Windows): the system store
     for der in ctx.get_ca_certs(binary_form=True):
         pem += ssl.DER_cert_to_PEM_cert(der).encode()
     return pem or None
 
 
 def _loopback(host: str) -> bool:
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+    return host == "localhost" or ((a := address_of(host)) is not None and a.is_loopback)
 
 
 class RemoteQueue:
@@ -399,6 +398,9 @@ class RemoteQueue:
         else:
             self._channel = grpc.insecure_channel(target, options=_OPTIONS)
         self._auth = (("authorization", f"Bearer {token}"),)
+        self._stubs = {m: self._channel.unary_unary(f"/{SERVICE}/{m}", request_serializer=_encode,
+                                                    response_deserializer=_decode)
+                       for m in _METHODS}  # fmt: skip
         self._held: dict[str, Lease] = {}
         self._lock = threading.Lock()
 
@@ -406,10 +408,8 @@ class RemoteQueue:
         self._channel.close()
 
     def _call(self, method: str, request: Mapping[str, Any]) -> Any:
-        stub = self._channel.unary_unary(f"/{SERVICE}/{method}", request_serializer=_encode,
-                                         response_deserializer=_decode)  # fmt: skip
         try:
-            reply = stub(request, timeout=CALL_TIMEOUT_S, metadata=self._auth)
+            reply = self._stubs[method](request, timeout=CALL_TIMEOUT_S, metadata=self._auth)
         except grpc.RpcError as exc:
             raise _error(exc) from None
         if not isinstance(reply, dict) or "r" not in reply:
@@ -477,6 +477,15 @@ class RemoteQueue:
     def log(self, job_id: str, event: str) -> None:
         self._call("Log", {"lease": self._for_job(job_id), "event": event})
 
+    def record(self, entry: Mapping[str, object]) -> None:
+        """Keep an audit entry (:meth:`AuditLog.record`'s arguments) in the coordinator's log."""
+        self._call("Record", entry)
+
+    def anchor(self, job_id: str, image: str) -> str | None:
+        """The coordinator's log head, noted there for ``image`` of a job of a held task."""
+        head = self._call("Anchor", {"lease": self._for_job(job_id), "image": image})
+        return head if isinstance(head, str) else None
+
 
 class RemoteAuditLog(AuditLog):
     """A worker's audit log, kept by the coordinator: each entry is sent as it is recorded.
@@ -499,23 +508,21 @@ class RemoteAuditLog(AuditLog):
         duration_ms: float | None = None,
     ) -> None:
         try:
-            self._queue._call("Record", {"actor": actor, "action": action, "outcome": outcome,
-                                         "subject": subject, "detail": detail,
-                                         "duration_ms": duration_ms})  # fmt: skip
+            self._queue.record({"actor": actor, "action": action, "outcome": outcome,
+                                "subject": subject, "detail": detail,
+                                "duration_ms": duration_ms})  # fmt: skip
         except Exception:
             log.warning("audit entry %s not sent to the coordinator", action, exc_info=True)
 
     def anchor(self, where: str) -> str | None:
         """The coordinator's log head, noted there for ``where`` (``job <id> <image>``,
         for an image of a task this worker holds); None when it cannot be had."""
-        job_id, _, image = where.removeprefix("job ").partition(" ")
+        job_id, _, image = where.removeprefix("job ").partition(" ")  # as MissionTasks notes it
         try:
-            head = self._queue._call("Anchor", {"lease": self._queue._for_job(job_id),
-                                                "image": image})  # fmt: skip
+            return self._queue.anchor(job_id, image)
         except Exception:
             log.warning("audit head not anchored at the coordinator", exc_info=True)
             return None
-        return head if isinstance(head, str) else None
 
 
 def _error(exc: grpc.RpcError) -> Exception:

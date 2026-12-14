@@ -473,14 +473,24 @@ class PostgresOrchestrator:
             ) from None
 
     def check(self, lease: Lease) -> Lease:
-        with self._holding(lease) as (t, *_):
+        # One read, no lock: a lease found run out is put back by the next claim or expire.
+        with self._txn(write=False) as t:
             rows = t.run(
                 "SELECT t.id, t.job_id, i.name, t.stage, t.kind, t.idx, t.resource, t.worker, "
                 "t.expires_at, t.attempts FROM {s}.tasks t JOIN {s}.images i "
-                "ON i.job_id = t.job_id AND i.idx = t.image_idx WHERE t.id = :id",
+                "ON i.job_id = t.job_id AND i.idx = t.image_idx WHERE t.id = :id "
+                "AND t.state = 'leased' AND t.worker = :w AND t.attempts = :a",
                 id=lease.task_id,
+                w=lease.worker,
+                a=lease.attempt,
             )
-            return self._to_lease(rows[0])
+            if not rows:
+                raise LeaseLostError(f"task {lease.task_id} is no longer leased to "
+                                     f"{lease.worker} for try {lease.attempt}")  # fmt: skip
+            found = self._to_lease(rows[0])
+            if found.expires_at < t.now:
+                raise LeaseLostError(f"task {lease.task_id}: the lease of {lease.worker} ran out")
+            return found
 
     def renew(self, lease: Lease, progress: float | None = None, message: str = "") -> Lease:
         if progress is not None and not 0.0 <= progress <= 1.0:
