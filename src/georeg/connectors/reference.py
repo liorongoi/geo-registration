@@ -56,7 +56,9 @@ from rasterio.transform import Affine
 from rasterio.warp import transform_bounds
 from rasterio.windows import Window
 
+from georeg.connectors import inside
 from georeg.connectors.http import Connection, ConnectorError, ServiceClient, _Model, redact
+from georeg.connectors.inside import Networks
 from georeg.connectors.ogc import (
     CrsInfo,
     TileMatrix,
@@ -612,9 +614,12 @@ def fetch_reference(
     folder: Path,
     *,
     transport: httpx.BaseTransport | None = None,
+    site: Networks | None = None,
 ) -> Reference:
     """The reference over ``area`` from ``source``, as a COG in ``folder`` (reused when an
-    earlier fetch of the same request is there)."""
+    earlier fetch of the same request is there); the service only on the ``site``
+    networks, when given (restricted mode)."""
+    transport = transport or inside.transport(source.connection, site)
     with ServiceClient(source.connection, transport=transport) as client:
         provider = open_provider(client, source.layer)
         return fetch_with(client, provider, area, folder)
@@ -746,11 +751,13 @@ class Probe:
 
 
 def probe(source: ReferenceSource, point: tuple[float, float] | None = None, *,
-          transport: httpx.BaseTransport | None = None) -> Probe:  # fmt: skip
+          transport: httpx.BaseTransport | None = None,
+          site: Networks | None = None) -> Probe:  # fmt: skip
     """Open ``source`` and fetch one piece near ``point`` (lon, lat): the layer's own
     extent's centre when None and the service gives one, else (0, 0). Raises
     :class:`ConnectorError` with the reason in plain words."""
     # No retries: a test says at once what is wrong, rather than wait out a rate limit.
+    transport = transport or inside.transport(source.connection, site)
     with ServiceClient(source.connection, transport=transport, retries=0) as client:
         t0 = time.perf_counter()
         provider = open_provider(client, source.layer)

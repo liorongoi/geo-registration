@@ -36,7 +36,7 @@ class Fake:
         self.calls: list[tuple[ReferenceSource, Area, Path]] = []
         self.error: Exception | None = None
 
-    def __call__(self, source: ReferenceSource, area: Area, folder: Path) -> Reference:
+    def __call__(self, source: ReferenceSource, area: Area, folder: Path, **_: object) -> Reference:
         self.calls.append((source, area, folder))
         if self.error is not None:
             raise self.error
@@ -139,8 +139,8 @@ def test_a_file_that_may_not_be_kept_goes_with_its_job(
     refs = References(a.links, a.vault, a.roots, "in:refs")
     assert refs.sweep(lambda j: False) == 0  # still there: it may be re-run
     assert folder.exists()
-    assert refs.sweep(lambda j: j == job_id) == 1  # deleted
-    assert not folder.exists()
+    assert a.client.delete(f"/jobs/{job_id}").status_code == 204
+    assert not folder.exists()  # gone with its job
     # A fetch no job claimed (its mission refused afterwards) goes after a while.
     orphan = a.roots.resolve("in:refs/once/abc")
     orphan.mkdir(parents=True)

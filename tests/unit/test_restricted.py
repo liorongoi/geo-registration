@@ -8,26 +8,18 @@ import http.server
 import re
 import threading
 import zlib
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from georeg.audit import MemoryAuditLog
-from georeg.connectors import inside
 from georeg.connectors.http import Connection, ServiceClient
-from georeg.connectors.inside import OutsideError, addresses, keep_inside
+from georeg.connectors.inside import OutsideError, addresses, networks, transport
 from georeg.coordinator import api
 from georeg.jobs.memory import MemoryOrchestrator
 
-TEN = (inside.ipaddress.ip_network("10.0.0.0/8"),)
-
-
-@pytest.fixture(autouse=True)
-def _no_limit() -> Iterator[None]:
-    yield
-    keep_inside(None)
+TEN = networks(["10.0.0.0/8"])
 
 
 def test_only_the_sites_addresses_are_reached() -> None:
@@ -58,15 +50,16 @@ def _server() -> tuple[http.server.HTTPServer, str]:
 def test_a_service_outside_the_site_is_never_reached() -> None:
     srv, url = _server()
     try:
-        keep_inside(["10.0.0.0/8"])
+        conn = Connection.model_validate({"url": url})
         with (
-            ServiceClient(Connection.model_validate({"url": url}), retries=0) as client,
+            ServiceClient(conn, retries=0, transport=transport(conn, TEN)) as client,
             pytest.raises(OutsideError),
         ):
             client.get(url)
-        keep_inside(["127.0.0.0/8"])  # the site's network: reached
-        with ServiceClient(Connection.model_validate({"url": url}), retries=0) as client:
+        here = transport(conn, networks(["127.0.0.0/8"]))  # the site's network: reached
+        with ServiceClient(conn, retries=0, transport=here) as client:
             assert client.get(url).content == b"ok"
+        assert transport(conn, None) is None  # the standard mode: no limit
     finally:
         srv.shutdown()
         srv.server_close()
@@ -76,6 +69,13 @@ def _app(restricted: api.Restricted | None) -> tuple[TestClient, MemoryAuditLog]
     log = MemoryAuditLog()
     app = api.create_app(MemoryOrchestrator(), audit=log, restricted=restricted)
     return TestClient(app, base_url="http://127.0.0.1:8000"), log
+
+
+def test_the_mode_is_checked() -> None:
+    with pytest.raises(ValueError, match="pattern"):
+        api.Restricted("two\nlines")
+    with pytest.raises(ValueError, match="does not appear to be"):
+        api.Restricted("SECRET", ("not-a-network",))
 
 
 def test_restricted_mode_marks_and_audits() -> None:

@@ -40,7 +40,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi import Path as PathParam
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import Field
+from pydantic import Field, TypeAdapter
 from rasterio.errors import RasterioError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
@@ -48,7 +48,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from georeg.aoi_library import Aoi, AoiLibrary, MemoryAoiLibrary
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
-from georeg.connectors.inside import keep_inside
+from georeg.connectors.inside import Networks, networks
 from georeg.connectors.library import ConnectionStore, MemoryConnectionStore
 from georeg.connectors.vault import Vault
 from georeg.coordinator import chips, gcp_files, review
@@ -85,6 +85,7 @@ from georeg.jobs.mission import (
     IMAGE_NAME_PATTERN,
     MAX_DEM_TILES,
     NAME_PATTERN,
+    LicenceText,
     Mission,
     MissionModel,
     Unit,
@@ -529,10 +530,17 @@ class _AuditRefusals:
 class Restricted:
     """The restricted security mode (NFR-SEC-005): ``marking`` on every output and page,
     every data read in the audit log, and map services only on the ``site`` networks (no
-    outbound connections; :func:`serve` applies it)."""
+    outbound connections)."""
 
     marking: str
     site: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        TypeAdapter(LicenceText).validate_python(self.marking)  # one line of text
+        self.networks()  # ValueError names a wrong network
+
+    def networks(self) -> Networks:
+        return networks(self.site)
 
 
 class _AuditReads:
@@ -759,7 +767,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     share = heights or HeightShare(None, roots, None)
     links, vault = connections or (MemoryConnectionStore(), Vault.ephemeral())
-    refs = References(links, vault, roots, reference_cache)
+    site = None if restricted is None else restricted.networks()  # map services: only there
+    refs = References(links, vault, roots, reference_cache, site=site)
 
     def with_heights(mission: Mission, bounds: Callable[[], Bounds]) -> Mission:
         """``mission`` with DEM tiles and their geoid from the height share over its
@@ -772,8 +781,6 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                                       "neither to take them from the height share")  # fmt: skip
         try:
             tiles, geoid = share.mission_dem(bounds())
-        except OrthoRefusedError as exc:
-            raise MissionRefusedError(f"{exc}: name the DEM tiles") from None
         except TransformError as exc:
             raise MissionRefusedError(str(exc)) from None
         if len(tiles) > MAX_DEM_TILES:
@@ -792,11 +799,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         if mission.ortho is not None:
             raise MissionRefusedError("name an orthophoto file or a saved connection, not "
                                       "both")  # fmt: skip
-        refs.sweep(lambda job_id: ended(job_id) == "gone")
-        try:
-            got = refs.fetch(cid, mission.images, bounds())
-        except OrthoRefusedError as exc:
-            raise MissionRefusedError(str(exc)) from None
+        got = refs.fetch(cid, mission.images, bounds())
         r = got.reference
         log.record(mission.owner, "reference.fetch", subject={"connection": cid},
                    detail={"path": got.stored, "cached": r.cached, "level": r.level,
@@ -813,19 +816,11 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             if problems := missing_files(images, roots):  # a missing image, said so first
                 raise MissionRefusedError(problems[:50])
 
-        @functools.cache
-        def bounds() -> Bounds:  # the images' outlines, read once
-            try:
-                return images_bounds(mission.images, roots)
-            except OrthoRefusedError as exc:
-                raise MissionRefusedError(str(exc)) from None
-
+        bounds = functools.cache(lambda: images_bounds(mission.images, roots))  # read once
         try:
             mission = with_heights(mission, bounds)
             mission, fetched = with_reference(mission, bounds)
-        except OrthoRefusedError as exc:
-            raise MissionRefusedError(str(exc)) from None
-        except StorageError as exc:
+        except (OrthoRefusedError, StorageError) as exc:
             raise MissionRefusedError(str(exc)) from None
         if problems := missing_files(mission, roots):
             raise MissionRefusedError(problems[:50])
@@ -933,6 +928,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         mine(request, job_id)
         orchestrator.delete(job_id)
         log.record(actor(request), "job.delete", subject={"job_id": job_id})
+        # An orthophoto its connection's terms let no one keep goes with its job.
+        refs.sweep(lambda j: ended(j) == "gone")
 
     # The settings screen (Phase 3): the values now and their defaults; a change, noted
     # with who made it (anyone on this machine until sign-in, then administrators only).
@@ -1163,7 +1160,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         return _tile(_read_file(roots, path, review.geo_tile, z, x, y))
 
     mount_connections(app, links, vault, log, admin_only=admin_only,
-                      is_admin=lambda r: sees_all(user_of(r)), actor=actor)  # fmt: skip
+                      is_admin=lambda r: sees_all(user_of(r)), actor=actor,
+                      site=site)  # fmt: skip
 
     # Watch folders (SRS 4.1): deliveries picked up from folders on the shares.
     def ended(job_id: str) -> str | None:
@@ -1483,8 +1481,6 @@ def serve(
                      connections=connections, watch=watch, tokens=tokens, heights=heights,
                      mcp_allow=mcp_allow, deliveries=deliveries, mcc_allow=mcc_allow,
                      reference_cache=reference_cache, restricted=restricted)  # fmt: skip
-    if restricted is not None:
-        keep_inside(restricted.site)  # map services: the site's networks only
     app.state.watch.start()  # scans the watch folders that are due
     app.state.delivery.start()  # sends results to MCP targets, when client mode is on
     try:

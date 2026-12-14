@@ -567,7 +567,7 @@ class MissionTasks:
                 ctx.check()
                 out["rpc_out"] = self._write_rpcs(ctx, m.unit(lease.image).image, lease.image,
                                                   model, early, copy_image=False)  # fmt: skip
-            out["job"] = self._provenance(lease, m, _licence(m, lease.image, out))
+            out["job"] = self._provenance(lease, m, out)
             qa = early / f"{lease.image}_qa.json"
             atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
         except (OSError, ValueError, PermanentTaskError) as exc:
@@ -578,9 +578,7 @@ class MissionTasks:
                           detail={"grade": out.get("grade"), "rpc": out["rpc_out"] is not None,
                                   "ortho": False, "provisional": True})  # fmt: skip
 
-    def _provenance(
-        self, lease: Lease, m: Mission, licence: dict[str, str | None] | None
-    ) -> dict[str, Any]:
+    def _provenance(self, lease: Lease, m: Mission, out: dict[str, Any]) -> dict[str, Any]:
         """The QA JSON's ``job`` entry: where the export came from, and the image's
         licence tag."""
         unit = m.unit(lease.image)
@@ -594,7 +592,7 @@ class MissionTasks:
             "geoid": m.geoid,
             "engine": f"georeg {georeg.__version__}",
             "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "licence": licence,
+            "licence": _licence(m, lease.image, out),
             "marking": m.marking,
         }
 
@@ -615,10 +613,7 @@ class MissionTasks:
         corrected = work / "corrected_rpc.txt"
         ctx.report(0.0, "writing the corrected RPC and the QA report")
         out["rpc_out"] = out["ortho_out"] = None
-        licence = _licence(m, lease.image, out)
-        tags = {f"GEOREG_LICENCE_{k.upper()}": v for k, v in (licence or {}).items() if v}
-        if m.marking:
-            tags["GEOREG_MARKING"] = m.marking
+        tags = _output_tags(m, lease.image, out)
         if corrected.exists():  # graded A to C (D and F are not exported: FR-OUT-010)
             model = read_rpc_text(corrected)
             source = self.roots.resolve(img.path)
@@ -637,7 +632,7 @@ class MissionTasks:
                 out["ortho_out"] = self._write_ortho(ctx, m, source, lease.image, spec=spec,
                                                      model=model, folder=folder,
                                                      work=work, tags=tags)  # fmt: skip
-        out["job"] = self._provenance(lease, m, licence)
+        out["job"] = self._provenance(lease, m, out)
         # The audit log's head, kept outside it: a log later cut short or written again
         # no longer holds it (Lior, 13 Dec).
         if (head := self.audit.anchor(f"job {lease.job_id} {lease.image}")) is not None:
@@ -801,3 +796,13 @@ def _licence(m: Mission, image: str, out: dict[str, Any]) -> dict[str, str | Non
     """``image``'s licence tag: the mission's, with the order ID the register stage read
     from the supplier's metadata where the mission gave none (FR-SRC-004)."""
     return licence_tag(m.unit(image).image.licence, (out.get("sensor") or {}).get("order_id"))
+
+
+def _output_tags(m: Mission, image: str, out: dict[str, Any]) -> dict[str, str]:
+    """The metadata tags of ``image``'s GeoTIFF outputs: its licence tag and the
+    deployment's marking."""
+    tags = {f"GEOREG_LICENCE_{k.upper()}": v
+            for k, v in (_licence(m, image, out) or {}).items() if v}  # fmt: skip
+    if m.marking:
+        tags["GEOREG_MARKING"] = m.marking
+    return tags

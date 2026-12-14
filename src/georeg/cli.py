@@ -330,7 +330,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store afte
         PostgresConnectionStore,
     )
     from georeg.connectors.vault import Vault, VaultError, load_or_create_key  # noqa: PLC0415
-    from georeg.coordinator.api import Restricted, check_local, serve  # noqa: PLC0415
+    from georeg.coordinator.api import check_local, serve  # noqa: PLC0415 (server only)
     from georeg.coordinator.delivery import DeliveryStore, PostgresDeliveryStore  # noqa: PLC0415
     from georeg.coordinator.tokens import PostgresTokenStore, TokenStore  # noqa: PLC0415
     from georeg.gcp_library import (  # noqa: PLC0415
@@ -348,9 +348,9 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store afte
     heights = _height_share(args, roots)
     if args.reference_cache is not None:
         roots.resolve(args.reference_cache)  # StorageError names a root that is not there
-    for network in (*args.mcp_allow, *args.mcc_allow, *args.site_network):
+    for network in (*args.mcp_allow, *args.mcc_allow):
         ipaddress.ip_network(network, strict=False)  # ValueError names it
-    restricted = _restricted(args, Restricted)
+    restricted = _restricted(args)
     orchestrator: Orchestrator
     settings: SettingsStore
     library: GcpLibrary
@@ -731,16 +731,15 @@ def _height_config(args: argparse.Namespace) -> tuple[Any, StorageRoots]:
     return HeightConfig.model_validate_json(args.config.read_bytes()), StorageRoots.parse(args.root)
 
 
-def _restricted[T](args: argparse.Namespace, make: Callable[[str, tuple[str, ...]], T]) -> T | None:
+def _restricted(args: argparse.Namespace) -> Any:
     """``serve``'s restricted mode, from ``--restricted`` and ``--site-network``."""
+    from georeg.coordinator.api import Restricted  # noqa: PLC0415 (server only)
+
     if args.restricted is None:
         if args.site_network:
             raise ValueError("--site-network goes with --restricted")
         return None
-    from georeg.jobs.mission import Licence  # noqa: PLC0415 (its one-line text rule)
-
-    Licence(provider=args.restricted)  # ValueError: empty, too long or several lines
-    return make(args.restricted, tuple(args.site_network))
+    return Restricted(args.restricted, tuple(args.site_network))  # ValueError: not valid
 
 
 def _height_share(args: argparse.Namespace, roots: StorageRoots) -> Any:

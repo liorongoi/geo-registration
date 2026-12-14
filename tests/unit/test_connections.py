@@ -215,7 +215,7 @@ def app_parts(monkeypatch: pytest.MonkeyPatch
               ) -> tuple[TestClient, MemoryAuditLog, list[Any]]:  # fmt: skip
     probes: list[Any] = []
 
-    def fake_probe(source: ReferenceSource, point: object) -> reference.Probe:
+    def fake_probe(source: ReferenceSource, point: object, **_: object) -> reference.Probe:
         probes.append((source, point))
         if source.connection.add_ons.get("fail"):
             raise reference.ConnectorError("the user name, password or token was refused")
@@ -343,7 +343,7 @@ def test_a_secret_that_no_longer_opens(monkeypatch: pytest.MonkeyPatch) -> None:
     hidden = json.loads(json.dumps(NEW))
     hidden["source"]["connection"]["url"] = f"https://u:{HIDDEN}@wmts.test/geo"
     assert client.put(f"/connections/{'a' * 32}", json=hidden).status_code == 409
-    monkeypatch.setattr(connections, "probe", lambda s, p: (_ for _ in ()).throw(
+    monkeypatch.setattr(connections, "probe", lambda s, p, **_: (_ for _ in ()).throw(
         reference.ConnectorError("offline")))  # fmt: skip
     r = client.put(f"/connections/{'a' * 32}", json=NEW)  # entered again: saved
     assert r.status_code == 200, r.text
@@ -354,7 +354,7 @@ def test_layers_route(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(connections, "describe_service",
                         lambda client, layer: {"layers": [layer.kind]})  # fmt: skip
     client = TestClient(api.create_app(MemoryOrchestrator()), base_url="http://127.0.0.1:8000")
-    monkeypatch.setattr(connections, "probe", lambda s, p: (_ for _ in ()).throw(
+    monkeypatch.setattr(connections, "probe", lambda s, p, **_: (_ for _ in ()).throw(
         reference.ConnectorError("offline")))  # fmt: skip
     made = client.post("/connections", json=NEW).json()
     assert made["test"] == {"ok": False, "error": "offline"}

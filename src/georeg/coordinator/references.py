@@ -16,6 +16,7 @@ that ended can be re-run, and needs it).
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import time
@@ -29,6 +30,7 @@ from rasterio._err import CPLE_BaseError
 from rasterio.errors import RasterioError
 
 from georeg.connectors.http import ConnectorError
+from georeg.connectors.inside import Networks
 from georeg.connectors.library import ConnectionStore, SavedConnection, unseal
 from georeg.connectors.reference import Area, Reference, ReferenceSource, fetch_reference
 from georeg.connectors.vault import Vault, VaultError
@@ -40,7 +42,7 @@ from georeg.parsers.rpc import open_image, read_rpc
 from georeg.parsers.rpc_write import read_rpc_file
 
 #: Degrees around the images' outlines: their edges, with room for their errors (about 1 km;
-#: asked of Lior, 14 Dec).
+#: Lior, 14 Dec).
 MARGIN_DEG: Final = 0.01
 #: Where a connection that may not be cached puts its files, under the reference folder.
 ONCE: Final = "once"
@@ -102,7 +104,8 @@ class Fetched:
 
 class References:
     """Fetches missions' orthophotos from saved connections into ``folder`` (a stored
-    path every worker reads), or refuses when no folder is set up."""
+    path every worker reads), or refuses when no folder is set up; services only on the
+    ``site`` networks, when given (restricted mode)."""
 
     def __init__(
         self,
@@ -111,11 +114,12 @@ class References:
         roots: StorageRoots,
         folder: str | None,
         *,
+        site: Networks | None = None,
         fetch: Fetch | None = None,
         wall: Callable[[], float] = time.time,
     ) -> None:
         self.store, self.vault, self.roots, self.folder = store, vault, roots, folder
-        self._fetch: Fetch = fetch or fetch_reference
+        self._fetch: Fetch = fetch or functools.partial(fetch_reference, site=site)
         self.wall = wall
 
     def connection(self, cid: str) -> SavedConnection:
