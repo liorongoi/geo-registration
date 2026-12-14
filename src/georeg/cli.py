@@ -25,7 +25,6 @@ checks every image's outputs (:mod:`georeg.gate`); the exit status is 0 when it 
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import getpass
 import json
 import math
@@ -325,6 +324,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         PostgresAoiLibrary,
     )
     from georeg.audit import FileAuditLog, MemoryAuditLog, PostgresAuditLog  # noqa: PLC0415
+    from georeg.connectors.library import (  # noqa: PLC0415
+        ConnectionStore,
+        PostgresConnectionStore,
+    )
+    from georeg.connectors.vault import Vault, VaultError, load_or_create_key  # noqa: PLC0415
     from georeg.coordinator.api import check_local, serve  # noqa: PLC0415 (server only)
     from georeg.gcp_library import (  # noqa: PLC0415
         GcpLibrary,
@@ -342,15 +346,28 @@ def cmd_serve(args: argparse.Namespace) -> int:
     library: GcpLibrary
     audit: AuditLog
     aois: AoiLibrary
+    connections: tuple[ConnectionStore, Vault] | None = None
     if args.dsn:
         orchestrator = _queue(args)
         settings = _pg_store(args, PostgresSettings, "settings")  # kept with the queue
         library = _pg_store(args, PostgresGcpLibrary, "GCP library")
         aois = _pg_store(args, PostgresAoiLibrary, "AOI library")
         audit = _pg_store(args, PostgresAuditLog, "audit log")
+        if args.secret_key_file is not None:
+            try:
+                key = load_or_create_key(args.secret_key_file)
+            except VaultError as exc:
+                raise ValueError(str(exc)) from None
+            connections = (_pg_store(args, PostgresConnectionStore, "connections"), Vault(key))
+        else:
+            print("warning: no --secret-key-file: saved map-service connections are kept "
+                  "in memory and a restart empties them", file=sys.stderr)  # fmt: skip
     else:
         print("warning: no --dsn: the queue, the settings and the libraries are in memory "
               "and a restart empties them", file=sys.stderr)  # fmt: skip
+        if args.secret_key_file is not None:
+            print("warning: --secret-key-file is used with --dsn only: saved map-service "
+                  "connections are kept in memory", file=sys.stderr)  # fmt: skip
         orchestrator, settings = MemoryOrchestrator(), MemorySettings()
         library, aois = MemoryGcpLibrary(), MemoryAoiLibrary()
         audit = (
@@ -365,7 +382,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     try:
         serve(orchestrator, args.host, args.port, roots, settings=settings, library=library,
               audit=audit, basemaps=not args.no_basemap, aois=aois,
-              access=access)  # fmt: skip
+              access=access, connections=connections)  # fmt: skip
     finally:
         if stop is not None:
             stop.set()  # the threads are daemons: a running task ends with the process
@@ -428,7 +445,7 @@ def cmd_audit_verify(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement per option)
     p = argparse.ArgumentParser(prog="georeg", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     sp = sub.add_parser("register", help="register one image and write a JSON report")
@@ -515,6 +532,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--audit-file", type=Path, metavar="PATH",
                     help="without --dsn: keep the audit log in this JSON-lines file "
                          "(default: in memory)")  # fmt: skip
+    sp.add_argument("--secret-key-file", type=Path, metavar="PATH",
+                    help="with --dsn: the key that encrypts map-service passwords in the "
+                         "database (made, readable by this account only, if missing); "
+                         "keep it outside the database and its backups")  # fmt: skip
     sp.add_argument("--audit-file-mb", type=float, default=10.0, metavar="MB",
                     help="a full audit file is renamed _1, _2... and a new one begun; none "
                          "is deleted (default: 10 MB)")  # fmt: skip
@@ -609,29 +630,11 @@ def _reference_source(args: argparse.Namespace) -> Any:
 
 def cmd_reference_layers(args: argparse.Namespace) -> int:
     from georeg.connectors.http import ServiceClient  # noqa: PLC0415
-    from georeg.connectors.ogc import arcgis_info, wms_capabilities, wmts_capabilities  # noqa: PLC0415
+    from georeg.connectors.reference import describe_service  # noqa: PLC0415
 
     source = _reference_source(args)
-    kind = source.layer.kind
     with ServiceClient(source.connection) as client:
-        if kind == "wms":
-            caps = wms_capabilities(client, source.layer.version)
-            out: object = {"formats": caps.formats, "max_size": [caps.max_width, caps.max_height],
-                           "layers": [{"name": lyr.name, "title": lyr.title, "styles": lyr.styles,
-                                       "crs": lyr.crs, "bbox": lyr.wgs84_bbox}
-                                      for lyr in caps.layers]}  # fmt: skip
-        elif kind == "wmts":
-            wc = wmts_capabilities(client)
-            out = {"layers": [{"name": lyr.identifier, "title": lyr.title, "styles": lyr.styles,
-                               "formats": lyr.formats, "tile_matrix_sets": lyr.tile_matrix_sets,
-                               "bbox": lyr.wgs84_bbox} for lyr in wc.layers],
-                   "tile_matrix_sets": {k: v.crs_name
-                                        for k, v in wc.tile_matrix_sets.items()}}  # fmt: skip
-        elif kind == "arcgis":
-            out = dataclasses.asdict(arcgis_info(client))
-        else:
-            out = "an XYZ service has no capabilities to list"
-    print(json.dumps(out, indent=1))
+        print(json.dumps(describe_service(client, source.layer), indent=1))
     return 0
 
 

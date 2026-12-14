@@ -39,6 +39,7 @@ from html import escape  # XML-safe: & < > " ' (writing only; nothing is parsed)
 from pathlib import Path, PureWindowsPath
 from typing import Any, Final
 
+from georeg.connectors.vault import load_or_create_key
 from georeg.jobs.postgres import connect_from_dsn, read_password
 from georeg.jobs.storage import ROOT_NAME
 from georeg.qa.report import atomic_write
@@ -103,6 +104,12 @@ class Layout:
     @property
     def password_file(self) -> Path:
         return self.data / "secrets" / "db.txt"
+
+    @property
+    def secret_key_file(self) -> Path:
+        """The key that seals map-service passwords in the database (made at set-up: the
+        services may only read this folder)."""
+        return self.data / "secrets" / "connections.key"
 
     @property
     def ad_config(self) -> Path:
@@ -233,10 +240,12 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
                  "-U", DB_USER, "--auth=scram-sha-256", f"--pwfile={layout.password_file}",
                  "-E", "UTF8", "--locale=C"])  # fmt: skip
         dsn = f"{DB_USER}@{PG_HOST}:{options.pg_port}/{DB_NAME}"
+        load_or_create_key(layout.secret_key_file)
         sign_in = _sign_in(layout, options)
         host = "0.0.0.0" if options.proxies else "127.0.0.1"  # noqa: S104 (behind NGINX)
         argv = ["serve", "--host", host, "--port", str(options.port),
-                "--workers", "auto"] + ([] if options.basemap else ["--no-basemap"])  # fmt: skip
+                "--workers", "auto", "--secret-key-file", str(layout.secret_key_file)
+                ] + ([] if options.basemap else ["--no-basemap"])  # fmt: skip
         argv += sign_in
         _firewall(options, run)
         service, depends = COORDINATOR, POSTGRES

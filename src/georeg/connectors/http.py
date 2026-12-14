@@ -216,8 +216,10 @@ class ServiceClient:
         *,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        retries: int = RETRIES,
     ) -> None:
         self.connection = connection
+        self._retries = retries
         self._origin = origin(str(connection.url))
         self._sleep = sleep
         self._http = httpx.Client(
@@ -274,16 +276,16 @@ class ServiceClient:
         if own:
             query = _merge_query(self.connection.add_ons, query)
         where = redact(url)
-        for attempt in range(RETRIES + 1):
+        for attempt in range(self._retries + 1):
             try:
                 r = self._http.get(url, params=query or None, auth=self._auth if own else None)
             except httpx.RequestError as e:
-                if attempt == RETRIES or isinstance(e, httpx.TooManyRedirects):
+                if attempt == self._retries or isinstance(e, httpx.TooManyRedirects):
                     raise ConnectorError(f"{where}: {_plain(e)}") from None
                 self._sleep(BACKOFF_BASE_S * 2**attempt)
                 continue
             self._note_quota(r)
-            if r.status_code in {429, 503} and attempt < RETRIES:
+            if r.status_code in {429, 503} and attempt < self._retries:
                 wait = _retry_after(r) or BACKOFF_BASE_S * 2**attempt
                 if wait > MAX_RETRY_AFTER_S:
                     raise ConnectorError(
@@ -342,17 +344,18 @@ def _merge_query(base: Mapping[str, str], over: Mapping[str, str]) -> dict[str, 
     return {k: v for k, v in base.items() if k.lower() not in taken} | dict(over)
 
 
+#: The fields of a sign-in that hold a secret.
+SECRET_FIELDS: Final = ("password", "token", "client_secret")
+
+
+def auth_secrets(auth: object) -> dict[str, SecretStr]:
+    """The secret fields of a sign-in (none for None), by name."""
+    return {k: v for k in SECRET_FIELDS if isinstance(v := getattr(auth, k, None), SecretStr)}
+
+
 def _secrets(c: Connection) -> set[str]:
     found = {v for v in c.add_ons.values() if v}
-    match c.auth:
-        case BasicAuth():
-            found |= {c.auth.password.get_secret_value()}
-        case TokenAuth():
-            found |= {c.auth.token.get_secret_value()}
-        case ClientCredentialsAuth():
-            found |= {c.auth.client_secret.get_secret_value()}
-        case None:
-            pass
+    found |= {v.get_secret_value() for v in auth_secrets(c.auth).values()}
     return {s for s in found if len(s) >= 3}
 
 

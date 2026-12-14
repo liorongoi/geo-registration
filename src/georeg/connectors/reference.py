@@ -34,13 +34,14 @@ import io
 import itertools
 import json
 import math
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Final, Literal, Protocol
+from typing import Annotated, Any, Final, Literal, Protocol
 from urllib.parse import urljoin
 
 import httpx
@@ -63,6 +64,7 @@ from georeg.connectors.ogc import (
     arcgis_info,
     exception_text,
     parse_crs,
+    wms_capabilities,
     wmts_capabilities,
 )
 from georeg.qa.report import atomic_write
@@ -377,6 +379,8 @@ class TileProvider:
     tms: TileMatrixSet
     tile_url: TileUrl
     ident: dict[str, str]
+    #: The layer's extent in degrees (west, south, east, north), when the service says.
+    extent: tuple[float, float, float, float] | None = None
 
     def plan(self, area: Area) -> Plan:
         m = pick_matrix(self.tms, area)
@@ -473,7 +477,7 @@ def _wmts_provider(client: ServiceClient, spec: WmtsLayer) -> TileProvider:
         "crs": tms.crs_name,
         "tile_matrix_set": tms.identifier,
     }
-    return TileProvider(tms, tile_url, ident)
+    return TileProvider(tms, tile_url, ident, layer.wgs84_bbox)
 
 
 def web_mercator_tms() -> TileMatrixSet:
@@ -689,3 +693,101 @@ def _mosaic(client: ServiceClient, plan: Plan, path: Path, tags: dict[str, str])
         tags = tags | {"missing_pieces": str(missing)}
         ds.update_tags(**{f"GEOREG_{k.upper()}": v for k, v in tags.items()})
     return missing
+
+
+# ------------------------------------------------------------- what a service offers
+
+
+def describe_service(client: ServiceClient, layer: Layer) -> dict[str, Any]:
+    """What the service behind ``client`` offers for a layer of ``layer``'s kind
+    (FR-CON-004): layers, styles, formats, CRSs and tile matrix sets, as JSON."""
+    match layer:
+        case WmsLayer():
+            caps = wms_capabilities(client, layer.version)
+            return {"formats": caps.formats, "max_size": [caps.max_width, caps.max_height],
+                    "layers": [{"name": lyr.name, "title": lyr.title, "styles": lyr.styles,
+                                "crs": lyr.crs, "bbox": lyr.wgs84_bbox}
+                               for lyr in caps.layers]}  # fmt: skip
+        case WmtsLayer():
+            wc = wmts_capabilities(client)
+            return {"layers": [{"name": lyr.identifier, "title": lyr.title,
+                                "styles": lyr.styles, "formats": lyr.formats,
+                                "tile_matrix_sets": lyr.tile_matrix_sets, "bbox": lyr.wgs84_bbox}
+                               for lyr in wc.layers],
+                    "tile_matrix_sets": {k: v.crs_name
+                                         for k, v in wc.tile_matrix_sets.items()}}  # fmt: skip
+        case ArcGisLayer():
+            return dataclasses.asdict(arcgis_info(client))
+        case XyzLayer():
+            return {"note": "an XYZ service has no capabilities to list"}
+
+
+# ----------------------------------------------------------- the connection test
+
+#: Half the side, in degrees, of the area the connection test asks for, and its GSD.
+_PROBE_HALF_DEG: Final = 0.005
+_PROBE_GSD_M: Final = 10.0
+
+
+@dataclass(frozen=True, slots=True)
+class Probe:
+    """A connection test (FR-CON-005): how long the service took, and its first tile."""
+
+    #: Milliseconds to open the service: read its WMTS capabilities or ArcGIS description
+    #: (about 0 for WMS and XYZ, whose opening reads nothing).
+    open_ms: float
+    #: Milliseconds for the first tile or map piece.
+    tile_ms: float
+    #: The first piece as PNG, or None when the service has no data there (HTTP 404).
+    png: bytes | None
+    level: str
+    point: tuple[float, float]
+    quota_remaining: int | None
+
+
+def probe(source: ReferenceSource, point: tuple[float, float] | None = None, *,
+          transport: httpx.BaseTransport | None = None) -> Probe:  # fmt: skip
+    """Open ``source`` and fetch one piece near ``point`` (lon, lat): the layer's own
+    extent's centre when None and the service gives one, else (0, 0). Raises
+    :class:`ConnectorError` with the reason in plain words."""
+    # No retries: a test says at once what is wrong, rather than wait out a rate limit.
+    with ServiceClient(source.connection, transport=transport, retries=0) as client:
+        t0 = time.perf_counter()
+        provider = open_provider(client, source.layer)
+        t1 = time.perf_counter()
+        if point is None:
+            point = _centre(_extent(client, source.layer, provider)) or (0.0, 0.0)
+        lon, lat = point
+        h = _PROBE_HALF_DEG
+        area = Area(max(lon - h, -180), max(lat - h, -90), min(lon + h, 180), min(lat + h, 90),
+                    _PROBE_GSD_M)  # fmt: skip
+        plan = provider.plan(area)
+        piece = plan.pieces[0]
+        t_tile = time.perf_counter()
+        rgba = _decode(client.get(piece.url, piece.params), piece, client)
+        t2 = time.perf_counter()
+        png = None
+        if rgba is not None:
+            buf = io.BytesIO()
+            Image.fromarray(np.ascontiguousarray(rgba.transpose(1, 2, 0)), "RGBA").save(buf, "PNG")
+            png = buf.getvalue()
+        return Probe((t1 - t0) * 1000, (t2 - t_tile) * 1000, png, plan.level, point,
+                     client.quota_remaining)  # fmt: skip
+
+
+Box = tuple[float, float, float, float]
+
+
+def _extent(client: ServiceClient, layer: Layer, provider: Provider) -> Box | None:
+    """The layer's extent in degrees, as the service gives it: from the capabilities a
+    WMTS provider already read, or a WMS's (read only now, when needed)."""
+    if isinstance(provider, TileProvider):
+        return provider.extent
+    if isinstance(layer, WmsLayer):
+        caps = wms_capabilities(client, layer.version)
+        return next((x.wgs84_bbox for x in caps.layers if x.name == layer.layer), None)
+    return None
+
+
+def _centre(box: Box | None) -> tuple[float, float] | None:
+    return None if box is None else ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)

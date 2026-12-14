@@ -83,6 +83,8 @@ def test_a_coordinator_gets_a_database_a_password_and_its_service(layout: Layout
     args = _arguments(xml)
     assert args.startswith("-I -m georeg.cli serve --host 127.0.0.1 --port 8000 --workers auto")
     assert "--dsn georeg@127.0.0.1:55433/postgres" in args
+    assert f"--secret-key-file {layout.secret_key_file}" in args
+    assert len(layout.secret_key_file.read_text().strip()) == 64
     assert '--root "dem=D:\\height data"' in args
     assert r"--root work=\\server\share\work" in args
     assert root.find("serviceaccount") is None  # set by the MSI, with its password
@@ -95,11 +97,13 @@ def test_a_coordinator_gets_a_database_a_password_and_its_service(layout: Layout
 def test_running_it_again_keeps_the_database_and_its_password(layout: Layout) -> None:
     _setup(layout, Options(), Recorder(), _refuse)  # Network Service needs no grant
     first = read_password(layout.password_file)
+    key = layout.secret_key_file.read_text()
     (layout.pgdata / "PG_VERSION").parent.mkdir(parents=True, exist_ok=True)
     (layout.pgdata / "PG_VERSION").write_text("16\n")
     run = Recorder()
     _setup(layout, Options(port=8080, basemap=False), run, _refuse)
     assert read_password(layout.password_file) == first
+    assert layout.secret_key_file.read_text() == key  # kept: the stored passwords open
     assert not any(c[0].endswith("initdb.exe") for c in run.calls)
     icacls = [c for c in run.calls if c[0] == "icacls"]
     assert "*S-1-5-20:(OI)(CI)M" in icacls[-1]  # Network Service, by its SID
