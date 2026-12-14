@@ -94,8 +94,8 @@ def keep_member(
 
 def clear_member(work: Path) -> None:
     """Remove the image's part of the block (an earlier try's), and its own report. The
-    pairs it left to others stay left: a partner registering while this try has not yet
-    reached them still matches them (if both match a pair, the block takes it once)."""
+    pairs it left to others stay left until it matches them itself: a partner registering
+    meanwhile still matches them (if both do, the block takes the pair once)."""
     for name in (OWN_REPORT, _META, _CONTROL, _VENDOR):
         (work / name).unlink(missing_ok=True)
     for old in work.glob(_PAIR.format("*")):
@@ -114,9 +114,10 @@ def left_to(work: Path, other: str) -> bool:
 
 
 def keep_pair(work: Path, other: str, ties: PairTies) -> None:
-    """Keep the tie points between the image and ``other``."""
+    """Keep the tie points between the image and ``other``: no longer left to ``other``."""
     columns = {f.name: getattr(ties, f.name) for f in fields(PairTies)}
     atomic_write(work / _PAIR.format(other), lambda p: save_columns(p, columns))
+    (work / _LEFT.format(other)).unlink(missing_ok=True)
 
 
 def member(name: str, work: Path) -> Member | None:
