@@ -4,6 +4,8 @@ A :class:`Connection` is what an administrator configures: a base URL, optionall
 name and password (HTTP Basic) or a bearer token (a fixed API key, or one obtained with
 OAuth2 client credentials and refreshed before it expires), and free-form URL add-ons,
 extra query parameters such as an API key or an instance ID appended to every request.
+The URL may also be pasted whole, with the user name and password before the host and
+the add-ons in its query; they are split out on entry.
 
 :class:`ServiceClient` sends the requests. The rules that keep credentials in:
 
@@ -31,7 +33,7 @@ import xml.parsers.expat  # nosemgrep: python.lang.security.use-defused-xml.use-
 from collections.abc import Callable, Generator, Mapping
 from email.utils import parsedate_to_datetime
 from typing import Annotated, Final, Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 
 import httpx
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr, model_validator
@@ -96,14 +98,39 @@ class Connection(_Model):
     concurrency: int = Field(default=8, ge=1, le=64)
     timeout_s: float = Field(default=60.0, gt=0, le=600)
 
-    @model_validator(mode="after")
-    def _plain_url(self) -> Connection:
-        parts = urlsplit(str(self.url))
-        if parts.username or parts.password:
-            raise ValueError("put the user name and password in the sign-in fields, not the URL")
-        if parts.fragment:
+    @model_validator(mode="before")
+    @classmethod
+    def _split_url(cls, data: object) -> object:
+        """A URL may be pasted whole, as the service's owner gives it:
+        ``https://user:password@host/path?key=value&...``. The user name and password
+        become HTTP Basic sign-in and the query's parameters become add-ons, so neither is
+        kept in the URL, where messages, logs or metadata could show it."""
+        if not isinstance(data, dict) or not isinstance(data.get("url"), str):
+            return data
+        p = urlsplit(data["url"].strip())
+        if p.fragment:
             raise ValueError("the URL must not have a #fragment")
-        return self
+        out = dict(data)
+        if p.username is not None or p.password is not None:
+            if out.get("auth") is not None:
+                raise ValueError("give the user name and password in the URL or in the "
+                                 "sign-in fields, not both")  # fmt: skip
+            if not p.username or p.password is None:
+                raise ValueError("a URL with sign-in needs both user:password@")
+            out["auth"] = {"kind": "basic", "username": unquote(p.username),
+                           "password": unquote(p.password)}  # fmt: skip
+        if p.query:
+            add_ons = dict(out.get("add_ons") or {})
+            for key, value in parse_qsl(p.query, keep_blank_values=True, strict_parsing=False):
+                if add_ons.get(key, value) != value:
+                    raise ValueError(f"add-on {key!r} is given twice with different values")
+                add_ons[key] = value
+            out["add_ons"] = add_ons
+        host = p.hostname or ""
+        host = f"[{host}]" if ":" in host else host
+        netloc = f"{host}:{p.port}" if p.port else host
+        out["url"] = urlunsplit((p.scheme, netloc, p.path or "/", "", ""))
+        return out
 
 
 def redact(url: object) -> str:

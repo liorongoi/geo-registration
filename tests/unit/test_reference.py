@@ -4,6 +4,7 @@ pixels encode their own position, so a wrong axis order, offset or level shows."
 from __future__ import annotations
 
 import io
+import json
 import math
 import threading
 from collections.abc import Callable
@@ -17,6 +18,8 @@ import rasterio
 from PIL import Image
 from pydantic import SecretStr, ValidationError
 
+from georeg import cli
+from georeg.connectors import http as http_mod
 from georeg.connectors.http import (
     BasicAuth,
     ClientCredentialsAuth,
@@ -693,8 +696,6 @@ def test_token_service_failures() -> None:
 
 
 def test_connection_validation_and_redaction() -> None:
-    with pytest.raises(ValidationError, match="sign-in fields"):
-        Connection(url="https://u:p@svc.test/")
     with pytest.raises(ValidationError, match="fragment"):
         Connection(url="https://svc.test/#x")
     conn = Connection(
@@ -710,9 +711,6 @@ def test_connection_validation_and_redaction() -> None:
 
 def test_cli_fetch_and_layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                               capsys: pytest.CaptureFixture[str]) -> None:  # fmt: skip
-    from georeg import cli
-    from georeg.connectors import http as http_mod
-
     seen: list[httpx.Request] = []
     handlers = {"tiles.test": _xyz_handler(seen), "wmts.test": _wmts_handler(False, seen)}
     real = http_mod.httpx.Client
@@ -722,8 +720,9 @@ def test_cli_fetch_and_layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 
     monkeypatch.setattr(http_mod.httpx, "Client", client)
     xyz = tmp_path / "xyz.json"
-    xyz.write_text('{"connection": {"url": "https://tiles.test/"}, '
-                   '"layer": {"kind": "xyz", "template": "{z}/{x}/{y}.png", "max_zoom": 14}}')  # fmt: skip
+    xyz.write_text(json.dumps({"connection": {"url": "https://tiles.test/"},
+                               "layer": {"kind": "xyz", "template": "{z}/{x}/{y}.png",
+                                         "max_zoom": 14}}))  # fmt: skip
     monkeypatch.setenv("GEOREG_SOURCE_PASSWORD", "pw")
     args = ["reference", "fetch", str(xyz), "--box", "34.78,32.07,34.80,32.09", "--gsd", "1",
             "--out", str(tmp_path / "cache"), "--user", "me"]  # fmt: skip
@@ -735,15 +734,16 @@ def test_cli_fetch_and_layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     assert '"cached": true' in capsys.readouterr().out
 
     wmts = tmp_path / "wmts.json"
-    wmts.write_text('{"connection": {"url": "https://wmts.test/kvp"}, '
-                    '"layer": {"kind": "wmts", "layer": "ortho", "tile_matrix_set": "geo"}}')  # fmt: skip
+    wmts.write_text(json.dumps({"connection": {"url": "https://wmts.test/kvp"},
+                                "layer": {"kind": "wmts", "layer": "ortho",
+                                          "tile_matrix_set": "geo"}}))  # fmt: skip
     assert cli.main(["reference", "layers", str(wmts)]) == 0
     assert '"ortho"' in capsys.readouterr().out
     assert cli.main(["reference", "layers", str(xyz)]) == 0
 
     bad = tmp_path / "bad.json"
-    bad.write_text('{"connection": {"url": "https://x.test/", "auth": {}}, "layer": {"kind": "xyz", '
-                   '"template": "{z}/{x}/{y}"}}')  # fmt: skip
+    bad.write_text(json.dumps({"connection": {"url": "https://x.test/", "auth": {}},
+                               "layer": {"kind": "xyz", "template": "{z}/{x}/{y}"}}))  # fmt: skip
     assert cli.main(["reference", "layers", str(bad)]) == 1
     monkeypatch.delenv("GEOREG_SOURCE_PASSWORD")
     assert cli.main(["reference", "layers", str(xyz), "--user", "me"]) == 1
@@ -753,3 +753,41 @@ def test_cli_fetch_and_layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     err = capsys.readouterr().err
     assert "keep credentials out of the source file" in err
     assert "needs the password in GEOREG_SOURCE_PASSWORD" in err
+
+
+def test_a_pasted_url_is_split_into_sign_in_and_add_ons(tmp_path: Path) -> None:
+    conn = Connection(url="https://me%40org:p%3Ass@wmts.test:8443/geo/wmts?token=abc&map=ortho")
+    assert str(conn.url) == "https://wmts.test:8443/geo/wmts"
+    assert isinstance(conn.auth, BasicAuth)
+    assert (conn.auth.username, conn.auth.password.get_secret_value()) == ("me@org", "p:ss")
+    assert conn.add_ons == {"token": "abc", "map": "ortho"}
+    assert "p:ss" not in repr(conn)
+    assert "abc" not in str(conn.url)
+
+    # Fetching with it: Basic sign-in and the add-ons on every request, nowhere else.
+    seen: list[httpx.Request] = []
+    handler = _wmts_handler(True, seen)
+    src = ReferenceSource(
+        connection=Connection(url="https://u:pw@wmts.test/kvp?instance=xyz"),
+        layer=WmtsLayer(layer="ortho", tile_matrix_set="geo"),
+    )
+    ref = fetch_reference(src, Area(34.78, 32.07, 34.781, 32.071, gsd_m=3), tmp_path,
+                          transport=_client(handler))  # fmt: skip
+    assert all(r.headers["authorization"].startswith("Basic ") for r in seen)
+    assert all(r.url.params["instance"] == "xyz" for r in seen)
+    with rasterio.open(ref.path) as ds:
+        tags = str(ds.tags())
+    assert "pw" not in tags
+    assert "xyz" not in tags
+
+
+def test_a_pasted_url_conflicts() -> None:
+    auth = BasicAuth(username="a", password=SecretStr("b"))
+    with pytest.raises(ValidationError, match="not both"):
+        Connection(url="https://u:p@svc.test/", auth=auth)
+    with pytest.raises(ValidationError, match="user:password@"):
+        Connection(url="https://u@svc.test/")
+    with pytest.raises(ValidationError, match="twice"):
+        Connection(url="https://svc.test/?k=1", add_ons={"k": "2"})
+    assert Connection(url="https://svc.test/?k=1", add_ons={"k": "1"}).add_ons == {"k": "1"}
+    assert str(Connection(url="https://[::1]:8080").url) == "https://[::1]:8080/"

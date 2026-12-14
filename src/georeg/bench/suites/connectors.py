@@ -52,7 +52,7 @@ def xyz_fetch(ctx: BenchContext) -> Workload:
         x, y = (int(v) for v in req.url.path.removesuffix(".png").split("/")[-2:])
         return httpx.Response(200, content=pngs[(x + 3 * y) % len(pngs)])
 
-    source = ReferenceSource(connection=Connection(url="https://tiles.bench/"),
+    source = ReferenceSource(connection=Connection.model_validate({"url": "https://tiles.bench/"}),
                              layer=XyzLayer(template="{z}/{x}/{y}.png"))  # fmt: skip
     transport = httpx.MockTransport(handler)
     tmp = Path(tempfile.mkdtemp(prefix="georeg-bench-"))
