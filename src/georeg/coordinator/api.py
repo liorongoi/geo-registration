@@ -60,6 +60,7 @@ from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
 from georeg.coordinator.mcp_jobs import JobSources, RefusedError
 from georeg.coordinator.mcp_server import PATH as MCP_PATH
 from georeg.coordinator.mcp_server import Sources, build_server, mount_mcp, mount_tokens
+from georeg.coordinator.references import Fetched, OrthoRefusedError, References, images_bounds
 from georeg.coordinator.tokens import McpToken, MemoryTokenStore, Tokens, TokenStore
 from georeg.coordinator.watch_api import mount_watch
 from georeg.coordinator.web import mount_web
@@ -534,6 +535,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     mcp_allow: tuple[str, ...] = (),
     deliveries: DeliveryStore | None = None,
     mcc_allow: tuple[str, ...] = (),
+    reference_cache: str | None = None,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
@@ -548,7 +550,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     ``mcp_allow``, the networks agents may reach ``/mcp`` from (this machine always);
     ``deliveries``, the MCP client mode's targets and transfers (None: in memory), sent by
     ``app.state.delivery`` once it is started, to targets on the ``mcc_allow`` networks
-    only (none: client mode off)."""
+    only (none: client mode off); ``reference_cache``, the stored folder that orthophotos
+    fetched from saved connections go in (None: missions cannot name a connection)."""
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()
@@ -701,6 +704,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         return {"job_id": job_id}
 
     share = heights or HeightShare(None, roots, None)
+    links, vault = connections or (MemoryConnectionStore(), Vault.ephemeral())
+    refs = References(links, vault, roots, reference_cache)
 
     def with_heights(mission: Mission) -> Mission:
         """``mission`` with DEM tiles and their geoid from the height share over its
@@ -710,17 +715,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         if mission.geoid is not None:
             raise MissionRefusedError("a geoid is named without DEM tiles: name both, or "
                                       "neither to take them from the height share")  # fmt: skip
-        rings = footprints({i.path: roots.resolve(i.path) for i in mission.images})
-        if bad := [f"{p}: {r}" for p, r in rings.items() if isinstance(r, str)]:
-            raise MissionRefusedError([f"no outline for the height share, name the DEM tiles: "
-                                       f"{b}" for b in bad[:50]])  # fmt: skip
-        lons = [pt[0] for r in rings.values() if not isinstance(r, str) for pt in r]
-        lats = [pt[1] for r in rings.values() if not isinstance(r, str) for pt in r]
-        m = 0.01  # degrees: the images' edges, with room for their errors
-        bounds = (max(min(lons) - m, -180.0), max(min(lats) - m, -90.0),
-                  min(max(lons) + m, 180.0), min(max(lats) + m, 90.0))  # fmt: skip
         try:
-            tiles, geoid = share.mission_dem(bounds)
+            tiles, geoid = share.mission_dem(images_bounds(mission.images, roots))
+        except OrthoRefusedError as exc:
+            raise MissionRefusedError(f"{exc}: name the DEM tiles") from None
         except TransformError as exc:
             raise MissionRefusedError(str(exc)) from None
         if len(tiles) > MAX_DEM_TILES:
@@ -729,10 +727,31 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                                       "name the DEM tiles")  # fmt: skip
         return mission.model_copy(update={"dem": tiles, "geoid": geoid})
 
+    def with_reference(mission: Mission) -> tuple[Mission, Fetched | None]:
+        """``mission`` with its orthophoto fetched from the saved connection it names, if
+        it names one (FR-CON-001: at submission, on the coordinator; Lior, 14 Dec)."""
+        if (cid := mission.ortho_connection) is None:
+            return mission, None
+        if mission.ortho is not None:
+            raise MissionRefusedError("name an orthophoto file or a saved connection, not "
+                                      "both")  # fmt: skip
+        refs.sweep(lambda job_id: ended(job_id) is not None)
+        try:
+            got = refs.fetch(cid, mission.images)
+        except OrthoRefusedError as exc:
+            raise MissionRefusedError(str(exc)) from None
+        r = got.reference
+        log.record(mission.owner, "reference.fetch", subject={"connection": cid},
+                   detail={"path": got.stored, "cached": r.cached, "level": r.level,
+                           "pieces": r.pieces, "missing": r.missing,
+                           "kept": not got.once})  # fmt: skip
+        return mission.model_copy(update={"ortho": got.stored}), got
+
     def queue_mission(mission: Mission) -> str:
         """Check ``mission``'s files and limits, queue it and log it; returns its job id."""
         try:
             mission = with_heights(mission)
+            mission, fetched = with_reference(mission)
         except StorageError as exc:
             raise MissionRefusedError(str(exc)) from None
         if problems := missing_files(mission, roots):
@@ -742,6 +761,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         except ValueError as exc:  # the model's rules (limits)
             raise MissionRefusedError(str(exc)) from exc
         job_id = orchestrator.submit(spec)
+        if fetched is not None:
+            refs.claim(fetched, job_id)
         log.record(mission.owner, "mission.submit", subject={"job_id": job_id},
                    detail={"images": [i.name for i in mission.images],
                            "adjustment": mission.adjustment,
@@ -1068,7 +1089,6 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         readable(request, path)
         return _tile(_read_file(roots, path, review.geo_tile, z, x, y))
 
-    links, vault = connections or (MemoryConnectionStore(), Vault.ephemeral())
     mount_connections(app, links, vault, log, admin_only=admin_only,
                       is_admin=lambda r: sees_all(user_of(r)), actor=actor)  # fmt: skip
 
@@ -1376,6 +1396,7 @@ def serve(
     mcp_allow: tuple[str, ...] = (),
     deliveries: DeliveryStore | None = None,
     mcc_allow: tuple[str, ...] = (),
+    reference_cache: str | None = None,
 ) -> None:
     """Run the API until interrupted: on this machine only unless sign-in is on and the
     NGINX in front is named."""
@@ -1385,7 +1406,8 @@ def serve(
     app = create_app(orchestrator, roots, settings, library=library, audit=audit,
                      basemaps=basemaps, aois=aois, access=access,
                      connections=connections, watch=watch, tokens=tokens, heights=heights,
-                     mcp_allow=mcp_allow, deliveries=deliveries, mcc_allow=mcc_allow)  # fmt: skip
+                     mcp_allow=mcp_allow, deliveries=deliveries, mcc_allow=mcc_allow,
+                     reference_cache=reference_cache)  # fmt: skip
     app.state.watch.start()  # scans the watch folders that are due
     app.state.delivery.start()  # sends results to MCP targets, when client mode is on
     try:

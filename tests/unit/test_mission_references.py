@@ -1,0 +1,147 @@
+"""Missions that name a saved map-service connection take their orthophoto from it, fetched
+by the coordinator at submission (georeg.coordinator.references; Lior, 14 Dec)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import rasterio
+from fastapi.testclient import TestClient
+from rasterio.transform import from_origin
+from tests.unit.test_mcp import MODEL, _dem
+
+from georeg.audit import MemoryAuditLog
+from georeg.connectors.library import MemoryConnectionStore, SavedConnection, new_id, seal
+from georeg.connectors.reference import Area, Reference, ReferenceSource
+from georeg.connectors.vault import Vault
+from georeg.coordinator import api, references
+from georeg.coordinator.references import UNCLAIMED_S, References
+from georeg.geometry.rpc import gsd_m
+from georeg.geometry.synthetic import open_rpc_image
+from georeg.jobs.memory import MemoryOrchestrator
+from georeg.jobs.storage import StorageRoots
+
+
+class Fake:
+    """Stands in for the map service: writes a small orthophoto where asked."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[ReferenceSource, Area, Path]] = []
+
+    def __call__(self, source: ReferenceSource, area: Area, folder: Path) -> Reference:
+        self.calls.append((source, area, folder))
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "ref-1.tif"
+        at = from_origin(area.west, area.north, 1e-3, 1e-3)
+        with rasterio.open(path, "w", driver="GTiff", width=8, height=8, count=1,
+                           dtype="uint8", crs="EPSG:4326", transform=at) as dst:  # fmt: skip
+            dst.write(np.zeros((1, 8, 8), np.uint8))
+        return Reference(path, False, None, "z18", 4, 0, None)  # type: ignore[arg-type]
+
+
+class App:
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch, *, cache: bool = True,
+                 folder: str | None = "in:refs") -> None:  # fmt: skip
+        open_rpc_image(root / "raw.tif", MODEL,
+                       np.zeros((1, 1000, 1000), dtype=np.uint16)).close()  # fmt: skip
+        _dem(root / "dem.tif")
+        (root / "out").mkdir()
+        self.roots = StorageRoots({"in": root})
+        self.fake = Fake()
+        monkeypatch.setattr(references, "fetch_reference", self.fake)
+        self.links, self.vault = MemoryConnectionStore(), Vault.ephemeral()
+        saved = SavedConnection.model_validate({
+            "name": "Ortho", "cache_allowed": cache,
+            "source": {"connection": {"url": "https://wmts.test/geo/wmts",
+                                      "auth": {"kind": "basic", "username": "me",
+                                               "password": "pw"}},
+                       "layer": {"kind": "xyz", "template": "{z}/{x}/{y}.png"}},
+        })  # fmt: skip
+        self.cid = new_id()
+        self.links.add(seal(saved, self.vault, self.cid), "admin", self.cid)
+        self.log = MemoryAuditLog()
+        self.orchestrator = MemoryOrchestrator()
+        app = api.create_app(self.orchestrator, self.roots, audit=self.log,
+                             connections=(self.links, self.vault),
+                             reference_cache=folder)  # fmt: skip
+        self.client = TestClient(app, base_url="http://127.0.0.1:8000")
+
+    def submit(self, **over: Any) -> Any:
+        body = {"owner": "dana", "images": [{"path": "in:raw.tif"}], "ortho": None,
+                "ortho_connection": self.cid, "dem": ["in:dem.tif"], "output": "in:out",
+                "vendor_ce90_m": 5} | over  # fmt: skip
+        return self.client.post("/missions", json=body)
+
+
+def test_a_mission_takes_its_orthophoto_from_a_saved_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    r = a.submit()
+    assert r.status_code == 422
+    assert "not yet acknowledged the terms of Ortho" in r.text  # FR-CON-007
+    a.links.acknowledge(a.cid, "admin")
+    r = a.submit()
+    assert r.status_code == 201, r.text
+    queued = json.loads(a.orchestrator.payload(r.json()["job_id"]))
+    assert queued["ortho"] == f"in:refs/services/{a.cid}/ref-1.tif"
+    assert queued["ortho_connection"] == a.cid
+    [(source, area, _)] = a.fake.calls
+    assert source.connection.auth is not None  # opened from the vault, with its password
+    assert area.gsd_m == pytest.approx(gsd_m(MODEL, MODEL.height_off))
+    lon, lat = MODEL.lon_off, MODEL.lat_off
+    assert area.west < lon < area.east
+    assert area.south < lat < area.north
+    [fetched] = a.log.entries(action="reference.fetch")
+    assert fetched.detail["kept"] is True
+    assert "pw" not in json.dumps(fetched.detail)
+    both = a.submit(ortho="in:dem.tif")
+    assert both.status_code == 422
+    assert "not both" in both.text
+    unknown = a.submit(ortho_connection="0" * 32)
+    assert unknown.status_code == 422
+    assert "no saved connection" in unknown.text
+
+
+def test_without_a_reference_folder_a_connection_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch, folder=None)
+    a.links.acknowledge(a.cid, "admin")
+    r = a.submit()
+    assert r.status_code == 422
+    assert "--reference-cache" in r.text
+    assert a.fake.calls == []
+
+
+def test_a_file_that_may_not_be_kept_goes_when_its_job_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch, cache=False)
+    a.links.acknowledge(a.cid, "admin")
+    r = a.submit()
+    assert r.status_code == 201, r.text
+    job_id = r.json()["job_id"]
+    stored = json.loads(a.orchestrator.payload(job_id))["ortho"]
+    assert stored.startswith("in:refs/once/")
+    folder = a.roots.resolve(stored).parent
+    assert (folder / "job").read_text() == job_id
+    refs = References(a.links, a.vault, a.roots, "in:refs")
+    assert refs.sweep(lambda j: False) == 0  # still running
+    assert folder.exists()
+    assert refs.sweep(lambda j: j == job_id) == 1
+    assert not folder.exists()
+    # A fetch no job claimed (its mission refused afterwards) goes after a while.
+    orphan = a.roots.resolve("in:refs/once/abc")
+    orphan.mkdir(parents=True)
+    (orphan / "ref-1.tif").write_bytes(b"x")
+    assert refs.sweep(lambda j: True) == 0
+    old = orphan.stat().st_mtime - UNCLAIMED_S - 1
+    os.utime(orphan, (old, old))
+    assert refs.sweep(lambda j: True) == 1
+    assert not orphan.exists()

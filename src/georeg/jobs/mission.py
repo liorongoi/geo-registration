@@ -224,6 +224,10 @@ class Mission(MissionModel):
     #: other alone, with the vendor's accuracy as the block's anchor; each is graded C at
     #: best and marked as not checked against an orthophoto (Lior, 12 Dec).
     ortho: StoredPath | None
+    #: A saved map-service connection to fetch the orthophoto from, instead of naming a
+    #: file: the coordinator fetches the images' area when the mission is submitted and
+    #: sets ``ortho`` to it (Lior, 14 Dec).
+    ortho_connection: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")] | None = None
     #: The DEM tiles. Left out (empty), the coordinator takes them, and their geoid, from
     #: the height share over the images (serve --height); a job is never queued without.
     dem: Annotated[tuple[StoredPath, ...], Field(max_length=MAX_DEM_TILES)] = ()
@@ -260,10 +264,10 @@ class Mission(MissionModel):
         units = self._units()
         if self.aoi is not None:  # first: its orthophoto rule is the one that applies
             self._check_aoi(self.aoi, units)
-        if self.ortho is None and not (len(self.images) > 1 and self.adjustment != "image"):
+        if not self.has_ortho and not (len(self.images) > 1 and self.adjustment != "image"):
             raise ValueError("a mission without an orthophoto needs two or more images, "
                              "adjusted jointly")  # fmt: skip
-        if self.ortho is None and self.gcps is not None:
+        if not self.has_ortho and self.gcps is not None:
             raise ValueError("GCPs need an orthophoto for now: give one, or leave the GCPs "
                              "out")  # fmt: skip
         self._by_name = {u.name: u for u in units}
@@ -273,7 +277,7 @@ class Mission(MissionModel):
         if (size := sum(a._bytes for a in aoi.areas)) > MAX_AREAS_BYTES:
             raise ValueError(f"the areas' geometry is {size} bytes, over {MAX_AREAS_BYTES}")
         _unique_ignoring_case([a.name for a in aoi.areas], "area")
-        if self.ortho is None:
+        if not self.has_ortho:
             raise ValueError("an AOI mission needs an orthophoto")
         if self.adjustment == "joint":
             raise ValueError("an AOI mission adjusts each image on its own: leave adjustment "
@@ -332,6 +336,12 @@ class Mission(MissionModel):
         return ce90
 
     @property
+    def has_ortho(self) -> bool:
+        """Whether the mission has an orthophoto: a file, or one to fetch from a saved
+        connection."""
+        return self.ortho is not None or self.ortho_connection is not None
+
+    @property
     def joint(self) -> bool:
         """Whether the images are adjusted together."""
         default = "joint" if len(self.images) > 1 and self.aoi is None else "image"
@@ -341,6 +351,8 @@ class Mission(MissionModel):
         """The queue's job for this mission, carrying the mission as its payload."""
         if not self.dem:  # the coordinator fills them from the height share first
             raise ValueError("the mission names no DEM tiles")
+        if self.ortho is None and self.ortho_connection is not None:  # nor fetched it
+            raise ValueError("the mission's orthophoto is not fetched yet")
         where = _WHERE.get(self.route, Resource.GPU_PREFERRED)
         stages: tuple[StageSpec, ...]
         if self.joint:

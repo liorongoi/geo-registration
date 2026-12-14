@@ -1285,8 +1285,10 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
         mcp_allow: object = (),
         deliveries: object = None,
         mcc_allow: object = (),
+        reference_cache: object = None,
     ) -> None:
         seen["settings"] = settings
+        seen["reference_cache"] = reference_cache
         seen["roots"] = roots
         # This test's workers only: an earlier test's (and their heartbeats) may still run
         seen["threads"] = [t.name for t in set(threading.enumerate()) - before
@@ -1295,8 +1297,10 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
     before = set(threading.enumerate())
     monkeypatch.setattr("georeg.coordinator.api.serve", fake_serve)
     monkeypatch.setattr("socket.gethostname", lambda: "node1")
-    assert cli.main(["serve", "--root", f"inputs={tmp_path}", "--workers", "gpu,cpu"]) == 0
+    assert cli.main(["serve", "--root", f"inputs={tmp_path}", "--workers", "gpu,cpu",
+                     "--reference-cache", "inputs:refs"]) == 0  # fmt: skip
     assert seen["roots"].names == ("inputs",)
+    assert seen["reference_cache"] == "inputs:refs"
     assert isinstance(seen["settings"], MemorySettings)  # no database: in memory
     assert sorted(seen["threads"]) == ["node1/cpu", "node1/gpu"]
 
