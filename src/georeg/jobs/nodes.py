@@ -20,6 +20,7 @@ import contextlib
 import ctypes
 import json
 import logging
+import math
 import os
 import platform
 import re
@@ -51,8 +52,21 @@ SPEED_WEIGHT: Final = 0.3
 MAX_WORKERS: Final = 64
 MAX_KINDS: Final = 32
 MAX_ROOTS: Final = 64
+#: A machine's name (its host name or ``georeg worker --name``), and a task kind's.
+MACHINE = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+_MACHINE = re.compile(MACHINE)
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}")
+#: The longest text a worker's state carries (a long image path keeps its end).
+MAX_TEXT: Final = 300
 _MB: Final = 2**20
+
+
+def _number(v: object) -> bool:
+    return isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _whole(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 2**53
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,9 +83,9 @@ class WorkerState:
 
     def __post_init__(self) -> None:
         texts = (self.name, self.resource, self.task_kind, self.job_id, self.image)
-        if not all(isinstance(t, str) and len(t) <= 300 for t in texts):
+        if not all(isinstance(t, str) and len(t) <= MAX_TEXT for t in texts):
             raise ValueError("a worker's names are short texts")
-        if not isinstance(self.running_s, int | float) or not 0 <= self.running_s < 1e9:
+        if not _number(self.running_s) or not 0 <= self.running_s < 1e9:
             raise ValueError("a worker's running time is a number of seconds")
 
 
@@ -95,24 +109,28 @@ class NodeReport:
     seconds_per_task: Mapping[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if not _NAME.fullmatch(self.machine):
+        if not isinstance(self.machine, str) or not _MACHINE.fullmatch(self.machine):
             raise ValueError(f"not a machine name: {self.machine!r}")
-        if len(self.version) > 64 or len(self.cpu) > 200 or len(self.gpu) > 200:
+        if not all(isinstance(t, str) and len(t) <= n
+                   for t, n in ((self.version, 64), (self.cpu, 200), (self.gpu, 200))):  # fmt: skip
             raise ValueError("a report's version, CPU and GPU names are short texts")
-        if not isinstance(self.threads, int) or self.threads < 0:
+        if not _whole(self.threads):
             raise ValueError("a report's threads are a whole number")
         for n in ("gpu_total_mb", "gpu_used_mb", "ram_total_mb", "ram_available_mb",
                   "ram_budget_mb"):  # fmt: skip
             v = getattr(self, n)
-            if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v < 0):
+            if v is not None and not _whole(v):
                 raise ValueError(f"a report's {n} is a whole number of MiB")
         if len(self.workers) > MAX_WORKERS or len(self.seconds_per_task) > MAX_KINDS:
             raise ValueError("a report names too many workers or task kinds")
         if len(self.disk_free_mb) > MAX_ROOTS:
             raise ValueError("a report names too many storage roots")
         for k, s in self.seconds_per_task.items():
-            if not _NAME.fullmatch(k) or not isinstance(s, int | float) or not 0 <= s < 1e7:
+            if not _NAME.fullmatch(k) or not _number(s) or not 0 <= s < 1e7:
                 raise ValueError(f"a report's speed for {k!r} is not a number of seconds")
+        for k, mb in self.disk_free_mb.items():
+            if not _NAME.fullmatch(k) or not _whole(mb):
+                raise ValueError(f"a report's free disk on {k!r} is not a whole number of MiB")
         object.__setattr__(self, "workers", tuple(self.workers))
 
     def to_json(self) -> dict[str, Any]:
@@ -127,7 +145,7 @@ class NodeReport:
             speeds = {str(k): float(v) for k, v in dict(d.get("seconds_per_task", {})).items()}
             return cls(**{**d, "workers": workers, "disk_free_mb": disk,
                           "seconds_per_task": speeds})  # fmt: skip
-        except (TypeError, AttributeError) as exc:
+        except (TypeError, AttributeError, OverflowError) as exc:
             raise ValueError(f"not a node report: {exc}") from None
 
 
@@ -335,12 +353,19 @@ class Reporter:
         every_s: float = REPORT_S,
     ) -> None:
         self._make, self._send, self._every = make, send, every_s
+        self._failing = False
 
     def once(self) -> None:
         try:
             self._send(self._make())
-        except Exception:
-            log.warning("node report not sent", exc_info=True)
+        except Exception as exc:
+            # The first failure in a row with its traceback, the rest in a line each: an
+            # older coordinator, say, refuses every report.
+            log.warning("node report not sent: %s: %s", type(exc).__name__, exc,
+                        exc_info=not self._failing)  # fmt: skip
+            self._failing = True
+        else:
+            self._failing = False
 
     def start(self, stop: threading.Event) -> threading.Thread:
         def run() -> None:
@@ -360,6 +385,6 @@ def stamped(
     return lambda report: store.report(report, clock())
 
 
-__all__ = ["OFFLINE_S", "REPORT_S", "MemoryNodeStore", "Node", "NodeReport", "NodeStore",
-           "PostgresNodeStore", "Reporter", "Speeds", "WorkerState", "disk_free_mb", "gather",
-           "gpu_mb", "ram_mb", "stamped"]  # fmt: skip
+__all__ = ["MACHINE", "MAX_TEXT", "OFFLINE_S", "REPORT_S", "MemoryNodeStore", "Node",
+           "NodeReport", "NodeStore", "PostgresNodeStore", "Reporter", "Speeds", "WorkerState",
+           "disk_free_mb", "gather", "gpu_mb", "ram_mb", "stamped"]  # fmt: skip

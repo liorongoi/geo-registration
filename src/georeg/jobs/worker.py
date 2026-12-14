@@ -32,7 +32,7 @@ from functools import partial
 import georeg
 from georeg.audit import AuditLog, NullAuditLog, worker_actor
 from georeg.jobs.model import Ask, Lease, Resource, check_worker_resource
-from georeg.jobs.nodes import Speeds, WorkerState
+from georeg.jobs.nodes import MAX_TEXT, Speeds, WorkerState
 from georeg.jobs.orchestrator import LeaseLostError, WorkerQueue
 
 log = logging.getLogger(__name__)
@@ -164,9 +164,10 @@ class Worker:
         with self._cv:
             ctx, started = self._ctx, self._started
         if ctx is None:
-            return WorkerState(self.name, str(self.resource))
+            return WorkerState(self.name[:MAX_TEXT], str(self.resource))
         lease = ctx.lease
-        return WorkerState(self.name, str(self.resource), lease.kind, lease.job_id, lease.image,
+        return WorkerState(self.name[:MAX_TEXT], str(self.resource), lease.kind[:MAX_TEXT],
+                           lease.job_id[:MAX_TEXT], lease.image[-MAX_TEXT:],
                            round(time.monotonic() - started, 1))  # fmt: skip
 
     def run_once(self) -> bool:

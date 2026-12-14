@@ -11,8 +11,7 @@ from fastapi import FastAPI, HTTPException, Request, status
 from fastapi import Path as PathParam
 
 from georeg.audit import AuditLog
-from georeg.coordinator.worker_tokens import MACHINE
-from georeg.jobs.nodes import NodeStore
+from georeg.jobs.nodes import MACHINE, NodeStore
 
 
 def mount_nodes(

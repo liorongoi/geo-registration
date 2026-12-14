@@ -81,6 +81,27 @@ def test_this_machine_is_gathered(tmp_path: Path) -> None:
     assert NodeReport.from_json(r.to_json()) == r
 
 
+def test_a_long_image_path_keeps_its_end() -> None:
+    q = MemoryOrchestrator()
+    long = "inputs:" + "d/" * 200 + "scene.tif"
+    q.submit(JobSpec("dana", (ImageSpec(long, (StageSpec("x", CPU),)),)))
+    seen: list[WorkerState] = []
+    worker = Worker(q, "m/cpu", CPU, {"x": lambda ctx: seen.append(worker.state())})
+    worker.run_once()
+    assert seen[0].image.endswith("scene.tif")
+    assert len(seen[0].image) == nodes.MAX_TEXT
+
+
+def test_failures_in_a_row_log_one_traceback(caplog: pytest.LogCaptureFixture) -> None:
+    def fail(_: NodeReport) -> None:
+        raise ConnectionError("away")
+
+    r = Reporter(lambda: NodeReport("m", "1", "cpu", 4), fail)
+    for _ in range(3):
+        r.once()
+    assert [bool(rec.exc_info) for rec in caplog.records] == [True, False, False]
+
+
 def test_a_missing_root_is_left_out(tmp_path: Path) -> None:
     roots = StorageRoots({"gone": tmp_path / "gone"})
     assert nodes.disk_free_mb(roots) == {}
@@ -92,7 +113,10 @@ def test_a_missing_root_is_left_out(tmp_path: Path) -> None:
      {"seconds_per_task": {"x": -1.0}}, {"seconds_per_task": {"no way": 1.0}},
      {"version": "v" * 65}, {"workers": [{"name": "x" * 301, "resource": "cpu"}]},
      {"workers": [{"name": "w", "resource": "cpu", "running_s": "long"}]},
-     {"workers": [{"name": "w"}]}, {"disk_free_mb": {"a": "lots"}}, {"extra": 1}],
+     {"workers": [{"name": "w"}]}, {"disk_free_mb": {"a": "lots"}}, {"extra": 1},
+     {"version": ["v"]}, {"threads": True}, {"disk_free_mb": {"x" * 200: 1}},
+     {"disk_free_mb": {"a": -5}}, {"disk_free_mb": {"a": float("inf")}},
+     {"seconds_per_task": {"x": float("nan")}}, {"machine": "a/b"}],
 )  # fmt: skip
 def test_a_report_is_checked(bad: dict[str, Any]) -> None:
     good = NodeReport("m", "1", "cpu", 4).to_json()
