@@ -497,6 +497,9 @@ def _xyz_provider(base: str, spec: XyzLayer) -> TileProvider:
         "protocol": "XYZ",
         "source": redact(base),
         "layer": redact(urljoin(base, spec.template)),
+        # The template's query may select the content (a style) or hold a key: it names
+        # the layer by hash, so the cache tells templates apart without storing a key.
+        "template_sha256": hashlib.sha256(spec.template.encode()).hexdigest()[:16],
         "crs": "EPSG:3857",
     }
     return TileProvider(tms, tile_url, ident, tms.matrices[spec.min_zoom : spec.max_zoom + 1])
@@ -606,7 +609,11 @@ def fetch_with(client: ServiceClient, provider: Provider, area: Area, folder: Pa
     folder.mkdir(parents=True, exist_ok=True)
     out = folder / f"ref-{request_key(provider, plan, client.connection)}.tif"
     if out.exists():
-        return Reference(out, True, g, plan.level, len(plan.pieces), 0, client.quota_remaining)
+        with rasterio.open(out) as ds:
+            missing = int(ds.tags().get("GEOREG_MISSING_PIECES", "0"))
+        return Reference(
+            out, True, g, plan.level, len(plan.pieces), missing, client.quota_remaining
+        )
     tmp = folder / f".{out.stem}.{uuid.uuid4().hex}.part.tif"
     cog = folder / f".{out.stem}.{uuid.uuid4().hex}.cog.tif"
     try:

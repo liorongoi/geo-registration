@@ -791,3 +791,46 @@ def test_a_pasted_url_conflicts() -> None:
         Connection(url="https://svc.test/?k=1", add_ons={"k": "2"})
     assert Connection(url="https://svc.test/?k=1", add_ons={"k": "1"}).add_ons == {"k": "1"}
     assert str(Connection(url="https://[::1]:8080").url) == "https://[::1]:8080/"
+
+
+def test_query_in_url_is_kept_and_add_ons_never_override_the_request() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return httpx.Response(200)
+
+    conn = Connection.model_validate(
+        {"url": "https://h.test/wms?SERVICE=WMS&REQUEST=GetCapabilities&key=k1"}
+    )
+    with ServiceClient(conn, transport=_client(handler)) as c:
+        c.get("https://h.test/mapserv?map=/x.map&", {"request": "GetMap"})
+    q = dict(seen[0].url.params)
+    assert q == {"map": "/x.map", "request": "GetMap", "SERVICE": "WMS", "key": "k1"}
+
+
+def test_cache_hit_reports_missing_tiles_and_templates_differ(tmp_path: Path) -> None:
+    x, y = _mercator_pixel(AREA.west, AREA.north, 14)
+    gone = (14, int(x // 256), int(y // 256))
+    seen: list[httpx.Request] = []
+    t = _client(_xyz_handler(seen, {gone}))
+    layer = XyzLayer(template="{z}/{x}/{y}.png?style=a", max_zoom=14)
+    src = ReferenceSource(connection=Connection(url="https://tiles.test/"), layer=layer)
+    first = fetch_reference(src, AREA, tmp_path, transport=t)
+    again = fetch_reference(src, AREA, tmp_path, transport=t)
+    assert first.missing == again.missing == 1
+    assert again.cached
+    other = src.model_copy(
+        update={"layer": layer.model_copy(update={"template": "{z}/{x}/{y}.png?style=b"})}
+    )
+    assert fetch_reference(other, AREA, tmp_path, transport=t).path != first.path
+
+
+def test_cli_refuses_a_password_in_the_source_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    f = tmp_path / "s.json"
+    f.write_text(json.dumps({"connection": {"url": "https://u:pw@x.test/"},
+                             "layer": {"kind": "xyz", "template": "{z}/{x}/{y}"}}))  # fmt: skip
+    assert cli.main(["reference", "layers", str(f)]) == 1
+    assert "keep credentials out" in capsys.readouterr().err

@@ -36,6 +36,7 @@ import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from rasterio.errors import RasterioError
 
@@ -586,9 +587,11 @@ def _reference_source(args: argparse.Namespace) -> Any:
 
     body = json.loads(args.source.read_text(encoding="utf-8"))
     conn = body.get("connection", {}) if isinstance(body, dict) else {}
-    if "auth" in conn:
-        raise ValueError("keep credentials out of the source file: use --user and "
-                         "GEOREG_SOURCE_PASSWORD, or GEOREG_SOURCE_TOKEN")  # fmt: skip
+    url = conn.get("url") if isinstance(conn, dict) else None
+    if "auth" in conn or (isinstance(url, str) and "@" in urlsplit(url.strip()).netloc):
+        raise ValueError("keep credentials out of the source file (auth, or user:password@ "
+                         "in the URL): use --user and GEOREG_SOURCE_PASSWORD, or "
+                         "GEOREG_SOURCE_TOKEN")  # fmt: skip
     password, token = (
         os.environ.get("GEOREG_SOURCE_PASSWORD"),
         os.environ.get("GEOREG_SOURCE_TOKEN"),

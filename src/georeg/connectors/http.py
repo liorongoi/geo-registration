@@ -263,17 +263,21 @@ class ServiceClient:
         self, url: str, params: Mapping[str, str | int | float] | None = None
     ) -> httpx.Response:
         """GET ``url`` with ``params``; the connection's add-ons and credentials are added
-        when ``url`` is on its origin. Retries 429, 503 and dropped connections. Raises
-        :class:`ConnectorError` for any other status but 200 and 404 (a missing tile)."""
+        when ``url`` is on its origin. A query already in ``url`` is kept, ``params``
+        override it, and an add-on never overrides either (OGC keys are compared without
+        case). Retries 429, 503 and dropped connections. Raises :class:`ConnectorError`
+        for any other status but 200 and 404 (a missing tile)."""
         own = self.own(url)
-        query = {k: str(v) for k, v in (params or {}).items()}
+        query = _merge_query(
+            dict(httpx.URL(url).params), {k: str(v) for k, v in (params or {}).items()}
+        )
         if own:
-            query |= self.connection.add_ons
+            query = _merge_query(self.connection.add_ons, query)
         where = redact(url)
         for attempt in range(RETRIES + 1):
             try:
                 r = self._http.get(url, params=query or None, auth=self._auth if own else None)
-            except (httpx.TransportError, httpx.TooManyRedirects) as e:
+            except httpx.RequestError as e:
                 if attempt == RETRIES or isinstance(e, httpx.TooManyRedirects):
                     raise ConnectorError(f"{where}: {_plain(e)}") from None
                 self._sleep(BACKOFF_BASE_S * 2**attempt)
@@ -326,6 +330,13 @@ class ServiceClient:
                 with self._quota_lock:
                     self.quota_remaining = int(v)
                 return
+
+
+def _merge_query(base: Mapping[str, str], over: Mapping[str, str]) -> dict[str, str]:
+    """``base`` with ``over`` on top; a key of ``base`` that ``over`` has in any case is
+    dropped, since OGC services read parameter names without case."""
+    taken = {k.lower() for k in over}
+    return {k: v for k, v in base.items() if k.lower() not in taken} | dict(over)
 
 
 def _secrets(c: Connection) -> set[str]:
