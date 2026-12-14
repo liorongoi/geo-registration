@@ -84,6 +84,7 @@ def _full() -> ValueError:
 class MemoryTokenStore:
     def __init__(self) -> None:
         self._by_id: dict[str, McpToken] = {}
+        self._by_sha: dict[str, McpToken] = {}
         self._lock = threading.Lock()
 
     def add(self, token: McpToken, *, now: float) -> None:
@@ -92,11 +93,11 @@ class MemoryTokenStore:
                     if t.owner == token.owner and t.expires_at > now]  # fmt: skip
             if len(live) >= MAX_PER_OWNER:
                 raise _full()
-            self._by_id[token.id] = token
+            self._by_id[token.id] = self._by_sha[token.sha256] = token
 
     def find(self, sha256: str) -> McpToken | None:
         with self._lock:
-            return next((t for t in self._by_id.values() if t.sha256 == sha256), None)
+            return self._by_sha.get(sha256)
 
     def tokens(self, owner: str | None) -> list[McpToken]:
         with self._lock:
@@ -105,7 +106,11 @@ class MemoryTokenStore:
 
     def remove(self, token_id: str) -> bool:
         with self._lock:
-            return self._by_id.pop(token_id, None) is not None
+            token = self._by_id.pop(token_id, None)
+            if token is None:
+                return False
+            del self._by_sha[token.sha256]
+            return True
 
 
 _TABLE: Final = (

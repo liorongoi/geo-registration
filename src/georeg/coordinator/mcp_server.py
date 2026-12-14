@@ -26,7 +26,6 @@ import contextlib
 import ipaddress
 import time
 from collections.abc import AsyncIterator, Callable
-from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Annotated, Any, Final, Literal
 
@@ -59,6 +58,7 @@ from georeg.jobs.storage import StorageError, StorageRoots
 from georeg.parsers.rpc import open_image, read_rpc
 from georeg.parsers.rpc_write import read_rpc_file
 from georeg.transforms import (
+    F64,
     MAX_POINTS,
     Camera,
     HeightShare,
@@ -72,10 +72,6 @@ PATH: Final = "/mcp"
 #: The most bytes one request body may hold: 10,000 points with room to spare.
 MAX_BODY: Final = 2_000_000
 _SCOPE_USER: Final = "mcp_token"
-#: Set by the tool's own audit: the call reached the tool (see ``refused_early``).
-_RAN: ContextVar[list[bool]] = ContextVar("georeg_mcp_ran")
-
-Points = Annotated[int, Field(ge=1, le=MAX_POINTS)]
 
 
 class _In(BaseModel):
@@ -255,8 +251,8 @@ def camera_for(ref: ImageRef, token: McpToken, s: Sources) -> tuple[Camera, RpcU
     in words that name no folder of this machine."""
     try:
         if ref.path is not None:
-            for stored in (ref.path, ref.rpc_file):
-                if stored is not None and not s.may_read(token, stored):
+            for stored in filter(None, (ref.path, ref.rpc_file)):
+                if not s.may_read(token, stored):
                     raise TransformError(f"no file {stored}")
             return _original(ref.path, ref.rpc_file, s)
         job, unit = (ref.job or "").lower(), ref.unit or ""
@@ -287,39 +283,82 @@ def _token(ctx: Context) -> McpToken:
     return token
 
 
-def _refusal_audit(log: AuditLog) -> Callable[..., Any]:
-    """The SDK middleware that records a tool call refused before the tool ran."""
+_REF_KEYS: Final = frozenset(ImageRef.model_fields)
 
-    async def refused_early(ctx: ServerRequestContext[Any, Any], call_next: CallNext) -> Any:
-        """Records a tool call the SDK refuses before the tool runs (an unknown tool, or
-        arguments that do not fit its schema): every call is in the log (FR-MCP-004)."""
+
+def _error_text(result: Any) -> str | None:
+    """The message of a tool result that is an error (a model or its wire dict), else
+    None."""
+    if isinstance(result, BaseModel):
+        result = result.model_dump(by_alias=True)
+    if not isinstance(result, dict) or not result.get("isError"):
+        return None
+    content = result.get("content") or [{}]
+    text = content[0].get("text", "error") if isinstance(content[0], dict) else "error"
+    return str(text).removeprefix("Error executing tool ")[:200]
+
+
+def _call_audit(log: AuditLog) -> Callable[..., Any]:
+    """The SDK middleware that records every tool call (FR-MCP-004): the user, the agent,
+    the tool, the image and how many points it was asked for, and how it ended; also a
+    call the SDK refuses before the tool runs (an unknown tool, or arguments that do not
+    fit its schema)."""
+
+    async def audit_call(ctx: ServerRequestContext[Any, Any], call_next: CallNext) -> Any:
         if ctx.method != "tools/call":
             return await call_next(ctx)
-        ran, started = [False], time.perf_counter()
-        mark = _RAN.set(ran)
-        why = "refused before the tool ran"
+        started = time.perf_counter()
+        outcome: Outcome = "refused"
+        why: str | None = None
         try:
             result = await call_next(ctx)
         except Exception as exc:
-            why = f"{type(exc).__name__}: {str(exc)[:200]}"
+            outcome, why = "failed", type(exc).__name__
             raise
         else:
+            why = _error_text(result)
+            outcome = "ok" if why is None else "refused"
             return result
         finally:
-            _RAN.reset(mark)
-            if not ran[0]:
-                params = ctx.params if isinstance(ctx.params, dict) else {}
-                args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-                points = args.get("points") if isinstance(args, dict) else None
-                token: McpToken = ctx.request.scope[_SCOPE_USER]  # type: ignore[union-attr]
-                await run_in_threadpool(
-                    log.record, token.owner, f"mcp.{str(params.get('name'))[:60]}", "refused",
-                    detail={"agent": token.name, "grant": token.id, "error": why,
-                            "points": len(points) if isinstance(points, list) else 0},
-                    duration_ms=(time.perf_counter() - started) * 1e3,
-                )  # fmt: skip
+            params = ctx.params if isinstance(ctx.params, dict) else {}
+            args = params.get("arguments")
+            args = args if isinstance(args, dict) else {}
+            image = args.get("image")
+            points = args.get("points")
+            token: McpToken = ctx.request.scope[_SCOPE_USER]  # type: ignore[union-attr]
+            await run_in_threadpool(
+                log.record, token.owner, f"mcp.{str(params.get('name'))[:60]}", outcome,
+                subject={k: v for k, v in image.items() if k in _REF_KEYS}
+                if isinstance(image, dict) else {},
+                detail={"agent": token.name, "grant": token.id,
+                        "points": len(points) if isinstance(points, list) else 0,
+                        **({"error": why} if why else {})},
+                duration_ms=(time.perf_counter() - started) * 1e3,
+            )  # fmt: skip
 
-    return refused_early
+    return audit_call
+
+
+def _arrays(points: list[Pixel] | list[GroundIn], a: str, b: str) -> tuple[F64, F64, F64 | None]:
+    """The points' ``a`` and ``b`` coordinates and their heights (None when none has
+    one); TransformError when only some have one."""
+    heights = [p.height for p in points]
+    given = sum(h is not None for h in heights)
+    if 0 < given < len(heights):
+        raise TransformError("give a height for every point or for none")
+    return (
+        np.array([getattr(p, a) for p in points], np.float64),
+        np.array([getattr(p, b) for p in points], np.float64),
+        np.array(heights, np.float64) if given else None,
+    )
+
+
+def _refusing[T](fn: Callable[[], T]) -> T:
+    """``fn()``, its TransformError passed to the caller as the tool's error text."""
+    try:
+        return fn()
+    except TransformError as exc:
+        raise ToolError(str(exc)) from None
 
 
 def build_server(s: Sources, log: AuditLog) -> MCPServer:
@@ -337,41 +376,13 @@ def build_server(s: Sources, log: AuditLog) -> MCPServer:
     )
     read_only = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
 
-    server.middleware.append(_refusal_audit(log))
-
-    def audited[T](ctx: Context, tool: str, ref: ImageRef | None, n: int,
-                   fn: Callable[[], T]) -> T:  # fmt: skip
-        _RAN.get([False])[0] = True  # this call is logged here
-        token, started = _token(ctx), time.perf_counter()
-        outcome: Outcome = "ok"
-        why = None
-        try:
-            return fn()
-        except TransformError as exc:
-            outcome, why = "refused", str(exc)
-            raise ToolError(why) from None  # the one error text a caller sees
-        except Exception:
-            outcome, why = "failed", "internal error"
-            raise
-        finally:
-            subject = {} if ref is None else ref.model_dump(exclude_none=True)
-            log.record(token.owner, f"mcp.{tool}", outcome,
-                       subject=subject,
-                       detail={"agent": token.name, "grant": token.id, "points": n,
-                               **({"error": why} if why else {})},
-                       duration_ms=(time.perf_counter() - started) * 1e3)  # fmt: skip
+    server.middleware.append(_call_audit(log))
 
     @server.tool(annotations=read_only)
-    def height_datums(ctx: Context) -> Datums:
+    def height_datums() -> Datums:
         """The vertical datums heights may be given and returned in, and whether the
         terrain (the height share) can supply heights left out."""
-        return audited(
-            ctx,
-            "height_datums",
-            None,
-            0,
-            lambda: Datums(datums=list(s.share.datums), terrain=s.share.terrain),
-        )
+        return Datums(datums=list(s.share.datums), terrain=s.share.terrain)
 
     @server.tool(name="image_to_ground", annotations=read_only)
     def to_ground(
@@ -387,24 +398,15 @@ def build_server(s: Sources, log: AuditLog) -> MCPServer:
 
         def run() -> GroundAnswer:
             camera, used = camera_for(image, _token(ctx), s)
-            heights = [p.height for p in points]
-            given = [h is not None for h in heights]
-            if any(given) and not all(given):
-                raise TransformError("give a height for every point or for none")
-            g = image_to_ground(
-                camera,
-                np.array([p.line for p in points], np.float64),
-                np.array([p.sample for p in points], np.float64),
-                np.array(heights, np.float64) if all(given) else None,
-                datum=datum, share=s.share,
-            )  # fmt: skip
+            line, sample, heights = _arrays(points, "line", "sample")
+            g = image_to_ground(camera, line, sample, heights, datum=datum, share=s.share)
             return GroundAnswer(rpc=used, datum=datum, points=[
                 GroundOut(lat=_num(la), lon=_num(lo), height=_num(h), height_source=src)
                 for la, lo, h, src in zip(g.lat.tolist(), g.lon.tolist(), g.height.tolist(),
                                           g.source, strict=True)
             ])  # fmt: skip
 
-        return audited(ctx, "image_to_ground", image, len(points), run)
+        return _refusing(run)
 
     @server.tool(name="ground_to_image", annotations=read_only)
     def to_image(
@@ -420,17 +422,8 @@ def build_server(s: Sources, log: AuditLog) -> MCPServer:
 
         def run() -> PixelAnswer:
             camera, used = camera_for(image, _token(ctx), s)
-            heights = [p.height for p in points]
-            given = [h is not None for h in heights]
-            if any(given) and not all(given):
-                raise TransformError("give a height for every point or for none")
-            r = ground_to_image(
-                camera,
-                np.array([p.lon for p in points], np.float64),
-                np.array([p.lat for p in points], np.float64),
-                np.array(heights, np.float64) if all(given) else None,
-                datum=datum, share=s.share,
-            )  # fmt: skip
+            lon, lat, heights = _arrays(points, "lon", "lat")
+            r = ground_to_image(camera, lon, lat, heights, datum=datum, share=s.share)
             return PixelAnswer(rpc=used, datum=datum, points=[
                 PixelOut(line=_num(li), sample=_num(sa), inside=bool(ins), height=_num(h),
                          height_source=src)
@@ -439,7 +432,7 @@ def build_server(s: Sources, log: AuditLog) -> MCPServer:
                                                strict=True)
             ])  # fmt: skip
 
-        return audited(ctx, "ground_to_image", image, len(points), run)
+        return _refusing(run)
 
     return server
 

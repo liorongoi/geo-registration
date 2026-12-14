@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final
 
 import numpy as np
 from numpy.typing import NDArray
@@ -32,7 +32,6 @@ from georeg.jobs.storage import StorageRoots
 
 F64 = NDArray[np.float64]
 
-Datum = Literal["ellipsoid", "egm2008", "egm96"]
 #: The most points one call takes (FR-XFM-008; the geometry.points_on_terrain benchmark).
 MAX_POINTS: Final = 10_000
 #: The largest area, in degrees on a side, whose heights one call reads.
@@ -213,19 +212,14 @@ def image_to_ground(
     lats = np.concatenate([e.lat[ok] for e in ends])
     service = share.service(_bounds(lons, lats))
     h = np.full(n, m.height_off)
-    done = np.zeros(n, bool)
-    g = m.image_to_ground(li, sa, h)
     for _ in range(MAX_RAY_STEPS):
-        ground = service.heights(g.lon, g.lat)
-        step = np.abs(ground - h)
-        done = g.converged & ~np.isnan(ground) & (step <= HEIGHT_TOL_M)
-        h = np.where(np.isnan(ground), h, ground)
-        if done.all() or not (g.converged & ~np.isnan(ground) & ~done).any():
-            break
         g = m.image_to_ground(li, sa, h)
-    else:  # the last step's heights: check them once more
         ground = service.heights(g.lon, g.lat)
-        done = g.converged & ~np.isnan(ground) & (np.abs(ground - h) <= HEIGHT_TOL_M)
+        valid = g.converged & ~np.isnan(ground)
+        done = valid & (np.abs(ground - h) <= HEIGHT_TOL_M)
+        if (done == valid).all():  # no point left that can still move
+            break
+        h = np.where(valid, ground, h)
     nan = np.full(n, np.nan)
     lon, lat = np.where(done, g.lon, nan), np.where(done, g.lat, nan)
     out_h = np.where(done, h, nan)
@@ -280,5 +274,14 @@ def ground_to_image(
                        inside)  # fmt: skip
 
 
-__all__ = ["MAX_POINTS", "Camera", "Datum", "GroundPoints", "HeightShare", "ImagePoints",
-           "TransformError", "ground_to_image", "image_to_ground"]  # fmt: skip
+__all__ = [
+    "F64",
+    "MAX_POINTS",
+    "Camera",
+    "GroundPoints",
+    "HeightShare",
+    "ImagePoints",
+    "TransformError",
+    "ground_to_image",
+    "image_to_ground",
+]  # fmt: skip

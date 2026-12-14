@@ -1167,8 +1167,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     issued = Tokens(tokens or MemoryTokenStore())
     mount_tokens(app, issued, log, user_of=token_user, sees_all=sees_all)
 
+    # The same rules as the API's own (mine, readable), for the token's user.
+
     def sees_job(token: McpToken, job_id: str) -> bool:
-        if access is None or token.admin:
+        if sees_all(token.user):
             return True
         try:
             return orchestrator.status(job_id).owner == token.owner
@@ -1176,7 +1178,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             return False
 
     def token_reads(token: McpToken, path: str) -> bool:
-        return access is None or token.admin or foreign(token.owner, path) is None
+        return sees_all(token.user) or foreign(token.owner, path) is None
 
     sources = Sources(orchestrator, roots, heights or HeightShare(None, roots, None),
                       sees_job=sees_job, may_read=token_reads)  # fmt: skip
