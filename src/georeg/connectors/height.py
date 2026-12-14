@@ -12,7 +12,8 @@ or is not in geographic coordinates, is listed as a problem and left out.
 :func:`plan_heights` turns the indexes into the ordered sources a job needs over an area
 (for :meth:`georeg.geometry.height.HeightService.from_sources`) and, before the job starts,
 reports the parts of the area no tile covers. Coverage is by tile footprint: a void inside
-a tile is found when the heights are read, as NaN posts.
+a tile is found when the heights are read, as NaN posts, and so is the outer half pixel
+of the share's whole coverage, past its last post centres.
 """
 
 from __future__ import annotations
@@ -137,6 +138,8 @@ def _read_tile(path: Path, stored: str, st: os.stat_result) -> Tile:
             t = src.transform
             if t.b or t.d:
                 raise ValueError("the grid is rotated")
+            if t.a <= 0 or t.e >= 0:
+                raise ValueError("the grid is not north-up")
             w, s, e, n = src.bounds
     if not (-180.5 <= w < e <= 180.5 and -90.5 <= s < n <= 90.5):
         raise ValueError(f"bounds out of range: {w}, {s}, {e}, {n}")
@@ -148,7 +151,7 @@ def index_folder(
 ) -> FolderIndex:
     """Index the height tiles under ``folder``, reusing ``previous`` for unchanged files.
 
-    Symbolic links to folders are not followed, so the index stays inside the folder.
+    Symbolic links to folders are not followed; a link to a file is read like the file.
     """
     base = roots.resolve(folder.folder)
     if not base.is_dir():
@@ -159,7 +162,12 @@ def index_folder(
     tiles: list[Tile] = []
     problems: list[tuple[str, str]] = []
     reused = 0
-    for dirpath, dirnames, filenames in os.walk(base):
+
+    def unreadable(exc: OSError) -> None:
+        rel = Path(exc.filename).relative_to(base).as_posix() if exc.filename else ""
+        problems.append((f"{folder.folder}/{rel}".rstrip("/"), exc.strerror or str(exc)))
+
+    for dirpath, dirnames, filenames in os.walk(base, onerror=unreadable):
         dirnames.sort()
         for name in sorted(filenames):
             if not name.lower().endswith(SUFFIXES):
@@ -167,6 +175,8 @@ def index_folder(
             path = Path(dirpath, name)
             stored = f"{folder.folder}/{path.relative_to(base).as_posix()}"
             try:
+                if normalize(stored) != stored:
+                    raise ValueError("the file name cannot be a stored path")
                 st = path.stat()
                 old = known.get(stored)
                 if old and (old.size, old.mtime_ns) == (st.st_size, st.st_mtime_ns):
@@ -191,7 +201,12 @@ def load_index(cache: Path, folder: HeightFolder) -> FolderIndex | None:
         data = json.loads(index_path(cache, folder).read_text("utf-8"))
     except FileNotFoundError:
         return None
-    index = FolderIndex.from_json(data)
+    except ValueError:  # not JSON: index again
+        return None
+    try:
+        index = FolderIndex.from_json(data)
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):  # damaged
+        return None
     return index if index is not None and index.folder == folder.folder else None
 
 

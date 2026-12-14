@@ -657,7 +657,7 @@ def _height_parsers(sub: Any) -> None:
     for name, help_, fn in (
         ("index", "read the tiles' headers into the kept index (changed files only)",
          cmd_height_index),
-        ("plan", "the sources an area reads, and the parts no tile covers (exit 2 if any)",
+        ("plan", "the sources an area reads, and the parts no tile covers (exit 3 if any)",
          cmd_height_plan),
     ):  # fmt: skip
         cp = hp.add_parser(name, help=help_)
@@ -709,7 +709,7 @@ def cmd_height_plan(args: argparse.Namespace) -> int:
             indexes[folder.name] = index
     plan = plan_heights(config, indexes, _box(args.box))
     print(json.dumps(plan.to_json(), indent=1))
-    return 0 if plan.complete else 2
+    return 0 if plan.complete else 3
 
 
 def _box(text: str) -> tuple[float, float, float, float]:

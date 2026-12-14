@@ -305,7 +305,8 @@ class HeightService:
         if len(set(names)) != len(names):
             raise ValueError(f"height source names repeat: {', '.join(names)}")
         grids = [cls.from_files(s.tiles, s.geoid, bounds).grid for s in sources]
-        base = min(range(len(grids)), key=lambda i: grids[i].transform.a)
+        base = min(range(len(grids)),
+                   key=lambda i: grids[i].transform.a * -grids[i].transform.e)  # fmt: skip
         target = grids[base]
         out = np.full(target.values.shape, np.nan, np.float32)
         source = np.full(target.values.shape, NO_SOURCE, np.uint8)

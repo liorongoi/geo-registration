@@ -100,12 +100,17 @@ def height_sources(ctx: BenchContext) -> Workload:
     glo[:, size // 2 :] = -9999.0  # half the tile is void: DTED fills it
     dted = rng.normal(500.0, 50.0, (121, 121)).astype(np.float32)
     geoid = np.full((20, 20), 20.0, np.float32)
-    sources = [
-        HeightSource("glo30", (write("glo.tif", glo, 35.0, 32.0, 1 / size),),
-                     write("egm08.tif", geoid, 33.0, 34.0, 0.25)),
-        HeightSource("dted", (write("dted.tif", dted, 35.0 - 1 / 240, 32.0 + 1 / 240, 1 / 120),),
-                     write("egm96.tif", geoid - 2, 33.0, 34.0, 0.25)),
-    ]  # fmt: skip
+    try:
+        sources = [
+            HeightSource("glo30", (write("glo.tif", glo, 35.0, 32.0, 1 / size),),
+                         write("egm08.tif", geoid, 33.0, 34.0, 0.25)),
+            HeightSource("dted",
+                         (write("dted.tif", dted, 35.0 - 1 / 240, 32.0 + 1 / 240, 1 / 120),),
+                         write("egm96.tif", geoid - 2, 33.0, 34.0, 0.25)),
+        ]  # fmt: skip
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     box = (35.0, 31.0, 36.0, 32.0)
 
     def run() -> object:

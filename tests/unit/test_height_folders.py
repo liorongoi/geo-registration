@@ -269,7 +269,52 @@ def test_cli_index_and_plan(
     assert main(["height", "plan", *common, "--box", "34.5,31.2,36.5,31.8"]) == 0
     plan = json.loads(capsys.readouterr().out)
     assert [s["name"] for s in plan["sources"]] == ["glo30", "dted"]
-    assert main(["height", "plan", *common, "--box", "36.5,31.5,37.5,32.5"]) == 2
+    assert main(["height", "plan", *common, "--box", "36.5,31.5,37.5,32.5"]) == 3
     assert json.loads(capsys.readouterr().out)["complete"] is False
     assert main(["height", "plan", *common, "--box", "1,2,3"]) == 1
     assert "four numbers" in capsys.readouterr().err
+
+
+def test_bad_names_and_flipped_grids_are_problems(tmp_path: Path) -> None:
+    root = tmp_path / "share"
+    _tif(root / "dem" / "ok.tif", 34.0, 32.0, 10, 0.1, 1.0)
+    _tif(root / "dem" / "bad." / "t.tif", 34.0, 32.0, 10, 0.1, 1.0)
+    south_up = root / "dem" / "south_up.tif"
+    with rasterio.open(south_up, "w", driver="GTiff", width=10, height=10, count=1,
+                       dtype="float32", crs="EPSG:4326",
+                       transform=rasterio.Affine(0.1, 0, 34.0, 0, 0.1, 31.0)) as dst:  # fmt: skip
+        dst.write(np.zeros((1, 10, 10), np.float32))
+    roots = StorageRoots({"height": root})
+    index = index_folder(HeightFolder(name="x", folder="height:dem", datum="egm96"), roots)
+    assert [t.path for t in index.tiles] == ["height:dem/ok.tif"]
+    problems = dict(index.problems)
+    assert "north-up" in problems["height:dem/south_up.tif"]
+    assert "not allowed" in problems["height:dem/bad./t.tif"]
+
+
+def test_damaged_index_is_rebuilt(share: tuple[StorageRoots, HeightConfig], tmp_path: Path) -> None:
+    roots, config = share
+    folder = config.folders[0]
+    update_index(folder, roots, tmp_path)
+    index_path(tmp_path, folder).write_text('{"format": 1, "folder"')
+    assert load_index(tmp_path, folder) is None
+    index_path(tmp_path, folder).write_text('{"format": 1, "folder": "height:glo30"}')
+    assert load_index(tmp_path, folder) is None
+    assert len(update_index(folder, roots, tmp_path).tiles) == 2
+
+
+def test_unreadable_subfolder_is_a_problem(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "share"
+    _tif(root / "dem" / "t.tif", 34.0, 32.0, 10, 0.1, 1.0)
+    walk = os.walk
+
+    def walk_with_a_locked_folder(top: Path, onerror: object = None) -> object:
+        err = PermissionError(13, "Permission denied", str(Path(top, "locked")))
+        onerror(err)  # type: ignore[operator]
+        return walk(top)
+
+    monkeypatch.setattr("georeg.connectors.height.os.walk", walk_with_a_locked_folder)
+    roots = StorageRoots({"height": root})
+    index = index_folder(HeightFolder(name="x", folder="height:dem", datum="egm96"), roots)
+    assert [t.path for t in index.tiles] == ["height:dem/t.tif"]
+    assert index.problems == (("height:dem/locked", "Permission denied"),)
