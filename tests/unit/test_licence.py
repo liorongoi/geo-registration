@@ -30,3 +30,8 @@ def test_the_report_shows_the_tag() -> None:
     assert _licence({"provider": "Example Imaging", "licence": None, "order_id": "PO-7"}) == (
         "provider Example Imaging, order PO-7"
     )
+
+
+def test_a_supplier_field_that_is_not_one_line_is_left_out() -> None:
+    supplier = {"provider": "Bad\nName", "licence": "x" * 201, "order_id": 7}
+    assert licence_tag(None, supplier) is None

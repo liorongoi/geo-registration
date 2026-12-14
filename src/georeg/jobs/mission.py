@@ -34,7 +34,16 @@ from collections.abc import Mapping
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Final, Literal, NamedTuple, Self
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 
 from georeg.jobs.model import MAX_IMAGES, ImageSpec, JobSpec, Resource, StageSpec
 from georeg.jobs.storage import normalize
@@ -83,6 +92,8 @@ class MissionModel(BaseModel):
 #: A licence field: one line of printable text.
 LicenceText = Annotated[str, Field(min_length=1, max_length=200, pattern=r"^[^\x00-\x1f\x7f]+$")]
 
+_LICENCE_TEXT: TypeAdapter[str] = TypeAdapter(LicenceText)
+
 
 class Licence(MissionModel):
     """An image's licence tag (FR-SRC-004): recorded and shown in every output and
@@ -99,8 +110,17 @@ def licence_tag(given: Licence | None, supplier: Mapping[str, Any]) -> dict[str,
     supplier's files state it (``supplier``: the sensor metadata, with ``provider``,
     ``licence`` and ``order_id``); None when nothing is known."""
     tag = (given or Licence()).model_dump()
-    tag = {k: v or supplier.get(k) for k, v in tag.items()}
+    tag = {k: v or _licence_text(supplier.get(k)) for k, v in tag.items()}
     return tag if any(tag.values()) else None
+
+
+def _licence_text(value: object) -> str | None:
+    """``value`` when it is a licence field as :class:`Licence` takes one (one line, at
+    most 200 characters), else None: a supplier's file is not trusted to be."""
+    try:
+        return _LICENCE_TEXT.validate_python(value) if isinstance(value, str) else None
+    except ValidationError:
+        return None
 
 
 class MissionImage(MissionModel):

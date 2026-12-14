@@ -207,7 +207,7 @@ export function App({ user = null, onSignOut }: Props) {
             onCancelDraw={() => setDrawing(false)}
             showAll={showAll}
             marks={marks}
-            found={searching ? found : NO_FOUND}
+            found={found}
             foundOn={foundOn}
             onView={setView}
             onSpot={

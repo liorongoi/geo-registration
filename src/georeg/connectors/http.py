@@ -259,6 +259,11 @@ class ServiceClient:
     def close(self) -> None:
         self._http.close()
 
+    @property
+    def base(self) -> str:
+        """The connection's URL ending in ``/``, which relative paths are joined to."""
+        return str(self.connection.url).rstrip("/") + "/"
+
     def own(self, url: str | httpx.URL) -> bool:
         """Whether ``url`` is on the connection's own origin (so gets its credentials)."""
         return origin(url) == self._origin
@@ -289,17 +294,11 @@ class ServiceClient:
         params: Mapping[str, str | int | float] | None,
         body: Mapping[str, object] | None,
     ) -> httpx.Response:
-        own = self.own(url)
-        query = _merge_query(
-            dict(httpx.URL(url).params), {k: str(v) for k, v in (params or {}).items()}
-        )
-        if own:
-            query = _merge_query(self.connection.add_ons, query)
+        query, auth = self._prepare(url, params)
         where = redact(url)
         for attempt in range(self._retries + 1):
             try:
-                r = self._http.request(method, url, params=query or None, json=body,
-                                       auth=self._auth if own else None)  # fmt: skip
+                r = self._http.request(method, url, params=query or None, json=body, auth=auth)
             except httpx.RequestError as e:
                 if attempt == self._retries or isinstance(e, httpx.TooManyRedirects):
                     raise ConnectorError(f"{where}: {_plain(e)}") from None
@@ -320,6 +319,18 @@ class ServiceClient:
             raise ConnectorError(f"{where}: {_status_words(r.status_code)}")
         raise AssertionError("unreachable")  # pragma: no cover
 
+    def _prepare(
+        self, url: str, params: Mapping[str, str | int | float] | None
+    ) -> tuple[dict[str, str], httpx.Auth | None]:
+        """The query of a request to ``url`` (its own, then ``params`` over it) and its
+        credentials: the connection's add-ons and sign-in only on its own origin."""
+        query = _merge_query(
+            dict(httpx.URL(url).params), {k: str(v) for k, v in (params or {}).items()}
+        )
+        if not self.own(url):
+            return query, None
+        return _merge_query(self.connection.add_ons, query), self._auth
+
     def stream(
         self,
         url: str,
@@ -333,12 +344,10 @@ class ServiceClient:
         connection's own origin); its media type. ConnectorError on any status but 200,
         a media type not in ``types`` (when given; before any of the body is read), or a
         body past ``max_bytes``. ``progress(bytes so far)`` after each piece."""
-        own = self.own(url)
-        query = _merge_query(self.connection.add_ons, {}) if own else {}
+        query, auth = self._prepare(url, None)
         where, written = redact(url), 0
         try:
-            with self._http.stream("GET", url, params=query or None,
-                                   auth=self._auth if own else None) as r:  # fmt: skip
+            with self._http.stream("GET", url, params=query or None, auth=auth) as r:
                 self._note_quota(r)
                 if r.status_code != 200:
                     raise ConnectorError(f"{where}: {_status_words(r.status_code)}")

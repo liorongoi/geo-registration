@@ -155,20 +155,15 @@ interface Props {
   onView?: (box: Box) => void; // what the map shows, after each move
 }
 
-const FOUND_STYLE = [
+const foundStyle = (width: number, alpha: number) => [
   new Style({ stroke: HALO }),
   new Style({
-    stroke: new Stroke({ color: "#4ade80", width: 1.75 }),
-    fill: new Fill({ color: "rgba(74, 222, 128, 0.06)" }),
+    stroke: new Stroke({ color: "#4ade80", width }),
+    fill: new Fill({ color: `rgba(74, 222, 128, ${alpha})` }),
   }),
 ];
-const FOUND_ON = [
-  new Style({ stroke: HALO }),
-  new Style({
-    stroke: new Stroke({ color: "#4ade80", width: 3 }),
-    fill: new Fill({ color: "rgba(74, 222, 128, 0.22)" }),
-  }),
-];
+const FOUND_STYLE = foundStyle(1.75, 0.06);
+const FOUND_ON = foundStyle(3, 0.22);
 
 /** A found image's GeoJSON footprint on the map, if it is a polygon. */
 function footprintOf(f: FoundImage): MultiPolygon | null {
@@ -394,25 +389,26 @@ export function MapView(props: Props) {
 
   // An image search's footprints, the one pointed at in its list lit up.
   const found = props.found;
-  const foundById = useRef(new Map<string, Feature>());
   useEffect(() => {
-    const features = new Map<string, Feature>();
+    const features: Feature[] = [];
     for (const f of found ?? []) {
       const g = footprintOf(f);
-      if (g) features.set(f.id, new Feature(g));
+      if (!g) continue;
+      const feature = new Feature(g);
+      feature.setId(f.id);
+      features.push(feature);
     }
-    foundById.current = features;
     founds.current.clear();
-    founds.current.addFeatures([...features.values()]);
+    founds.current.addFeatures(features);
     // Moved to them only when some are out of sight: the view, searched again, stays put.
     const m = map.current;
     const seen = m?.getView().calculateExtent(m.getSize());
     const all = founds.current.getExtent();
-    if (features.size && all && !(seen && containsExtent(seen, all))) fitTo(m, all, 15);
+    if (features.length && all && !(seen && containsExtent(seen, all))) fitTo(m, all, 15);
   }, [found]);
   const foundOn = props.foundOn;
   useEffect(() => {
-    const f = foundOn ? foundById.current.get(foundOn) : undefined;
+    const f = foundOn ? founds.current.getFeatureById(foundOn) : null;
     f?.set("on", true);
     return () => f?.set("on", false);
   }, [found, foundOn]);

@@ -746,8 +746,7 @@ def describe_service(client: ServiceClient, layer: Layer) -> dict[str, Any]:
         case XyzLayer():
             return {"note": "an XYZ service has no capabilities to list"}
         case StacLayer():
-            found = client.get_json(urljoin(str(client.connection.url).rstrip("/") + "/",
-                                            "collections"))  # fmt: skip
+            found = client.get_json(urljoin(client.base, "collections"))
             got = found.get("collections", []) if isinstance(found, dict) else []
             return {"collections": [{"id": c.get("id"), "title": c.get("title")}
                                     for c in got if isinstance(c, dict)][:500]}  # fmt: skip

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import itertools
 import json
 import re
 from collections.abc import Callable, Iterator
@@ -117,7 +118,7 @@ def _sensor(item: StacItem) -> str | None:
     return str(value) if value else None
 
 
-def _matches(item: StacItem, req: SearchRequest) -> bool:
+def _matches(item: StacItem, req: SearchRequest, sensors: frozenset[str]) -> bool:
     cloud = _number(item.properties.get("eo:cloud_cover"))
     if req.max_cloud is not None and cloud is not None and cloud > req.max_cloud:
         return False
@@ -126,7 +127,7 @@ def _matches(item: StacItem, req: SearchRequest) -> bool:
         return False
     if req.sensors:
         names = {str(item.properties.get(k, "")).lower() for k in ("platform", "constellation")}
-        if not names & {s.lower() for s in req.sensors}:
+        if not names & sensors:
             return False
     return True
 
@@ -182,10 +183,6 @@ def summary(item: StacItem, *, held: bool) -> dict[str, Any]:
     }
 
 
-def _root(client: ServiceClient) -> str:
-    return str(client.connection.url).rstrip("/") + "/"
-
-
 def search(client: ServiceClient, layer: StacLayer, req: SearchRequest) -> Iterator[StacItem]:
     """The items of ``layer``'s catalogue that match ``req``, at most ``req.limit``; at
     most :data:`MAX_SCANNED` items read. ValueError for a collection the catalogue does
@@ -194,15 +191,10 @@ def search(client: ServiceClient, layer: StacLayer, req: SearchRequest) -> Itera
     def send(method: str, url: str, body: dict[str, Any] | None) -> object:
         return client.post_json(url, body) if body is not None else client.get_json(url)
 
-    body, found = req.body(layer), 0
+    body, sensors = req.body(layer), frozenset(s.lower() for s in req.sensors)
     try:
-        pages = search_pages(send, _root(client), body, max_items=MAX_SCANNED)
-        for item in pages:
-            if _matches(item, req):
-                yield item
-                found += 1
-                if found >= req.limit:
-                    return
+        pages = search_pages(send, client.base, body, max_items=MAX_SCANNED)
+        yield from itertools.islice((i for i in pages if _matches(i, req, sensors)), req.limit)
     except (StacError, KeyError, TypeError, ValueError, AttributeError) as e:
         raise ConnectorError(f"{redact(client.connection.url)}: not a STAC search answer "
                              f"({type(e).__name__})") from None  # fmt: skip
@@ -213,7 +205,7 @@ def item(client: ServiceClient, layer: StacLayer, collection: str, item_id: str)
     if layer.collections and collection not in layer.collections:
         raise ConnectorError(f"{collection} is not one of this catalogue's collections")
     path = f"collections/{quote(collection, safe='')}/items/{quote(item_id, safe='')}"
-    url = urljoin(_root(client), path)
+    url = urljoin(client.base, path)
     try:
         found = StacItem.from_json(_dict(client.get_json(url)), base_url=url)
     except (StacError, KeyError, TypeError, ValueError, AttributeError) as e:

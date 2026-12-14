@@ -108,6 +108,12 @@ export function toMission(d: Draft, aoi?: { name: string; polygons: Polygons }):
 }
 
 /** The last part of a stored path, for display. */
+/** ``stored`` (root:a/b) as the folder listing takes it: [root, path]. */
+export function split(stored: string): [string, string] {
+  const at = stored.indexOf(":");
+  return [stored.slice(0, at), stored.slice(at + 1)];
+}
+
 export function base(stored: string): string {
   const rel = stored.slice(stored.indexOf(":") + 1);
   return rel.slice(rel.lastIndexOf("/") + 1) || stored;

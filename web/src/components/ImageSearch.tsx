@@ -14,6 +14,8 @@ import {
 } from "../api";
 import { size } from "../format";
 import { t } from "../i18n";
+import { split } from "../mission";
+import { WANTS } from "./FolderBrowser";
 
 interface Props {
   view: Box | null; // what the map shows
@@ -26,12 +28,6 @@ interface Props {
 }
 
 const POLL_MS = 2000;
-
-/** ``stored`` (root:a/b) as the folder listing takes it: [root, path]. */
-function split(stored: string): [string, string] {
-  const at = stored.indexOf(":");
-  return [stored.slice(0, at), stored.slice(at + 1)];
-}
 
 const shown = (v: number | null, unit: string, digits = 0) =>
   v === null ? t("search.unknown") : `${v.toFixed(digits)}${unit}`;
@@ -115,7 +111,7 @@ export function ImageSearch({ view, aoiBox, onFound, hovered, onHover, onAdd, on
     api.folder(root, path).then(
       (listing) => {
         const images = listing.files.filter((f) =>
-          ["image", "raw"].includes(listing.kinds[f.name] ?? "other"),
+          WANTS.images.kinds.includes(listing.kinds[f.name] ?? "other"),
         );
         if (images.length) onAdd(images.map((f) => f.path));
         else setError(t("search.noImages", { folder: d.folder }));

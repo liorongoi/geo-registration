@@ -271,7 +271,7 @@ def _licence_file(image: Path) -> dict[str, str]:
         return {}
     if not isinstance(tag, dict):
         return {}
-    return {k: v.strip()[:200] for k in ("provider", "licence", "order_id")
+    return {k: v.strip() for k in ("provider", "licence", "order_id")
             if isinstance(v := tag.get(k), str) and v.strip()}  # fmt: skip
 
 

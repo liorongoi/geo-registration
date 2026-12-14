@@ -24,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Annotated, Any, Final, Literal
 
-from fastapi import FastAPI, HTTPException, Path, Query, Request, Response, status
+from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from georeg.audit import AuditLog
@@ -34,6 +34,7 @@ from georeg.connectors.image_search import SearchRequest, folder_name
 from georeg.connectors.inside import Networks, transport
 from georeg.connectors.library import SavedConnection
 from georeg.connectors.reference import StacLayer
+from georeg.coordinator.connections import ConnectionId
 from georeg.coordinator.references import OrthoRefusedError, References
 from georeg.jobs.storage import StorageError, StorageRoots
 
@@ -50,7 +51,7 @@ class DownloadsFolder:
     product may take."""
 
     stored: str
-    max_bytes: int = 100 * 2**30
+    max_bytes: int
 
 
 class DownloadIn(BaseModel):
@@ -90,10 +91,9 @@ class Downloads:
     ) -> None:
         self._open = open_catalogue
         self._roots = roots
-        self._folder = folder.stored
+        self._folder = folder
         self._site = site
         self._record = record
-        self._max_bytes = folder.max_bytes
         self._lock = threading.Lock()
         self._kept: dict[str, Download] = {}
         self._queue: queue.SimpleQueue[Download] = queue.SimpleQueue()
@@ -108,7 +108,7 @@ class Downloads:
         """Queue the download of ``item``; ValueError when it may not be downloaded or is
         already there."""
         self._held(cid)
-        stored = "/".join((self._folder.rstrip("/"), folder_name(owner),
+        stored = "/".join((self._folder.stored.rstrip("/"), folder_name(owner),
                            folder_name(collection), folder_name(item)))  # fmt: skip
         d = Download(uuid.uuid4().hex, owner, cid, collection, item, stored)
         with self._lock:  # a download ending renames its folder under this lock
@@ -148,19 +148,19 @@ class Downloads:
             with ServiceClient(conn, transport=transport(conn, self._site)) as client:
                 found = image_search.item(client, layer, d.collection, d.item)
                 d.files = image_search.download(
-                    client, found, part, catalogue=saved.name, max_bytes=self._max_bytes,
+                    client, found, part, catalogue=saved.name, max_bytes=self._folder.max_bytes,
                     progress=lambda n: setattr(d, "bytes", n))  # fmt: skip
             with self._lock:
                 part.rename(out)
                 d.state = "done"
-        except (ConnectorError, ValueError, OSError) as exc:
-            d.state = "failed"
-            d.error = str(exc) if isinstance(exc, ConnectorError | ValueError) else (
-                "the downloads folder cannot be written")  # fmt: skip
-            shutil.rmtree(part, ignore_errors=True)
-        except Exception:  # pragma: no cover (a bug: the folder must not stay half full)
+        except (ConnectorError, ValueError) as exc:
+            d.state, d.error = "failed", str(exc)
+        except OSError:
+            d.state, d.error = "failed", "the downloads folder cannot be written"
+        except Exception:  # pragma: no cover (a bug)
             logging.getLogger(__name__).exception("download %s", d.id)
             d.state, d.error = "failed", "the download stopped"
+        if d.state != "done":  # never left half full
             shutil.rmtree(part, ignore_errors=True)
         self._record(d.owner, "image.download", "ok" if d.state == "done" else "failed",
                      subject={"connection_id": d.connection, "item": d.item},
@@ -252,7 +252,7 @@ def mount_image_search(  # noqa: PLR0915 (the routes, a few statements each)
 
     @app.get("/image-search/{cid}/preview")
     def image_search_preview(
-        cid: Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")],
+        cid: ConnectionId,
         collection: Annotated[str, Query(min_length=1, max_length=300)],
         item: Annotated[str, Query(min_length=1, max_length=300)],
         request: Request,
@@ -291,9 +291,7 @@ def mount_image_search(  # noqa: PLR0915 (the routes, a few statements each)
         return [asdict(d) for d in need_downloads().list(owner_of(request))]
 
     @app.get("/image-search/downloads/{did}")
-    def image_search_download_get(
-        did: Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")], request: Request
-    ) -> dict[str, Any]:
+    def image_search_download_get(did: ConnectionId, request: Request) -> dict[str, Any]:
         d = need_downloads().get(did, owner_of(request))
         if d is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"no download {did}")
