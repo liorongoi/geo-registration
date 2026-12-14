@@ -1613,7 +1613,22 @@ def build(qa: dict[str, Any], f: Inputs, *, unit: str | None = None, area: Seque
     made = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
     story += [PageBreak(), *_quality(qa, grade, moved), *_audit_and_log(qa, events, made)]
 
+    marking = str(job.get("marking") or "")
+
+    def marked(canvas: Canvas) -> None:
+        """The deployment's classification, centred at the top and bottom of the page
+        (restricted mode, NFR-SEC-005)."""
+        if not marking:
+            return
+        canvas.saveState()
+        canvas.setFont("Helvetica-Bold", 9)
+        canvas.setFillColor(colors.black)
+        canvas.drawCentredString(A4[0] / 2, A4[1] - 6 * mm, marking)
+        canvas.drawCentredString(A4[0] / 2, 4 * mm, marking)
+        canvas.restoreState()
+
     def footer(canvas: Canvas, doc: BaseDocTemplate) -> None:
+        marked(canvas)
         canvas.saveState()
         canvas.setFont("Helvetica", 7)
         canvas.setFillColor(_GREY)

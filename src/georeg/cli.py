@@ -330,7 +330,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store afte
         PostgresConnectionStore,
     )
     from georeg.connectors.vault import Vault, VaultError, load_or_create_key  # noqa: PLC0415
-    from georeg.coordinator.api import check_local, serve  # noqa: PLC0415 (server only)
+    from georeg.coordinator.api import Restricted, check_local, serve  # noqa: PLC0415
     from georeg.coordinator.delivery import DeliveryStore, PostgresDeliveryStore  # noqa: PLC0415
     from georeg.coordinator.tokens import PostgresTokenStore, TokenStore  # noqa: PLC0415
     from georeg.gcp_library import (  # noqa: PLC0415
@@ -348,8 +348,9 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store afte
     heights = _height_share(args, roots)
     if args.reference_cache is not None:
         roots.resolve(args.reference_cache)  # StorageError names a root that is not there
-    for network in (*args.mcp_allow, *args.mcc_allow):
+    for network in (*args.mcp_allow, *args.mcc_allow, *args.site_network):
         ipaddress.ip_network(network, strict=False)  # ValueError names it
+    restricted = _restricted(args, Restricted)
     orchestrator: Orchestrator
     settings: SettingsStore
     library: GcpLibrary
@@ -401,7 +402,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store afte
               access=access, connections=connections, watch=watch, tokens=tokens,
               heights=heights, mcp_allow=tuple(args.mcp_allow), deliveries=deliveries,
               mcc_allow=tuple(args.mcc_allow),
-              reference_cache=args.reference_cache)  # fmt: skip
+              reference_cache=args.reference_cache, restricted=restricted)  # fmt: skip
     finally:
         if stop is not None:
             stop.set()  # the threads are daemons: a running task ends with the process
@@ -570,6 +571,14 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
     sp.add_argument("--mcp-allow", action="append", default=[], metavar="NETWORK",
                     help="a network (10.20.0.0/16) agents may reach /mcp from; this machine "
                          "always may. Repeatable")  # fmt: skip
+    sp.add_argument("--restricted", metavar="MARKING",
+                    help="the restricted security mode: MARKING (the classification, as "
+                         "SECRET//REL) on every output and report page, every data read "
+                         "audited, online basemaps off, and map services only on the "
+                         "--site-network networks")  # fmt: skip
+    sp.add_argument("--site-network", action="append", default=[], metavar="NETWORK",
+                    help="with --restricted: a site network (10.0.0.0/8) map services may "
+                         "be on; none: no map service is reached. Repeatable")  # fmt: skip
     sp.add_argument("--reference-cache", metavar="STORED",
                     help="a folder on a storage root every worker reads (refs:services): "
                          "missions may then take their orthophoto from a saved map-service "
@@ -720,6 +729,18 @@ def _height_config(args: argparse.Namespace) -> tuple[Any, StorageRoots]:
     from georeg.connectors.height import HeightConfig  # noqa: PLC0415
 
     return HeightConfig.model_validate_json(args.config.read_bytes()), StorageRoots.parse(args.root)
+
+
+def _restricted[T](args: argparse.Namespace, make: Callable[[str, tuple[str, ...]], T]) -> T | None:
+    """``serve``'s restricted mode, from ``--restricted`` and ``--site-network``."""
+    if args.restricted is None:
+        if args.site_network:
+            raise ValueError("--site-network goes with --restricted")
+        return None
+    from georeg.jobs.mission import Licence  # noqa: PLC0415 (its one-line text rule)
+
+    Licence(provider=args.restricted)  # ValueError: empty, too long or several lines
+    return make(args.restricted, tuple(args.site_network))
 
 
 def _height_share(args: argparse.Namespace, roots: StorageRoots) -> Any:

@@ -19,6 +19,7 @@ from pydantic import ValidationError
 from rasterio.crs import CRS
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.transform import from_origin
+from tests.unit.test_restricted import pages_marked
 
 from georeg import cli
 from georeg.audit import AuditLog, FileAuditLog, MemoryAuditLog
@@ -732,11 +733,16 @@ def test_an_orthorectified_copy(roots: StorageRoots, share: Path) -> None:
     q = MemoryOrchestrator()
     licence = {"provider": "Example Imaging", "licence": "internal use", "order_id": "PO-7"}
     images = ({"path": "inputs:eo.tif", "licence": licence},)
-    job_id = _submit(q, roots, images=images, ortho_export={"crs": "EPSG:32636"})
+    job_id = _submit(q, roots, images=images, ortho_export={"crs": "EPSG:32636"},
+                     marking="TEST MARKING")  # fmt: skip
     _run(q, MissionTasks(q, roots))
     folder = roots.resolve("outputs:runs") / job_id / "eo"
     qa = json.loads((folder / "eo_qa.json").read_text())
     assert qa["job"]["licence"] == licence  # FR-SRC-004: carried to every output
+    assert qa["job"]["marking"] == "TEST MARKING"  # NFR-SEC-005: the restricted mode's
+    marks, pages = pages_marked(folder / "eo_report.pdf", "TEST MARKING")
+    assert pages > 1
+    assert marks == 2 * pages  # at the top and bottom of every page
     got = qa["ortho_out"]
     assert got["path"] == f"outputs:runs/{job_id}/eo/eo_ortho.tif"
     assert (got["crs"], got["format"], got["resampling"]) == ("EPSG:32636", "COG", "cubic")
@@ -745,6 +751,7 @@ def test_an_orthorectified_copy(roots: StorageRoots, share: Path) -> None:
     with rasterio.open(folder / "eo_ortho.tif") as dst:
         assert dst.tags(ns="IMAGE_STRUCTURE")["LAYOUT"] == "COG"
         assert dst.tags()["GEOREG_LICENCE_ORDER_ID"] == "PO-7"
+        assert dst.tags()["GEOREG_MARKING"] == "TEST MARKING"
         assert dst.crs == CRS.from_epsg(32636)
         assert dst.res == pytest.approx(got["resolution"])
         assert (dst.count, dst.dtypes[0]) == (1, "float32")
@@ -1286,9 +1293,11 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
         deliveries: object = None,
         mcc_allow: object = (),
         reference_cache: object = None,
+        restricted: object = None,
     ) -> None:
         seen["settings"] = settings
         seen["reference_cache"] = reference_cache
+        seen["restricted"] = restricted
         seen["roots"] = roots
         # This test's workers only: an earlier test's (and their heartbeats) may still run
         seen["threads"] = [t.name for t in set(threading.enumerate()) - before
@@ -1301,6 +1310,7 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
                      "--reference-cache", "inputs:refs"]) == 0  # fmt: skip
     assert seen["roots"].names == ("inputs",)
     assert seen["reference_cache"] == "inputs:refs"
+    assert seen["restricted"] is None
     assert isinstance(seen["settings"], MemorySettings)  # no database: in memory
     assert sorted(seen["threads"]) == ["node1/cpu", "node1/gpu"]
 

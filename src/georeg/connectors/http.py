@@ -222,13 +222,18 @@ class ServiceClient:
         self._retries = retries
         self._origin = origin(str(connection.url))
         self._sleep = sleep
+        from georeg.connectors import inside  # noqa: PLC0415 (it builds on this module)
+
+        limits = httpx.Limits(max_connections=connection.concurrency)
+        kept = inside.transport(limits) if transport is None else None
         self._http = httpx.Client(
-            transport=transport,
+            transport=transport or kept,
+            trust_env=kept is None,  # restricted mode: never through a proxy outside
             follow_redirects=True,
             max_redirects=5,
             timeout=httpx.Timeout(connection.timeout_s, connect=min(connection.timeout_s, 30)),
             headers={"User-Agent": USER_AGENT},
-            limits=httpx.Limits(max_connections=connection.concurrency),
+            limits=limits,
         )
         self._auth = self._make_auth(connection.auth)
         self._secrets = sorted(_secrets(connection), key=len, reverse=True)

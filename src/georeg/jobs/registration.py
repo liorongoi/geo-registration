@@ -593,6 +593,7 @@ class MissionTasks:
             "engine": f"georeg {georeg.__version__}",
             "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "licence": licence,
+            "marking": m.marking,
         }
 
     def export(self, ctx: TaskContext) -> None:
@@ -614,6 +615,8 @@ class MissionTasks:
         out["rpc_out"] = out["ortho_out"] = None
         licence = _licence(m, lease.image, out)
         tags = {f"GEOREG_LICENCE_{k.upper()}": v for k, v in (licence or {}).items() if v}
+        if m.marking:
+            tags["GEOREG_MARKING"] = m.marking
         if corrected.exists():  # graded A to C (D and F are not exported: FR-OUT-010)
             model = read_rpc_text(corrected)
             source = self.roots.resolve(img.path)

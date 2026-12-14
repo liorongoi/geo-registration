@@ -48,6 +48,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from georeg.aoi_library import Aoi, AoiLibrary, MemoryAoiLibrary
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
+from georeg.connectors.inside import keep_inside
 from georeg.connectors.library import ConnectionStore, MemoryConnectionStore
 from georeg.connectors.vault import Vault
 from georeg.coordinator import chips, gcp_files, review
@@ -518,6 +519,48 @@ class _AuditRefusals:
                 )  # fmt: skip
 
 
+@dataclass(frozen=True, slots=True)
+class Restricted:
+    """The restricted security mode (NFR-SEC-005): ``marking`` on every output and page,
+    every data read in the audit log, and map services only on the ``site`` networks (no
+    outbound connections; :func:`serve` applies it)."""
+
+    marking: str
+    site: tuple[str, ...] = ()
+
+
+class _AuditReads:
+    """Restricted mode: records every request that reads data and succeeds (a full audit
+    trail of data access): who, the route, and the path and query it asked for. The web
+    app's own files are not data. A plain ASGI layer, as :class:`_AuditRefusals`."""
+
+    def __init__(self, app: ASGIApp, log: AuditLog) -> None:
+        self.app, self.log = app, log
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] not in ("GET", "HEAD"):
+            await self.app(scope, receive, send)
+            return
+        code = 500
+
+        async def note(message: Message) -> None:
+            nonlocal code
+            if message["type"] == "http.response.start":
+                code = message["status"]
+            await send(message)
+
+        await self.app(scope, receive, note)
+        path = str(scope.get("path", ""))
+        if code >= 400 or path.startswith("/app/") or path in ("/", "/web-config"):
+            return
+        user = (scope.get("state") or {}).get("user")
+        query = bytes(scope.get("query_string", b"")).decode("latin-1")[:2000]
+        await run_in_threadpool(
+            self.log.record, ANYONE if user is None else user.name, "data.read",
+            subject={"route": _route(scope)}, detail={"path": path[:1000], "query": query},
+        )  # fmt: skip
+
+
 def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     orchestrator: Orchestrator,
     roots: StorageRoots | None = None,
@@ -536,6 +579,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     deliveries: DeliveryStore | None = None,
     mcc_allow: tuple[str, ...] = (),
     reference_cache: str | None = None,
+    restricted: Restricted | None = None,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
@@ -551,7 +595,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     ``deliveries``, the MCP client mode's targets and transfers (None: in memory), sent by
     ``app.state.delivery`` once it is started, to targets on the ``mcc_allow`` networks
     only (none: client mode off); ``reference_cache``, the stored folder that orthophotos
-    fetched from saved connections go in (None: missions cannot name a connection)."""
+    fetched from saved connections go in (None: missions cannot name a connection);
+    ``restricted``, the restricted security mode (None: the standard mode)."""
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()
@@ -565,6 +610,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(hosts))
     if access is not None and access.proxies:
         app.add_middleware(_FromProxies, proxies=access.proxies)
+    if restricted is not None:  # outside the sign-in, which names the user
+        app.add_middleware(_AuditReads, log=log)
     app.add_middleware(_AuditRefusals, log=log)  # outermost: it sees the others' refusals
 
     @app.exception_handler(UnknownJobError)
@@ -749,6 +796,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     def queue_mission(mission: Mission) -> str:
         """Check ``mission``'s files and limits, queue it and log it; returns its job id."""
+        mission = mission.model_copy(update={"marking": restricted and restricted.marking})
         try:
             mission = with_heights(mission)
             mission, fetched = with_reference(mission)
@@ -1285,7 +1333,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     app.state.delivery = sender
     mount_delivery(app, sender, log, owner_of=owner_of, actor=actor, mine=mine)
 
-    mount_web(app, basemaps=basemaps)
+    mount_web(app, basemaps=basemaps and restricted is None,
+              marking=None if restricted is None else restricted.marking)  # fmt: skip
     return app
 
 
@@ -1397,6 +1446,7 @@ def serve(
     deliveries: DeliveryStore | None = None,
     mcc_allow: tuple[str, ...] = (),
     reference_cache: str | None = None,
+    restricted: Restricted | None = None,
 ) -> None:
     """Run the API until interrupted: on this machine only unless sign-in is on and the
     NGINX in front is named."""
@@ -1407,7 +1457,9 @@ def serve(
                      basemaps=basemaps, aois=aois, access=access,
                      connections=connections, watch=watch, tokens=tokens, heights=heights,
                      mcp_allow=mcp_allow, deliveries=deliveries, mcc_allow=mcc_allow,
-                     reference_cache=reference_cache)  # fmt: skip
+                     reference_cache=reference_cache, restricted=restricted)  # fmt: skip
+    if restricted is not None:
+        keep_inside(restricted.site)  # map services: the site's networks only
     app.state.watch.start()  # scans the watch folders that are due
     app.state.delivery.start()  # sends results to MCP targets, when client mode is on
     try:

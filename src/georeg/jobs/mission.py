@@ -253,6 +253,9 @@ class Mission(MissionModel):
     gcps: GcpInput | None = None
     #: Areas of interest, if not the whole images.
     aoi: MissionAoi | None = None
+    #: The classification marking of every output (restricted mode, NFR-SEC-005): set by
+    #: the coordinator from its deployment, whatever the request says.
+    marking: LicenceText | None = None
 
     _by_name: dict[str, Unit] = PrivateAttr(default_factory=dict)
 
