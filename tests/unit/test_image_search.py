@@ -170,6 +170,8 @@ def test_an_item_is_read_again_from_the_catalogue() -> None:
         assert got.id == "scene-1"
         with pytest.raises(ConnectorError):
             item(c, StacLayer(), "archive", "scene-9")
+        with pytest.raises(ConnectorError, match="not a STAC"):
+            item(c, StacLayer(), "..", "scene-1")
         with pytest.raises(ConnectorError, match="not one of"):
             item(c, StacLayer(collections=("x",)), "archive", "scene-1")
         assert preview(c, got).content == PNG

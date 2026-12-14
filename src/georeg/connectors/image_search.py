@@ -202,6 +202,8 @@ def search(client: ServiceClient, layer: StacLayer, req: SearchRequest) -> Itera
 
 def item(client: ServiceClient, layer: StacLayer, collection: str, item_id: str) -> StacItem:
     """One item of the catalogue, read again from it (never from the caller)."""
+    if {collection, item_id} & {".", ".."}:  # a path step, not an ID
+        raise ConnectorError("not a STAC collection or item ID")
     if layer.collections and collection not in layer.collections:
         raise ConnectorError(f"{collection} is not one of this catalogue's collections")
     path = f"collections/{quote(collection, safe='')}/items/{quote(item_id, safe='')}"
