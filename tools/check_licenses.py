@@ -28,6 +28,10 @@ REVIEWED: dict[str, str] = {
     "allows redistribution of the CUDA runtime libraries)",
     "ldap3": "LGPL-3.0, used unmodified as a separate package for the AD sign-in; allowed "
     "by Lior on 13 Dec 2026 (pure Python, so it runs on OpenShift and Windows alike)",
+    "httpx2-jsfetch": "BSD-3-Clause (PyPI); installed only in a browser (emscripten), never "
+    "on a server, so CI cannot read it; pulled in by httpx2 for the MCP SDK",
+    "pywin32": "PSF (PyPI); installed only on Windows, so the Linux CI cannot read it; "
+    "pulled in by the MCP SDK",
 }
 
 

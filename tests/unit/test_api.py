@@ -16,6 +16,7 @@ from georeg.cli import main
 from georeg.connectors import library as library_mod
 from georeg.connectors.vault import Vault
 from georeg.coordinator import api
+from georeg.coordinator import tokens as tokens_mod
 from georeg.jobs import (
     Ask,
     MemoryOrchestrator,
@@ -342,6 +343,12 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch, tmp_
             made.append(f"watch folders in {schema}")
 
     monkeypatch.setattr(watch_mod, "PostgresWatchStore", FakeWatch)
+
+    class FakeTokens:
+        def __init__(self, connect: object, schema: str) -> None:
+            made.append(f"MCP tokens in {schema}")
+
+    monkeypatch.setattr(tokens_mod, "PostgresTokenStore", FakeTokens)
     served: list[object] = []
     monkeypatch.setattr(
         api,
@@ -357,6 +364,7 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch, tmp_
         "AOI library in s1",
         "audit log in s1",
         "watch folders in s1",
+        "MCP tokens in s1",
         "audit log closed",
     ]  # with the queue
     assert served == [None]  # no key file: connections in memory

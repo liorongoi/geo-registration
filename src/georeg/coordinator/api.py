@@ -55,6 +55,9 @@ from georeg.coordinator.auth import COOKIE, MAX_S, Sessions, Throttle, User
 from georeg.coordinator.browse import list_folder
 from georeg.coordinator.connections import mount_connections
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
+from georeg.coordinator.mcp_server import PATH as MCP_PATH
+from georeg.coordinator.mcp_server import Sources, build_server, mount_mcp, mount_tokens
+from georeg.coordinator.tokens import McpToken, MemoryTokenStore, Tokens, TokenStore
 from georeg.coordinator.watch_api import mount_watch
 from georeg.coordinator.web import mount_web
 from georeg.gcp import Use
@@ -91,6 +94,7 @@ from georeg.jobs.orchestrator import JobStateError, Orchestrator, UnknownJobErro
 from georeg.jobs.storage import MAX_STORED, StorageError, StorageRoots, split
 from georeg.qa import pdf
 from georeg.settings import ChangedBy, MemorySettings, Settings, SettingsStore
+from georeg.transforms import HeightShare
 from georeg.watch import MemoryWatchStore, WatchService, WatchStore
 
 #: Host names a request may carry (TrustedHostMiddleware compares them without the port).
@@ -292,7 +296,8 @@ class _SignedIn:
             # the live job list's reconnects are not the user at work: no idle reset
             user = self.sessions.user(cookies.get(COOKIE), touch=path != "/jobs/stream")
             scope.setdefault("state", {})["user"] = user
-            if user is None and path != "/" and not path.startswith(_OPEN):
+            # /mcp checks its own (bearer) tokens
+            if user is None and path not in {"/", MCP_PATH} and not path.startswith(_OPEN):
                 response = JSONResponse({"detail": "sign in first"}, 401)
                 await response(scope, receive, send)
                 return
@@ -516,6 +521,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     access: Access | None = None,
     connections: tuple[ConnectionStore, Vault] | None = None,
     watch: WatchStore | None = None,
+    tokens: TokenStore | None = None,
+    heights: HeightShare | None = None,
+    mcp_allow: tuple[str, ...] = (),
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
@@ -524,7 +532,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     ``aois`` keeps the saved AOIs; ``access``, sign-in (None: this machine only, no
     sign-in); ``connections``, the saved map-service connections and the vault that
     seals their secrets (None: in memory); ``watch``, the watch folders (None: in memory),
-    scanned by ``app.state.watch`` once it is started (:func:`serve` starts it)."""
+    scanned by ``app.state.watch`` once it is started (:func:`serve` starts it);
+    ``tokens``, agents' MCP tokens (None: in memory); ``heights``, the height share the
+    MCP point transforms read the terrain from (None: heights only from the caller);
+    ``mcp_allow``, the networks agents may reach ``/mcp`` from (this machine always)."""
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()
@@ -1143,6 +1154,31 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                            "anchors": check.anchors})  # fmt: skip
         return dataclasses.asdict(check)
 
+    # The MCP server (SRS 11, 11.2): agents act as the user who issued their token.
+
+    def token_user(request: Request) -> User:
+        user = user_of(request)
+        return user if user is not None else User(ANYONE, "This machine", admin=True)
+
+    issued = Tokens(tokens or MemoryTokenStore())
+    mount_tokens(app, issued, log, user_of=token_user, sees_all=sees_all)
+
+    def sees_job(token: McpToken, job_id: str) -> bool:
+        if access is None or token.admin:
+            return True
+        try:
+            return orchestrator.status(job_id).owner == token.owner
+        except UnknownJobError:
+            return False
+
+    def token_reads(token: McpToken, path: str) -> bool:
+        return access is None or token.admin or foreign(token.owner, path) is None
+
+    sources = Sources(orchestrator, roots, heights or HeightShare(None, roots, None),
+                      sees_job=sees_job, may_read=token_reads)  # fmt: skip
+    mount_mcp(app, build_server(sources, log), issued, allow=mcp_allow,
+              proxies=access.proxies if access else ())  # fmt: skip
+
     mount_web(app, basemaps=basemaps)
     return app
 
@@ -1249,6 +1285,9 @@ def serve(
     access: Access | None = None,
     connections: tuple[ConnectionStore, Vault] | None = None,
     watch: WatchStore | None = None,
+    tokens: TokenStore | None = None,
+    heights: HeightShare | None = None,
+    mcp_allow: tuple[str, ...] = (),
 ) -> None:
     """Run the API until interrupted: on this machine only unless sign-in is on and the
     NGINX in front is named."""
@@ -1257,7 +1296,8 @@ def serve(
 
     app = create_app(orchestrator, roots, settings, library=library, audit=audit,
                      basemaps=basemaps, aois=aois, access=access,
-                     connections=connections, watch=watch)  # fmt: skip
+                     connections=connections, watch=watch, tokens=tokens, heights=heights,
+                     mcp_allow=mcp_allow)  # fmt: skip
     app.state.watch.start()  # scans the watch folders that are due
     try:
         uvicorn.run(app, host=host, port=port, log_level="info")

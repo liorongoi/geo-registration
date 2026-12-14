@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import ipaddress
 import json
 import math
 import os
@@ -330,6 +331,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store afte
     )
     from georeg.connectors.vault import Vault, VaultError, load_or_create_key  # noqa: PLC0415
     from georeg.coordinator.api import check_local, serve  # noqa: PLC0415 (server only)
+    from georeg.coordinator.tokens import PostgresTokenStore, TokenStore  # noqa: PLC0415
     from georeg.gcp_library import (  # noqa: PLC0415
         GcpLibrary,
         MemoryGcpLibrary,
@@ -342,6 +344,9 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store afte
     access = _access(args)  # before connecting to anything
     check_local(args.host, access)
     roots = StorageRoots.parse(args.root)
+    heights = _height_share(args, roots)
+    for network in args.mcp_allow:
+        ipaddress.ip_network(network, strict=False)  # ValueError names it
     orchestrator: Orchestrator
     settings: SettingsStore
     library: GcpLibrary
@@ -349,6 +354,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store afte
     aois: AoiLibrary
     connections: tuple[ConnectionStore, Vault] | None = None
     watch: WatchStore | None = None
+    tokens: TokenStore | None = None
     if args.dsn:
         orchestrator = _queue(args)
         settings = _pg_store(args, PostgresSettings, "settings")  # kept with the queue
@@ -356,6 +362,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store afte
         aois = _pg_store(args, PostgresAoiLibrary, "AOI library")
         audit = _pg_store(args, PostgresAuditLog, "audit log")
         watch = _pg_store(args, PostgresWatchStore, "watch folders")
+        tokens = _pg_store(args, PostgresTokenStore, "MCP tokens")
         if args.secret_key_file is not None:
             try:
                 key = load_or_create_key(args.secret_key_file)
@@ -385,7 +392,8 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store afte
     try:
         serve(orchestrator, args.host, args.port, roots, settings=settings, library=library,
               audit=audit, basemaps=not args.no_basemap, aois=aois,
-              access=access, connections=connections, watch=watch)  # fmt: skip
+              access=access, connections=connections, watch=watch, tokens=tokens,
+              heights=heights, mcp_allow=tuple(args.mcp_allow))  # fmt: skip
     finally:
         if stop is not None:
             stop.set()  # the threads are daemons: a running task ends with the process
@@ -542,6 +550,18 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
     sp.add_argument("--audit-file-mb", type=float, default=10.0, metavar="MB",
                     help="a full audit file is renamed _1, _2... and a new one begun; none "
                          "is deleted (default: 10 MB)")  # fmt: skip
+    sp.add_argument("--height", type=Path, metavar="JSON",
+                    help="the height share (as for `georeg height`): the MCP point transforms "
+                         "take the terrain and the geoids from it")  # fmt: skip
+    sp.add_argument(
+        "--height-cache",
+        type=Path,
+        metavar="DIR",
+        help="with --height: where `georeg height index` keeps the indexes",
+    )
+    sp.add_argument("--mcp-allow", action="append", default=[], metavar="NETWORK",
+                    help="a network (10.20.0.0/16) agents may reach /mcp from; this machine "
+                         "always may. Repeatable")  # fmt: skip
     sp.set_defaults(fn=cmd_serve)
 
     _admin_password_parser(sub)
@@ -685,6 +705,21 @@ def _height_config(args: argparse.Namespace) -> tuple[Any, StorageRoots]:
     from georeg.connectors.height import HeightConfig  # noqa: PLC0415
 
     return HeightConfig.model_validate_json(args.config.read_bytes()), StorageRoots.parse(args.root)
+
+
+def _height_share(args: argparse.Namespace, roots: StorageRoots) -> Any:
+    """``serve``'s height share, from ``--height`` and ``--height-cache``; None without."""
+    if args.height is None:
+        if args.height_cache is not None:
+            raise ValueError("--height-cache goes with --height")
+        return None
+    from georeg.connectors.height import HeightConfig  # noqa: PLC0415
+    from georeg.transforms import HeightShare  # noqa: PLC0415
+
+    if args.height_cache is None:
+        raise ValueError("--height needs --height-cache, where its indexes are kept")
+    return HeightShare(HeightConfig.model_validate_json(args.height.read_bytes()), roots,
+                       args.height_cache)  # fmt: skip
 
 
 def cmd_height_index(args: argparse.Namespace) -> int:

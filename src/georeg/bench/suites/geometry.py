@@ -115,6 +115,48 @@ def height_sources(ctx: BenchContext) -> Workload:
 
 
 @register(
+    "geometry.points_on_terrain",
+    "10,000 image positions of a WorldView-size scene to the ground on a GLO-30 tile from "
+    "the height share, then back: one image_to_ground and one ground_to_image MCP call.",
+)
+def points_on_terrain(ctx: BenchContext) -> Workload:
+    from georeg.connectors.height import HeightConfig, update_index  # noqa: PLC0415
+    from georeg.geometry.synthetic import SCENE  # noqa: PLC0415
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+    from georeg.transforms import Camera, HeightShare, ground_to_image, image_to_ground  # noqa: PLC0415
+
+    n, size = (1000, 900) if ctx.quick else (10_000, 3600)
+    rng = np.random.default_rng(11)
+    tmp = tempfile.TemporaryDirectory(prefix="georeg-bench-")
+    base = Path(tmp.name)
+    (base / "glo30").mkdir()
+    # Terrain over the scene: smooth hills, 1-degree tile at 1 arc-second (GLO-30).
+    y, x = np.mgrid[0:size, 0:size].astype(np.float32) / size
+    hills = (500 + 150 * np.sin(12 * x) * np.cos(9 * y)).astype(np.float32)
+    with rasterio.open(base / "glo30" / "N31E035.tif", "w", driver="GTiff", width=size,
+                       height=size, count=1, dtype="float32", crs="EPSG:4326",
+                       transform=from_origin(35.0, 32.0, 1 / size, 1 / size), nodata=-9999.0,
+                       tiled=True) as dst:  # fmt: skip
+        dst.write(hills, 1)
+    roots = StorageRoots({"h": base})
+    config = HeightConfig.model_validate(
+        {"folders": [{"name": "glo30", "folder": "h:glo30", "datum": "ellipsoid"}]}
+    )
+    update_index(config.folders[0], roots, base / "cache")
+    share = HeightShare(config, roots, base / "cache")
+    model = scene_model(scene=SCENE)
+    camera = Camera(model, (35000, 36000))
+    line, samp = rng.uniform(0, 34999, n), rng.uniform(0, 35999, n)
+
+    def run() -> object:
+        g = image_to_ground(camera, line, samp, None, datum="ellipsoid", share=share)
+        return ground_to_image(camera, g.lon, g.lat, None, datum="ellipsoid", share=share)
+
+    return Workload(run, items=n / 1e3, unit="kpoint", params={"points": n, "grid": size},
+                    close=tmp.cleanup)  # fmt: skip
+
+
+@register(
     "geometry.steep_share",
     "Share of steep posts (slope past 20%) over a 1-degree GLO-30 grid, once per run.",
 )
