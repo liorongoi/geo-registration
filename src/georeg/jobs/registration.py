@@ -217,8 +217,10 @@ def _worse(joint: RegisterResult, own: dict[str, Any]) -> bool:
     return joint.grade.grade > Grade[own["grade"]]
 
 
-def _write(model: RpcModel, image: Path, fmt: RpcFormat, out: Path) -> float:
-    return write_rpc(model, out, image, fmt)
+def _write(
+    model: RpcModel, image: Path, fmt: RpcFormat, tags: Mapping[str, str], out: Path
+) -> float:
+    return write_rpc(model, out, image, fmt, tags)
 
 
 class MissionTasks:
@@ -625,7 +627,8 @@ class MissionTasks:
                 # An area of the whole image (aoi-focus): the RPC files only, not a copy of
                 # the whole image for every area.
                 out["rpc_out"] = self._write_rpcs(ctx, img, lease.image, model, folder,
-                                                  copy_image=m.aoi is None)  # fmt: skip
+                                                  copy_image=m.aoi is None,
+                                                  tags=tags)  # fmt: skip
             else:  # scope aoi: the RPC is the area's clip's (pixel (0, 0) at its corner)
                 out["rpc_out"] = self._write_clip(ctx, source, lease.image, model, folder,
                                                   crop, tags)  # fmt: skip
@@ -685,6 +688,7 @@ class MissionTasks:
         folder: Path,
         *,
         copy_image: bool = True,
+        tags: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Write the corrected RPC in the supplier's format and as ``<name>.RPB`` (and, if
         ``copy_image``, an image copy carrying it, when it came inside the image); the QA
@@ -713,7 +717,7 @@ class MissionTasks:
             try:
                 check_image_copy(fmt, image)  # the headers, before a large copy
                 out = folder / f"{name}{image.suffix}"
-                written["image"] = self._written(out, model, image, fmt)
+                written["image"] = self._written(out, model, image, fmt, tags)
             except RpcFormatError as exc:
                 written["image"] = {"error": str(exc)}
         return written
@@ -742,9 +746,11 @@ class MissionTasks:
             "image": None,
         }
 
-    def _written(self, out: Path, model: RpcModel, image: Path, fmt: RpcFormat) -> dict[str, Any]:
-        """Write ``model`` to ``out`` as ``fmt``; its entry in the QA JSON."""
-        error = atomic_write(out, functools.partial(_write, model, image, fmt))
+    def _written(self, out: Path, model: RpcModel, image: Path, fmt: RpcFormat,
+                 tags: Mapping[str, str] | None = None) -> dict[str, Any]:  # fmt: skip
+        """Write ``model`` to ``out`` as ``fmt`` (``tags`` in a GeoTIFF copy); its entry
+        in the QA JSON."""
+        error = atomic_write(out, functools.partial(_write, model, image, fmt, tags or {}))
         return {"path": self.roots.store(out), "format": str(fmt), "format_error_px": error}
 
     def _write_ortho(

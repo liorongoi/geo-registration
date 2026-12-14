@@ -10,11 +10,13 @@ The area is the images' outlines with a margin, at the finest image's ground pix
 a WMTS or XYZ service gives the level closest to it that is not coarser (Lior, 14 Dec), a
 WMS or ArcGIS service that size. A connection whose terms allow caching (FR-CON-008) keeps
 the file under a name made from the request, so the same area is fetched once. One that
-does not gets a file of its own under ``once/``, removed once its job has ended.
+does not gets a file of its own under ``once/``, removed once its job is deleted (a job
+that ended can be re-run, and needs it).
 """
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 import uuid
@@ -37,12 +39,15 @@ from georeg.jobs.storage import StorageRoots
 from georeg.parsers.rpc import open_image, read_rpc
 from georeg.parsers.rpc_write import read_rpc_file
 
-#: Degrees around the images' outlines: their edges, with room for their errors.
+#: Degrees around the images' outlines: their edges, with room for their errors (about 1 km;
+#: asked of Lior, 14 Dec).
 MARGIN_DEG: Final = 0.01
 #: Where a connection that may not be cached puts its files, under the reference folder.
 ONCE: Final = "once"
 #: An uncached file no job claimed (its submission failed) is removed after this long.
 UNCLAIMED_S: Final = 3600.0
+
+_log = logging.getLogger(__name__)
 
 Bounds = tuple[float, float, float, float]
 Fetch = Callable[[ReferenceSource, Area, Path], Reference]
@@ -59,6 +64,8 @@ def images_bounds(images: Sequence[MissionImage], roots: StorageRoots) -> Bounds
         raise OrthoRefusedError("no outline for " + "; ".join(bad[:50]))
     pts = [pt for r in rings.values() if not isinstance(r, str) for pt in r]
     lons, lats = [p[0] for p in pts], [p[1] for p in pts]
+    if max(lons) - min(lons) > 180.0 or max(lons) > 180.0:
+        raise OrthoRefusedError("the images cross the antimeridian: name the files")
     m = MARGIN_DEG
     return (max(min(lons) - m, -180.0), max(min(lats) - m, -90.0),
             min(max(lons) + m, 180.0), min(max(lats) + m, 90.0))  # fmt: skip
@@ -124,15 +131,14 @@ class References:
         except VaultError as exc:
             raise OrthoRefusedError(str(exc)) from None
 
-    def fetch(self, cid: str, images: Sequence[MissionImage]) -> Fetched:
-        """The orthophoto over ``images`` from connection ``cid``."""
+    def fetch(self, cid: str, images: Sequence[MissionImage], bounds: Bounds) -> Fetched:
+        """The orthophoto over ``bounds`` (around ``images``) from connection ``cid``."""
         if self.folder is None:
             raise OrthoRefusedError("map services cannot give a mission's orthophoto here: "
                                     "no reference folder is set up (serve "
                                     "--reference-cache)")  # fmt: skip
         saved = self.connection(cid)
-        w, s, e, n = images_bounds(images, self.roots)
-        area = Area(w, s, e, n, finest_gsd(images, self.roots))
+        area = Area(*bounds, finest_gsd(images, self.roots))
         base = self.roots.resolve(self.folder)
         once = not saved.cache_allowed
         folder = base / ONCE / uuid.uuid4().hex if once else base / "services" / cid
@@ -140,6 +146,11 @@ class References:
             ref = self._fetch(saved.source, area, folder)
         except (ConnectorError, ValueError) as exc:
             raise OrthoRefusedError(f"{saved.name}: {exc}") from None
+        except (OSError, RasterioError, CPLE_BaseError) as exc:  # the folder: full, say
+            _log.exception("orthophoto from %s not written", cid)
+            raise OrthoRefusedError(
+                f"{saved.name}: the orthophoto could not be written ({type(exc).__name__})"
+            ) from None
         return Fetched(self.roots.store(ref.path), ref, once)
 
     def claim(self, fetched: Fetched, job_id: str) -> None:
@@ -147,11 +158,15 @@ class References:
         job has ended."""
         if fetched.once:
             path = self.roots.resolve(fetched.stored)
-            (path.parent / "job").write_text(job_id, encoding="ascii")
+            try:
+                (path.parent / "job").write_text(job_id, encoding="ascii")
+            except OSError:  # the job is queued: the file stays until removed by hand
+                _log.exception("orthophoto %s: not marked as job %s's", fetched.stored, job_id)
 
-    def sweep(self, ended: Callable[[str], bool]) -> int:
-        """Remove the uncached files whose job has ended (``ended(job_id)``), and those no
-        job claimed within :data:`UNCLAIMED_S`; the number removed."""
+    def sweep(self, gone: Callable[[str], bool]) -> int:
+        """Remove the uncached files whose job is deleted (``gone(job_id)``: a job that
+        ended can still be re-run), and those no job claimed within :data:`UNCLAIMED_S`;
+        the number removed."""
         if self.folder is None:
             return 0
         removed = 0
@@ -165,7 +180,7 @@ class References:
             except OSError:
                 job = None
             try:
-                stale = (ended(job) if job else
+                stale = (gone(job) if job else
                          self.wall() - d.stat().st_mtime > UNCLAIMED_S)  # fmt: skip
                 if stale:
                     for f in d.iterdir():

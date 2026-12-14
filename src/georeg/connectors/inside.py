@@ -6,7 +6,9 @@ no outbound network connections).
 them. The name is looked up once per connection, every address checked, and the
 connection made to the checked address (TLS still checks the name), so a name that changes
 after the check cannot lead outside. Redirects and token services go through the same
-check. Proxies the environment names are not used.
+check. Proxies the environment names are not used (its CA bundle is). The limit covers the
+coordinator (``serve``); ``georeg reference`` commands an operator runs reach what they
+are told to.
 """
 
 from __future__ import annotations
@@ -108,7 +110,7 @@ class _Guarded(httpx.HTTPTransport):
                  limits: httpx.Limits) -> None:  # fmt: skip
         super().__init__(trust_env=False, limits=limits)
         self._pool = httpcore.ConnectionPool(
-            ssl_context=httpx.create_ssl_context(trust_env=False),
+            ssl_context=httpx.create_ssl_context(trust_env=True),  # the site's own CA
             max_connections=limits.max_connections,
             network_backend=_Checked(httpcore.SyncBackend(), networks, resolve),
         )

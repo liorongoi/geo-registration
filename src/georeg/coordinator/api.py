@@ -61,7 +61,13 @@ from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
 from georeg.coordinator.mcp_jobs import JobSources, RefusedError
 from georeg.coordinator.mcp_server import PATH as MCP_PATH
 from georeg.coordinator.mcp_server import Sources, build_server, mount_mcp, mount_tokens
-from georeg.coordinator.references import Fetched, OrthoRefusedError, References, images_bounds
+from georeg.coordinator.references import (
+    Bounds,
+    Fetched,
+    OrthoRefusedError,
+    References,
+    images_bounds,
+)
 from georeg.coordinator.tokens import McpToken, MemoryTokenStore, Tokens, TokenStore
 from georeg.coordinator.watch_api import mount_watch
 from georeg.coordinator.web import mount_web
@@ -532,7 +538,8 @@ class Restricted:
 class _AuditReads:
     """Restricted mode: records every request that reads data and succeeds (a full audit
     trail of data access): who, the route, and the path and query it asked for. The web
-    app's own files are not data. A plain ASGI layer, as :class:`_AuditRefusals`."""
+    app's own files and the sign-in routes are not data; MCP calls are each audited by
+    the MCP server. A plain ASGI layer, as :class:`_AuditRefusals`."""
 
     def __init__(self, app: ASGIApp, log: AuditLog) -> None:
         self.app, self.log = app, log
@@ -551,7 +558,7 @@ class _AuditReads:
 
         await self.app(scope, receive, note)
         path = str(scope.get("path", ""))
-        if code >= 400 or path.startswith("/app/") or path in ("/", "/web-config"):
+        if code >= 400 or path == "/" or path.startswith(_OPEN):  # not data
             return
         user = (scope.get("state") or {}).get("user")
         query = bytes(scope.get("query_string", b"")).decode("latin-1")[:2000]
@@ -754,16 +761,17 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     links, vault = connections or (MemoryConnectionStore(), Vault.ephemeral())
     refs = References(links, vault, roots, reference_cache)
 
-    def with_heights(mission: Mission) -> Mission:
+    def with_heights(mission: Mission, bounds: Callable[[], Bounds]) -> Mission:
         """``mission`` with DEM tiles and their geoid from the height share over its
-        images, when it names none (FR-DEM: the share is the site's terrain)."""
+        images (``bounds``), when it names none (FR-DEM: the share is the site's
+        terrain)."""
         if mission.dem:
             return mission
         if mission.geoid is not None:
             raise MissionRefusedError("a geoid is named without DEM tiles: name both, or "
                                       "neither to take them from the height share")  # fmt: skip
         try:
-            tiles, geoid = share.mission_dem(images_bounds(mission.images, roots))
+            tiles, geoid = share.mission_dem(bounds())
         except OrthoRefusedError as exc:
             raise MissionRefusedError(f"{exc}: name the DEM tiles") from None
         except TransformError as exc:
@@ -774,7 +782,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                                       "name the DEM tiles")  # fmt: skip
         return mission.model_copy(update={"dem": tiles, "geoid": geoid})
 
-    def with_reference(mission: Mission) -> tuple[Mission, Fetched | None]:
+    def with_reference(
+        mission: Mission, bounds: Callable[[], Bounds]
+    ) -> tuple[Mission, Fetched | None]:
         """``mission`` with its orthophoto fetched from the saved connection it names, if
         it names one (FR-CON-001: at submission, on the coordinator; Lior, 14 Dec)."""
         if (cid := mission.ortho_connection) is None:
@@ -782,9 +792,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         if mission.ortho is not None:
             raise MissionRefusedError("name an orthophoto file or a saved connection, not "
                                       "both")  # fmt: skip
-        refs.sweep(lambda job_id: ended(job_id) is not None)
+        refs.sweep(lambda job_id: ended(job_id) == "gone")
         try:
-            got = refs.fetch(cid, mission.images)
+            got = refs.fetch(cid, mission.images, bounds())
         except OrthoRefusedError as exc:
             raise MissionRefusedError(str(exc)) from None
         r = got.reference
@@ -797,9 +807,24 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     def queue_mission(mission: Mission) -> str:
         """Check ``mission``'s files and limits, queue it and log it; returns its job id."""
         mission = mission.model_copy(update={"marking": restricted and restricted.marking})
+        if not mission.dem or mission.ortho_connection:  # the images are read for them:
+            images = mission.model_copy(update={"dem": (), "geoid": None, "ortho": None,
+                                                "gcps": None})  # fmt: skip
+            if problems := missing_files(images, roots):  # a missing image, said so first
+                raise MissionRefusedError(problems[:50])
+
+        @functools.cache
+        def bounds() -> Bounds:  # the images' outlines, read once
+            try:
+                return images_bounds(mission.images, roots)
+            except OrthoRefusedError as exc:
+                raise MissionRefusedError(str(exc)) from None
+
         try:
-            mission = with_heights(mission)
-            mission, fetched = with_reference(mission)
+            mission = with_heights(mission, bounds)
+            mission, fetched = with_reference(mission, bounds)
+        except OrthoRefusedError as exc:
+            raise MissionRefusedError(str(exc)) from None
         except StorageError as exc:
             raise MissionRefusedError(str(exc)) from None
         if problems := missing_files(mission, roots):

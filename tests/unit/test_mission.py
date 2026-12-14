@@ -757,6 +757,9 @@ def test_an_orthorectified_copy(roots: StorageRoots, share: Path) -> None:
         assert (dst.count, dst.dtypes[0]) == (1, "float32")
         with rasterio.open(share / "refs" / "ortho.tif") as ref:
             mine, truth = _on_reference(dst, ref), ref.read(1)
+    with rasterio.open(folder / "eo.tif") as copy:  # the image copy carrying the RPC
+        assert copy.tags()["GEOREG_MARKING"] == "TEST MARKING"
+        assert copy.tags()["GEOREG_LICENCE_PROVIDER"] == "Example Imaging"
     # Made with the corrected RPC, it lies on the reference; the vendor's is 3 m off.
     ok = np.isfinite(mine) & np.isfinite(truth)
     assert ok.mean() > 0.3
@@ -794,10 +797,10 @@ def test_extra_outputs_that_fail_leave_the_rest(
     files and the QA JSON are still written."""
     real = registration._write
 
-    def no_copy(model: RpcModel, image: Path, fmt: RpcFormat, out: Path) -> float:
+    def no_copy(model: RpcModel, image: Path, fmt: RpcFormat, tags: Any, out: Path) -> float:
         if fmt is RpcFormat.GEOTIFF:
             raise RpcFormatError("eo.tif: not a GeoTIFF")
-        return real(model, image, fmt, out)
+        return real(model, image, fmt, tags, out)
 
     def no_ortho(*a: Any, **kw: Any) -> Any:
         raise ValueError("an orthophoto of 9 x 9 pixels is too large")

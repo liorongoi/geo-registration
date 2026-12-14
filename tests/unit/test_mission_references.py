@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -24,6 +25,7 @@ from georeg.coordinator.references import UNCLAIMED_S, References
 from georeg.geometry.rpc import gsd_m
 from georeg.geometry.synthetic import open_rpc_image
 from georeg.jobs.memory import MemoryOrchestrator
+from georeg.jobs.mission import MissionImage
 from georeg.jobs.storage import StorageRoots
 
 
@@ -32,9 +34,12 @@ class Fake:
 
     def __init__(self) -> None:
         self.calls: list[tuple[ReferenceSource, Area, Path]] = []
+        self.error: Exception | None = None
 
     def __call__(self, source: ReferenceSource, area: Area, folder: Path) -> Reference:
         self.calls.append((source, area, folder))
+        if self.error is not None:
+            raise self.error
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / "ref-1.tif"
         at = from_origin(area.west, area.north, 1e-3, 1e-3)
@@ -119,7 +124,7 @@ def test_without_a_reference_folder_a_connection_is_refused(
     assert a.fake.calls == []
 
 
-def test_a_file_that_may_not_be_kept_goes_when_its_job_ends(
+def test_a_file_that_may_not_be_kept_goes_with_its_job(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     a = App(tmp_path, monkeypatch, cache=False)
@@ -132,9 +137,9 @@ def test_a_file_that_may_not_be_kept_goes_when_its_job_ends(
     folder = a.roots.resolve(stored).parent
     assert (folder / "job").read_text() == job_id
     refs = References(a.links, a.vault, a.roots, "in:refs")
-    assert refs.sweep(lambda j: False) == 0  # still running
+    assert refs.sweep(lambda j: False) == 0  # still there: it may be re-run
     assert folder.exists()
-    assert refs.sweep(lambda j: j == job_id) == 1
+    assert refs.sweep(lambda j: j == job_id) == 1  # deleted
     assert not folder.exists()
     # A fetch no job claimed (its mission refused afterwards) goes after a while.
     orphan = a.roots.resolve("in:refs/once/abc")
@@ -145,3 +150,26 @@ def test_a_file_that_may_not_be_kept_goes_when_its_job_ends(
     os.utime(orphan, (old, old))
     assert refs.sweep(lambda j: True) == 1
     assert not orphan.exists()
+
+
+def test_refusals_say_what_to_fix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    a = App(tmp_path, monkeypatch)
+    a.links.acknowledge(a.cid, "admin")
+    missing = a.submit(images=[{"path": "in:typo.tif"}])
+    assert missing.status_code == 422
+    assert "in:typo.tif: no such file" in missing.text  # not "name the DEM tiles"
+
+    a.fake.error = OSError(28, "No space left on device")  # the reference folder full
+    r = a.submit()
+    assert r.status_code == 422
+    assert "could not be written (OSError)" in r.text
+
+
+def test_images_across_the_antimeridian_are_refused(tmp_path: Path) -> None:
+    roots = StorageRoots({"in": tmp_path})
+    rings = {"in:a.tif": [(179.9, 1.0), (-179.9, 1.0), (-179.9, 0.9), (179.9, 0.9)]}
+    with (
+        patch.object(references, "footprints", lambda paths: rings),
+        pytest.raises(references.OrthoRefusedError, match="antimeridian"),
+    ):
+        references.images_bounds([MissionImage(path="in:a.tif")], roots)  # type: ignore[call-arg]
