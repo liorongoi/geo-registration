@@ -32,6 +32,7 @@ from georeg.connectors.http import (
     ClientCredentialsAuth,
     TokenAuth,
     _Model,
+    origin,
     redact,
 )
 from georeg.connectors.reference import ReferenceSource
@@ -137,14 +138,19 @@ def unseal(body: dict[str, Any], vault: Vault, cid: str) -> SavedConnection:
 def merge_hidden(new: SavedConnection, old: SavedConnection) -> SavedConnection:
     """``new`` with each secret sent as :data:`HIDDEN` taken from ``old``: the
     password, token or client secret when the sign-in kind and identity are unchanged,
-    and an add-on's value when ``old`` has that add-on."""
+    and an add-on's value when ``old`` has that add-on. Nothing is kept for a service on
+    another origin (scheme, host, port): a stored secret is never sent to a new host."""
     conn, before = new.source.connection, old.source.connection
+    if origin(str(conn.url)) != origin(str(before.url)):
+        before = before.model_copy(update={"add_ons": {}, "auth": None})
     add_ons = {k: before.add_ons.get(k, v) if v == HIDDEN else v for k, v in conn.add_ons.items()}
     if any(v == HIDDEN for v in add_ons.values()):
         raise ValueError("an add-on shown as hidden has no stored value: enter it")
     auth = conn.auth
     match auth, before.auth:
-        case BasicAuth(), BasicAuth() if auth.password.get_secret_value() == HIDDEN:
+        case BasicAuth(), BasicAuth() if (
+            auth.password.get_secret_value() == HIDDEN and auth.username == before.auth.username
+        ):
             auth = auth.model_copy(update={"password": before.auth.password})
         case TokenAuth(), TokenAuth() if auth.token.get_secret_value() == HIDDEN:
             auth = auth.model_copy(update={"token": before.auth.token})

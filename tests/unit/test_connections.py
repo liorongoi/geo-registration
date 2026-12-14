@@ -155,6 +155,17 @@ def test_hidden_secrets_keep_the_stored_ones() -> None:
     with pytest.raises(ValueError, match="sign-in changed"):  # another client: enter it
         merge_hidden(_saved(cc | {"client_id": "other", "client_secret": HIDDEN}), _saved(cc))
     assert merge_hidden(_saved(None), old).source.connection.auth is None
+    with pytest.raises(ValueError, match="sign-in changed"):  # another user: enter it
+        merge_hidden(_saved(BASIC | {"username": "you", "password": HIDDEN}), old)
+    # Nothing stored is sent to another host.
+    moved = _saved(BASIC | {"password": HIDDEN}, key=HIDDEN).model_dump(mode="json")
+    moved["source"]["connection"]["url"] = "https://elsewhere.test/geo/wmts"
+    with pytest.raises(ValueError, match="add-on"):
+        merge_hidden(SavedConnection.model_validate(moved), old)
+    moved["source"]["connection"]["add_ons"] = {"key": "k-new"}
+    moved["source"]["connection"]["auth"]["password"] = HIDDEN
+    with pytest.raises(ValueError, match="sign-in changed"):
+        merge_hidden(SavedConnection.model_validate(moved), old)
 
 
 # ---------------------------------------------------------------------- probe
@@ -270,6 +281,9 @@ def test_admin_saves_tests_changes_and_removes_a_connection(
     assert r.json()["test"] == {"ok": False, "error": refused}
     assert r.json()["terms_acknowledged"]  # the same service: still acknowledged
     change["source"]["connection"]["url"] = "https://other.test/geo"
+    assert client.put(f"/connections/{cid}", json=change).status_code == 422  # key: enter it
+    change["source"]["connection"]["add_ons"] = {"key": "other-key"}
+    change["source"]["connection"]["auth"]["password"] = "other-pw"
     assert not client.put(f"/connections/{cid}", json=change).json()["terms_acknowledged"]
 
     assert client.delete(f"/connections/{cid}").status_code == 204
@@ -325,6 +339,14 @@ def test_a_secret_that_no_longer_opens(monkeypatch: pytest.MonkeyPatch) -> None:
     r = client.post(f"/connections/{'a' * 32}/test")
     assert r.status_code == 409
     assert "enter it again" in r.json()["detail"]
+    hidden = json.loads(json.dumps(NEW))
+    hidden["source"]["connection"]["url"] = f"https://u:{HIDDEN}@wmts.test/geo"
+    assert client.put(f"/connections/{'a' * 32}", json=hidden).status_code == 409
+    monkeypatch.setattr(connections, "probe", lambda s, p: (_ for _ in ()).throw(
+        reference.ConnectorError("offline")))  # fmt: skip
+    r = client.put(f"/connections/{'a' * 32}", json=NEW)  # entered again: saved
+    assert r.status_code == 200, r.text
+    assert client.post(f"/connections/{'a' * 32}/test").json() == {"ok": False, "error": "offline"}
 
 
 def test_layers_route(monkeypatch: pytest.MonkeyPatch) -> None:

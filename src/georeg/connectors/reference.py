@@ -751,9 +751,13 @@ def probe(source: ReferenceSource, point: tuple[float, float] | None = None, *,
     with ServiceClient(source.connection, transport=transport, retries=0) as client:
         t0 = time.perf_counter()
         provider = open_provider(client, source.layer)
+        # Opening a WMS reads nothing: its capabilities, read for the centre, are the open.
+        wms = isinstance(source.layer, WmsLayer)
+        centre = _layer_centre(client, source.layer) if wms else None
         t1 = time.perf_counter()
         if point is None:
-            point = _layer_centre(client, source.layer) or (0.0, 0.0)
+            point = (centre if wms else _layer_centre(client, source.layer)) or (0.0, 0.0)
+        t_tile = time.perf_counter()  # the tile's time leaves out reading the extent
         lon, lat = point
         h = _PROBE_HALF_DEG
         area = Area(max(lon - h, -180), max(lat - h, -90), min(lon + h, 180), min(lat + h, 90),
@@ -768,7 +772,7 @@ def probe(source: ReferenceSource, point: tuple[float, float] | None = None, *,
             Image.fromarray(np.ascontiguousarray(rgba.transpose(1, 2, 0)), "RGBA").save(buf, "PNG")
             png = buf.getvalue()
         open_ms = 0.0 if isinstance(source.layer, XyzLayer) else (t1 - t0) * 1000
-        return Probe(open_ms, (t2 - t1) * 1000, png, plan.level, point, client.quota_remaining)
+        return Probe(open_ms, (t2 - t_tile) * 1000, png, plan.level, point, client.quota_remaining)
 
 
 def _layer_centre(client: ServiceClient, layer: Layer) -> tuple[float, float] | None:

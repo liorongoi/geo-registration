@@ -57,12 +57,17 @@ def _describe(saved: SavedConnection) -> dict[str, object]:
             "url": redact(saved.source.connection.url)}  # fmt: skip
 
 
-def _no_hidden(saved: SavedConnection) -> None:
-    """A new connection has no stored secrets to keep: refuse a hidden placeholder."""
+def _has_hidden(saved: SavedConnection) -> bool:
+    """Whether any secret is sent as the :data:`HIDDEN` placeholder."""
     conn = saved.source.connection
     secrets = [getattr(conn.auth, k).get_secret_value() for k in
                ("password", "token", "client_secret") if hasattr(conn.auth, k)]  # fmt: skip
-    if HIDDEN in secrets or HIDDEN in conn.add_ons.values():
+    return HIDDEN in secrets or HIDDEN in conn.add_ons.values()
+
+
+def _no_hidden(saved: SavedConnection) -> None:
+    """A new connection has no stored secrets to keep: refuse a hidden placeholder."""
+    if _has_hidden(saved):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                             "enter the password, token and add-on values")  # fmt: skip
 
@@ -122,13 +127,17 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
     def connection_change(cid: ConnectionId, body: SavedConnection,
                           request: Request) -> dict[str, Any]:  # fmt: skip
         admin_only(request)
-        old = opened(kept(cid))
+        k = kept(cid)
         try:
-            new = merge_hidden(body, old)
+            new = merge_hidden(body, unseal(k.body, vault, k.id))
+        except VaultError as e:
+            if _has_hidden(body):  # the stored secrets are lost: they must all be entered
+                raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
+            new = body
         except ValueError as e:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
         by = actor(request)
-        other = new.source.connection.url != old.source.connection.url
+        other = str(new.source.connection.url) != k.body["source"]["connection"]["url"]
         stored(lambda: store.change(cid, seal(new, vault, cid), by, reset_terms=other))
         log.record(by, "connection.change", subject={"connection_id": cid},
                    detail=_describe(new) | {"terms_reset": other})  # fmt: skip

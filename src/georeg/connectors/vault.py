@@ -21,8 +21,6 @@ from typing import Final
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from georeg.qa.report import atomic_write
-
 #: Marks a sealed value and its format version.
 PREFIX: Final = "sealed:v1:"
 _KEY_BYTES: Final = 32
@@ -37,15 +35,21 @@ def load_or_create_key(path: Path) -> bytes:
     """The key in ``path``, made (readable by this account only) when there is none."""
     if not path.exists():
         key = secrets.token_bytes(_KEY_BYTES)
-
-        def private(tmp: Path) -> None:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Written whole beside it, then linked in: never half a key, and never one that
+        # replaces a key another process made meanwhile.
+        tmp = path.with_name(f"{path.name}.{secrets.token_hex(6)}.tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="ascii") as f:
                 f.write(key.hex() + "\n")
-
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write(path, private)
-        return key
+            os.link(tmp, path)
+        except FileExistsError:
+            pass  # another process made it first: read theirs
+        else:
+            return key
+        finally:
+            tmp.unlink(missing_ok=True)
     try:
         key = bytes.fromhex(path.read_text(encoding="ascii").strip())
     except (ValueError, UnicodeDecodeError):

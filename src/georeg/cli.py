@@ -328,7 +328,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         ConnectionStore,
         PostgresConnectionStore,
     )
-    from georeg.connectors.vault import Vault, load_or_create_key  # noqa: PLC0415
+    from georeg.connectors.vault import Vault, VaultError, load_or_create_key  # noqa: PLC0415
     from georeg.coordinator.api import check_local, serve  # noqa: PLC0415 (server only)
     from georeg.gcp_library import (  # noqa: PLC0415
         GcpLibrary,
@@ -354,14 +354,20 @@ def cmd_serve(args: argparse.Namespace) -> int:
         aois = _pg_store(args, PostgresAoiLibrary, "AOI library")
         audit = _pg_store(args, PostgresAuditLog, "audit log")
         if args.secret_key_file is not None:
-            connections = (_pg_store(args, PostgresConnectionStore, "connections"),
-                           Vault(load_or_create_key(args.secret_key_file)))  # fmt: skip
+            try:
+                key = load_or_create_key(args.secret_key_file)
+            except VaultError as exc:
+                raise ValueError(str(exc)) from None
+            connections = (_pg_store(args, PostgresConnectionStore, "connections"), Vault(key))
         else:
             print("warning: no --secret-key-file: saved map-service connections are kept "
                   "in memory and a restart empties them", file=sys.stderr)  # fmt: skip
     else:
         print("warning: no --dsn: the queue, the settings and the libraries are in memory "
               "and a restart empties them", file=sys.stderr)  # fmt: skip
+        if args.secret_key_file is not None:
+            print("warning: --secret-key-file is used with --dsn only: saved map-service "
+                  "connections are kept in memory", file=sys.stderr)  # fmt: skip
         orchestrator, settings = MemoryOrchestrator(), MemorySettings()
         library, aois = MemoryGcpLibrary(), MemoryAoiLibrary()
         audit = (
