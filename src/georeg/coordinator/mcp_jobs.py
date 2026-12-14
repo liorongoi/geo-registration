@@ -9,13 +9,13 @@ app's own screens.
 - ``submit_job``: a mission (whole images, or areas as GeoJSON) for the user;
 - ``list_jobs``, ``job_status``, ``cancel_job``: the user's own jobs;
 - ``job_results``: each finished image's grade and its result files;
-- ``fetch_result``: one result file (a corrected RPC, a QA JSON, a PDF report).
+- ``fetch_result``: one result file (a corrected RPC, a QA JSON);
+- ``job_report``: one image's PDF report, made as the app makes it.
 """
 
 from __future__ import annotations
 
 import base64
-import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,7 +34,7 @@ from georeg.coordinator.footprints import footprints
 from georeg.coordinator.review import load_qa
 from georeg.coordinator.tokens import McpToken
 from georeg.jobs.mission import Mission, StoredPath
-from georeg.jobs.model import PROVISIONAL, JobStatus
+from georeg.jobs.model import JOB_ACTIVE, PROVISIONAL, JobStatus
 from georeg.jobs.orchestrator import JobStateError, Orchestrator, UnknownJobError
 from georeg.jobs.storage import StorageError, StorageRoots
 from georeg.parsers.metadata import read_metadata
@@ -45,8 +45,9 @@ MAX_INFO: Final = 50
 #: The largest file ``fetch_result`` returns, bytes.
 MAX_FETCH: Final = 20_000_000
 #: What ``fetch_result`` returns: results an agent reads, never image pixels (FR-XFM-007).
-FETCHED: Final = {".rpb": "text/plain", ".txt": "text/plain", ".json": "application/json",
-                  ".pdf": "application/pdf", ".xml": "application/xml"}  # fmt: skip
+FETCHED: Final = {".rpb": "text/plain", ".rpc": "text/plain", ".txt": "text/plain",
+                  ".json": "application/json", ".pdf": "application/pdf",
+                  ".xml": "application/xml"}  # fmt: skip
 
 
 class RefusedError(ValueError):
@@ -65,6 +66,8 @@ class JobSources:
     may_read: Callable[[McpToken, str], bool]
     #: Queue a mission for the token's user (the API's checks); its job id, or RefusedError.
     submit: Callable[[McpToken, Mission], str]
+    #: One finished image's PDF report (job id, unit), as the app makes it; or RefusedError.
+    report: Callable[[str, str], bytes]
     #: The saved connections, as any user sees them.
     connections: Callable[[], list[dict[str, Any]]]
 
@@ -136,12 +139,24 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
         raise RefusedError(f"no job {job_id}")
 
     def readable(token: McpToken, stored: str) -> Path:
+        """The file ``stored`` names, when the token's user may read it: checked again
+        where a link leads, which must stay in the same root."""
         if not s.may_read(token, stored):
             raise RefusedError(f"no file {stored}")
+        root = stored.partition(":")[0]
         try:
-            return s.roots.resolve(stored)
+            path = s.roots.resolve(stored)
+            base = s.roots.folder(root).resolve()
+            real = path.resolve(strict=True)
         except StorageError as exc:
             raise RefusedError(str(exc)) from None
+        except (OSError, RuntimeError):  # missing, or a link loop
+            raise RefusedError(f"no file {stored}") from None
+        if not real.is_relative_to(base) or not s.may_read(
+            token, f"{root}:{real.relative_to(base).as_posix()}"
+        ):
+            raise RefusedError(f"no file {stored}")
+        return real
 
     @server.tool(annotations=read_only)
     def list_connectors() -> dict[str, Any]:
@@ -212,7 +227,7 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
     def list_jobs(ctx: Context) -> dict[str, Any]:
         """Your jobs, newest first: state, place in the queue and progress."""
         token = _token(ctx)
-        mine = [j for j in s.orchestrator.jobs() if j.owner == token.owner]
+        mine = [j for j in s.orchestrator.jobs() if s.sees_job(token, j.job_id)]
         mine.sort(key=lambda j: -j.submitted_at)
         return {"jobs": [{k: v for k, v in _job_view(j).items() if k != "events"}
                          for j in mine[:200]]}  # fmt: skip
@@ -233,7 +248,8 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
             try:
                 s.orchestrator.stop(job.job_id)
             except JobStateError as exc:
-                raise RefusedError(str(exc)) from None
+                if s.orchestrator.status(job.job_id).state in JOB_ACTIVE:  # not ended
+                    raise RefusedError(str(exc)) from None
             return _job_view(s.orchestrator.status(job.job_id))
 
         return _refusing(run)
@@ -241,8 +257,9 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
     @server.tool(annotations=read_only)
     def job_results(job_id: Annotated[str, Field(max_length=64)], ctx: Context) -> dict[str, Any]:
         """Each image (or image area) of one of your jobs: whether it has results yet,
-        its grade, CE90, and its result files as stored paths (corrected RPC, image clip,
-        orthophoto, QA JSON, PDF report) for fetch_result."""
+        its grade, CE90, and its result files as stored paths: the corrected RPC and the
+        QA JSON for fetch_result; the image clip and orthophoto to name in other tools (their
+        pixels are not sent). ``report``: job_report can make its PDF report."""
 
         def run() -> dict[str, Any]:
             job = own_job(_token(ctx), job_id)
@@ -266,27 +283,53 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
         _RPC.TXT, .XML), a QA JSON or a PDF report. Image files are not sent."""
 
         def run() -> EmbeddedResource:
+            def kind(name: str) -> str | None:
+                return next((m for end, m in FETCHED.items() if name.lower().endswith(end)),
+                            None)  # fmt: skip
+
+            refused = RefusedError(f"{path} is not a result file this tool sends "
+                                   f"({', '.join(FETCHED)})")  # fmt: skip
+            if (mime := kind(path)) is None:
+                raise refused
             file = readable(_token(ctx), path)
-            mime = next((m for end, m in FETCHED.items() if file.name.lower().endswith(end)),
-                        None)  # fmt: skip
-            if mime is None:
-                raise RefusedError(f"{path} is not a result file this tool sends "
-                              f"({', '.join(FETCHED)})")  # fmt: skip
+            if kind(file.name) != mime:  # a link to another kind of file
+                raise refused
             try:
-                size = file.stat().st_size
-                if size > MAX_FETCH:
-                    raise RefusedError(f"{path} is over {MAX_FETCH // 1_000_000} MB")
-                data = file.read_bytes()
+                with file.open("rb") as f:
+                    data = f.read(MAX_FETCH + 1)
             except OSError:
                 raise RefusedError(f"no file {path}") from None
-            uri = f"georeg:///{quote(path, safe='')}"
-            if mime == "application/pdf":
-                return EmbeddedResource(type="resource", resource=BlobResourceContents(
-                    uri=uri, mime_type=mime, blob=base64.b64encode(data).decode()))  # fmt: skip
-            return EmbeddedResource(type="resource", resource=TextResourceContents(
-                uri=uri, mime_type=mime, text=data.decode("utf-8", "replace")))  # fmt: skip
+            if len(data) > MAX_FETCH:
+                raise RefusedError(f"{path} is over {MAX_FETCH // 1_000_000} MB")
+            return _resource(f"georeg:///{quote(path, safe='')}", mime, data)
 
         return _refusing(run)
+
+    @server.tool(annotations=read_only)
+    def job_report(
+        job_id: Annotated[str, Field(max_length=64)],
+        unit: Annotated[str, Field(max_length=300)],
+        ctx: Context,
+    ) -> EmbeddedResource:
+        """One finished image's PDF report (``unit`` as job_results names it), made now
+        as the app makes it, so its grade and log are the latest."""
+
+        def run() -> EmbeddedResource:
+            job = own_job(_token(ctx), job_id)
+            data = s.report(job.job_id, unit)
+            uri = f"georeg:///jobs/{job.job_id}/{quote(unit, safe='')}/report.pdf"
+            return _resource(uri, "application/pdf", data)
+
+        return _refusing(run)
+
+
+def _resource(uri: str, mime: str, data: bytes) -> EmbeddedResource:
+    """A file for the agent: a PDF as base64, any other as text."""
+    if mime == "application/pdf":
+        return EmbeddedResource(type="resource", resource=BlobResourceContents(
+            uri=uri, mime_type=mime, blob=base64.b64encode(data).decode()))  # fmt: skip
+    return EmbeddedResource(type="resource", resource=TextResourceContents(
+        uri=uri, mime_type=mime, text=data.decode("utf-8", "replace")))  # fmt: skip
 
 
 def _unit_results(output: Path, unit: str, roots: StorageRoots) -> dict[str, Any]:
@@ -314,12 +357,9 @@ def _unit_results(output: Path, unit: str, roots: StorageRoots) -> dict[str, Any
     ortho = qa.get("ortho_out")
     if isinstance(ortho, dict) and ortho.get("path"):
         files["ortho"] = ortho["path"]
-    report = qa_path.with_name(f"{unit}_report.pdf")
-    with contextlib.suppress(OSError):
-        if report.is_file():
-            files["report"] = roots.store(report)
-    return {"unit": unit, "results": True, "provisional": qa.get("provisional") is True,
-            "grade": grade, "ce90_m": qa.get("ce90_m"), "files": files}  # fmt: skip
+    return {"unit": unit, "results": True, "report": True,
+            "provisional": qa.get("provisional") is True, "grade": grade,
+            "ce90_m": qa.get("ce90_m"), "files": files}  # fmt: skip
 
 
 __all__ = ["FETCHED", "MAX_FETCH", "SCOPE_USER", "JobSources", "RefusedError", "add_job_tools",

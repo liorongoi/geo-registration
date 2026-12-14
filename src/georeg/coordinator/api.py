@@ -77,6 +77,7 @@ from georeg.jobs.mission import (
     NAME_PATTERN,
     Mission,
     MissionModel,
+    Unit,
 )
 from georeg.jobs.model import (
     JOB_ACTIVE,
@@ -948,6 +949,28 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 f"{unit}'s results cannot be read") from exc  # fmt: skip
 
+    def make_report(job: JobStatus, mission: Mission, found: Unit) -> tuple[Path, bytes]:
+        """One finished image's PDF report and its bytes: ``<image>_report.pdf`` beside its
+        QA JSON, made now when the run did not make it or its QA JSON is newer. ValueError
+        when the image has no results yet."""
+        unit = found.name
+        qa = roots.resolve(mission.output) / job.job_id / unit / f"{unit}_qa.json"
+        if not qa.is_file():
+            raise ValueError("it has no results yet")
+        path = pdf.report_path(qa)
+        # Made again while the job still runs, so its log is the latest, and once more
+        # if it was made before the log's end (the copy the run wrote); kept after.
+        ended = job.state in {JobState.DONE, JobState.STOPPED}
+        current = (ended and path.is_file()
+                   and path.stat().st_mtime_ns >= qa.stat().st_mtime_ns)  # fmt: skip
+        data = path.read_bytes() if current else b""
+        if not current or pdf.logged(data) != len(job.events):
+            path = pdf.write_report(qa, roots.resolve, supplier_rpc=found.image.rpc,
+                                    area=None if found.area is None else found.area.geometry,
+                                    events=job.events)  # fmt: skip
+            data = path.read_bytes()
+        return path, data
+
     @app.get("/jobs/{job_id}/report")
     def job_report(
         job_id: str, unit: Annotated[str, Query(max_length=300)], request: Request
@@ -966,21 +989,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             raise HTTPException(status.HTTP_404_NOT_FOUND,
                                 f"the job has no image {unit}") from None  # fmt: skip
         try:
-            qa = roots.resolve(mission.output) / job_id / unit / f"{unit}_qa.json"
-            if not qa.is_file():
-                raise ValueError("it has no results yet")
-            path = pdf.report_path(qa)
-            # Made again while the job still runs, so its log is the latest, and once more
-            # if it was made before the log's end (the copy the run wrote); kept after.
-            ended = job.state in {JobState.DONE, JobState.STOPPED}
-            current = (ended and path.is_file()
-                       and path.stat().st_mtime_ns >= qa.stat().st_mtime_ns)  # fmt: skip
-            data = path.read_bytes() if current else b""
-            if not current or pdf.logged(data) != len(job.events):
-                path = pdf.write_report(qa, roots.resolve, supplier_rpc=found.image.rpc,
-                                        area=None if found.area is None else found.area.geometry,
-                                        events=job.events)  # fmt: skip
-                data = path.read_bytes()
+            path, data = make_report(job, mission, found)
         except (StorageError, ValueError, KeyError, UnicodeDecodeError) as exc:
             readable = isinstance(exc, ValueError) and not isinstance(exc, StorageError)
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -1194,9 +1203,25 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             why = exc.detail if isinstance(exc.detail, str) else "; ".join(exc.detail)
             raise RefusedError(why) from None
 
+    def mcp_report(job_id: str, unit: str) -> bytes:
+        """One finished image's PDF report, as the app's own report link makes it."""
+        try:
+            mission = Mission.model_validate_json(orchestrator.payload(job_id))
+            found = mission.unit(unit)
+        except ValueError:
+            raise RefusedError("the job is not a mission: it has no report") from None
+        except KeyError:
+            raise RefusedError(f"the job has no image {unit}") from None
+        try:
+            return make_report(orchestrator.status(job_id), mission, found)[1]
+        except (StorageError, ValueError, KeyError, UnicodeDecodeError, OSError) as exc:
+            readable = isinstance(exc, ValueError) and not isinstance(exc, StorageError)
+            raise RefusedError(f"{unit}: {exc}" if readable  # OSError names our folders
+                               else f"{unit}'s report cannot be made") from None  # fmt: skip
+
     job_sources = JobSources(orchestrator, roots, sees_job=sees_job, may_read=token_reads,
-                      submit=mcp_submit,
-                      connections=lambda: [user_view(k) for k in links.all()])  # fmt: skip
+                             submit=mcp_submit, report=mcp_report,
+                             connections=lambda: [user_view(k) for k in links.all()])  # fmt: skip
     mount_mcp(app, build_server(sources, log, job_sources), issued, allow=mcp_allow,
               proxies=access.proxies if access else ())  # fmt: skip
 

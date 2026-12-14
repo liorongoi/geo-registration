@@ -282,6 +282,8 @@ _token = token_of
 
 
 _REF_KEYS: Final = frozenset(ImageRef.model_fields)
+#: The most paths of one call kept in its audit entry.
+_MAX_LOGGED: Final = 50
 
 
 def _error_text(result: Any) -> str | None:
@@ -299,7 +301,14 @@ def _error_text(result: Any) -> str | None:
 def _subject(args: dict[str, Any], image: object) -> dict[str, Any]:
     """What a tool call names, for the audit log: the image, the job or the path."""
     found = {k: v for k, v in image.items() if k in _REF_KEYS} if isinstance(image, dict) else {}
-    found |= {k: args[k][:300] for k in ("job_id", "path") if isinstance(args.get(k), str)}
+    found |= {k: args[k][:300] for k in ("job_id", "path", "unit") if isinstance(args.get(k), str)}
+    mission = args.get("mission")
+    images = mission.get("images") if isinstance(mission, dict) else None
+    paths = args.get("paths")
+    if isinstance(images, list):
+        paths = [i.get("path") if isinstance(i, dict) else i for i in images]
+    if isinstance(paths, list):
+        found["paths"] = [str(p)[:300] for p in paths[:_MAX_LOGGED]]
     return found
 
 
@@ -375,8 +384,13 @@ def build_server(s: Sources, log: AuditLog, jobs: JobSources | None = None) -> M
             "Point transforms through satellite images' RPCs. Name an image by job and "
             "unit (its corrected RPC) or by path (its supplier's RPC). Heights are in the "
             "vertical datum you name; call height_datums for the list. Leave a height out "
-            "to use the terrain. Jobs: list_folder_contents and image_info to find images, "
-            "submit_job, job_status, job_results and fetch_result for the files."
+            "to use the terrain."
+            + (
+                " Jobs: list_folder_contents and image_info to find images, submit_job, "
+                "job_status, job_results, fetch_result and job_report for the results."
+                if jobs is not None
+                else ""
+            )
         ),
     )
     read_only = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)

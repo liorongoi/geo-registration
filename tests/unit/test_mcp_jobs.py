@@ -5,6 +5,7 @@ results; never another user's."""
 from __future__ import annotations
 
 import base64
+import json
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,8 @@ def test_an_agent_submits_follows_and_stops_a_job(site: Site) -> None:
         status = _answer(await c.call_tool("job_status", {"job_id": job_id.upper()}))
         jobs = _answer(await c.call_tool("list_jobs", {}))
         stopped = _answer(await c.call_tool("cancel_job", {"job_id": job_id}))
+        again = _answer(await c.call_tool("cancel_job", {"job_id": job_id}))  # changes nothing
+        assert again["state"] == stopped["state"]
         bad = await c.call_tool("submit_job", {"mission": {"images": [], "output": 3}})
         return tools, job_id, status, jobs, stopped, bad
 
@@ -57,42 +60,59 @@ def test_an_agent_submits_follows_and_stops_a_job(site: Site) -> None:
     assert stopped["state"] != status["state"]
     assert bad.is_error
     assert "the mission does not fit" in bad.content[0].text
-    actions = {e.action for e in site.log.entries(100, None, None) if e.actor == "dana"}
-    assert {"mcp.submit_job", "mcp.cancel_job"} <= actions
+    entries = [e for e in site.log.entries(100, None, None) if e.actor == "dana"]
+    assert {"mcp.submit_job", "mcp.cancel_job"} <= {e.action for e in entries}
+    submitted = sorted(e.subject["paths"] for e in entries if e.action == "mcp.submit_job")
+    assert submitted == [[], ["in:raw.tif"]]
 
 
 def test_results_are_listed_and_fetched(site: Site) -> None:
     job_id = site.job("dana")
     folder = site.root / "out" / job_id / "raw"
-    (folder / "raw_report.pdf").write_bytes(b"%PDF-1.4 test")
+    qa = json.loads((folder / "raw_qa.json").read_text(encoding="utf-8"))
+    qa |= {"image": "raw", "grade": "B", "ce90_m": 2.5,
+           "job": {**qa["job"], "image": "in:raw.tif", "ortho": "in:height/glo30/dem.tif",
+                   "dem": ["in:height/glo30/dem.tif"], "geoid": None, "area": None}}  # fmt: skip
+    (folder / "raw_qa.json").write_text(json.dumps(qa), encoding="utf-8")
     (folder / "raw.tif").write_bytes(b"pixels")
+    (folder / "raw.RPC").write_text("LINE_OFF: 1\n", encoding="ascii")
+    (site.root / "elsewhere.json").write_text("{}", encoding="utf-8")
+    (site.root / "link.json").symlink_to(folder / "raw_qa.json")
+    (site.root / "out" / "tif.json").symlink_to(folder / "raw.tif")
     token = site.token("dana")
 
     async def work(c: Client) -> tuple[Any, ...]:
         results = _answer(await c.call_tool("job_results", {"job_id": job_id}))
         files = results["images"][0]["files"]
         rpb = await c.call_tool("fetch_result", {"path": files["rpc_rpb"]})
-        pdf = await c.call_tool("fetch_result", {"path": files["report"]})
+        native = await c.call_tool("fetch_result", {"path": f"in:out/{job_id}/raw/raw.RPC"})
+        pdf = await c.call_tool("job_report", {"job_id": job_id, "unit": "raw"})
         tif = await c.call_tool("fetch_result", {"path": f"in:out/{job_id}/raw/raw.tif"})
-        return results, rpb, pdf, tif
+        linked = await c.call_tool("fetch_result", {"path": "in:out/tif.json"})
+        return results, rpb, native, pdf, tif, linked
 
-    results, rpb, pdf, tif = run(site, token, work)
+    results, rpb, native, pdf, tif, linked = run(site, token, work)
     unit = results["images"][0]
     assert (unit["unit"], unit["results"], unit["grade"]) == ("raw", True, "B")
     assert unit["files"]["qa"] == f"in:out/{job_id}/raw/raw_qa.json"
-    assert unit["files"]["report"] == f"in:out/{job_id}/raw/raw_report.pdf"
+    assert unit["report"] is True
     assert not rpb.is_error
     assert "lineOffset" in rpb.content[0].resource.text
-    assert base64.b64decode(pdf.content[0].resource.blob) == b"%PDF-1.4 test"
+    assert native.content[0].resource.text == "LINE_OFF: 1\n"
+    assert not pdf.is_error, pdf.content
+    assert base64.b64decode(pdf.content[0].resource.blob).startswith(b"%PDF")
     assert pdf.content[0].resource.mime_type == "application/pdf"
-    assert tif.is_error
-    assert "not a result file" in tif.content[0].text
+    for refused in (tif, linked):  # pixels, also through a link with a result's name
+        assert refused.is_error
+        assert "not a result file" in refused.content[0].text
 
 
 def test_another_users_jobs_and_files_are_refused(site: Site) -> None:
     job_id = site.job("dana")
     noa, root = site.token("noa"), site.token("root")
     stored = f"in:out/{job_id}/raw/raw.RPB"
+    (site.root / "out" / "dana.RPB").symlink_to(site.root / "out" / job_id / "raw" / "raw.RPB")
+    (site.root / "out" / "away.json").symlink_to("/etc/hostname")
 
     async def work(c: Client) -> list[Any]:
         return [
@@ -103,12 +123,18 @@ def test_another_users_jobs_and_files_are_refused(site: Site) -> None:
             _answer(await c.call_tool("list_jobs", {})),
             _answer(await c.call_tool("image_info", {"paths": [stored]})),
             await c.call_tool("list_folder_contents", {"path": f"in:out/{job_id}"}),
+            await c.call_tool("fetch_result", {"path": "in:out/dana.RPB"}),
+            await c.call_tool("fetch_result", {"path": "in:out/away.json"}),
+            await c.call_tool("job_report", {"job_id": job_id, "unit": "raw"}),
         ]
 
     for token in (noa, root):  # an administrator's agent too: never admin rights
-        status, cancel, results, fetch, jobs, info, folder = run(site, token, work)
+        status, cancel, results, fetch, jobs, info, folder, link, away, report = run(
+            site, token, work
+        )
         for refused, words in ((status, "no job"), (cancel, "no job"), (results, "no job"),
-                               (fetch, "no file"), (folder, "no file")):  # fmt: skip
+                               (fetch, "no file"), (folder, "no file"), (link, "no file"),
+                               (away, "no file"), (report, "no job")):  # fmt: skip
             assert refused.is_error
             assert words in refused.content[0].text
         assert jobs == {"jobs": []}
