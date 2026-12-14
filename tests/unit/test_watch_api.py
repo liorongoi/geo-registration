@@ -163,3 +163,40 @@ def test_automatic_mode_submits_through_the_queue(parts: Parts) -> None:
     assert product["state"] == "submitted"
     job = parts.queue.status(product["job_id"])
     assert job.owner == "dana"
+
+
+def test_a_folder_never_reaches_another_users_results(parts: Parts, tmp_path: Path) -> None:
+    c = parts.client
+    parts.sign_in("dana")
+    fid = c.post("/watch-folders", json=NEW).json()["id"]
+    parts.deliver("IMG_01.tif")
+    parts.scan_twice(fid)
+    [product] = c.get(f"/watch-folders/{fid}/products").json()
+    job_id = c.post(f"/watch-folders/{fid}/products/{product['id']}/submit",
+                    json={}).json()["job_id"]  # fmt: skip
+    (tmp_path / "out" / "watch" / job_id).mkdir(parents=True)
+    parts.sign_in("erin")
+    theirs = {**NEW, "name": "Peek", "folder": f"out:watch/{job_id}"}
+    assert c.post("/watch-folders", json=theirs).status_code == 404
+    profile = {**PROFILE, "ortho": f"out:watch/{job_id}/IMG_01/ortho.tif"}
+    assert c.post("/watch-folders", json={**NEW, "profile": profile}).status_code == 404
+
+
+def test_the_scanner_refuses_another_users_results(parts: Parts, tmp_path: Path) -> None:
+    c = parts.client
+    parts.sign_in("dana")
+    fid = c.post("/watch-folders", json=NEW).json()["id"]
+    parts.deliver("IMG_01.tif")
+    parts.scan_twice(fid)
+    [product] = c.get(f"/watch-folders/{fid}/products").json()
+    job_id = c.post(f"/watch-folders/{fid}/products/{product['id']}/submit",
+                    json={}).json()["job_id"]  # fmt: skip
+    results = tmp_path / "out" / "watch" / job_id
+    results.mkdir(parents=True)
+    open_rpc_image(results / "out.tif", scene_model(),
+                   np.zeros((1, 16, 16), np.uint8)).close()  # fmt: skip
+    parts.sign_in("erin")  # watches the whole output folder, automatically
+    wide = {**NEW, "name": "All", "folder": "out:watch", "mode": "automatic"}
+    eid = c.post("/watch-folders", json=wide).json()["id"]
+    parts.scan_twice(eid)
+    assert c.get(f"/watch-folders/{eid}/products").json() == []  # never looked at

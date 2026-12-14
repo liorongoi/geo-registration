@@ -593,6 +593,11 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         user = user_of(request)
         if sees_all(user):
             return
+        if (path := foreign(None if user is None else user.name, *stored)) is not None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"no file {path}")
+
+    def foreign(name: str | None, *stored: str | None) -> str | None:
+        """The first of ``stored`` in a job folder that is not ``name``'s, or None."""
         for path in stored:
             for part in _PARTS.split(path or ""):
                 if not _JOB_DIR.fullmatch(part):
@@ -604,8 +609,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                         owner = owners[job_id] = orchestrator.status(job_id).owner
                     except UnknownJobError:
                         continue
-                if user is None or owner != user.name:
-                    raise HTTPException(status.HTTP_404_NOT_FOUND, f"no file {path}")
+                if name is None or owner != name:
+                    return path
+        return None
 
     def visible(user: User | None, statuses: list[JobStatus]) -> str:
         if sees_all(user):
@@ -1006,18 +1012,27 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         try:
             state = orchestrator.status(job_id).state
         except UnknownJobError:
-            return None
+            return "gone"  # deleted: nothing more will come of it
         return None if state in JOB_ACTIVE else str(state)
 
-    watcher = WatchService(watch or MemoryWatchStore(), roots, queue_mission, log.record,
-                           job_state=ended)  # fmt: skip
+    def queue_watched(mission: Mission) -> str:
+        """Queue a watch folder's mission: never on another user's results (the folder's
+        owner reads only their own, as in :func:`readable`)."""
+        if access is not None and (path := foreign(mission.owner, *mission.inputs())):
+            raise MissionRefusedError(f"no file {path}")
+        return queue_mission(mission)
+
+    watcher = WatchService(watch or MemoryWatchStore(), roots, queue_watched, log.record,
+                           job_state=ended,
+                           may_read=lambda owner, path: access is None
+                           or foreign(owner, path) is None)  # fmt: skip
     app.state.watch = watcher
 
     def owner_of(request: Request) -> str | None:
         user = user_of(request)
         return None if sees_all(user) else (user.name if user else ANYONE)
 
-    mount_watch(app, watcher, log, owner_of=owner_of, actor=actor)
+    mount_watch(app, watcher, log, owner_of=owner_of, actor=actor, readable=readable)
 
     # The AOI library (FR-AOI-013): areas of interest saved for anyone to pick again.
 

@@ -17,7 +17,14 @@ from pydantic import BaseModel, ConfigDict
 
 from georeg.audit import AuditLog
 from georeg.jobs.mission import MissionAoi
-from georeg.watch import WatchFolder, WatchFolderIn, WatchService, new_folder, notices
+from georeg.watch import (
+    WatchFolder,
+    WatchFolderIn,
+    WatchService,
+    new_folder,
+    notices,
+    profile_inputs,
+)
 
 
 class SubmitIn(BaseModel):
@@ -35,9 +42,11 @@ def mount_watch(  # noqa: PLR0915 (the routes, a few statements each)
     *,
     owner_of: Callable[[Request], str | None],
     actor: Callable[[Request], str],
+    readable: Callable[..., None],
 ) -> None:
     """Add the routes. ``owner_of`` is the user whose folders a request may touch (None: an
-    administrator, or no sign-in: every folder); ``actor`` names who acts."""
+    administrator, or no sign-in: every folder); ``actor`` names who acts; ``readable``
+    (request, stored paths...) refuses files in another user's job folder."""
     store = service.store
 
     def view(f: WatchFolder) -> dict[str, Any]:
@@ -51,7 +60,9 @@ def mount_watch(  # noqa: PLR0915 (the routes, a few statements each)
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"no watch folder {fid}")
         return f
 
-    def checked(spec: WatchFolderIn) -> None:
+    def checked(spec: WatchFolderIn, request: Request) -> None:
+        profile = profile_inputs(spec.profile) if spec.profile is not None else []
+        readable(request, spec.folder, *profile)
         try:
             base = service.roots.resolve(spec.folder)
         except ValueError as exc:
@@ -67,7 +78,7 @@ def mount_watch(  # noqa: PLR0915 (the routes, a few statements each)
 
     @app.post("/watch-folders", status_code=status.HTTP_201_CREATED)
     def add(spec: WatchFolderIn, request: Request) -> dict[str, Any]:
-        checked(spec)
+        checked(spec, request)
         by = actor(request)
         f = new_folder(spec, by, service.wall())
         try:
@@ -84,7 +95,7 @@ def mount_watch(  # noqa: PLR0915 (the routes, a few statements each)
     @app.put("/watch-folders/{fid}")
     def change(fid: str, spec: WatchFolderIn, request: Request) -> dict[str, Any]:
         f = mine(request, fid)
-        checked(spec)
+        checked(spec, request)
         new = replace(f, spec=spec)
         try:
             if not store.change_folder(new):
@@ -131,7 +142,11 @@ def mount_watch(  # noqa: PLR0915 (the routes, a few statements each)
         if f.spec.profile is None:
             raise HTTPException(status.HTTP_409_CONFLICT,
                                 "give the folder a job profile before submitting")  # fmt: skip
-        done = service.send(f, p, aoi=body.aoi, by=actor(request))
+        readable(request, p.path)
+        try:
+            done = service.send(f, p, aoi=body.aoi, by=actor(request))
+        except ValueError as exc:  # submitted meanwhile
+            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
         if done.state == "failed":
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, done.reason or "refused")
         return done.view()

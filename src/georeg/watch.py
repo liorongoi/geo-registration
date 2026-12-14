@@ -86,7 +86,16 @@ def check_profile(profile: dict[str, Any]) -> None:
     """Refuse a profile that is not a mission once an owner and an image are added."""
     if filled := sorted(_FILLED & profile.keys()):
         raise ValueError(f"a job profile does not name {' or '.join(filled)}: the folder does")
-    Mission.model_validate({**profile, "owner": "watch", "images": [_PROBE_IMAGE]})
+    _probe(profile)
+
+
+def _probe(profile: dict[str, Any]) -> Mission:
+    return Mission.model_validate({**profile, "owner": "watch", "images": [_PROBE_IMAGE]})
+
+
+def profile_inputs(profile: dict[str, Any]) -> list[str]:
+    """The files a (checked) job profile reads, as stored paths."""
+    return [p for p in _probe(profile).inputs() if p != _PROBE_IMAGE["path"]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +135,8 @@ class Product:
     #: When the job was seen to have ended, and how (done or stopped).
     finished_at: float | None = None
     job_state: str | None = None
+    #: When its submission was last refused.
+    failed_at: float | None = None
 
     def view(self) -> dict[str, Any]:
         return {k: getattr(self, k) for k in self.__slots__}
@@ -139,6 +150,10 @@ class WatchStore(Protocol):
     def folders(self) -> list[WatchFolder]: ...
     def folder(self, fid: str) -> WatchFolder | None: ...
     def change_folder(self, folder: WatchFolder) -> bool: ...
+    def scanned(self, fid: str, at: float, files: int, error: str | None) -> bool:
+        """Note a scan of the folder, leaving the rest of it (state, spec) as it is now."""
+        ...
+
     def remove_folder(self, fid: str) -> bool:
         """Remove the folder and its products' records (their jobs stay)."""
         ...
@@ -150,6 +165,10 @@ class WatchStore(Protocol):
 
     def product(self, pid: str) -> Product | None: ...
     def change_product(self, product: Product) -> bool: ...
+    def following(self) -> list[Product]:
+        """The submitted products, in any folder, whose job is not yet seen to have ended."""
+        ...
+
     def taken(self, sha256: str) -> Product | None:
         """The product first taken with this checksum, in any folder (not a duplicate)."""
         ...
@@ -164,7 +183,7 @@ def _full() -> ValueError:
 
 
 def _name_taken(name: str) -> ValueError:
-    return ValueError(f"a watch folder named {name!r} already exists")
+    return ValueError(f"you already have a watch folder named {name!r}")
 
 
 class MemoryWatchStore:
@@ -177,7 +196,8 @@ class MemoryWatchStore:
         with self._lock:
             if len(self._folders) >= MAX_FOLDERS:
                 raise _full()
-            if any(f.spec.name == folder.spec.name for f in self._folders.values()):
+            if any(f.owner == folder.owner and f.spec.name == folder.spec.name
+                   for f in self._folders.values()):  # fmt: skip
                 raise _name_taken(folder.spec.name)
             self._folders[folder.id] = folder
 
@@ -192,10 +212,17 @@ class MemoryWatchStore:
         with self._lock:
             if folder.id not in self._folders:
                 return False
-            if any(f.spec.name == folder.spec.name and f.id != folder.id
+            if any(f.owner == folder.owner and f.spec.name == folder.spec.name and f.id != folder.id
                    for f in self._folders.values()):  # fmt: skip
                 raise _name_taken(folder.spec.name)
             self._folders[folder.id] = folder
+            return True
+
+    def scanned(self, fid: str, at: float, files: int, error: str | None) -> bool:
+        with self._lock:
+            if (now := self._folders.get(fid)) is None:
+                return False
+            self._folders[fid] = replace(now, scanned_at=at, files=files, error=error)
             return True
 
     def remove_folder(self, fid: str) -> bool:
@@ -222,6 +249,11 @@ class MemoryWatchStore:
                 return False
             self._products[product.id] = product
             return True
+
+    def following(self) -> list[Product]:
+        with self._lock:
+            return [p for p in self._products.values()
+                    if p.state == "submitted" and p.finished_at is None]  # fmt: skip
 
     def taken(self, sha256: str) -> Product | None:
         with self._lock:
@@ -254,7 +286,7 @@ class PostgresWatchStore:
             [[n]] = run("SELECT count(*) FROM {t}")
             if n >= MAX_FOLDERS:
                 raise _full()
-            if run(_NAMED, n=folder.spec.name, i=folder.id):
+            if run(_NAMED, n=folder.spec.name, o=folder.owner, i=folder.id):
                 raise _name_taken(folder.spec.name)
             run("INSERT INTO {t} (id, body) VALUES (:i, CAST(:b AS jsonb))", i=folder.id,
                 b=json.dumps(_folder_json(folder)))  # fmt: skip
@@ -272,10 +304,15 @@ class PostgresWatchStore:
             run(_LOCK, k=f"georeg.watch.{self._f.schema}")
             if not run("SELECT 1 FROM {t} WHERE id = :i", i=folder.id):
                 return False
-            if run(_NAMED, n=folder.spec.name, i=folder.id):
+            if run(_NAMED, n=folder.spec.name, o=folder.owner, i=folder.id):
                 raise _name_taken(folder.spec.name)
             return bool(run("UPDATE {t} SET body = CAST(:b AS jsonb) WHERE id = :i RETURNING id",
                             i=folder.id, b=json.dumps(_folder_json(folder))))  # fmt: skip
+
+    def scanned(self, fid: str, at: float, files: int, error: str | None) -> bool:
+        scan = {"scanned_at": at, "files": files, "error": error}
+        return bool(self._f.run("UPDATE {t} SET body = body || CAST(:b AS jsonb) WHERE id = :i "
+                                "RETURNING id", i=fid, b=json.dumps(scan)))  # fmt: skip
 
     def remove_folder(self, fid: str) -> bool:
         self._p.run("DELETE FROM {t} WHERE folder_id = :f", f=fid)
@@ -304,6 +341,11 @@ class PostgresWatchStore:
             "UPDATE {t} SET state = :st, body = CAST(:b AS jsonb) WHERE id = :i RETURNING id",
             i=product.id, st=product.state, b=json.dumps(product.view()),
         ))  # fmt: skip
+
+    def following(self) -> list[Product]:
+        rows = self._p.run("SELECT body FROM {t} WHERE state = 'submitted' "
+                           "AND body->>'finished_at' IS NULL", read=True)  # fmt: skip
+        return [_product_of(r[0]) for r in rows]
 
     def taken(self, sha256: str) -> Product | None:
         rows = self._p.run(
@@ -346,9 +388,13 @@ _PRODUCTS = (
     "state text NOT NULL, found_at double precision NOT NULL, body jsonb NOT NULL)",
     "CREATE INDEX IF NOT EXISTS watch_products_folder ON {t} (folder_id, path)",
     "CREATE INDEX IF NOT EXISTS watch_products_sha256 ON {t} (sha256)",
+    "CREATE INDEX IF NOT EXISTS watch_products_state ON {t} (state)",
 )
 _LOCK = "SELECT pg_advisory_xact_lock(7310, hashtext(:k))"  # a class of its own
-_NAMED = "SELECT 1 FROM {t} WHERE body->'spec'->>'name' = :n AND id <> :i"
+_NAMED = (
+    "SELECT 1 FROM {t} WHERE body->'spec'->>'name' = :n AND body->>'owner' = :o "
+    "AND id <> :i"
+)  # names are each owner's own
 
 
 # ---------------------------------------------------------------- scanning
@@ -419,7 +465,8 @@ class WatchService:
     ``submit`` queues a mission and returns its job id, raising ``ValueError`` with the
     reason it was refused. ``record`` writes an audit entry (actor, action, subject, detail).
     ``job_state`` gives a job's state once it has ended (None while it runs, or when it is
-    gone), so the owner hears when a product's job finished.
+    gone), so the owner hears when a product's job finished. ``may_read`` says whether a
+    folder's owner may read a file; one they may not is never looked at.
     """
 
     def __init__(
@@ -430,10 +477,12 @@ class WatchService:
         record: Callable[..., object] = lambda *a, **k: None,
         *,
         job_state: Callable[[str], str | None] = lambda _: None,
+        may_read: Callable[[str, str], bool] = lambda _owner, _path: True,
         wall: Callable[[], float] = time.time,
     ) -> None:
         self.store, self.roots, self.submit, self.record = store, roots, submit, record
         self.job_state = job_state
+        self.may_read = may_read
         self.wall = wall
         self._seen: dict[str, dict[str, tuple[tuple[str, int, int], ...]]] = {}
         #: Images whose RPC did not read, with their folder as it was: not looked at again
@@ -442,6 +491,7 @@ class WatchService:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._busy = threading.Lock()
+        self._sending = threading.Lock()  # one submission at a time: none goes twice
 
     def forget(self, fid: str) -> None:
         """Drop what a folder's earlier scans saw (when it is stopped, changed or removed)."""
@@ -467,12 +517,9 @@ class WatchService:
 
     def follow(self) -> None:
         """Note the products whose jobs have ended since the last look."""
-        for f in self.store.folders():
-            for p in self.store.products(f.id):
-                if p.state != "submitted" or p.finished_at is not None or p.job_id is None:
-                    continue
-                if (state := self.job_state(p.job_id)) is not None:
-                    self.store.change_product(replace(p, finished_at=self.wall(), job_state=state))
+        for p in self.store.following():
+            if p.job_id is not None and (state := self.job_state(p.job_id)) is not None:
+                self.store.change_product(replace(p, finished_at=self.wall(), job_state=state))
 
     def scan(self, folder: WatchFolder) -> list[Product]:
         """One scan of ``folder``; returns the products it took."""
@@ -499,8 +546,12 @@ class WatchService:
                 if rel == "."
                 else f"{folder.spec.folder}/{rel}/{name}"
             )
+            if not self.may_read(folder.owner, stored):  # another user's results: unseen
+                continue
             if self.store.known(folder.id, stored, size, mtime) or no_rpc.get(stored) == files:
                 continue
+            if not self._watching(folder):  # paused, stopped, changed or removed meanwhile
+                break
             path = base / rel / name
             if (why := has_rpc(path)) is not None:
                 no_rpc[stored] = files  # not a product (a thumbnail), or its RPC is late
@@ -511,12 +562,19 @@ class WatchService:
                 taken.append(product)
         cut = f"stopped at {MAX_FILES} files" if listing.cut else None
         self._update(folder, at, listing.files, cut)
+        now = self.store.folder(folder.id)
+        if now is None or now.state == "stopped" or now.spec.folder != folder.spec.folder:
+            self.forget(folder.id)  # forgotten during the scan: what it saw is stale
         return taken
 
+    def _watching(self, folder: WatchFolder) -> bool:
+        """Whether ``folder`` is still watched as it was when its scan began."""
+        now = self.store.folder(folder.id)
+        return now is not None and now.state == "watching" and now.spec == folder.spec
+
     def _update(self, folder: WatchFolder, at: float, files: int, error: str | None) -> None:
-        now = self.store.folder(folder.id)  # its state may have changed during the scan
-        if now is not None:
-            self.store.change_folder(replace(now, scanned_at=at, files=files, error=error))
+        # Only the scan's fields: a pause or a change made during the scan is kept.
+        self.store.scanned(folder.id, at, files, error)
 
     def _take(self, folder: WatchFolder, stored: str, path: Path, size: int,
               mtime: int) -> Product | None:  # fmt: skip
@@ -539,7 +597,8 @@ class WatchService:
         self.record(folder.owner, "watch.found",
                     subject={"folder": folder.id, "product": product.id},
                     detail={"path": stored, "sha256": digest})  # fmt: skip
-        if folder.spec.mode == "automatic" and folder.spec.profile is not None:
+        if (folder.spec.mode == "automatic" and folder.spec.profile is not None
+                and self._watching(folder)):  # fmt: skip
             product = self.send(folder, product, aoi=folder.spec.profile.get("aoi"),
                                 by=folder.owner)  # fmt: skip
         return product
@@ -548,7 +607,19 @@ class WatchService:
         self, folder: WatchFolder, product: Product, *, aoi: dict[str, Any] | MissionAoi | None,
         by: str,
     ) -> Product:  # fmt: skip
-        """Submit ``product`` with the folder's profile, on ``aoi`` (None: the whole image)."""
+        """Submit ``product`` with the folder's profile, on ``aoi`` (None: the whole image).
+        Raises ``ValueError`` when it is no longer ``ready`` or ``failed`` (submitted
+        meanwhile), so that it never goes to two jobs."""
+        with self._sending:
+            now = self.store.product(product.id)
+            if now is None or now.state not in {"ready", "failed"}:
+                raise ValueError(f"product {product.id} is {now.state if now else 'gone'}")
+            return self._send(folder, now, aoi=aoi, by=by)
+
+    def _send(
+        self, folder: WatchFolder, product: Product, *, aoi: dict[str, Any] | MissionAoi | None,
+        by: str,
+    ) -> Product:  # fmt: skip
         body: dict[str, Any] = dict(folder.spec.profile or {})
         body.pop("aoi", None)
         if aoi is not None:
@@ -556,9 +627,11 @@ class WatchService:
         body |= {"owner": folder.owner, "images": [{"path": product.path}]}
         try:
             job_id = self.submit(Mission.model_validate(body))
-        except ValueError as exc:
+        except Exception as exc:  # refused (ValueError) or not reached: either way, failed
+            if not isinstance(exc, ValueError):
+                _log.exception("watch %s: cannot submit %s", folder.id, product.path)
             reason = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-            done = replace(product, state="failed", reason=reason)
+            done = replace(product, state="failed", reason=reason, failed_at=self.wall())
             self.store.change_product(done)
             self.record(by, "watch.failed", subject={"folder": folder.id, "product": product.id},
                         detail={"path": product.path, "reason": reason})  # fmt: skip
@@ -618,7 +691,7 @@ def notices(store: WatchStore, owner: str | None, limit: int = 200) -> list[Noti
 
             add(p.found_at, "duplicate" if p.state == "duplicate" else "arrived")
             if p.state == "failed":
-                add(p.found_at, "failed", {"reason": p.reason})
+                add(p.failed_at or p.found_at, "failed", {"reason": p.reason})
             if p.job_id is not None and p.submitted_at is not None:
                 add(p.submitted_at, "queued", {"job_id": p.job_id})
             if p.finished_at is not None:

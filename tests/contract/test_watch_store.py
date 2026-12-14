@@ -39,14 +39,20 @@ def test_folders_are_kept_changed_and_removed(store: WatchStore) -> None:
     store.add_folder(b)
     assert [f.id for f in store.folders()] == [a.id, b.id]
     assert store.folder(a.id) == a
-    with pytest.raises(ValueError, match="already exists"):
-        store.add_folder(new_folder(WatchFolderIn(name="A", folder="data:c"), "x", 3.0))
+    with pytest.raises(ValueError, match="already have"):
+        store.add_folder(new_folder(WatchFolderIn(name="A", folder="data:c"), "dana", 3.0))
+    other = new_folder(WatchFolderIn(name="A", folder="data:c"), "x", 3.0)
+    store.add_folder(other)  # names are each owner's own
+    assert store.remove_folder(other.id)
     scanned = replace(a, state="paused", scanned_at=5.0, files=3, error="cut")
     assert store.change_folder(scanned)
     assert store.folder(a.id) == scanned
-    with pytest.raises(ValueError, match="already exists"):
-        store.change_folder(replace(b, spec=b.spec.model_copy(update={"name": "A"})))
+    with pytest.raises(ValueError, match="already have"):
+        store.change_folder(replace(b, owner="dana", spec=b.spec.model_copy(update={"name": "A"})))
     assert not store.change_folder(replace(a, id="missing"))
+    assert store.scanned(a.id, 9.0, 4, None)  # the scan's fields only: the state stays
+    assert store.folder(a.id) == replace(scanned, scanned_at=9.0, files=4, error=None)
+    assert not store.scanned("missing", 9.0, 4, None)
     assert store.remove_folder(b.id)
     assert not store.remove_folder(b.id)
     assert store.folder(b.id) is None
@@ -70,8 +76,13 @@ def test_products_are_found_checked_and_followed(store: WatchStore) -> None:
     assert not store.known(g.id, "data:a/x.tif", 10, 99)
     done = replace(p1, state="submitted", job_id="j1", submitted_at=7.0, finished_at=8.0,
                    job_state="done")  # fmt: skip
+    assert store.following() == []
+    running = replace(p1, state="submitted", job_id="j1", submitted_at=7.0)
+    assert store.change_product(running)
+    assert store.following() == [running]
     assert store.change_product(done)
     assert store.product("p1") == done
+    assert store.following() == []
     assert not store.change_product(replace(p1, id="nope"))
     assert store.remove_folder(f.id)
     assert store.product("p1") is None

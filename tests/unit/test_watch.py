@@ -241,9 +241,10 @@ def test_store_names_and_limits() -> None:
     store = MemoryWatchStore()
     spec = WatchFolderIn(name="a", folder="data:in")
     store.add_folder(new_folder(spec, "dana", 1.0))
-    with pytest.raises(ValueError, match="already exists"):
-        store.add_folder(new_folder(spec, "erin", 2.0))
-    for i in range(MAX_FOLDERS - 1):
+    with pytest.raises(ValueError, match="already have"):
+        store.add_folder(new_folder(spec, "dana", 2.0))
+    store.add_folder(new_folder(spec, "erin", 2.0))  # names are each owner's own
+    for i in range(MAX_FOLDERS - 2):
         store.add_folder(new_folder(WatchFolderIn(name=f"f{i}", folder="data:in"), "d", 3.0))
     with pytest.raises(ValueError, match="at most"):
         store.add_folder(new_folder(WatchFolderIn(name="z", folder="data:in"), "d", 4.0))
@@ -272,3 +273,55 @@ def test_poller_thread_starts_and_stops(tmp_path: Path) -> None:
     folder = h.store.folder(h.folder.id)
     assert folder is not None
     assert folder.scanned_at is not None
+
+
+def test_a_pause_during_a_scan_is_kept_and_stops_it(tmp_path: Path) -> None:
+    from dataclasses import replace  # noqa: PLC0415
+
+    h = Harness(tmp_path)
+    _image(h.base / "incoming" / "a.tif")
+    _image(h.base / "incoming" / "b.tif", seed=1)
+    h.scan()
+    known = h.store.known
+
+    def pause_then_known(*args: Any) -> bool:
+        now = h.store.folder(h.folder.id)
+        assert now is not None
+        h.store.change_folder(replace(now, state="paused"))
+        return known(*args)
+
+    h.store.known = pause_then_known  # type: ignore[method-assign]
+    assert h.scan() == []
+    assert h.submitted == []
+    folder = h.store.folder(h.folder.id)
+    assert folder is not None
+    assert folder.state == "paused"  # the scan's own update did not undo it
+    assert folder.scanned_at == h.clock()
+
+
+def test_a_product_is_never_sent_twice(tmp_path: Path) -> None:
+    h = Harness(tmp_path, mode="manual")
+    _image(h.base / "incoming" / "a.tif")
+    h.scan()
+    [p] = h.scan()
+    folder = h.store.folder(h.folder.id)
+    assert folder is not None
+    assert h.service.send(folder, p, aoi=None, by="dana").state == "submitted"
+    with pytest.raises(ValueError, match="is submitted"):
+        h.service.send(folder, p, aoi=None, by="dana")
+    assert len(h.submitted) == 1
+
+
+def test_follow_notes_ended_jobs(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    _image(h.base / "incoming" / "a.tif")
+    h.scan()
+    [p] = h.scan()
+    h.service.follow()
+    assert h.store.following() == [h.store.product(p.id)]
+    h.ended[p.job_id] = "done"
+    h.service.follow()
+    assert h.store.following() == []
+    done = h.store.product(p.id)
+    assert done is not None
+    assert done.job_state == "done"
