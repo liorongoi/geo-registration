@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -278,7 +279,10 @@ def test_cli_index_and_plan(
 def test_bad_names_and_flipped_grids_are_problems(tmp_path: Path) -> None:
     root = tmp_path / "share"
     _tif(root / "dem" / "ok.tif", 34.0, 32.0, 10, 0.1, 1.0)
-    _tif(root / "dem" / "bad." / "t.tif", 34.0, 32.0, 10, 0.1, 1.0)
+    # A folder name ending in "." cannot be a stored path; Windows drops the dot itself.
+    bad_name = sys.platform != "win32"
+    if bad_name:
+        _tif(root / "dem" / "bad." / "t.tif", 34.0, 32.0, 10, 0.1, 1.0)
     south_up = root / "dem" / "south_up.tif"
     with rasterio.open(south_up, "w", driver="GTiff", width=10, height=10, count=1,
                        dtype="float32", crs="EPSG:4326",
@@ -289,7 +293,8 @@ def test_bad_names_and_flipped_grids_are_problems(tmp_path: Path) -> None:
     assert [t.path for t in index.tiles] == ["height:dem/ok.tif"]
     problems = dict(index.problems)
     assert "north-up" in problems["height:dem/south_up.tif"]
-    assert "not allowed" in problems["height:dem/bad./t.tif"]
+    if bad_name:
+        assert "not allowed" in problems["height:dem/bad./t.tif"]
 
 
 def test_damaged_index_is_rebuilt(share: tuple[StorageRoots, HeightConfig], tmp_path: Path) -> None:
