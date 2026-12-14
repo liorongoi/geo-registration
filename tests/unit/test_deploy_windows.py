@@ -3,6 +3,7 @@ would run are recorded, not run."""
 
 from __future__ import annotations
 
+import json
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -14,9 +15,11 @@ from georeg.cli import build_parser
 from georeg.deploy.windows import (
     COORDINATOR,
     DEFAULT_ACCOUNT,
+    FIREWALL_RULE,
     WORKER,
     Layout,
     Options,
+    listed,
     setup,
 )
 from georeg.jobs.postgres import read_password
@@ -98,10 +101,65 @@ def test_running_it_again_keeps_the_database_and_its_password(layout: Layout) ->
     _setup(layout, Options(port=8080, basemap=False), run, _refuse)
     assert read_password(layout.password_file) == first
     assert not any(c[0].endswith("initdb.exe") for c in run.calls)
-    assert "*S-1-5-20:(OI)(CI)M" in run.calls[-1]  # Network Service, by its SID
+    icacls = [c for c in run.calls if c[0] == "icacls"]
+    assert "*S-1-5-20:(OI)(CI)M" in icacls[-1]  # Network Service, by its SID
     args = _arguments(layout.services / f"{COORDINATOR}.xml")
     assert "--port 8080" in args
     assert "--no-basemap" in args
+
+
+AD = {"url": "ldaps://dc.example.test", "domain": "EXAMPLE", "base_dn": "DC=example,DC=test",
+      "users_group": "CN=georeg-users,DC=example,DC=test",
+      "admins_group": "CN=georeg-admins,DC=example,DC=test"}  # fmt: skip
+
+
+def test_a_coordinator_behind_the_sites_nginx_signs_users_in(layout: Layout) -> None:
+    given = layout.data.parent / "admin-only" / "ad.json"
+    given.parent.mkdir(parents=True)
+    given.write_bytes(b"\xef\xbb\xbf" + json.dumps(AD).encode())  # as Notepad saves it
+    options = Options(ad_config=given, public_hosts=("georeg.example.test",),
+                      proxies=("10.0.0.5", "10.1.0.0/24"))  # fmt: skip
+    run = Recorder()
+    (xml,) = _setup(layout, options, run, _refuse)
+    assert json.loads(layout.ad_config.read_text(encoding="utf-8-sig")) == AD
+    args = _arguments(xml)
+    assert args.startswith("-I -m georeg.cli serve --host 0.0.0.0 --port 8000")
+    assert f"--admin-password-file {layout.admin_hash}" in args
+    assert f"--ad-config {layout.ad_config}" in args
+    assert "--public-host georeg.example.test" in args
+    assert "--trusted-proxy 10.0.0.5 --trusted-proxy 10.1.0.0/24" in args
+    rule = next(
+        c for c in run.calls if c[:5] == ["netsh", "advfirewall", "firewall", "add", "rule"]
+    )
+    assert "localport=8000" in rule
+    assert "remoteip=10.0.0.5,10.1.0.0/24" in rule  # the NGINX servers alone
+
+    run = Recorder()  # again without proxies: this machine only, no rule; AD kept
+    args = _arguments(_setup(layout, Options(), run, _refuse)[0])
+    assert "--host 127.0.0.1" in args
+    assert "--ad-config" in args
+    assert not any("add" in c for c in run.calls if c[0] == "netsh")
+
+
+def test_without_sign_in_the_coordinator_stays_on_this_machine(layout: Layout) -> None:
+    with pytest.raises(ValueError, match="need sign-in"):
+        _setup(layout, Options(proxies=("10.0.0.5",)), Recorder(), _refuse)
+    args = _arguments(_setup(layout, Options(), Recorder(), _refuse)[0])
+    assert "--host 127.0.0.1" in args
+    assert "--admin-password-file" not in args
+    layout.admin_hash.write_text("scrypt$...\n")  # georeg admin-password, run by an admin
+    args = _arguments(_setup(layout, Options(), Recorder(), _refuse)[0])
+    assert f"--admin-password-file {layout.admin_hash}" in args
+    assert "--ad-config" not in args
+
+
+def test_wrong_ad_settings_are_refused(layout: Layout) -> None:
+    given = layout.data.parent / "ad.json"
+    given.parent.mkdir(parents=True)
+    given.write_text(json.dumps({"url": "ldap://dc.example.test"}))
+    with pytest.raises(ValueError, match=r"ad\.json"):
+        _setup(layout, Options(ad_config=given), Recorder(), _refuse)
+    assert not layout.ad_config.exists()
 
 
 def test_a_worker_uses_the_coordinators_database(layout: Layout) -> None:
@@ -133,6 +191,8 @@ def test_a_worker_uses_the_coordinators_database(layout: Layout) -> None:
         ({"roots": ("w=C:\\a", "w=C:\\b")}, "twice"),
         ({"role": "worker", "dsn": "not-a-dsn"}, "user@host"),
         ({"port": 0}, "ports"),
+        ({"proxies": ("nginx.example.test",)}, "address or a network"),
+        ({"public_hosts": ("https://georeg.example.test",)}, "host name"),
     ],
 )
 def test_bad_choices_are_refused(kwargs: dict[str, object], match: str) -> None:
@@ -219,3 +279,15 @@ def test_a_closed_data_folder_is_checked_only_at_the_top(layout: Layout) -> None
     setup(layout, Options(), again, _refuse, foreign)
     assert seen[1] == [layout.data, layout.data / ".closed"]
     assert not any("/reset" in c or "/setowner" in c for c in again.calls)
+
+
+def test_none_clears_a_choice_the_last_install_made() -> None:
+    assert listed("10.0.0.5; 10.1.0.0/24;") == ("10.0.0.5", "10.1.0.0/24")
+    assert listed("none;") == ()
+    assert listed(" NONE ") == ()
+    assert listed(";") == ()
+
+
+def test_the_msi_removes_the_rule_setup_adds() -> None:
+    wxs = Path(__file__).parents[2] / "packaging" / "windows" / "georeg.wxs"
+    assert f"name={FIREWALL_RULE}" in wxs.read_text(encoding="utf-8")

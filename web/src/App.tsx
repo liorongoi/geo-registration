@@ -9,6 +9,7 @@ import { PointEditor, type Spot } from "./components/PointEditor";
 import { PointsStep } from "./components/PointsStep";
 import type { EditPoint } from "./points";
 import { Queue } from "./components/Queue";
+import { Questions } from "./components/Questions";
 import { ReviewView } from "./components/ReviewView";
 import { t } from "./i18n";
 import { emptyDraft, type Draft } from "./mission";
@@ -225,7 +226,13 @@ export function App({ user = null, onSignOut }: Props) {
           )}
         </section>
         <section className="pane" aria-label={t("queue.title")}>
-          <Queue jobs={jobs} first={first} feed={feed} onReview={openReview} />
+          <Queue
+            jobs={jobs}
+            first={first}
+            feed={feed}
+            onReview={openReview}
+            inbox={<Questions jobs={jobs} owner={draft.owner} signedIn={user !== null} />}
+          />
         </section>
       </main>
     </div>

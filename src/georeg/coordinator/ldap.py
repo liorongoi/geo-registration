@@ -47,7 +47,7 @@ class LdapSettings:
     def read(cls, path: Path) -> LdapSettings:
         """From the deployment's JSON file. ValueError naming the file when it is wrong."""
         try:
-            raw: Any = json.loads(path.read_text(encoding="utf-8"))
+            raw: Any = json.loads(path.read_text(encoding="utf-8-sig"))
             s = cls(url=str(raw["url"]), domain=str(raw["domain"]), base_dn=str(raw["base_dn"]),
                     users_group=str(raw["users_group"]),
                     admins_group=str(raw["admins_group"]),

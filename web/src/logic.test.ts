@@ -4,6 +4,7 @@ import { t } from "./i18n";
 import en from "./i18n/en.json";
 import { areaName, base, emptyDraft, missing, parent, toMission, type Draft } from "./mission";
 import { actions } from "./components/Queue";
+import { askingKey, evidenceRows } from "./components/Questions";
 import { overlaps, readAoiFile, size as aoiSize } from "./aoi";
 import {
   blockers,
@@ -385,5 +386,30 @@ describe("the before/after review", () => {
         imageTiles("o:c.tif", "o:c.RPB", { dem: [], geoid: "g:x.tif" }, "in:a.tif").split("?")[1],
       ).get("whole"),
     ).toBe("in:a.tif");
+  });
+});
+
+describe("questions", () => {
+  it("shows JSON evidence as pairs and anything else as text", () => {
+    expect(evidenceRows('{"bands": 8, "names": ["a", "b"]}')).toEqual([
+      ["bands", "8"],
+      ["names", '["a","b"]'],
+    ]);
+    expect(evidenceRows("the metadata names no bands")).toBe("the metadata names no bands");
+    expect(evidenceRows("[1, 2]")).toBe("[1, 2]");
+    expect(evidenceRows("")).toEqual([]);
+  });
+
+  it("fetches again only when an image starts or stops waiting for an answer", () => {
+    const job = (state: "running" | "needs-input") =>
+      ({ job_id: "j", images: [{ name: "a", state }] }) as unknown as Parameters<
+        typeof askingKey
+      >[0][0];
+    expect(askingKey([job("running")])).toBe("");
+    expect(askingKey([job("needs-input")])).toBe("j/a");
+  });
+
+  it("lets a waiting image be paused or stopped", () => {
+    expect(actions("needs-input", true)).toEqual(["pause", "stop"]);
   });
 });
