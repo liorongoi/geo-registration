@@ -341,3 +341,23 @@ def test_serve_takes_the_height_share_and_the_allow_list(
     assert seen["allow"] == ("10.20.0.0/16",)
     assert main(["serve", *root, "--height", str(config)]) == 1  # no cache folder
     assert main(["serve", *root, "--mcp-allow", "not-a-network"]) == 1
+
+
+def test_forwarded_addresses_are_checked_against_the_allow_list() -> None:
+    from georeg.coordinator.mcp_server import _Gate  # noqa: PLC0415
+
+    gate = _Gate(lambda *_: None, Tokens(MemoryTokenStore()), ("10.20.0.0/16",),  # type: ignore[arg-type]
+                 ("192.0.2.10",))  # fmt: skip
+
+    def scope(peer: str, forwarded: str | None = None) -> dict[str, Any]:
+        headers = [] if forwarded is None else [(b"x-forwarded-for", forwarded.encode())]
+        return {"type": "http", "client": (peer, 1), "headers": headers}
+
+    assert gate.allowed(scope("127.0.0.1"))  # this machine
+    assert gate.allowed(scope("10.20.1.1"))
+    assert not gate.allowed(scope("198.51.100.7"))
+    assert gate.allowed(scope("192.0.2.10", "198.51.100.7, 10.20.5.5"))  # via NGINX
+    assert not gate.allowed(scope("192.0.2.10", "10.20.5.5, 198.51.100.7"))
+    assert not gate.allowed(scope("192.0.2.10", "127.0.0.1"))  # a claim, not this machine
+    assert not gate.allowed(scope("127.0.0.1", "198.51.100.7"))  # a local NGINX
+    assert not gate.allowed(scope("198.51.100.7", "10.20.5.5"))  # not a proxy: not trusted

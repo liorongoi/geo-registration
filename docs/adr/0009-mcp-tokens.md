@@ -22,7 +22,9 @@ app issues its own tokens to users signed in through AD.
   tokens.
 - `/mcp` answers only addresses on the admin's allow-list (`--mcp-allow`) and this
   machine (FR-MCP-003). Behind the site's NGINX, the address NGINX saw
-  (`X-Forwarded-For`) is the one checked.
+  (`X-Forwarded-For`, its last entry) is the one checked, against the allow-list only.
+  NGINX must set it itself (`proxy_set_header X-Forwarded-For
+  $proxy_add_x_forwarded_for;`), so a caller cannot choose it.
 - The MCP Python SDK (`mcp`, MIT) serves the endpoint statelessly, with JSON answers.
 
 ## Consequences

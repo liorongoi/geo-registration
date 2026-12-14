@@ -457,23 +457,22 @@ class _Gate:
             return address.ipv4_mapped
         return address
 
-    def client(self, scope: Scope) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-        """The caller's address: the connection's, or, from one of the site's NGINX
-        servers or from this machine (an NGINX beside the API), the last one that NGINX
-        saw (its X-Forwarded-For)."""
+    def allowed(self, scope: Scope) -> bool:
+        """Whether the caller may connect: this machine itself, or an address in the
+        allow-list. From one of the site's NGINX servers or from this machine (an NGINX
+        beside the API), the caller is the last address that NGINX saw (its
+        X-Forwarded-For), and only the allow-list admits it: a forwarded loopback
+        address is a claim, not this machine."""
         peer = scope.get("client")
         address = None if peer is None else self._address(peer[0])
-        if address is not None and (address.is_loopback
-                                    or any(address in p for p in self.proxies)):  # fmt: skip
+        if address is None:
+            return False
+        if address.is_loopback or any(address in p for p in self.proxies):
             forwarded = Headers(scope=scope).get("x-forwarded-for")
             if forwarded:
-                return self._address(forwarded.split(",")[-1])
-        return address
-
-    def allowed(self, scope: Scope) -> bool:
-        address = self.client(scope)
-        return address is not None and (address.is_loopback
-                                        or any(address in n for n in self.allow))  # fmt: skip
+                caller = self._address(forwarded.split(",")[-1])
+                return caller is not None and any(caller in n for n in self.allow)
+        return address.is_loopback or any(address in n for n in self.allow)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
