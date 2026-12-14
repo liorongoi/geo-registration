@@ -426,13 +426,13 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
             else MemoryAuditLog()
         )
     worker_tokens = WorkerTokens(worker_store)
-    rpc = None if args.worker_port is None else _serve_workers(args, orchestrator, worker_tokens,
-                                                                audit)  # fmt: skip
-    stop = None
-    if args.workers is not None:  # the engine loads into this process
-        resources = args.workers or _local_resources()
-        stop, _ = _start_workers(orchestrator, roots, resources, socket.gethostname(), audit)
+    rpc = stop = None
     try:
+        if args.worker_port is not None:
+            rpc = _serve_workers(args, orchestrator, worker_tokens, audit)
+        if args.workers is not None:  # the engine loads into this process
+            resources = args.workers or _local_resources()
+            stop, _ = _start_workers(orchestrator, roots, resources, socket.gethostname(), audit)
         serve(orchestrator, args.host, args.port, roots, settings=settings, library=library,
               audit=audit, basemaps=not args.no_basemap, aois=aois,
               access=access, connections=connections, watch=watch, tokens=tokens,

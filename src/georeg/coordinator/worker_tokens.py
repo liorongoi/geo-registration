@@ -40,7 +40,7 @@ MAX_TOKENS: Final = 1000
 #: within this time.
 CHECK_CACHE_S: Final = 30.0
 #: A machine's name, as workers are named after it (``<machine>/gpu``, ``<machine>/cpu``).
-MACHINE = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$"
+MACHINE = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$"  # pydantic's pattern; checked with fullmatch
 _MACHINE: Final = re.compile(MACHINE)
 
 
@@ -163,7 +163,7 @@ class WorkerTokens:
 
     def issue(self, machine: str, by: str) -> tuple[str, WorkerToken]:
         """A new token for ``machine``: the secret (shown once) and what is kept."""
-        if not _MACHINE.match(machine):
+        if not _MACHINE.fullmatch(machine):
             raise ValueError(f"not a machine name: {machine!r}")
         secret = PREFIX + secrets.token_urlsafe(32)
         token = WorkerToken(uuid.uuid4().hex, _digest(secret), machine, by, time.time())
@@ -172,9 +172,10 @@ class WorkerTokens:
 
     def remove(self, token_id: str) -> bool:
         """Remove a token; its workers are refused within :data:`CHECK_CACHE_S` seconds."""
-        with self._lock:
+        removed = self.store.remove(token_id)
+        with self._lock:  # after the removal: a check meanwhile must not keep it
             self._checked.clear()
-        return self.store.remove(token_id)
+        return removed
 
     def check(self, secret: str | None) -> WorkerToken | None:
         """The token ``secret`` is; None for any other string."""

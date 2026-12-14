@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from georeg import cli
-from georeg.audit import MemoryAuditLog
+from georeg.audit import FileAuditLog, MemoryAuditLog
 from georeg.coordinator import api
 from georeg.coordinator.worker_tokens import MemoryWorkerTokenStore, WorkerTokens
 from georeg.jobs import (
@@ -37,6 +37,7 @@ from georeg.jobs.remote import (
     WorkerService,
     read_token,
     serve_workers,
+    system_cas,
 )
 
 GPU, CPU = Resource.GPU, Resource.CPU
@@ -206,14 +207,69 @@ def test_the_queues_refusals_keep_their_kind(site: Site) -> None:
         remote.claim("vm-01/gpu", Resource.GPU_PREFERRED)
 
 
-def test_a_malformed_request_is_refused_in_words(site: Site) -> None:
+def test_a_malformed_request_is_refused_and_never_fails_an_image(site: Site) -> None:
     remote = site.client("vm-01")
-    with pytest.raises(ValueError, match="not a lease"):
+    # RemoteError, not ValueError: a worker of another version gets its task tried again.
+    with pytest.raises(RemoteError, match="not a lease"):
         remote._call("Complete", {"lease": {"task_id": "x"}})
-    with pytest.raises(ValueError, match="malformed"):
+    with pytest.raises(RemoteError, match="malformed"):
         remote._call("Claim", {"resource": "gpu"})
-    with pytest.raises(ValueError, match="worker/gpu or worker/cpu"):
-        remote._call("Record", {"actor": "dana", "action": "job.delete"})
+    with pytest.raises(RemoteError, match="JSON object"):
+        remote._call("Claim", [])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("entry", "message"),
+    [({"actor": "dana", "action": "task.failed"}, "worker/gpu or worker/cpu"),
+     ({"actor": "worker/gpu", "action": "worker.token.removed"}, "does not record"),
+     ({"actor": "worker/gpu", "action": "task.failed", "subject": "x"}, "JSON objects"),
+     ({"actor": "worker/gpu", "action": "task.failed", "duration_ms": "1"}, "milliseconds")],
+)  # fmt: skip
+def test_a_worker_records_only_its_own_kinds_of_entry(
+    site: Site, entry: dict[str, object], message: str
+) -> None:
+    with pytest.raises(RemoteError, match=message):
+        site.client("vm-01")._call("Record", entry)
+    assert site.audit.entries() == []
+
+
+def test_an_exported_image_anchors_the_coordinators_log(tmp_path: Path) -> None:
+    queue, audit = MemoryOrchestrator(), FileAuditLog(tmp_path / "audit.jsonl")
+    audit.record("dana", "job.submit")
+    tokens = WorkerTokens(MemoryWorkerTokenStore())
+    service = WorkerService(queue, lambda s: (t := tokens.check(s)) and t.machine, audit)
+    server, port = serve_workers(service, "127.0.0.1:0", threads=2)
+    try:
+        secret, _ = tokens.issue("vm-01", "root")
+        remote = RemoteQueue(f"http://127.0.0.1:{port}", secret)
+        log = RemoteAuditLog(remote)
+        job = queue.submit(JobSpec("dana", (ImageSpec("a", (StageSpec("x", CPU),)),)))
+        assert log.anchor(f"job {job} a") is None  # no task of it held
+        assert remote.claim("vm-01/cpu", CPU) is not None
+        head = log.anchor(f"job {job} a")
+        assert head is not None
+        assert audit.anchors() == {head: f"job {job} a"}
+    finally:
+        server.stop(None)
+
+
+def test_a_renewal_answered_after_the_report_does_not_bring_the_task_back(site: Site) -> None:
+    job = site.job()
+    remote = site.client("vm-01")
+    lease = remote.claim("vm-01/gpu", GPU)
+    assert lease is not None
+    renewed = remote.renew(lease, 0.5)
+    remote.complete(renewed)
+    remote._keep(renewed, renewed=True)  # as a late heartbeat reply would
+    assert remote._held == {}
+    with pytest.raises(LeaseLostError, match="holds no task"):
+        remote.payload(job)
+
+
+def test_the_systems_cas_are_trusted(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / "ca.pem").write_bytes(b"-----BEGIN CERTIFICATE-----\nsite\n")
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "ca.pem"))
+    assert system_cas().startswith(b"-----BEGIN CERTIFICATE-----\nsite")  # type: ignore[union-attr]
 
 
 def test_unreachable_coordinator_is_a_connection_error() -> None:

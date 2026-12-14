@@ -29,11 +29,14 @@ are sent to the coordinator's log through the same service, as ``worker/<resourc
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import ipaddress
 import json
 import logging
+import os
 import re
+import ssl
 import threading
 from collections.abc import Callable, Mapping
 from concurrent import futures
@@ -78,12 +81,18 @@ _OPTIONS: Final = [
 #: The kind of a refusal, in the trailing metadata, so the client raises the same error the
 #: queue did.
 _KIND: Final = "georeg-error"
-_ACTOR = re.compile(r"^worker/(gpu|cpu)$")
+_ACTOR = re.compile(r"worker/(gpu|cpu)")
 
 
 class RemoteError(JobError):
-    """The coordinator refused a call for a reason other than the queue's own (a token it
-    does not know, a call the token does not allow)."""
+    """The coordinator refused a call for a reason other than the queue's own: a token it
+    does not know, a call the token does not allow, or a request it cannot read (a worker
+    of another version). Never a reason to fail an image for good: the task is tried
+    again."""
+
+
+class _MalformedError(Exception):
+    """A request the service cannot read: a field missing, of the wrong type, or unknown."""
 
 
 # ------------------------------------------------------------------------------- wire
@@ -98,7 +107,7 @@ def _lease_in(d: Mapping[str, Any]) -> Lease:
         lease = Lease(**d)
         return dataclasses.replace(lease, resource=Resource(lease.resource))
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"not a lease: {exc}") from None
+        raise _MalformedError(f"not a lease: {exc}") from None
 
 
 def _status_out(s: JobStatus) -> dict[str, Any]:
@@ -136,6 +145,10 @@ _ERRORS: Final[tuple[tuple[type[Exception], grpc.StatusCode, str], ...]] = (
     (JobStateError, grpc.StatusCode.FAILED_PRECONDITION, "job-state"),
     (ValueError, grpc.StatusCode.INVALID_ARGUMENT, "invalid"),
 )
+#: What workers record in the audit log; the service keeps nothing else from them.
+WORKER_ACTIONS: Final = frozenset(
+    {"worker.start", "worker.stop", "task.failed", "task.ask", "image.graded", "image.exported"}
+)
 
 
 class WorkerService:
@@ -152,40 +165,45 @@ class WorkerService:
 
     # Each method takes the request's JSON object and the caller's machine.
 
-    def _held(self, machine: str, d: Mapping[str, Any]) -> Lease:
+    def _own(self, machine: str, d: Mapping[str, Any]) -> Lease:
+        """The lease sent, if it names one of ``machine``'s workers. The queue itself checks
+        that this worker holds the task, for this try, when it renews or settles it; and it
+        acts on the task by its id, so the job and image the lease names do not matter."""
         lease = _lease_in(d)
         if not _owns(machine, lease.worker):
-            raise _RefusedError(grpc.StatusCode.PERMISSION_DENIED, "denied",
-                           f"worker {lease.worker!r} is not machine {machine!r}'s")  # fmt: skip
-        return self.queue.check(lease)
+            raise _not_theirs(machine, lease.worker)
+        return lease
+
+    def _held(self, machine: str, d: Mapping[str, Any]) -> Lease:
+        """The task as the queue holds it, if ``machine``'s worker holds it now: for reads
+        and log lines, which name the job, so the job is taken from the queue."""
+        return self.queue.check(self._own(machine, d))
 
     def claim(self, machine: str, r: Mapping[str, Any]) -> object:
         worker, resource = str(r["worker"]), check_worker_resource(r["resource"])
         if not _owns(machine, worker):
-            raise _RefusedError(grpc.StatusCode.PERMISSION_DENIED, "denied",
-                           f"worker {worker!r} is not machine {machine!r}'s")  # fmt: skip
+            raise _not_theirs(machine, worker)
         lease = self.queue.claim(worker, resource)
         return None if lease is None else _lease_out(lease)
 
     def renew(self, machine: str, r: Mapping[str, Any]) -> object:
         p = r.get("progress")
         progress = None if p is None else float(p)
-        lease = self.queue.renew(self._held(machine, r["lease"]), progress, str(r["message"]))
+        lease = self.queue.renew(self._own(machine, r["lease"]), progress, str(r["message"]))
         return _lease_out(lease)
 
     def complete(self, machine: str, r: Mapping[str, Any]) -> object:
-        self.queue.complete(self._held(machine, r["lease"]))
+        self.queue.complete(self._own(machine, r["lease"]))
         return None
 
     def fail(self, machine: str, r: Mapping[str, Any]) -> object:
-        lease = self._held(machine, r["lease"])
-        self.queue.fail(lease, str(r["error"]), retry=bool(r["retry"]))
+        self.queue.fail(self._own(machine, r["lease"]), str(r["error"]), retry=bool(r["retry"]))
         return None
 
     def ask(self, machine: str, r: Mapping[str, Any]) -> object:
         a = r["ask"]
         ask = Ask(**{**a, "options": tuple(a["options"])})
-        return self.queue.ask(self._held(machine, r["lease"]), ask)
+        return self.queue.ask(self._own(machine, r["lease"]), ask)
 
     def answers(self, machine: str, r: Mapping[str, Any]) -> object:
         return self.queue.answers(self._held(machine, r["lease"]).job_id, str(r["image"]))
@@ -201,14 +219,25 @@ class WorkerService:
         return None
 
     def record(self, machine: str, r: Mapping[str, Any]) -> object:
-        actor = str(r["actor"])
-        if not _ACTOR.match(actor):
-            raise ValueError(f"a worker records as worker/gpu or worker/cpu, not {actor!r}")
+        actor, action = str(r["actor"]), str(r["action"])
+        if not _ACTOR.fullmatch(actor):
+            raise _MalformedError(f"a worker records as worker/gpu or worker/cpu, not {actor!r}")
+        if action not in WORKER_ACTIONS:
+            raise _MalformedError(f"a worker does not record {action!r}")
+        subject, detail, ms = r.get("subject") or {}, r.get("detail") or {}, r.get("duration_ms")
+        if not isinstance(subject, dict) or not isinstance(detail, dict):
+            raise _MalformedError("an entry's subject and detail are JSON objects")
+        if ms is not None and not isinstance(ms, int | float):
+            raise _MalformedError("an entry's duration is a number of milliseconds")
         outcome: Outcome = "failed" if r.get("outcome") == "failed" else "ok"
-        detail = {**(r.get("detail") or {}), "machine": machine}
-        self.audit.record(actor, str(r["action"]), outcome, subject=r.get("subject"),
-                          detail=detail, duration_ms=r.get("duration_ms"))  # fmt: skip
+        self.audit.record(actor, action, outcome, subject=subject,
+                          detail={**detail, "machine": machine}, duration_ms=ms)  # fmt: skip
         return None
+
+    def anchor(self, machine: str, r: Mapping[str, Any]) -> object:
+        """The audit log's head, noted for an image of a job the worker holds a task of."""
+        held = self._held(machine, r["lease"])
+        return self.audit.anchor(f"job {held.job_id} {str(r['image'])[:100]}")
 
     def _call(self, method: Callable[[str, Mapping[str, Any]], object],
               request: Any, context: Context) -> object:  # fmt: skip
@@ -224,16 +253,18 @@ class WorkerService:
             )
         try:
             if not isinstance(request, dict):
-                raise ValueError("a request is a JSON object")
+                raise _MalformedError("a request is a JSON object")
             return {"r": method(machine, request)}
         except _RefusedError as exc:
             _abort(context, exc.code, exc.kind, str(exc))
+        except _MalformedError as exc:
+            _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "malformed", str(exc))
         except Exception as exc:
             for kind, code, name in _ERRORS:  # the queue's own errors first
                 if isinstance(exc, kind):
                     _abort(context, code, name, str(exc))
             if isinstance(exc, (KeyError, TypeError)):  # a field missing or of a wrong type
-                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "invalid",
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "malformed",
                        f"a malformed request: {type(exc).__name__}: {exc}")  # fmt: skip
             log.exception("worker call %s failed", method.__name__)
             _abort(
@@ -248,7 +279,7 @@ class WorkerService:
             "Claim": self.claim, "Renew": self.renew, "Complete": self.complete,
             "Fail": self.fail, "Ask": self.ask, "Answers": self.answers,
             "Payload": self.payload, "Status": self.status, "Log": self.log,
-            "Record": self.record,
+            "Record": self.record, "Anchor": self.anchor,
         }  # fmt: skip
 
         def bind(m: Callable[[str, Mapping[str, Any]], object]) -> grpc.RpcMethodHandler[Any, Any]:
@@ -261,6 +292,11 @@ class WorkerService:
         return grpc.method_handlers_generic_handler(
             SERVICE, {name: bind(m) for name, m in methods.items()}
         )
+
+
+def _not_theirs(machine: str, worker: str) -> _RefusedError:
+    return _RefusedError(grpc.StatusCode.PERMISSION_DENIED, "denied",
+                         f"worker {worker!r} is not machine {machine!r}'s")  # fmt: skip
 
 
 def _owns(machine: str, worker: str) -> bool:
@@ -320,6 +356,24 @@ def _target(url: str) -> tuple[str, bool]:
     return f"{host}:{parts.port or (443 if tls else 80)}", tls
 
 
+def system_cas() -> bytes | None:
+    """This machine's trusted CA certificates (PEM), where a site installs its own CA:
+    the OpenSSL bundle (``SSL_CERT_FILE`` or the system's) and, on Windows, the system
+    store. gRPC would otherwise trust only the public CAs it ships with. None: none found
+    (gRPC's own are used)."""
+    pem = b""
+    paths = ssl.get_default_verify_paths()
+    for f in (os.environ.get("SSL_CERT_FILE"), paths.cafile, paths.openssl_cafile):
+        if f and Path(f).is_file():
+            with contextlib.suppress(OSError):
+                pem = Path(f).read_bytes()
+                break
+    ctx = ssl.create_default_context()  # loads the Windows store on Windows
+    for der in ctx.get_ca_certs(binary_form=True):
+        pem += ssl.DER_cert_to_PEM_cert(der).encode()
+    return pem or None
+
+
 def _loopback(host: str) -> bool:
     if host == "localhost":
         return True
@@ -331,8 +385,8 @@ def _loopback(host: str) -> bool:
 
 class RemoteQueue:
     """A :class:`~georeg.jobs.orchestrator.WorkerQueue` on the coordinator at ``url``,
-    reached with the worker ``token``; ``ca`` is the PEM of the site's CA when the system's
-    trust store does not hold it.
+    reached with the worker ``token``; ``ca`` is the PEM of the site's CA when this
+    machine's trust store (:func:`system_cas`) does not hold it.
 
     The client remembers the tasks it holds, so that a handler's reads of its job (the
     payload, answers, status) and its log lines are sent with the lease that allows them."""
@@ -340,7 +394,7 @@ class RemoteQueue:
     def __init__(self, url: str, token: str, *, ca: bytes | None = None) -> None:
         target, tls = _target(url)
         if tls:
-            creds = grpc.ssl_channel_credentials(root_certificates=ca)
+            creds = grpc.ssl_channel_credentials(root_certificates=ca or system_cas())
             self._channel = grpc.secure_channel(target, creds, options=_OPTIONS)
         else:
             self._channel = grpc.insecure_channel(target, options=_OPTIONS)
@@ -362,9 +416,12 @@ class RemoteQueue:
             raise RemoteError(f"the coordinator answered {method} with no result")
         return reply["r"]
 
-    def _keep(self, lease: Lease) -> Lease:
+    def _keep(self, lease: Lease, *, renewed: bool = False) -> Lease:
+        """Note ``lease`` as held; a renewal only while its task still is (a renewal
+        answered after the task was reported must not bring it back)."""
         with self._lock:
-            self._held[lease.task_id] = lease
+            if not renewed or lease.task_id in self._held:
+                self._held[lease.task_id] = lease
         return lease
 
     def _drop(self, lease: Lease) -> None:
@@ -373,7 +430,8 @@ class RemoteQueue:
 
     def _for_job(self, job_id: str) -> dict[str, Any]:
         with self._lock:
-            lease = next((x for x in self._held.values() if x.job_id == job_id), None)
+            held = [x for x in self._held.values() if x.job_id == job_id]
+        lease = max(held, key=lambda x: x.expires_at, default=None)  # the freshest
         if lease is None:
             raise LeaseLostError(f"this worker holds no task of job {job_id}")
         return _lease_out(lease)
@@ -389,7 +447,7 @@ class RemoteQueue:
         except LeaseLostError:
             self._drop(lease)
             raise
-        return self._keep(_lease_in(got))
+        return self._keep(_lease_in(got), renewed=True)
 
     def _settle(self, method: str, lease: Lease, **more: object) -> Any:
         try:
@@ -446,6 +504,18 @@ class RemoteAuditLog(AuditLog):
                                          "duration_ms": duration_ms})  # fmt: skip
         except Exception:
             log.warning("audit entry %s not sent to the coordinator", action, exc_info=True)
+
+    def anchor(self, where: str) -> str | None:
+        """The coordinator's log head, noted there for ``where`` (``job <id> <image>``,
+        for an image of a task this worker holds); None when it cannot be had."""
+        job_id, _, image = where.removeprefix("job ").partition(" ")
+        try:
+            head = self._queue._call("Anchor", {"lease": self._queue._for_job(job_id),
+                                                "image": image})  # fmt: skip
+        except Exception:
+            log.warning("audit head not anchored at the coordinator", exc_info=True)
+            return None
+        return head if isinstance(head, str) else None
 
 
 def _error(exc: grpc.RpcError) -> Exception:

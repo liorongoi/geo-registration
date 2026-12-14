@@ -253,3 +253,39 @@ def export_provisional(ctx: BenchContext) -> Workload:
         return n
 
     return Workload(run, items=n, unit="images", close=tmp.cleanup, params={"images": n})
+
+
+@register(
+    "jobs.remote_claim_complete",
+    "A worker on another machine: claim, renew and complete one 10-image job's tasks "
+    "through the coordinator's gRPC service (Phase 5), with the queue in memory.",
+)
+def remote_claim_complete(ctx: BenchContext) -> Workload:
+    from georeg.audit import NullAuditLog  # noqa: PLC0415
+    from georeg.jobs.remote import RemoteQueue, WorkerService, serve_workers  # noqa: PLC0415
+
+    images, tiles = (2, 8) if ctx.quick else (10, 40)
+    [spec] = full_load(1, images, tiles)
+    tasks = images * (tiles + 2)
+    q = MemoryOrchestrator()
+    server, port = serve_workers(WorkerService(q, lambda t: t, NullAuditLog()), "127.0.0.1:0",
+                                 threads=4)  # fmt: skip
+    remote = RemoteQueue(f"http://127.0.0.1:{port}", "bench")
+
+    def run() -> object:
+        job_id = q.submit(spec)
+        done = 0
+        while done < tasks:
+            for resource in (Resource.CPU, Resource.GPU):
+                while (lease := remote.claim("bench", resource)) is not None:
+                    remote.complete(remote.renew(lease, 0.5))
+                    done += 1
+        q.delete(job_id)
+        return done
+
+    def close() -> None:
+        remote.close()
+        server.stop(None)
+
+    return Workload(run, items=tasks / 1e3, unit="ktasks", close=close,
+                    params={"images": images, "tiles": tiles})  # fmt: skip
