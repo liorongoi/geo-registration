@@ -46,14 +46,16 @@ from georeg.jobs import (
     Worker,
     registration,
 )
+from georeg.jobs import joint as joint_mod
 from georeg.jobs import mission as mission_mod
 from georeg.jobs.mission import ADJUST, EXPORT, REGISTER, Mission
 from georeg.jobs.model import Lease
 from georeg.jobs.registration import MissionTasks, _device, bands_question, native_rpc
 from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
+from georeg.pairs import PairTies
 from georeg.parsers.rpc import RpcFormatError, open_image, read_rpc, rpc_to_text
 from georeg.parsers.rpc_write import RpcFormat, rpc_to_rpb
-from georeg.pipeline import RegisterParams
+from georeg.pipeline import RegisterParams, TiePoints
 from georeg.qa.grade import NOT_CHECKED, Grade
 from georeg.qa.metrics import CE90_PER_SIGMA, LE90_PER_SIGMA
 from georeg.settings import MemorySettings, Settings, SettingsStore
@@ -663,7 +665,6 @@ def test_a_joint_correction_that_grades_worse_leaves_the_own_fit(
 def test_the_block_takes_finished_images_graded_a_to_c(tmp_path: Path) -> None:
     """An image whose register did not finish, or that graded D or F, stays out."""
     from georeg.jobs.joint import OWN_REPORT, clear_member, keep_member, members  # noqa: PLC0415
-    from georeg.pipeline import TiePoints  # noqa: PLC0415
 
     tp = TiePoints(*(np.arange(3.0) for _ in range(8)))
     for name, grade in (("a", "A"), ("b", "D"), ("c", None), ("d", "C")):
@@ -675,8 +676,13 @@ def test_the_block_takes_finished_images_graded_a_to_c(tmp_path: Path) -> None:
     assert [b.name for b in block] == ["a", "d"]
     assert block[0].prior_px == pytest.approx(10.0 / CE90_PER_SIGMA)
     assert block[0].height_sigma_m == pytest.approx(4.0 / LE90_PER_SIGMA)
+    joint_mod.leave_pair(tmp_path / "a", "d")
     clear_member(tmp_path / "a")
     assert [b.name for b in members({n: tmp_path / n for n in "ad"})] == ["d"]
+    assert joint_mod.left_to(tmp_path / "a", "d")  # a retry keeps it left until it gets there
+    ties = PairTies(*(np.zeros(3) for _ in dataclasses.fields(PairTies)))
+    joint_mod.keep_pair(tmp_path / "a", "d", ties)
+    assert not joint_mod.left_to(tmp_path / "a", "d")  # matched it itself
 
 
 @pytest.mark.parametrize("n", [1, 2, 3, 4, 7, 50])
@@ -989,6 +995,60 @@ def test_a_joint_pair_waits_for_the_partners_band_answer(roots: StorageRoots, sh
     adj = json.loads((out / "eo" / "eo_qa.json").read_text())["adjustment"]
     assert (adj["mode"], adj["images"]) == ("joint", 2)
     assert adj["tie_points"] > 100  # the pair four matched for it
+
+
+def test_a_joint_pair_waits_again_for_an_unusable_band_answer(
+    roots: StorageRoots, share: Path
+) -> None:
+    """The image that matches the pair is tried again after the partner's answer, which
+    cannot be used (no band 7): the pair is left to the partner again, not lost, and
+    matched once the user gives an answer it can use."""
+    _four_bands(share)
+    q = MemoryOrchestrator()
+    roots.folder("outputs").mkdir(exist_ok=True)
+    images = [{"path": "inputs:eo.tif"}, {"path": "inputs:four.tif"}]
+    m = Mission.model_validate(_mission(images=images, route="cpu", matcher="sift"))
+    job_id = q.submit(m.job_spec())
+    tasks = MissionTasks(q, roots)
+    _run(q, tasks)
+    q.answer(job_id, q.questions(job_id)[0].id, "7", "lior")
+    retry = Lease("t", job_id, "eo", 0, REGISTER, 0, Resource.CPU, "w", 0.0, 2, 60.0)
+    tasks.register(TaskContext(retry, Resource.CPU))
+    _run(q, tasks)
+    (again,) = q.questions(job_id)
+    events = q.status(job_id).events
+    assert not [e for e in events if "no tie points with four" in e]
+    assert sum("eo: the tie points with four wait" in e for e in events) == 2
+    q.answer(job_id, again.id, "1", "lior")
+    _run(q, tasks)
+    assert [i.state for i in q.status(job_id).images] == [ImageState.SUCCEEDED] * 2
+    out = roots.resolve("outputs:runs") / job_id
+    adj = json.loads((out / "eo" / "eo_qa.json").read_text())["adjustment"]
+    assert (adj["mode"], adj["images"]) == ("joint", 2)
+    assert adj["tie_points"] > 100
+
+
+def test_a_pair_both_images_hold_counts_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """After a register task is tried again, both images of a pair can hold its tie points:
+    the block takes them once."""
+    taken: list[tuple[int, int, PairTies]] = []
+
+    def capture(pairs: list[tuple[int, int, PairTies]], sigma: float) -> None:
+        taken.extend(pairs)
+        raise _TakenError
+
+    monkeypatch.setattr(joint_mod, "block_ties", capture)
+    ties = PairTies(*(np.zeros(3) for _ in dataclasses.fields(PairTies)))
+    none = TiePoints.empty()
+    a, b = (joint_mod.Member(n, None, none, 0, False, 1.0, 1.0, {o: ties})  # type: ignore[arg-type]
+            for n, o in (("a", "b"), ("b", "a")))  # fmt: skip
+    with pytest.raises(_TakenError):
+        joint_mod.solve([a, b], huber_px=1.0)
+    assert [(i, j) for i, j, _ in taken] == [(0, 1)]
+
+
+class _TakenError(Exception):
+    pass
 
 
 def test_a_job_without_a_mission_fails_for_good(roots: StorageRoots) -> None:

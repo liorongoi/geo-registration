@@ -40,11 +40,15 @@ if sys.platform != "win32":  # pragma: no branch (Windows has no fork)
     os.register_at_fork(after_in_child=_reset_lock_in_child)
 
 
-def _workqueue() -> bool:
+def _workqueue() -> bool | None:
+    """Whether the threading layer is workqueue (never with NUMBA_DISABLE_JIT); None while
+    no layer is loaded yet (a launch that started no threads), so a later launch decides."""
+    if numba.config.DISABLE_JIT:  # type: ignore[attr-defined]
+        return False
     try:
         return bool(threading_layer() == "workqueue")  # type: ignore[no-untyped-call]
-    except ValueError:  # no parallel launch happened (NUMBA_DISABLE_JIT)
-        return False
+    except ValueError:
+        return None
 
 
 def JIT(kernel: Callable[..., Any]) -> Callable[..., Any]:  # noqa: N802 (a decorator's name)
