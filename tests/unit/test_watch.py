@@ -284,7 +284,7 @@ def test_a_pause_during_a_scan_is_kept_and_stops_it(tmp_path: Path) -> None:
     h.scan()
     known = h.store.known
 
-    def pause_then_known(*args: Any) -> bool:
+    def pause_then_known(*args: Any) -> set[tuple[str, int, int]]:
         now = h.store.folder(h.folder.id)
         assert now is not None
         h.store.change_folder(replace(now, state="paused"))

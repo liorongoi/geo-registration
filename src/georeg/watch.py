@@ -27,9 +27,10 @@ import os
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -52,6 +53,7 @@ _CHUNK: Final = 8 << 20
 Mode = Literal["automatic", "manual"]
 State = Literal["watching", "paused", "stopped"]
 ProductState = Literal["ready", "submitted", "failed", "duplicate"]
+Files = tuple[tuple[str, int, int], ...]  # (name, size, mtime) of a folder's files
 NoticeEvent = Literal["arrived", "duplicate", "failed", "queued", "finished"]
 #: Mission fields the folder fills in itself, so a profile may not hold them.
 _FILLED: Final = frozenset({"owner", "images"})
@@ -173,8 +175,12 @@ class WatchStore(Protocol):
         """The product first taken with this checksum, in any folder (not a duplicate)."""
         ...
 
-    def known(self, fid: str, path: str, size: int, mtime_ns: int) -> bool:
-        """Whether the folder already recorded this file as it is now."""
+    def known(self, fid: str) -> set[tuple[str, int, int]]:
+        """The files (path, size, mtime) the folder has recorded as products."""
+        ...
+
+    def counts(self, fid: str) -> dict[str, int]:
+        """How many of the folder's products are in each state."""
         ...
 
 
@@ -261,10 +267,14 @@ class MemoryWatchStore:
                      if p.sha256 == sha256 and p.state != "duplicate"]  # fmt: skip
         return min(first, key=lambda p: p.found_at, default=None)
 
-    def known(self, fid: str, path: str, size: int, mtime_ns: int) -> bool:
+    def known(self, fid: str) -> set[tuple[str, int, int]]:
         with self._lock:
-            return any(p.folder_id == fid and (p.path, p.size, p.mtime_ns) == (path, size, mtime_ns)
-                       for p in self._products.values())  # fmt: skip
+            return {(p.path, p.size, p.mtime_ns) for p in self._products.values()
+                    if p.folder_id == fid}  # fmt: skip
+
+    def counts(self, fid: str) -> dict[str, int]:
+        with self._lock:
+            return dict(Counter(p.state for p in self._products.values() if p.folder_id == fid))
 
     def close(self) -> None:
         pass
@@ -354,11 +364,15 @@ class PostgresWatchStore:
         )  # fmt: skip
         return _product_of(rows[0][0]) if rows else None
 
-    def known(self, fid: str, path: str, size: int, mtime_ns: int) -> bool:
-        return bool(self._p.run(
-            "SELECT 1 FROM {t} WHERE folder_id = :f AND path = :p AND size = :s "
-            "AND mtime_ns = :m LIMIT 1", read=True, f=fid, p=path, s=size, m=mtime_ns,
-        ))  # fmt: skip
+    def known(self, fid: str) -> set[tuple[str, int, int]]:
+        rows = self._p.run("SELECT path, size, mtime_ns FROM {t} WHERE folder_id = :f",
+                           read=True, f=fid)  # fmt: skip
+        return {(p, int(s), int(m)) for p, s, m in rows}
+
+    def counts(self, fid: str) -> dict[str, int]:
+        rows = self._p.run("SELECT state, count(*) FROM {t} WHERE folder_id = :f GROUP BY state",
+                           read=True, f=fid)  # fmt: skip
+        return {st: int(n) for st, n in rows}
 
     def close(self) -> None:
         self._f.close()
@@ -366,13 +380,13 @@ class PostgresWatchStore:
 
 
 def _folder_json(f: WatchFolder) -> dict[str, Any]:
-    return {**f.view(), "spec": f.spec.model_dump()}
+    return {k: getattr(f, k) for k in f.__slots__} | {"spec": f.spec.model_dump()}
 
 
 def _folder_of(body: Any) -> WatchFolder:
     b = json.loads(body) if isinstance(body, str) else body
-    return WatchFolder(b["id"], b["owner"], WatchFolderIn.model_validate(b["spec"]), b["state"],
-                       b["created_at"], b["scanned_at"], b["files"], b["error"])  # fmt: skip
+    # Checked when it was written: read back without checking the profile again.
+    return WatchFolder(**{**b, "spec": WatchFolderIn.model_construct(**b["spec"])})
 
 
 def _product_of(body: Any) -> Product:
@@ -388,7 +402,8 @@ _PRODUCTS = (
     "state text NOT NULL, found_at double precision NOT NULL, body jsonb NOT NULL)",
     "CREATE INDEX IF NOT EXISTS watch_products_folder ON {t} (folder_id, path)",
     "CREATE INDEX IF NOT EXISTS watch_products_sha256 ON {t} (sha256)",
-    "CREATE INDEX IF NOT EXISTS watch_products_state ON {t} (state)",
+    "CREATE INDEX IF NOT EXISTS watch_products_following ON {t} (id) "
+    "WHERE state = 'submitted' AND (body->>'finished_at') IS NULL",
 )
 _LOCK = "SELECT pg_advisory_xact_lock(7310, hashtext(:k))"  # a class of its own
 _NAMED = (
@@ -404,36 +419,42 @@ _NAMED = (
 class Listing:
     """One scan of a folder: each subfolder's files (name, size, mtime) and the images."""
 
-    dirs: dict[str, tuple[tuple[str, int, int], ...]]  # relative folder: its files
-    images: tuple[tuple[str, str], ...]  # (relative folder, file name)
+    dirs: dict[str, Files]  # relative folder: its files
+    images: tuple[tuple[str, str, int, int], ...]  # (relative folder, name, size, mtime)
     files: int
     cut: bool
 
 
 def list_tree(base: Path) -> Listing:
     """Every file under ``base`` (hidden names and links to folders left out)."""
-    dirs: dict[str, tuple[tuple[str, int, int], ...]] = {}
-    images: list[tuple[str, str]] = []
+    dirs: dict[str, Files] = {}
+    images: list[tuple[str, str, int, int]] = []
     count = 0
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
-        rel = Path(dirpath).relative_to(base).as_posix()
-        entries = []
-        for name in sorted(filenames):
-            if name.startswith("."):
-                continue
-            try:
-                st = os.stat(os.path.join(dirpath, name))
-            except OSError:  # gone since the listing
-                continue
-            entries.append((name, st.st_size, st.st_mtime_ns))
-            if name.lower().endswith(IMAGE_SUFFIXES):
-                images.append((rel, name))
-            count += 1
-            if count >= MAX_FILES:
-                dirs[rel] = tuple(entries)
-                return Listing(dirs, tuple(images), count, cut=True)
+    todo = [(base, ".")]
+    while todo:
+        folder, rel = todo.pop()
+        entries: list[tuple[str, int, int]] = []
+        subs: list[tuple[Path, str]] = []
+        with os.scandir(folder) as it:
+            for e in sorted(it, key=lambda e: e.name):
+                if e.name.startswith("."):
+                    continue
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        subs.append((Path(e.path), e.name if rel == "." else f"{rel}/{e.name}"))
+                        continue
+                    st = e.stat()  # a link to a file is the file
+                except OSError:  # gone since the listing
+                    continue
+                entries.append((e.name, st.st_size, st.st_mtime_ns))
+                if e.name.lower().endswith(IMAGE_SUFFIXES):
+                    images.append((rel, e.name, st.st_size, st.st_mtime_ns))
+                count += 1
+                if count >= MAX_FILES:
+                    dirs[rel] = tuple(entries)
+                    return Listing(dirs, tuple(images), count, cut=True)
         dirs[rel] = tuple(entries)
+        todo.extend(reversed(subs))
     return Listing(dirs, tuple(images), count, cut=False)
 
 
@@ -484,10 +505,10 @@ class WatchService:
         self.job_state = job_state
         self.may_read = may_read
         self.wall = wall
-        self._seen: dict[str, dict[str, tuple[tuple[str, int, int], ...]]] = {}
+        self._seen: dict[str, dict[str, Files]] = {}
         #: Images whose RPC did not read, with their folder as it was: not looked at again
         #: until that folder changes.
-        self._no_rpc: dict[str, dict[str, tuple[tuple[str, int, int], ...]]] = {}
+        self._no_rpc: dict[str, dict[str, Files]] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._busy = threading.Lock()
@@ -508,12 +529,11 @@ class WatchService:
     def tick(self) -> int:
         """Scan every folder that is due; returns how many were scanned."""
         with self._busy:
-            n = 0
-            for f in list(self.due()):
+            due = list(self.due())
+            for f in due:
                 self.scan(f)
-                n += 1
             self.follow()
-            return n
+            return len(due)
 
     def follow(self) -> None:
         """Note the products whose jobs have ended since the last look."""
@@ -530,25 +550,23 @@ class WatchService:
                 raise FileNotFoundError(f"{folder.spec.folder} is not a folder")
             listing = list_tree(base)
         except (OSError, ValueError) as exc:
-            self._update(folder, at, 0, str(exc))
+            self.store.scanned(folder.id, at, 0, str(exc))
             return []
         before = self._seen.get(folder.id, {})
         self._seen[folder.id] = listing.dirs
         taken: list[Product] = []
         no_rpc = self._no_rpc.setdefault(folder.id, {})
-        for rel, name in listing.images:
+        known: set[tuple[str, int, int]] | None = None  # read once, when first needed
+        for rel, name, size, mtime in listing.images:
             files = listing.dirs[rel]
             if before.get(rel) != files:  # still changing, or new: wait a scan
                 continue
-            size, mtime = next((s, m) for n, s, m in files if n == name)
-            stored = (
-                f"{folder.spec.folder}/{name}"
-                if rel == "."
-                else f"{folder.spec.folder}/{rel}/{name}"
-            )
+            stored = f"{folder.spec.folder}/{PurePosixPath(rel, name)}"
             if not self.may_read(folder.owner, stored):  # another user's results: unseen
                 continue
-            if self.store.known(folder.id, stored, size, mtime) or no_rpc.get(stored) == files:
+            if known is None:
+                known = self.store.known(folder.id)
+            if (stored, size, mtime) in known or no_rpc.get(stored) == files:
                 continue
             if not self._watching(folder):  # paused, stopped, changed or removed meanwhile
                 break
@@ -561,7 +579,7 @@ class WatchService:
             if product is not None:
                 taken.append(product)
         cut = f"stopped at {MAX_FILES} files" if listing.cut else None
-        self._update(folder, at, listing.files, cut)
+        self.store.scanned(folder.id, at, listing.files, cut)  # only the scan's own fields
         now = self.store.folder(folder.id)
         if now is None or now.state == "stopped" or now.spec.folder != folder.spec.folder:
             self.forget(folder.id)  # forgotten during the scan: what it saw is stale
@@ -571,10 +589,6 @@ class WatchService:
         """Whether ``folder`` is still watched as it was when its scan began."""
         now = self.store.folder(folder.id)
         return now is not None and now.state == "watching" and now.spec == folder.spec
-
-    def _update(self, folder: WatchFolder, at: float, files: int, error: str | None) -> None:
-        # Only the scan's fields: a pause or a change made during the scan is kept.
-        self.store.scanned(folder.id, at, files, error)
 
     def _take(self, folder: WatchFolder, stored: str, path: Path, size: int,
               mtime: int) -> Product | None:  # fmt: skip
@@ -702,4 +716,4 @@ def notices(store: WatchStore, owner: str | None, limit: int = 200) -> list[Noti
 
 
 def new_folder(spec: WatchFolderIn, owner: str, at: float) -> WatchFolder:
-    return WatchFolder(uuid.uuid4().hex, owner, spec, "watching", at)
+    return WatchFolder(uuid.uuid4().hex, owner, spec, created_at=at)

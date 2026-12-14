@@ -71,9 +71,10 @@ def test_products_are_found_checked_and_followed(store: WatchStore) -> None:
     assert store.product("p2") == p2
     assert store.taken("h1") == p1  # the first, never the duplicate
     assert store.taken("h2") is None
-    assert store.known(f.id, "data:a/x.tif", 10, 99)
-    assert not store.known(f.id, "data:a/x.tif", 11, 99)
-    assert not store.known(g.id, "data:a/x.tif", 10, 99)
+    assert store.known(f.id) == {("data:a/x.tif", 10, 99)}
+    assert store.known("nope") == set()
+    assert store.counts(f.id) == {"ready": 1}
+    assert store.counts(g.id) == {"duplicate": 1}
     done = replace(p1, state="submitted", job_id="j1", submitted_at=7.0, finished_at=8.0,
                    job_state="done")  # fmt: skip
     assert store.following() == []

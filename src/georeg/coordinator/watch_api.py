@@ -7,7 +7,6 @@ Another user's folder is not found, so its id is not confirmed.
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, Literal
@@ -18,6 +17,7 @@ from pydantic import BaseModel, ConfigDict
 from georeg.audit import AuditLog
 from georeg.jobs.mission import MissionAoi
 from georeg.watch import (
+    Notice,
     WatchFolder,
     WatchFolderIn,
     WatchService,
@@ -50,7 +50,7 @@ def mount_watch(  # noqa: PLR0915 (the routes, a few statements each)
     store = service.store
 
     def view(f: WatchFolder) -> dict[str, Any]:
-        counts = Counter(p.state for p in store.products(f.id))
+        counts = store.counts(f.id)
         return {**f.view(), "products": {"found": sum(counts.values()), **counts}}
 
     def mine(request: Request, fid: str) -> WatchFolder:
@@ -160,5 +160,5 @@ def _detail(spec: WatchFolderIn) -> dict[str, Any]:
     return {"name": spec.name, "folder": spec.folder, "mode": spec.mode}
 
 
-def vars_of(n: object) -> dict[str, Any]:
-    return {k: getattr(n, k) for k in n.__slots__}  # type: ignore[attr-defined]
+def vars_of(n: Notice) -> dict[str, Any]:
+    return {k: getattr(n, k) for k in n.__slots__}

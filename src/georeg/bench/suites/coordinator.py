@@ -479,3 +479,58 @@ def geo_tile(ctx: BenchContext) -> Workload:
         dst.write(pixels)
     requests = _tiles_around("geo", lon, lat, 17, calls=calls, query={"path": "inputs:ortho.tif"})
     return _gets(None, StorageRoots({"inputs": tmp.name}), requests, {"zoom": 17}, tmp.cleanup)
+
+
+@register(
+    "coordinator.watch_scan",
+    "One scan of a watch folder of 5,000 delivered files in 250 subfolders, all already "
+    "taken: the listing and the checks a quiet folder costs on every interval.",
+)
+def watch_scan(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+    from georeg.watch import (  # noqa: PLC0415
+        MemoryWatchStore,
+        Product,
+        WatchFolderIn,
+        WatchService,
+        new_folder,
+    )
+
+    tmp = tempfile.TemporaryDirectory(prefix="georeg-bench-")
+    base = Path(tmp.name)
+    subs, per = (50, 20) if ctx.quick else (250, 20)
+    store = MemoryWatchStore()
+    folder = new_folder(WatchFolderIn(name="bench", folder="data:in"), "bench", 0.0)
+    store.add_folder(folder)
+    for d in range(subs):
+        sub = base / "in" / f"order{d:04d}"
+        sub.mkdir(parents=True)
+        for k in range(per):
+            name = f"IMG_{k:02d}.tif" if k % 4 == 0 else f"IMG_{k:02d}.xml"
+            (sub / name).write_bytes(b"x")
+            if k % 4 == 0:
+                st = (sub / name).stat()
+                stored = f"data:in/order{d:04d}/{name}"
+                store.add_product(
+                    Product(
+                        uuid.uuid4().hex,
+                        folder.id,
+                        stored,
+                        st.st_size,
+                        st.st_mtime_ns,
+                        uuid.uuid4().hex,
+                        "submitted",
+                        0.0,
+                    )
+                )
+    service = WatchService(store, StorageRoots({"data": base}), lambda m: "job")
+    service.scan(folder)  # what the previous interval saw
+
+    def run() -> object:
+        return service.scan(folder)
+
+    return Workload(run, items=subs * per / 1000, unit="kfile", params={"files": subs * per},
+                    close=tmp.cleanup)  # fmt: skip
