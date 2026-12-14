@@ -111,7 +111,8 @@ class Site:
         folder.mkdir(parents=True)
         qa = {"grade": {"grade": "B"}, "provisional": False,
               "rpc_out": {"rpb": {"path": f"in:out/{job_id}/raw/raw.RPB"}, "clip": None},
-              "job": {"job_id": job_id, "exported_at": "2026-12-14T10:00:00Z"}}  # fmt: skip
+              "job": {"job_id": job_id, "exported_at": "2026-12-14T10:00:00Z",
+                      "licence": {"provider": None, "order_id": "PO-7"}}}  # fmt: skip
         (folder / "raw_qa.json").write_text(json.dumps(qa), encoding="utf-8")
         (folder / "raw.RPB").write_text(rpc_to_rpb(REFINED), encoding="ascii")
         return job_id
@@ -182,6 +183,7 @@ def test_an_outside_client_finds_the_tools_and_a_point_round_trips(site: Site) -
     assert g["rpc"]["job"] == job_id
     assert (g["rpc"]["grade"], g["rpc"]["area"]) == ("B", None)
     assert g["rpc"]["exported_at"] == "2026-12-14T10:00:00Z"
+    assert g["rpc"]["licence"]["order_id"] == "PO-7"
     for p in g["points"]:
         assert p["height_source"] == "glo30"
         assert abs(p["height"] - 420.0) < 0.05

@@ -1024,6 +1024,14 @@ _WRITTEN: Final = (("rpb", "RPC (RPB)"), ("native", "RPC (the supplier's format)
                    ("image", "image with its RPC"), ("clip", "the AOI's clip"))  # fmt: skip
 
 
+def _licence(tag: dict[str, Any] | None) -> str:
+    """An image's licence tag in a line: recorded and shown, never enforced (FR-SRC-004)."""
+    tag = tag or {}
+    parts = [f"{label} {tag[k]}" for k, label in (("provider", "provider"),
+             ("licence", "licence"), ("order_id", "order")) if tag.get(k)]  # fmt: skip
+    return ", ".join(parts) or "not recorded"
+
+
 def _summary(qa: dict[str, Any], unit: str, grade: str, moved: Moved | None) -> list[Flowable]:
     """The title, the grade and what it means, the key figures, the image and the job."""
     job = qa.get("job") or {}
@@ -1069,6 +1077,7 @@ def _summary(qa: dict[str, Any], unit: str, grade: str, moved: Moved | None) -> 
         ("Off-nadir, sun elevation", angles),
         ("Ground sample distance", _num(qa.get("gsd_m") or sensor.get("gsd_m"), " m")),
         ("Bands", ", ".join(map(str, sensor.get("bands") or [])) or NONE),
+        ("Licence", _licence(job.get("licence"))),
     ])]  # fmt: skip
     out = qa.get("rpc_out") or {}
     written: dict[str, str] = {}  # path: kind, each file once

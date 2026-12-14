@@ -136,6 +136,8 @@ class RpcUsed(BaseModel):
     exported_at: str | None = None
     provisional: bool = False
     grade: str | None = None
+    #: The image's licence tag (provider, licence, order_id), when one is recorded.
+    licence: dict[str, str | None] | None = None
     #: The area the corrected RPC is valid for (its name and GeoJSON), None for the whole
     #: image.
     area: str | None = None
@@ -231,6 +233,7 @@ def _refined_from(job: str, unit_name: str, mission: Mission, s: Sources) -> tup
     return Camera(model, size, offset), RpcUsed(
         kind="refined", job=job, unit=unit_name,
         exported_at=(qa.get("job") or {}).get("exported_at"),
+        licence=(qa.get("job") or {}).get("licence"),
         provisional=qa.get("provisional") is True, grade=grade,
         area=None if area is None else area.name,
         area_geometry=None if area is None else area.geometry,

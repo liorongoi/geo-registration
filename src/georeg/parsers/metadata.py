@@ -61,6 +61,8 @@ class SensorMetadata:
     #: The colour of each band in file order ("P", "R", "G", "B", "N", ...; "A" alpha),
     #: if known.
     bands: tuple[str, ...] | None = None
+    #: The supplier's order ID, when its metadata names one (FR-SRC-004).
+    order_id: str | None = None
 
     @property
     def view_angle(self) -> tuple[float, str] | None:
@@ -98,6 +100,7 @@ def _worldview(imd: dict[str, str], count: int) -> SensorMetadata:
         sun_elevation_deg=get("meanSunEl"),
         gsd_m=get("meanCollectedGSD"),
         bands=next((b for b in orders if len(b) == count), None),  # one that fits the file
+        order_id=imd.get("productOrderId", "").strip().strip('"') or None,
     )
 
 

@@ -79,6 +79,28 @@ class MissionModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+#: A licence field: one line of printable text.
+LicenceText = Annotated[str, Field(min_length=1, max_length=200, pattern=r"^[^\x00-\x1f\x7f]+$")]
+
+
+class Licence(MissionModel):
+    """An image's licence tag (FR-SRC-004): recorded and shown in every output and
+    report, never enforced. A field left out is taken from the supplier's metadata where
+    it has one (the order ID of a Maxar ``.IMD``)."""
+
+    provider: LicenceText | None = None
+    licence: LicenceText | None = None
+    order_id: LicenceText | None = None
+
+
+def licence_tag(given: Licence | None, order_id: str | None) -> dict[str, str | None] | None:
+    """An image's licence tag as outputs carry it: what was given, the supplier's order
+    ID where none was; None when nothing is known."""
+    tag = (given or Licence()).model_dump()
+    tag["order_id"] = tag["order_id"] or order_id
+    return tag if any(tag.values()) else None
+
+
 class MissionImage(MissionModel):
     """One image of the mission."""
 
@@ -92,6 +114,8 @@ class MissionImage(MissionModel):
     vendor_ce90_m: PositiveM | None = None
     #: An EROS C image (graded F: not registered).
     eros_c: bool = False
+    #: Its licence tag, if any.
+    licence: Licence | None = None
 
     @model_validator(mode="before")
     @classmethod

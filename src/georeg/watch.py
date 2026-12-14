@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from georeg.jobs.mission import Mission, MissionAoi, StoredPath
+from georeg.jobs.mission import Licence, Mission, MissionAoi, StoredPath
 from georeg.jobs.storage import StorageRoots
 
 if TYPE_CHECKING:
@@ -74,6 +74,8 @@ class WatchFolderIn(BaseModel):
     #: The job profile: a mission without ``owner`` and ``images``. Needed in automatic
     #: mode; in manual mode it fills in what the user does not choose at submission.
     profile: dict[str, Any] | None = None
+    #: The licence tag of every image taken from the folder (FR-SRC-004).
+    licence: Licence | None = None
 
     @model_validator(mode="after")
     def _check(self) -> WatchFolderIn:
@@ -638,7 +640,10 @@ class WatchService:
         body.pop("aoi", None)
         if aoi is not None:
             body["aoi"] = aoi.model_dump() if isinstance(aoi, MissionAoi) else aoi
-        body |= {"owner": folder.owner, "images": [{"path": product.path}]}
+        image: dict[str, Any] = {"path": product.path}
+        if folder.spec.licence is not None:
+            image["licence"] = folder.spec.licence
+        body |= {"owner": folder.owner, "images": [image]}
         try:
             job_id = self.submit(Mission.model_validate(body))
         except Exception as exc:  # refused (ValueError) or not reached: either way, failed

@@ -358,6 +358,7 @@ def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path, tmp_path: P
     assert qa["job"]["image"] == "inputs:eo.tif"
     assert qa["job"]["owner"] == "ana"
     assert qa["job"]["engine"].startswith("georeg ")
+    assert qa["job"]["licence"] is None  # none given, none in the supplier's files
     _assert_corrected(out / "eo" / "eo.RPB", share)
     # An .RPB sidecar: written once, under the supplier's name, as both.
     side = json.loads((out / "side" / "side_qa.json").read_text())
@@ -729,10 +730,13 @@ def test_an_orthorectified_copy(roots: StorageRoots, share: Path) -> None:
     and the DEM, at the image's own resolution unless the mission sets one; a COG in the
     CRS the user picked (SRS FR-CRS-003)."""
     q = MemoryOrchestrator()
-    job_id = _submit(q, roots, images=EO_ONLY, ortho_export={"crs": "EPSG:32636"})
+    licence = {"provider": "Example Imaging", "licence": "internal use", "order_id": "PO-7"}
+    images = ({"path": "inputs:eo.tif", "licence": licence},)
+    job_id = _submit(q, roots, images=images, ortho_export={"crs": "EPSG:32636"})
     _run(q, MissionTasks(q, roots))
     folder = roots.resolve("outputs:runs") / job_id / "eo"
     qa = json.loads((folder / "eo_qa.json").read_text())
+    assert qa["job"]["licence"] == licence  # FR-SRC-004: carried to every output
     got = qa["ortho_out"]
     assert got["path"] == f"outputs:runs/{job_id}/eo/eo_ortho.tif"
     assert (got["crs"], got["format"], got["resampling"]) == ("EPSG:32636", "COG", "cubic")
@@ -740,6 +744,7 @@ def test_an_orthorectified_copy(roots: StorageRoots, share: Path) -> None:
     assert got["coverage"] > 0.5
     with rasterio.open(folder / "eo_ortho.tif") as dst:
         assert dst.tags(ns="IMAGE_STRUCTURE")["LAYOUT"] == "COG"
+        assert dst.tags()["GEOREG_LICENCE_ORDER_ID"] == "PO-7"
         assert dst.crs == CRS.from_epsg(32636)
         assert dst.res == pytest.approx(got["resolution"])
         assert (dst.count, dst.dtypes[0]) == (1, "float32")
