@@ -6,6 +6,8 @@ these kernels sit on the hot path of every job. They run on the CPU in float64.
 
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -17,7 +19,7 @@ from rasterio.windows import Window
 
 from georeg.bench.registry import BenchContext, Workload, register
 from georeg.geometry.bias import AdjustedRpc, RpcBias, fit_bias
-from georeg.geometry.height import Grid, HeightService
+from georeg.geometry.height import Grid, HeightService, HeightSource
 from georeg.geometry.ortho import Band, Resampling, TargetGrid, orthorectify
 from georeg.geometry.synthetic import SMALL_SCENE, ground_points, open_rpc_image, scene_model
 
@@ -73,6 +75,43 @@ def height_sample(ctx: BenchContext) -> Workload:
         return grid.sample(lon, lat)
 
     return Workload(run, items=n / 1e6, unit="Mpt", params={"points": n, "grid": size})
+
+
+@register(
+    "geometry.height_sources",
+    "Heights over a 1-degree GLO-30 tile with a void, filled from DTED with its own geoid.",
+)
+def height_sources(ctx: BenchContext) -> Workload:
+    size = 900 if ctx.quick else 3600  # one GLO-30 tile is 3600 x 3600
+    rng = np.random.default_rng(7)
+    tmp = tempfile.TemporaryDirectory(prefix="georeg-bench-")  # removed when dropped, too
+
+    def write(name: str, values: np.ndarray, west: float, north: float, step: float) -> Path:
+        path = Path(tmp.name, name)
+        with rasterio.open(path, "w", driver="GTiff", width=values.shape[1],
+                           height=values.shape[0], count=1, dtype="float32", crs="EPSG:4326",
+                           transform=from_origin(west, north, step, step), nodata=-9999.0,
+                           tiled=True) as dst:  # fmt: skip
+            dst.write(values, 1)
+        return path
+
+    glo = rng.normal(500.0, 50.0, (size, size)).astype(np.float32)
+    glo[:, size // 2 :] = -9999.0  # half the tile is void: DTED fills it
+    dted = rng.normal(500.0, 50.0, (121, 121)).astype(np.float32)
+    geoid = np.full((20, 20), 20.0, np.float32)
+    sources = [
+        HeightSource("glo30", (write("glo.tif", glo, 35.0, 32.0, 1 / size),),
+                     write("egm08.tif", geoid, 33.0, 34.0, 0.25)),
+        HeightSource("dted", (write("dted.tif", dted, 35.0 - 1 / 240, 32.0 + 1 / 240, 1 / 120),),
+                     write("egm96.tif", geoid - 2, 33.0, 34.0, 0.25)),
+    ]  # fmt: skip
+    box = (35.0, 31.0, 36.0, 32.0)
+
+    def run() -> object:
+        return HeightService.from_sources(sources, box)
+
+    return Workload(run, items=size * size / 1e6, unit="Mpost", params={"grid": size},
+                    close=tmp.cleanup)  # fmt: skip
 
 
 @register(

@@ -9,7 +9,15 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from rasterio.transform import Affine, from_origin
 
-from georeg.geometry.height import M_PER_DEG, Grid, HeightService, read_geoid, read_grid
+from georeg.geometry.height import (
+    M_PER_DEG,
+    NO_SOURCE,
+    Grid,
+    HeightService,
+    HeightSource,
+    read_geoid,
+    read_grid,
+)
 
 
 def _plane(transform: Affine, rows: int, cols: int, *abc: float) -> np.ndarray:
@@ -242,3 +250,81 @@ def test_steep_share_edge_cases() -> None:
     half = np.zeros((4, 4), np.float32)
     half[:, 2:] = np.nan  # gradients next to no data are NaN and not counted
     assert Grid(half, t).steep_share(0.2) == 0.0
+
+
+# ---------------------------------------------------------------- several sources
+
+FINE = from_origin(35.0, 32.0, 0.01, 0.01)
+COARSE = from_origin(34.5, 32.5, 0.05, 0.05)  # 40 x 40 posts over 34.5-36.5 E, 30.5-32.5 N
+BOX = (35.1, 31.1, 35.9, 31.9)
+
+
+def _sources(tmp_path: Path, fine: np.ndarray) -> list[HeightSource]:
+    """A fine source above geoid A (``fine`` values, NaN as nodata) and a coarse one above
+    geoid B; both describe the same ellipsoidal plane."""
+    tg = from_origin(30.0, 35.0, 0.25, 0.25)
+    geoid_a = _write(tmp_path / "a.tif", _plane(tg, 40, 40, 17.0, 0.5, 0.2), tg)
+    geoid_b = _write(tmp_path / "b.tif", _plane(tg, 40, 40, -3.0, 0.1, 0.4), tg)
+    coarse = _plane(COARSE, 40, 40, 500 + 17 + 3, 20 + 0.5 - 0.1, -30 + 0.2 - 0.4)
+    return [
+        HeightSource("glo30", (_write(tmp_path / "f.tif", fine, FINE, nodata=-9999.0),), geoid_a),
+        HeightSource("dted", (_write(tmp_path / "c.tif", coarse, COARSE),), geoid_b),
+    ]
+
+
+def _ellipsoidal(lon: np.ndarray, lat: np.ndarray) -> np.ndarray:
+    return (500 + 20 * lon - 30 * lat) + (17.0 + 0.5 * lon + 0.2 * lat)
+
+
+def test_sources_fill_gaps_by_priority_with_their_own_geoid(tmp_path: Path) -> None:
+    fine = _plane(FINE, 100, 100, 500, 20, -30)
+    fine[:, 50:] = -9999.0  # the fine source has nothing east of 35.5 E
+    hs = HeightService.from_sources(_sources(tmp_path, fine), BOX)
+    assert hs.grid.transform.a == pytest.approx(0.01)  # the finest grid
+    assert hs.sources == ("glo30", "dted")
+    lon = np.linspace(35.15, 35.85, 15)
+    lat = np.full(15, 31.5)
+    np.testing.assert_allclose(hs.heights(lon, lat), _ellipsoidal(lon, lat), atol=1e-3)
+    assert hs.source is not None
+    cols = hs.grid.centres()[0]
+    assert set(np.unique(hs.source[:, cols < 35.49])) == {0}
+    assert set(np.unique(hs.source[:, (cols > 35.51) & (cols < 35.9)])) == {1}
+    assert not hs.source.flags.writeable
+
+
+def test_first_source_wins_where_both_have_data(tmp_path: Path) -> None:
+    fine = _plane(FINE, 100, 100, 500, 20, -30) + np.float32(1.0)  # 1 m off the plane
+    hs = HeightService.from_sources(_sources(tmp_path, fine), BOX)
+    assert float(hs.heights(35.5, 31.5)) == pytest.approx(_ellipsoidal(35.5, 31.5) + 1, abs=1e-3)
+    assert hs.source is not None
+    assert set(np.unique(hs.source[1:-1, 1:-1])) == {0}
+
+
+def test_coarse_source_first_keeps_the_fine_grid(tmp_path: Path) -> None:
+    fine = _plane(FINE, 100, 100, 500, 20, -30)
+    hs = HeightService.from_sources(_sources(tmp_path, fine)[::-1], BOX)
+    assert hs.grid.transform.a == pytest.approx(0.01)
+    assert hs.source is not None
+    assert set(np.unique(hs.source[1:-1, 1:-1])) == {0}  # dted
+    assert float(hs.heights(35.52, 31.47)) == pytest.approx(_ellipsoidal(35.52, 31.47), abs=1e-3)
+
+
+def test_uncovered_posts_are_nan_with_no_source(tmp_path: Path) -> None:
+    fine = _plane(FINE, 100, 100, 500, 20, -30)
+    src = _sources(tmp_path, fine)[:1]
+    hs = HeightService.from_sources(src, (35.5, 31.5, 36.3, 31.9))  # past the tile's east edge
+    assert hs.source is not None
+    cols = hs.grid.centres()[0]
+    assert (hs.source[:, cols > 36.01] == NO_SOURCE).all()
+    assert np.isnan(hs.heights(36.2, 31.7))
+
+
+@pytest.mark.parametrize("n", [0, 256])
+def test_source_count_is_checked(n: int) -> None:
+    with pytest.raises(ValueError, match="height sources"):
+        HeightService.from_sources([HeightSource(f"s{i}", (), None) for i in range(n)], BOX)
+
+
+def test_source_names_must_differ() -> None:
+    with pytest.raises(ValueError, match="repeat"):
+        HeightService.from_sources([HeightSource("a", (), None)] * 2, BOX)

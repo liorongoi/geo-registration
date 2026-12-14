@@ -575,6 +575,7 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
     _setup_windows_parser(sub)
     _gate_parsers(sub)
     _reference_parsers(sub)
+    _height_parsers(sub)
     return p
 
 
@@ -641,16 +642,77 @@ def cmd_reference_layers(args: argparse.Namespace) -> int:
 def cmd_reference_fetch(args: argparse.Namespace) -> int:
     from georeg.connectors.reference import Area, fetch_reference  # noqa: PLC0415
 
-    try:
-        w, s, e, n = (float(v) for v in args.box.split(","))
-    except ValueError:
-        raise ValueError(f"--box: four numbers W,S,E,N expected, got {args.box!r}") from None
-    ref = fetch_reference(_reference_source(args), Area(w, s, e, n, args.gsd), args.out)
+    ref = fetch_reference(_reference_source(args), Area(*_box(args.box), args.gsd), args.out)
     g = ref.grid
     print(json.dumps({"path": str(ref.path), "cached": ref.cached, "level": ref.level,
                       "size": [g.width, g.height], "pieces": ref.pieces, "missing": ref.missing,
                       "quota_remaining": ref.quota_remaining}, indent=1))  # fmt: skip
     return 0
+
+
+def _height_parsers(sub: Any) -> None:
+    """``georeg height index`` and ``georeg height plan`` (see :mod:`georeg.connectors.height`)."""
+    sp = sub.add_parser("height", help="height tiles (GeoTIFF, DTED) from folders on the share")
+    hp = sp.add_subparsers(dest="height", required=True)
+    ix = hp.add_parser("index", help="read the tiles' headers into the kept index (changed files)")
+    _height_common(ix)
+    ix.set_defaults(fn=cmd_height_index)
+    pl = hp.add_parser("plan", help="the sources an area reads, and the parts no tile covers "
+                                    "(exit 3 if any)")  # fmt: skip
+    _height_common(pl)
+    pl.add_argument("--box", required=True, metavar="W,S,E,N", help="degrees, WGS 84")
+    pl.set_defaults(fn=cmd_height_plan)
+
+
+def _height_common(cp: argparse.ArgumentParser) -> None:
+    cp.add_argument(
+        "config", type=Path, help="a JSON file: {folders: [{name, folder, datum}], geoids: {...}}"
+    )
+    cp.add_argument(
+        "--root",
+        action="append",
+        default=[],
+        metavar="NAME=FOLDER",
+        help="a storage root the folders are named under (repeat for each)",
+    )
+    cp.add_argument("--cache", type=Path, required=True, help="where the indexes are kept")
+
+
+def _height_config(args: argparse.Namespace) -> tuple[Any, StorageRoots]:
+    from georeg.connectors.height import HeightConfig  # noqa: PLC0415
+
+    return HeightConfig.model_validate_json(args.config.read_bytes()), StorageRoots.parse(args.root)
+
+
+def cmd_height_index(args: argparse.Namespace) -> int:
+    from georeg.connectors.height import update_index  # noqa: PLC0415
+
+    config, roots = _height_config(args)
+    out = []
+    for folder in config.folders:
+        index = update_index(folder, roots, args.cache)
+        out.append({"name": folder.name, "tiles": len(index.tiles), "reused": index.reused,
+                    "problems": [{"path": p, "error": e} for p, e in index.problems]})  # fmt: skip
+    print(json.dumps(out, indent=1))
+    return 0
+
+
+def cmd_height_plan(args: argparse.Namespace) -> int:
+    from georeg.connectors.height import load_index, plan_heights  # noqa: PLC0415
+
+    config, _ = _height_config(args)
+    indexes = {f.name: i for f in config.folders if (i := load_index(args.cache, f)) is not None}
+    plan = plan_heights(config, indexes, _box(args.box))
+    print(json.dumps(plan.to_json(), indent=1))
+    return 0 if plan.complete else 3
+
+
+def _box(text: str) -> tuple[float, float, float, float]:
+    try:
+        w, s, e, n = (float(v) for v in text.split(","))
+    except ValueError:
+        raise ValueError(f"--box: four numbers W,S,E,N expected, got {text!r}") from None
+    return w, s, e, n
 
 
 def _gate_parsers(sub: Any) -> None:
