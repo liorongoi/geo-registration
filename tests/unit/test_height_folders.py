@@ -318,3 +318,13 @@ def test_unreadable_subfolder_is_a_problem(tmp_path: Path, monkeypatch: pytest.M
     index = index_folder(HeightFolder(name="x", folder="height:dem", datum="egm96"), roots)
     assert [t.path for t in index.tiles] == ["height:dem/t.tif"]
     assert index.problems == (("height:dem/locked", "Permission denied"),)
+
+
+def test_only_geotiff_and_dted_are_read(tmp_path: Path) -> None:
+    root = tmp_path / "share"
+    real = _tif(root / "dem" / "real.tif", 34.0, 32.0, 10, 0.1, 1.0)
+    rasterio.shutil.copy(real, root / "dem" / "disguised.tif", driver="VRT")
+    roots = StorageRoots({"height": root})
+    index = index_folder(HeightFolder(name="x", folder="height:dem", datum="egm96"), roots)
+    assert [t.path for t in index.tiles] == ["height:dem/real.tif"]
+    assert [p for p, _ in index.problems] == ["height:dem/disguised.tif"]

@@ -125,7 +125,10 @@ class FolderIndex:
 
 
 def _read_tile(path: Path, stored: str, st: os.stat_result) -> Tile:
-    with rasterio.open(path) as src:
+    # The format the name says, nothing else: GDAL picks a format by content, and a VRT
+    # named .tif could point at other files.
+    driver = "DTED" if path.suffix.lower().startswith(".dt") else "GTiff"
+    with rasterio.open(path, driver=driver) as src:
         check_geographic(src.crs, path.name)
         t = src.transform
         if t.b or t.d:
