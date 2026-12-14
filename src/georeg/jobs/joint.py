@@ -43,7 +43,7 @@ _PAIR: Final = "pair_{}.npz"
 _LEFT: Final = "left_to_{}"
 _GOOD: Final = frozenset("ABC")
 #: Changed whenever what the block cache holds changes.
-_CACHE_FORMAT: Final = b"block cache 3\0"
+_CACHE_FORMAT: Final = b"block cache 4\0"
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,12 +93,13 @@ def keep_member(
 
 
 def clear_member(work: Path) -> None:
-    """Remove the image's part of the block (an earlier try's), and its own report."""
+    """Remove the image's part of the block (an earlier try's), and its own report. The
+    pairs it left to others stay left: a partner registering while this try has not yet
+    reached them still matches them (if both match a pair, the block takes it once)."""
     for name in (OWN_REPORT, _META, _CONTROL, _VENDOR):
         (work / name).unlink(missing_ok=True)
-    for pattern in (_PAIR, _LEFT):
-        for old in work.glob(pattern.format("*")):
-            old.unlink()
+    for old in work.glob(_PAIR.format("*")):
+        old.unlink()
 
 
 def leave_pair(work: Path, other: str) -> None:

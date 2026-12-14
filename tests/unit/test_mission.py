@@ -664,7 +664,14 @@ def test_a_joint_correction_that_grades_worse_leaves_the_own_fit(
 
 def test_the_block_takes_finished_images_graded_a_to_c(tmp_path: Path) -> None:
     """An image whose register did not finish, or that graded D or F, stays out."""
-    from georeg.jobs.joint import OWN_REPORT, clear_member, keep_member, members  # noqa: PLC0415
+    from georeg.jobs.joint import (  # noqa: PLC0415
+        OWN_REPORT,
+        clear_member,
+        keep_member,
+        leave_pair,
+        left_to,
+        members,
+    )
     from georeg.pipeline import TiePoints  # noqa: PLC0415
 
     tp = TiePoints(*(np.arange(3.0) for _ in range(8)))
@@ -677,8 +684,10 @@ def test_the_block_takes_finished_images_graded_a_to_c(tmp_path: Path) -> None:
     assert [b.name for b in block] == ["a", "d"]
     assert block[0].prior_px == pytest.approx(10.0 / CE90_PER_SIGMA)
     assert block[0].height_sigma_m == pytest.approx(4.0 / LE90_PER_SIGMA)
+    leave_pair(tmp_path / "a", "d")
     clear_member(tmp_path / "a")
     assert [b.name for b in members({n: tmp_path / n for n in "ad"})] == ["d"]
+    assert left_to(tmp_path / "a", "d")  # a retry keeps it left until it gets there
 
 
 @pytest.mark.parametrize("n", [1, 2, 3, 4, 7, 50])
