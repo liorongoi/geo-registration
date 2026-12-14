@@ -20,6 +20,7 @@ import shutil
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Annotated, Any, Final, Literal
@@ -33,11 +34,16 @@ from georeg.connectors.http import ConnectorError, ServiceClient
 from georeg.connectors.image_search import SearchRequest, folder_name
 from georeg.connectors.inside import Networks, transport
 from georeg.connectors.library import SavedConnection
-from georeg.connectors.reference import StacLayer
+from georeg.connectors.reference import Catalogue, OneAtlasLayer, StacLayer
+from georeg.connectors.stac import StacItem
 from georeg.coordinator.connections import ConnectionId
 from georeg.coordinator.references import OrthoRefusedError, References
 from georeg.jobs.storage import StorageError, StorageRoots
 
+#: The most search results kept for their previews.
+MAX_RECENT: Final = 20_000
+#: The layer kinds that are image catalogues.
+CATALOGUES: Final = ("stac", "oneatlas")
 #: Downloads run at once; the most kept in the list (the oldest ended ones go first).
 WORKERS: Final = 2
 MAX_KEPT: Final = 1000
@@ -77,12 +83,36 @@ class Download:
     queued_at: float = field(default_factory=time.time)
 
 
+class Recent:
+    """The items recent searches found, as their catalogues gave them: a preview reads
+    its picture's address here (a OneAtlas archive item cannot be read again by its ID).
+    Thread-safe; the oldest go first."""
+
+    def __init__(self, most: int = MAX_RECENT) -> None:
+        self._most = most
+        self._lock = threading.Lock()
+        self._items: OrderedDict[tuple[str, str, str], StacItem] = OrderedDict()
+
+    def keep(self, cid: str, found: list[StacItem]) -> None:
+        with self._lock:
+            for i in found:
+                key = (cid, i.collection or "", i.id)
+                self._items[key] = i
+                self._items.move_to_end(key)
+            while len(self._items) > self._most:
+                self._items.popitem(last=False)
+
+    def get(self, cid: str, collection: str, item: str) -> StacItem | None:
+        with self._lock:
+            return self._items.get((cid, collection, item))
+
+
 class Downloads:
     """The background downloads; thread-safe."""
 
     def __init__(
         self,
-        open_catalogue: Callable[[str], tuple[SavedConnection, StacLayer]],
+        open_catalogue: Callable[[str], tuple[SavedConnection, Catalogue]],
         roots: StorageRoots,
         folder: DownloadsFolder,
         *,
@@ -122,7 +152,7 @@ class Downloads:
         self._queue.put(d)
         return d
 
-    def _held(self, cid: str) -> tuple[SavedConnection, StacLayer]:
+    def _held(self, cid: str) -> tuple[SavedConnection, Catalogue]:
         saved, layer = self._open(cid)
         if not layer.held:
             raise ValueError("this catalogue is for search only: it does not list products "
@@ -194,16 +224,18 @@ def mount_image_search(  # noqa: PLR0915 (the routes, a few statements each)
     """Add the routes. ``downloads``: the stored folder held products go to (None:
     search only); ``owner_of`` is the user whose downloads a request sees (None: all)."""
 
-    def catalogue(cid: str) -> tuple[SavedConnection, StacLayer]:
+    recent = Recent()
+
+    def catalogue(cid: str) -> tuple[SavedConnection, Catalogue]:
         try:
             saved = refs.connection(cid)
         except OrthoRefusedError as exc:
             raise ValueError(str(exc)) from None
-        if not isinstance(saved.source.layer, StacLayer):
+        if not isinstance(saved.source.layer, StacLayer | OneAtlasLayer):
             raise ValueError(f"{saved.name} is a map service, not an image catalogue")
         return saved, saved.source.layer
 
-    def opened(cid: str) -> tuple[SavedConnection, StacLayer]:
+    def opened(cid: str) -> tuple[SavedConnection, Catalogue]:
         try:
             return catalogue(cid)
         except ValueError as exc:
@@ -220,10 +252,11 @@ def mount_image_search(  # noqa: PLR0915 (the routes, a few statements each)
     def image_search_catalogues() -> dict[str, Any]:
         """The image catalogues, by name, and whether products may be downloaded."""
         found = [{"id": k.id, "name": k.body["name"],
-                  "held": bool(layer.get("held")) and jobs is not None,
+                  "held": bool(layer.get("held") or layer.get("deliveries_url"))
+                  and jobs is not None,
                   "terms_acknowledged": k.terms_acknowledged_by is not None}
                  for k in refs.store.all()
-                 if (layer := k.body["source"]["layer"])["kind"] == "stac"]  # fmt: skip
+                 if (layer := k.body["source"]["layer"])["kind"] in CATALOGUES]  # fmt: skip
         return {"catalogues": found, "downloads": jobs is not None}
 
     @app.post("/image-search")
@@ -233,6 +266,7 @@ def mount_image_search(  # noqa: PLR0915 (the routes, a few statements each)
         try:
             with client(saved) as c:
                 found = list(image_search.search(c, layer, body))
+            recent.keep(body.connection, found)
         except ValueError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
         except ConnectorError as exc:
@@ -260,7 +294,10 @@ def mount_image_search(  # noqa: PLR0915 (the routes, a few statements each)
         saved, layer = opened(cid)
         try:
             with client(saved) as c:
-                pic = image_search.preview(c, image_search.item(c, layer, collection, item))
+                known = recent.get(cid, collection, item)
+                pic = image_search.preview(
+                    c, known or image_search.item(c, layer, collection, item)
+                )
         except ConnectorError as exc:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from None
         log.record(actor(request), "image.preview", subject={"connection_id": cid, "item": item})

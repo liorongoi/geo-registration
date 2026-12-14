@@ -30,6 +30,7 @@ from pydantic import AnyHttpUrl, Field, SecretStr
 
 from georeg.connectors.http import (
     SECRET_FIELDS,
+    ApiKeyGrantAuth,
     BasicAuth,
     ClientCredentialsAuth,
     Connection,
@@ -153,6 +154,11 @@ def merge_hidden(new: SavedConnection, old: SavedConnection) -> SavedConnection:
             and (auth.token_url, auth.client_id) == (before.auth.token_url, before.auth.client_id)
         ):
             auth = auth.model_copy(update={"client_secret": before.auth.client_secret})
+        case ApiKeyGrantAuth(), ApiKeyGrantAuth() if auth.api_key.get_secret_value() == HIDDEN and (
+            auth.token_url,
+            auth.client_id,
+        ) == (before.auth.token_url, before.auth.client_id):
+            auth = auth.model_copy(update={"api_key": before.auth.api_key})
         case _:
             pass
     if _hidden_in(auth_secrets(auth).values()):
@@ -171,9 +177,14 @@ def has_hidden(conn: Connection) -> bool:
 
 
 def same_service(a: Connection, b: Connection) -> bool:
-    """Whether two connections reach the same service (scheme, host and port): the rule
-    for keeping stored secrets and the terms acknowledgement across a change."""
-    return origin(str(a.url)) == origin(str(b.url))
+    """Whether two connections reach the same service (scheme, host and port, and the
+    same other origins signed in to): the rule for keeping stored secrets and the terms
+    acknowledgement across a change."""
+
+    def where(c: Connection) -> tuple[object, frozenset[object]]:
+        return origin(str(c.url)), frozenset(origin(str(u)) for u in c.signed_origins)
+
+    return where(a) == where(b)
 
 
 def public_view(kept: Kept) -> dict[str, Any]:
