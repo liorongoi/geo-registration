@@ -179,6 +179,8 @@ class References:
         except OSError:
             return 0
         for d in folders:
+            if d.is_symlink():  # never followed: only folders the fetch made are removed
+                continue
             try:
                 job = (d / "job").read_text(encoding="ascii").strip()
             except OSError:
