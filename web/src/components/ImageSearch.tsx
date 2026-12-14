@@ -45,7 +45,10 @@ export function ImageSearch({ view, aoiBox, onFound, hovered, onHover, onAdd, on
   const [cloud, setCloud] = useState("");
   const [angle, setAngle] = useState("");
   const [sensors, setSensors] = useState("");
-  const [items, setItems] = useState<FoundImage[] | null>(null);
+  // What the last search found, with the catalogue it came from (previews and downloads
+  // go to that one, whatever is picked since).
+  const [result, setResult] = useState<{ cid: string; items: FoundImage[] } | null>(null);
+  const items = result?.items ?? null;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [downloads, setDownloads] = useState<ImageDownload[]>([]);
@@ -92,7 +95,7 @@ export function ImageSearch({ view, aoiBox, onFound, hovered, onHover, onAdd, on
       })
       .then(
         (r) => {
-          setItems(r.items);
+          setResult({ cid, items: r.items });
           onFound(r.items);
         },
         (e) => setError(why(e)),
@@ -100,8 +103,9 @@ export function ImageSearch({ view, aoiBox, onFound, hovered, onHover, onAdd, on
       .finally(() => setBusy(false));
   };
 
+  const from = result?.cid ?? cid;
   const download = (f: FoundImage) =>
-    searchApi.download(cid, f.collection ?? "", f.id).then(
+    searchApi.download(from, f.collection ?? "", f.id).then(
       (d) => setDownloads((now) => [d, ...now]),
       (e) => setError(why(e)),
     );
@@ -226,7 +230,7 @@ export function ImageSearch({ view, aoiBox, onFound, hovered, onHover, onAdd, on
               >
                 {f.preview && f.collection && (
                   <img
-                    src={searchApi.previewUrl(cid, f.collection, f.id)}
+                    src={searchApi.previewUrl(from, f.collection, f.id)}
                     alt={t("search.preview", { id: f.id })}
                     loading="lazy"
                   />

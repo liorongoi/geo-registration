@@ -30,7 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from georeg.audit import AuditLog
 from georeg.connectors import image_search
 from georeg.connectors.http import ConnectorError, ServiceClient
-from georeg.connectors.image_search import SearchRequest, safe_name
+from georeg.connectors.image_search import SearchRequest, folder_name
 from georeg.connectors.inside import Networks, transport
 from georeg.connectors.library import SavedConnection
 from georeg.connectors.reference import StacLayer
@@ -108,12 +108,12 @@ class Downloads:
         """Queue the download of ``item``; ValueError when it may not be downloaded or is
         already there."""
         self._held(cid)
-        stored = "/".join((self._folder.rstrip("/"), safe_name(owner), safe_name(collection),
-                           safe_name(item)))  # fmt: skip
-        if self._roots.resolve(stored).exists():
-            raise ValueError(f"already downloaded to {stored}")
+        stored = "/".join((self._folder.rstrip("/"), folder_name(owner),
+                           folder_name(collection), folder_name(item)))  # fmt: skip
         d = Download(uuid.uuid4().hex, owner, cid, collection, item, stored)
-        with self._lock:
+        with self._lock:  # a download ending renames its folder under this lock
+            if self._roots.resolve(stored).exists():
+                raise ValueError(f"already downloaded to {stored}")
             if any(k.folder == stored and k.state in ("queued", "running")
                    for k in self._kept.values()):  # fmt: skip
                 raise ValueError(f"already downloading to {stored}")
@@ -150,8 +150,9 @@ class Downloads:
                 d.files = image_search.download(
                     client, found, part, catalogue=saved.name, max_bytes=self._max_bytes,
                     progress=lambda n: setattr(d, "bytes", n))  # fmt: skip
-            part.rename(out)
-            d.state = "done"
+            with self._lock:
+                part.rename(out)
+                d.state = "done"
         except (ConnectorError, ValueError, OSError) as exc:
             d.state = "failed"
             d.error = str(exc) if isinstance(exc, ConnectorError | ValueError) else (
@@ -232,6 +233,8 @@ def mount_image_search(  # noqa: PLR0915 (the routes, a few statements each)
         try:
             with client(saved) as c:
                 found = list(image_search.search(c, layer, body))
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
         except ConnectorError as exc:
             log.record(actor(request), "image.search", "failed",
                        subject={"connection_id": body.connection},
@@ -240,7 +243,9 @@ def mount_image_search(  # noqa: PLR0915 (the routes, a few statements each)
         held = layer.held and jobs is not None
         log.record(actor(request), "image.search", subject={"connection_id": body.connection},
                    detail={"found": len(found), "bbox": body.bbox,
-                           "dates": [str(body.start), str(body.end)]},
+                           "polygon": body.intersects is not None,
+                           "dates": [body.start and str(body.start),
+                                     body.end and str(body.end)]},
                    duration_ms=(time.perf_counter() - t0) * 1000)  # fmt: skip
         return {"catalogue": saved.name, "downloads": held,
                 "items": [image_search.summary(i, held=held) for i in found]}  # fmt: skip

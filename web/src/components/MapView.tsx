@@ -5,6 +5,7 @@ import Feature, { type FeatureLike } from "ol/Feature";
 import OlMap from "ol/Map";
 import View from "ol/View";
 import { defaults as defaultControls, ScaleLine } from "ol/control";
+import { containsExtent } from "ol/extent";
 import Point from "ol/geom/Point";
 import Polygon from "ol/geom/Polygon";
 import TileLayer from "ol/layer/Tile";
@@ -31,6 +32,8 @@ import { t } from "../i18n";
 import { base } from "../mission";
 
 const BASEMAP_KEY = "georeg.basemap";
+// Half the world's width in Web Mercator metres.
+const WORLD = 20037508.342789244;
 
 // Fixed colours with a dark halo: they read on satellite imagery and on a street map alike,
 // in either theme.
@@ -255,11 +258,13 @@ export function MapView(props: Props) {
       });
     });
     m.on("moveend", () => {
-      const extent = m.getView().calculateExtent(m.getSize());
-      const [w, s] = toLonLat([extent[0] ?? 0, extent[1] ?? 0]);
-      const [e, n] = toLonLat([extent[2] ?? 0, extent[3] ?? 0]);
-      const clamp = (v: number | undefined, lim: number) => Math.max(-lim, Math.min(lim, v ?? 0));
-      calls.current.onView?.([clamp(w, 180), clamp(s, 90), clamp(e, 180), clamp(n, 90)]);
+      // The view within the one world (zoomed out or panned past the antimeridian, the map
+      // shows more): west below east, as a STAC search takes it.
+      const [x0, y0, x1, y1] = m.getView().calculateExtent(m.getSize());
+      const x = (v: number | undefined) => Math.max(-WORLD, Math.min(WORLD, v ?? 0));
+      const [w, s] = toLonLat([x(x0), x(y0)]);
+      const [e, n] = toLonLat([x(x1), x(y1)]);
+      calls.current.onView?.([w ?? -180, s ?? -85, e ?? 180, n ?? 85]);
     });
     const modify = new Modify({ source: sketched.current });
     modify.on("modifyend", (e) => {
@@ -399,7 +404,11 @@ export function MapView(props: Props) {
     foundById.current = features;
     founds.current.clear();
     founds.current.addFeatures([...features.values()]);
-    if (features.size) fitTo(map.current, founds.current.getExtent(), 15);
+    // Moved to them only when some are out of sight: the view, searched again, stays put.
+    const m = map.current;
+    const seen = m?.getView().calculateExtent(m.getSize());
+    const all = founds.current.getExtent();
+    if (features.size && all && !(seen && containsExtent(seen, all))) fitTo(m, all, 15);
   }, [found]);
   const foundOn = props.foundOn;
   useEffect(() => {

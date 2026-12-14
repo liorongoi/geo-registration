@@ -17,6 +17,8 @@ catalogue gives, with the connection's credentials only on its own origin
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import re
 from collections.abc import Callable, Iterator
@@ -86,11 +88,12 @@ class SearchRequest(_Model):
         return self
 
     def body(self, layer: StacLayer) -> dict[str, Any]:
-        """The STAC search body (one page)."""
+        """The STAC search body (one page); ValueError for a collection the catalogue
+        does not offer."""
         body: dict[str, Any] = {"limit": PAGE}
         mine = set(layer.collections)
         if self.collections and mine and not set(self.collections) <= mine:
-            raise ConnectorError("a collection asked for is not one of this catalogue's")
+            raise ValueError("a collection asked for is not one of this catalogue's")
         if wanted := self.collections or layer.collections:
             body["collections"] = list(wanted)
         if self.bbox is not None:
@@ -185,14 +188,15 @@ def _root(client: ServiceClient) -> str:
 
 def search(client: ServiceClient, layer: StacLayer, req: SearchRequest) -> Iterator[StacItem]:
     """The items of ``layer``'s catalogue that match ``req``, at most ``req.limit``; at
-    most :data:`MAX_SCANNED` items read."""
+    most :data:`MAX_SCANNED` items read. ValueError for a collection the catalogue does
+    not offer; ConnectorError when the catalogue fails or answers something else."""
 
     def send(method: str, url: str, body: dict[str, Any] | None) -> object:
         return client.post_json(url, body) if body is not None else client.get_json(url)
 
-    found = 0
+    body, found = req.body(layer), 0
     try:
-        pages = search_pages(send, _root(client), req.body(layer), max_items=MAX_SCANNED)
+        pages = search_pages(send, _root(client), body, max_items=MAX_SCANNED)
         for item in pages:
             if _matches(item, req):
                 yield item
@@ -239,13 +243,9 @@ def preview(client: ServiceClient, found: StacItem) -> Preview:
     href = found.assets[key].href
     if not href.startswith(("https://", "http://")):
         raise ConnectorError(f"{found.id}: its preview is not on the web")
-    r = client.get(href)
-    media = r.headers.get("content-type", "").split(";")[0].strip().lower()
-    if r.status_code != 200 or media not in PREVIEW_TYPES:
-        raise ConnectorError(f"{redact(href)}: no preview picture")
-    if len(r.content) > MAX_PREVIEW_BYTES:
-        raise ConnectorError(f"{redact(href)}: the preview is too large")
-    return Preview(r.content, media)
+    buffer = io.BytesIO()
+    media = client.stream(href, buffer, MAX_PREVIEW_BYTES, types=PREVIEW_TYPES)
+    return Preview(buffer.getvalue(), media)
 
 
 def safe_name(text: str) -> str:
@@ -253,6 +253,15 @@ def safe_name(text: str) -> str:
     never hidden, never empty."""
     name = _SAFE.sub("_", text).strip("._")[:120]
     return name or "_"
+
+
+def folder_name(text: str) -> str:
+    """``text`` (an item or collection ID) as one folder name, distinct for distinct IDs:
+    :func:`safe_name`, with a short hash of ``text`` when that changed it."""
+    name = safe_name(text)
+    if name == text:
+        return name
+    return f"{name[:100]}-{hashlib.sha256(text.encode()).hexdigest()[:10]}"
 
 
 def _file_name(key: str, href: str, taken: set[str]) -> str:
@@ -277,7 +286,7 @@ def download(
     """Download ``found``'s product files into ``folder`` (made, and empty), with its
     licence tag in :data:`LICENCE_FILE`; the file names written. At most ``max_bytes`` in
     all; ConnectorError otherwise, the files written so far left for the caller to
-    remove. ``progress(bytes_so_far)`` is called after each file."""
+    remove. ``progress(bytes so far)`` as the files arrive."""
     keys = product_assets(found)
     if not keys:
         raise ConnectorError(f"{found.id} has no files to download")
@@ -287,10 +296,10 @@ def download(
     for key in keys:
         href = found.assets[key].href
         name = _file_name(key, href, taken)
-        written += client.download(href, folder / name, max_bytes - written)
+        before = written
+        tick = None if progress is None else (lambda n, b=before: progress(b + n))
+        written += client.download(href, folder / name, max_bytes - written, tick)
         names.append(name)
-        if progress is not None:
-            progress(written)
     tag = licence_of(found, catalogue) | {"item": found.id, "collection": found.collection}
     (folder / LICENCE_FILE).write_text(json.dumps(tag, indent=2), encoding="utf-8")
     return names

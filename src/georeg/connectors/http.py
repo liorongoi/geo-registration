@@ -33,7 +33,7 @@ import xml.parsers.expat  # nosemgrep: python.lang.security.use-defused-xml.use-
 from collections.abc import Callable, Generator, Mapping
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Annotated, Final, Literal
+from typing import Annotated, BinaryIO, Final, Literal
 from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit, urlunsplit
 
 import httpx
@@ -320,34 +320,54 @@ class ServiceClient:
             raise ConnectorError(f"{where}: {_status_words(r.status_code)}")
         raise AssertionError("unreachable")  # pragma: no cover
 
-    def download(self, url: str, out: Path, max_bytes: int) -> int:
-        """Stream ``url`` into ``out`` (credentials only on the connection's own origin);
-        the bytes written. ConnectorError, with ``out`` removed, past ``max_bytes`` or on
-        any status but 200."""
+    def stream(
+        self,
+        url: str,
+        sink: BinaryIO,
+        max_bytes: int,
+        *,
+        types: tuple[str, ...] = (),
+        progress: Callable[[int], None] | None = None,
+    ) -> str:
+        """Write the body of ``url`` to ``sink`` as it arrives (credentials only on the
+        connection's own origin); its media type. ConnectorError on any status but 200,
+        a media type not in ``types`` (when given; before any of the body is read), or a
+        body past ``max_bytes``. ``progress(bytes so far)`` after each piece."""
         own = self.own(url)
         query = _merge_query(self.connection.add_ons, {}) if own else {}
         where, written = redact(url), 0
         try:
-            with (
-                self._http.stream("GET", url, params=query or None,
-                                  auth=self._auth if own else None) as r,
-                out.open("wb") as f,
-            ):  # fmt: skip
+            with self._http.stream("GET", url, params=query or None,
+                                   auth=self._auth if own else None) as r:  # fmt: skip
                 self._note_quota(r)
                 if r.status_code != 200:
                     raise ConnectorError(f"{where}: {_status_words(r.status_code)}")
+                media = r.headers.get("content-type", "").split(";")[0].strip().lower()
+                if types and media not in types:
+                    raise ConnectorError(f"{where}: not {' or '.join(types)}")
                 for chunk in r.iter_bytes(1 << 20):
                     written += len(chunk)
                     if written > max_bytes:
-                        raise ConnectorError(f"{where}: larger than {max_bytes >> 20} MB")
-                    f.write(chunk)
+                        raise ConnectorError(f"{where}: past the size limit")
+                    sink.write(chunk)
+                    if progress is not None:
+                        progress(written)
         except httpx.RequestError as e:
-            out.unlink(missing_ok=True)
             raise ConnectorError(f"{where}: {_plain(e)}") from None
+        return media
+
+    def download(
+        self, url: str, out: Path, max_bytes: int, progress: Callable[[int], None] | None = None
+    ) -> int:
+        """:meth:`stream` into the file ``out``; the bytes written. ``out`` is removed when
+        it fails."""
+        try:
+            with out.open("wb") as f:
+                self.stream(url, f, max_bytes, progress=progress)
+                return f.tell()
         except BaseException:
             out.unlink(missing_ok=True)
             raise
-        return written
 
     def get_xml(
         self, url: str, params: Mapping[str, str | int | float] | None = None

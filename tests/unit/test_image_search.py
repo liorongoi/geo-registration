@@ -23,6 +23,7 @@ from georeg.connectors.http import Connection, ConnectorError, ServiceClient
 from georeg.connectors.image_search import (
     SearchRequest,
     download,
+    folder_name,
     item,
     licence_of,
     preview,
@@ -147,7 +148,7 @@ def test_a_bad_search_is_refused(bad: dict[str, Any]) -> None:
 
 
 def test_only_the_catalogues_collections_are_searched() -> None:
-    with pytest.raises(ConnectorError, match="not one of this catalogue's"):
+    with pytest.raises(ValueError, match="not one of this catalogue's"):
         req(collections=["other"]).body(StacLayer(collections=("archive",)))
     assert req(collections=["b"]).body(StacLayer())["collections"] == ["b"]
 
@@ -180,7 +181,7 @@ def test_a_preview_must_be_a_picture() -> None:
         got = item(c, StacLayer(), "archive", "scene-1")
         bad = StacItem.from_json({**feature(1), "assets": {
             "thumbnail": {"href": f"{ROOT}files/1/x.html", "roles": ["thumbnail"]}}})  # fmt: skip
-        with pytest.raises(ConnectorError, match="no preview picture"):
+        with pytest.raises(ConnectorError, match="not image/png"):
             preview(c, bad)
         with pytest.raises(ConnectorError, match="has no preview"):
             preview(c, StacItem.from_json({**feature(1), "assets": {}}))
@@ -205,14 +206,20 @@ def test_a_download_keeps_credentials_home_and_writes_the_licence(tmp_path: Path
 
 def test_a_download_stops_at_its_size(tmp_path: Path) -> None:
     server = Server([feature(1)])
-    with client(server) as c, pytest.raises(ConnectorError, match="larger than"):
+    seen: list[int] = []
+    with client(server) as c, pytest.raises(ConnectorError, match="past the size limit"):
         download(c, item(c, StacLayer(), "archive", "scene-1"), tmp_path / "p",
-                 catalogue="Vendor", max_bytes=70)  # fmt: skip
+                 catalogue="Vendor", max_bytes=70, progress=seen.append)  # fmt: skip
+    assert seen == [60]  # the first file whole; the second passed the limit
+    assert not (tmp_path / "p" / "IMG_RPC.TXT").exists()
 
 
 def test_names_and_licences() -> None:
     assert safe_name("../..\\x y") == "x_y"
     assert safe_name("...") == "_"
+    assert folder_name("scene-1") == "scene-1"
+    assert folder_name("scene:001") != folder_name("scene 001")
+    assert folder_name("scene:001").startswith("scene_001-")
     plain = StacItem.from_json(feature(1, **{"order:id": "PO-1"}))
     assert licence_of(plain, "Vendor") == {"provider": "Vendor", "licence": None,
                                            "order_id": "PO-1"}  # fmt: skip
@@ -313,6 +320,7 @@ def test_a_map_service_or_unacknowledged_terms_are_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = App(tmp_path, monkeypatch)
+    assert app.search(collections=["x"]).status_code == 200  # the catalogue names none
     assert app.search(app.map).status_code == 409
     assert app.search("f" * 32).status_code == 409
     unacked = App(tmp_path / "b", monkeypatch, ack=False)
@@ -346,7 +354,7 @@ def test_a_failed_download_leaves_nothing(tmp_path: Path, monkeypatch: pytest.Mo
     app.server.file = b"x" * 2000  # past the 1000-byte limit
     d = app.wait(app.download().json()["id"])
     assert d["state"] == "failed"
-    assert "larger than" in d["error"]
+    assert "past the size limit" in d["error"]
     assert not (tmp_path / "downloads" / "local" / "archive").exists() or not list(
         (tmp_path / "downloads" / "local" / "archive").iterdir())  # fmt: skip
 
