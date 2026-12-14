@@ -7,6 +7,7 @@ import io
 import json
 import time
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
@@ -18,6 +19,7 @@ from fastapi.testclient import TestClient
 from georeg.audit import MemoryAuditLog
 from georeg.connectors.http import Connection, ConnectorError, ServiceClient
 from georeg.connectors.image_search import SearchRequest, download, search, summary, unpack
+from georeg.connectors.image_search import item as catalogue_item
 from georeg.connectors.library import (
     HIDDEN,
     MemoryConnectionStore,
@@ -172,17 +174,41 @@ def test_a_delivered_product_is_downloaded_and_unpacked(tmp_path: Path) -> None:
     assert tag["provider"] == "Airbus"
 
 
-@pytest.mark.parametrize("bad", ["../x", "/abs", "a/../../x", "C:/x", "a\\..\\x"])
+@pytest.mark.parametrize("bad", ["../x", "/abs", "a/../../x", "C:/x", "a\\..\\x", ".hidden/x"])
 def test_an_archive_cannot_write_outside(tmp_path: Path, bad: str) -> None:
     (tmp_path / "a.zip").write_bytes(product_zip({bad: b"x"}))
     with pytest.raises(ConnectorError, match="outside"):
-        unpack(tmp_path / "a.zip", tmp_path / "out", 100)
+        unpack(tmp_path / "a.zip", tmp_path / "out", 100, set())
+
+
+@pytest.mark.parametrize("bad", ["Taken.TIF", LICENCE_FILE.upper()])
+def test_an_archive_cannot_replace_a_file(tmp_path: Path, bad: str) -> None:
+    (tmp_path / "a.zip").write_bytes(product_zip({bad: b"x"}))
+    with pytest.raises(ConnectorError, match="twice"):
+        unpack(tmp_path / "a.zip", tmp_path / "out", 100, {"taken.tif"})
+
+
+def test_only_an_archive_asset_is_unpacked_and_counted_unpacked(tmp_path: Path) -> None:
+    server = Airbus([])
+    seen: list[int] = []
+    with client(server) as c:
+        got = item(c, LAYER, "pneo-1")
+        names = download(c, got, tmp_path / "p", catalogue="OneAtlas", max_bytes=10_000,
+                         progress=seen.append)  # fmt: skip
+        plain = replace(got, assets={"product": replace(got.assets["product"], roles=("data",))})
+        kept = download(c, plain, tmp_path / "q", catalogue="OneAtlas", max_bytes=10_000)
+        # the budget counts the unpacked files, not the zip as well
+        tight = len(server.product) + 5
+        assert download(c, got, tmp_path / "r", catalogue="OneAtlas", max_bytes=tight)
+    assert names == ["PNEO/IMG.JP2", "PNEO/RPC.XML"]
+    assert seen[-1] == len(b"pixels") + len(b"<rpc/>")  # the files, not the zip
+    assert kept == ["1"]  # a zip not marked an archive stays as it came
 
 
 def test_an_archive_stops_at_its_size(tmp_path: Path) -> None:
     (tmp_path / "a.zip").write_bytes(product_zip({"big": b"x" * 200}))
     with pytest.raises(ConnectorError, match="size limit"):
-        unpack(tmp_path / "a.zip", tmp_path / "out", 100)
+        unpack(tmp_path / "a.zip", tmp_path / "out", 100, set())
 
 
 def test_the_key_is_kept_only_for_the_same_hosts() -> None:
@@ -230,6 +256,13 @@ def test_the_routes_search_preview_and_download(
                                                          "item": "pneo-2"})  # fmt: skip
     assert pic.status_code == 200
     assert pic.content == JPEG  # an archive item: its quicklook from the search
+    gone = web.get(f"/image-search/{cid}/preview", params={"collection": COLLECTION,
+                                                          "item": "pneo-7"})  # fmt: skip
+    assert gone.status_code == 404
+    assert "search again" in gone.json()["detail"]
+    other = web.post("/image-search", json={"connection": cid, "bbox": [34, 31, 35, 32],
+                                            "collections": ["sentinel-2-l2a"]})  # fmt: skip
+    assert other.status_code == 422
     wanted = {"connection": cid, "collection": COLLECTION, "item": "pneo-1"}
     started = web.post("/image-search/downloads", json=wanted)
     assert started.status_code == 202
@@ -241,3 +274,26 @@ def test_the_routes_search_preview_and_download(
     assert d["state"] == "done", d
     product = tmp_path / "downloads" / "local" / COLLECTION / "pneo-1"
     assert (product / "PNEO" / "IMG.JP2").exists()
+
+
+def test_a_search_serves_when_the_deliveries_fail() -> None:
+    server = Airbus([feature(1)])
+    broken = OneAtlasLayer(deliveries_url=f"{DATA}/missing")  # type: ignore[arg-type]
+    with client(server) as c:
+        found = list(search(c, broken, req()))
+        with pytest.raises(ConnectorError, match="collections"):
+            catalogue_item(c, LAYER, "sentinel-2-l2a", "pneo-1")
+    assert [i.id for i in found] == ["pneo-1"]
+    assert "product" not in found[0].assets
+
+
+def test_the_search_reads_at_most_max_pages() -> None:
+    import georeg.connectors.oneatlas as oa  # noqa: PLC0415
+
+    server = Airbus([feature(n) for n in range(4)], page=2)
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(oa, "PAGE", 2)
+        m.setattr(oa, "MAX_PAGES", 1)
+        with client(server) as c:
+            found = list(search(c, OneAtlasLayer(), req()))
+    assert len(found) == 2  # one page at most

@@ -30,7 +30,7 @@ service.
 
 from __future__ import annotations
 
-import itertools
+import logging
 from collections.abc import Iterator, Mapping
 from typing import Any, Final
 from urllib.parse import urljoin
@@ -45,6 +45,10 @@ COLLECTION: Final = "oneatlas"
 PAGE: Final = 100
 #: The most pages of deliveries read.
 MAX_DELIVERY_PAGES: Final = 50
+#: The most search pages read (the search route scans at most MAX_SCANNED items).
+MAX_PAGES: Final = 2000 // PAGE + 1
+
+log = logging.getLogger(__name__)
 
 
 def _polygon(req: Any) -> dict[str, Any]:
@@ -138,24 +142,35 @@ def deliveries(client: ServiceClient, layer: OneAtlasLayer) -> dict[str, str]:
 def with_download(found: StacItem, href: str) -> StacItem:
     """``found`` with its delivered product as its one file to download."""
     assets = {k: {"href": a.href, "roles": list(a.roles)} for k, a in found.assets.items()}
-    assets["product"] = {"href": href, "roles": ["data"]}
+    assets["product"] = {"href": href, "roles": ["data", "archive"]}
     return StacItem.from_json({
         "type": "Feature", "id": found.id, "collection": found.collection,
         "geometry": found.geometry, "properties": found.properties, "assets": assets,
     })  # fmt: skip
 
 
+def _held(client: ServiceClient, layer: OneAtlasLayer) -> dict[str, str]:
+    """:func:`deliveries`, or none when they cannot be read (the archive search still
+    serves; the failure is logged)."""
+    try:
+        return deliveries(client, layer)
+    except ConnectorError as e:
+        log.warning("OneAtlas deliveries not read, none offered for download: %s", e)
+        return {}
+
+
 def search(client: ServiceClient, layer: OneAtlasLayer, req: Any) -> Iterator[StacItem]:
     """The archive's items over ``req``'s area and dates, page by page (not yet matched
-    on cloud, angle or sensor); a delivered one carries its download link."""
-    held = deliveries(client, layer)
+    on cloud, angle or sensor); a delivered one carries its download link. At most
+    :data:`MAX_PAGES` pages."""
+    held = _held(client, layer)
     url = urljoin(client.base, layer.search_path)
     body: dict[str, Any] = {"itemsPerPage": PAGE, "geometry": _polygon(req)}
     if req.start or req.end:
         start = f"{req.start}T00:00:00.000Z" if req.start else ""
         end = f"{req.end}T23:59:59.999Z" if req.end else ""
         body["acquisitionDate"] = f"[{start},{end}]"
-    for number in itertools.count(1):
+    for number in range(1, MAX_PAGES + 1):
         page = client.post_json(url, body | {"startPage": number})
         features = page.get("features") if isinstance(page, dict) else None
         if not isinstance(features, list):
@@ -164,7 +179,7 @@ def search(client: ServiceClient, layer: OneAtlasLayer, req: Any) -> Iterator[St
             got = to_item(f, url) if isinstance(f, dict) else None
             if got is not None:
                 yield with_download(got, held[got.id]) if got.id in held else got
-        if len(features) < PAGE:
+        if not features or len(features) < PAGE:
             return
 
 

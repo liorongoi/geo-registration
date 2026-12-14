@@ -199,6 +199,8 @@ def search(client: ServiceClient, layer: Catalogue, req: SearchRequest) -> Itera
     sensors = frozenset(s.lower() for s in req.sensors)
     pages: Iterator[StacItem]
     if isinstance(layer, OneAtlasLayer):
+        if set(req.collections) - {oneatlas.COLLECTION}:
+            raise ValueError("a collection asked for is not one of this catalogue's")
         pages = itertools.islice(oneatlas.search(client, layer, req), MAX_SCANNED)
     else:
         pages = search_pages(send, client.base, req.body(layer), max_items=MAX_SCANNED)
@@ -215,6 +217,8 @@ def item(client: ServiceClient, layer: Catalogue, collection: str, item_id: str)
     if {collection, item_id} & {".", ".."}:  # a path step, not an ID
         raise ConnectorError("not a STAC collection or item ID")
     if isinstance(layer, OneAtlasLayer):
+        if collection != oneatlas.COLLECTION:
+            raise ConnectorError(f"{collection} is not one of this catalogue's collections")
         return oneatlas.item(client, layer, item_id)
     if layer.collections and collection not in layer.collections:
         raise ConnectorError(f"{collection} is not one of this catalogue's collections")
@@ -280,22 +284,29 @@ def _file_name(key: str, href: str, taken: set[str]) -> str:
     return base
 
 
-def unpack(archive: Path, folder: Path, max_bytes: int) -> list[str]:
-    """Extract the zip ``archive`` into ``folder``, keeping its folders; the files
-    written (stored-path style, ``a/b``). ConnectorError for a member that would land
-    outside ``folder`` (``..``, a drive, an absolute path), a link, or more than
-    ``max_bytes`` in all."""
+def unpack(archive: Path, folder: Path, max_bytes: int, taken: set[str]) -> tuple[list[str], int]:
+    """Extract the zip ``archive`` into ``folder``, keeping its folders: the files written
+    (stored-path style, ``a/b``) and their bytes. ConnectorError for a member that would
+    land outside ``folder`` (``..``, a drive, an absolute path), a hidden or link member,
+    one whose name is taken (lowercased, in ``taken``, which gains each name) or is the
+    licence file, or more than ``max_bytes`` in all."""
     written, names = 0, []
     with zipfile.ZipFile(archive) as z:
         for member in z.infolist():
-            parts = member.filename.replace("\\", "/").split("/")
-            if member.filename.startswith("/") or any(p in (".", "..") or ":" in p for p in parts):
-                raise ConnectorError(f"{archive.name}: {member.filename!r} would land outside")
-            if member.is_dir() or not any(parts):
+            parts = [p for p in member.filename.replace("\\", "/").split("/") if p]
+            if member.filename.startswith(("/", "\\")) or any(
+                p.startswith(".") or ":" in p for p in parts
+            ):
+                raise ConnectorError(f"{archive.name}: {member.filename!r} is hidden or outside")
+            if member.is_dir() or not parts:
                 continue
             if (member.external_attr >> 16) & 0o170000 == 0o120000:
                 raise ConnectorError(f"{archive.name}: {member.filename!r} is a link")
-            out = folder.joinpath(*[p for p in parts if p])
+            name = "/".join(parts)
+            if name.lower() in taken or name.lower() == LICENCE_FILE.lower():
+                raise ConnectorError(f"{archive.name}: {member.filename!r} is there twice")
+            taken.add(name.lower())
+            out = folder.joinpath(*parts)
             out.parent.mkdir(parents=True, exist_ok=True)
             with z.open(member) as src, out.open("xb") as dst:
                 while chunk := src.read(1 << 20):
@@ -303,8 +314,8 @@ def unpack(archive: Path, folder: Path, max_bytes: int) -> list[str]:
                     if written > max_bytes:
                         raise ConnectorError(f"{archive.name}: past the size limit unpacked")
                     dst.write(chunk)
-            names.append("/".join(p for p in parts if p))
-    return names
+            names.append(name)
+    return names, written
 
 
 def download(
@@ -331,12 +342,18 @@ def download(
         name = _file_name(key, href, taken)
         before = written
         tick = None if progress is None else (lambda n, b=before: progress(b + n))
-        written += client.download(href, folder / name, max_bytes - written, tick)
-        if zipfile.is_zipfile(folder / name):  # a product delivered as one archive
-            names.extend(unpack(folder / name, folder, max_bytes - written))
+        got = client.download(href, folder / name, max_bytes - written, tick)
+        archive = "archive" in found.assets[key].roles and zipfile.is_zipfile(folder / name)
+        if archive:  # a product delivered as one archive: its files count, not the zip
+            unpacked, size = unpack(folder / name, folder, max_bytes - before, taken)
             (folder / name).unlink()
+            names.extend(unpacked)
+            written = before + size
+            if progress is not None:
+                progress(written)
         else:
             names.append(name)
+            written += got
     tag = licence_of(found, catalogue) | {"item": found.id, "collection": found.collection}
     (folder / LICENCE_FILE).write_text(json.dumps(tag, indent=2), encoding="utf-8")
     return names

@@ -292,9 +292,12 @@ def mount_image_search(  # noqa: PLR0915 (the routes, a few statements each)
         request: Request,
     ) -> Response:
         saved, layer = opened(cid)
+        known = recent.get(cid, collection, item)
+        if known is None and isinstance(layer, OneAtlasLayer):  # read only from a search
+            why = "not among the recent results: search again to see its preview"
+            raise HTTPException(status.HTTP_404_NOT_FOUND, why)
         try:
             with client(saved) as c:
-                known = recent.get(cid, collection, item)
                 pic = image_search.preview(
                     c, known or image_search.item(c, layer, collection, item)
                 )
