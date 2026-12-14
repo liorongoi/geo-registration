@@ -54,6 +54,7 @@ from georeg.parsers.rpc_write import IMAGE_COPY, check_image_copy, format_for, w
 if TYPE_CHECKING:
     from georeg.coordinator.api import Access
     from georeg.coordinator.worker_tokens import WorkerTokens
+    from georeg.jobs.nodes import NodeReport, NodeStore
 
 from georeg.pipeline import (
     RegisterParams,
@@ -225,18 +226,25 @@ def _start_workers(
     resources: Sequence[Resource],
     name: str,
     audit: AuditLog,
+    *,
+    send: Callable[[NodeReport], None],
 ) -> tuple[threading.Event, list[threading.Thread]]:
-    """One worker thread per resource, running missions' tasks; set the event to stop."""
+    """One worker thread per resource, running missions' tasks, and the machine's report
+    sent with ``send`` every few seconds; set the event to stop."""
     from georeg.jobs import Worker  # noqa: PLC0415
+    from georeg.jobs.nodes import Reporter, Speeds, gather  # noqa: PLC0415
     from georeg.jobs.registration import MissionTasks  # noqa: PLC0415 (loads the engine)
 
     handlers = MissionTasks(orchestrator, roots, audit).handlers()
     stop = threading.Event()
+    speeds = Speeds()  # the machine's, shared by its workers
+    workers = [Worker(orchestrator, f"{name}/{r}", r, handlers, audit=audit, speeds=speeds)
+               for r in resources]  # fmt: skip
     threads = []
-    for r in resources:
-        w = Worker(orchestrator, f"{name}/{r}", r, handlers, audit=audit)
+    for w in workers:
         threads.append(threading.Thread(target=w.run, args=(stop,), name=w.name, daemon=True))
         threads[-1].start()
+    Reporter(lambda: gather(name, roots, workers, speeds), send).start(stop)
     return stop, threads
 
 
@@ -320,7 +328,11 @@ def cmd_admin_password(args: argparse.Namespace) -> int:
 
 
 def _serve_workers(
-    args: argparse.Namespace, queue: Orchestrator, tokens: WorkerTokens, audit: AuditLog
+    args: argparse.Namespace,
+    queue: Orchestrator,
+    tokens: WorkerTokens,
+    audit: AuditLog,
+    nodes: NodeStore,
 ) -> Any:
     """The queue's gRPC service for worker machines, started on ``--worker-port``."""
     from georeg.jobs.remote import WorkerService, host_port, serve_workers  # noqa: PLC0415
@@ -335,7 +347,7 @@ def _serve_workers(
     if args.worker_tls_cert is not None:
         tls = (args.worker_tls_cert.read_bytes(), args.worker_tls_key.read_bytes())
     address = host_port(args.host, args.worker_port)
-    server, port = serve_workers(WorkerService(queue, machine, audit), address, tls=tls)
+    server, port = serve_workers(WorkerService(queue, machine, audit, nodes), address, tls=tls)
     print(f"worker machines: gRPC on {host_port(args.host, port)}{' with TLS' if tls else ''}",
           file=sys.stderr)  # fmt: skip
     return server
@@ -369,6 +381,11 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
         PostgresGcpLibrary,
     )
     from georeg.jobs import MemoryOrchestrator  # noqa: PLC0415
+    from georeg.jobs.nodes import (  # noqa: PLC0415
+        MemoryNodeStore,
+        PostgresNodeStore,
+        stamped,
+    )
     from georeg.settings import MemorySettings, PostgresSettings, SettingsStore  # noqa: PLC0415
     from georeg.watch import PostgresWatchStore, WatchStore  # noqa: PLC0415
 
@@ -391,6 +408,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
     watch: WatchStore | None = None
     tokens: TokenStore | None = None
     worker_store: WorkerTokenStore = MemoryWorkerTokenStore()
+    nodes: NodeStore = MemoryNodeStore()
     deliveries: DeliveryStore | None = None
     if args.dsn:
         orchestrator = _queue(args)
@@ -401,6 +419,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
         watch = _pg_store(args, PostgresWatchStore, "watch folders")
         tokens = _pg_store(args, PostgresTokenStore, "MCP tokens")
         worker_store = _pg_store(args, PostgresWorkerTokenStore, "worker tokens")
+        nodes = _pg_store(args, PostgresNodeStore, "worker machines")
         if args.secret_key_file is not None:
             try:
                 key = load_or_create_key(args.secret_key_file)
@@ -429,10 +448,11 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
     rpc = stop = None
     try:
         if args.worker_port is not None:
-            rpc = _serve_workers(args, orchestrator, worker_tokens, audit)
+            rpc = _serve_workers(args, orchestrator, worker_tokens, audit, nodes)
         if args.workers is not None:  # the engine loads into this process
             resources = args.workers or _local_resources()
-            stop, _ = _start_workers(orchestrator, roots, resources, socket.gethostname(), audit)
+            stop, _ = _start_workers(orchestrator, roots, resources, socket.gethostname(), audit,
+                                     send=stamped(nodes))  # fmt: skip
         serve(orchestrator, args.host, args.port, roots, settings=settings, library=library,
               audit=audit, basemaps=not args.no_basemap, aois=aois,
               access=access, connections=connections, watch=watch, tokens=tokens,
@@ -441,7 +461,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
               reference_cache=args.reference_cache, restricted=restricted,
               downloads=None if args.downloads is None else DownloadsFolder(
                   args.downloads, int(args.download_max_gb * 2**30)),
-              worker_tokens=worker_tokens)  # fmt: skip
+              worker_tokens=worker_tokens, nodes=nodes)  # fmt: skip
     finally:
         if rpc is not None:
             rpc.stop(grace=5.0)
@@ -467,6 +487,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
     resources = args.resource or _local_resources()
     queue: WorkerQueue
     audit: AuditLog
+    send: Callable[[NodeReport], None]
     if args.coordinator is not None:  # another machine's queue, over gRPC (Phase 5)
         from georeg.jobs.remote import RemoteAuditLog, RemoteQueue, read_token  # noqa: PLC0415
 
@@ -477,14 +498,16 @@ def cmd_worker(args: argparse.Namespace) -> int:
                              "administrator issued for this machine")  # fmt: skip
         ca = None if args.ca_file is None else args.ca_file.read_bytes()
         remote = RemoteQueue(args.coordinator, read_token(args.token_file), ca=ca)
-        queue, audit = remote, RemoteAuditLog(remote)
+        queue, audit, send = remote, RemoteAuditLog(remote), remote.report
     else:
         if args.dsn is None:
             raise ValueError("give --coordinator (another machine's queue) or --dsn")
         from georeg.audit import PostgresAuditLog  # noqa: PLC0415
+        from georeg.jobs.nodes import PostgresNodeStore, stamped  # noqa: PLC0415
 
         queue, audit = _queue(args), _pg_store(args, PostgresAuditLog, "audit log")
-    stop, threads = _start_workers(queue, roots, resources, args.name, audit)
+        send = stamped(_pg_store(args, PostgresNodeStore, "worker machines"))
+    stop, threads = _start_workers(queue, roots, resources, args.name, audit, send=send)
     print(f"worker {args.name}: running {', '.join(resources)} tasks; Ctrl+C stops",
           file=sys.stderr)  # fmt: skip
     try:

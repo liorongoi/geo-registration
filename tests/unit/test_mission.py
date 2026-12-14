@@ -1298,6 +1298,7 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
         restricted: object = None,
         downloads: object = None,
         worker_tokens: object = None,
+        nodes: object = None,
     ) -> None:
         seen["settings"] = settings
         seen["reference_cache"] = reference_cache

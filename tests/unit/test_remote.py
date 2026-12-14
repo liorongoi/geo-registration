@@ -351,8 +351,9 @@ def test_the_command_line_serves_workers_and_runs_one_remotely(
         started: dict[str, object] = {}
 
         def start(queue: object, roots: object, resources: object, name: str,
-                  audit: object) -> tuple[threading.Event, list[threading.Thread]]:  # fmt: skip
-            started.update(queue=queue, name=name, audit=audit)
+                  audit: object, *, send: object) -> tuple[threading.Event,
+                                                           list[threading.Thread]]:  # fmt: skip
+            started.update(queue=queue, name=name, audit=audit, send=send)
             return threading.Event(), []
 
         monkeypatch.setattr(cli, "_start_workers", start)

@@ -1,0 +1,365 @@
+"""What each worker machine has and how it is doing (SRS NFR-REL-002, NFR-EFF-009; plan,
+Phase 5).
+
+Every worker machine sends a :class:`NodeReport` every :data:`REPORT_S` seconds: what it
+is (version, CPU and GPU, threads, RAM budget), its health (RAM and GPU memory in use,
+free disk on each storage root), what each of its workers is doing, and how long each
+kind of task has taken it (:class:`Speeds`). The coordinator keeps the latest report of
+each machine (:class:`NodeStore`) and shows them to administrators; a machine not heard
+from for :data:`OFFLINE_S` seconds is shown as off line. The scheduler sizes work by the
+measured speeds in a later step (Phase 5, tiled matching).
+
+A machine on the coordinator's database sends its report straight to the store; one on
+another machine sends it through the queue's gRPC service (:mod:`georeg.jobs.remote`),
+which holds it to the token's machine.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import json
+import logging
+import os
+import platform
+import re
+import shutil
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import asdict, dataclass, field
+from typing import TYPE_CHECKING, Any, Final, Protocol
+
+import georeg
+from georeg.jobs.storage import StorageRoots
+
+if TYPE_CHECKING:
+    import pg8000.native
+
+    from georeg.jobs.worker import Worker
+
+log = logging.getLogger(__name__)
+
+#: How often a machine reports, in seconds.
+REPORT_S: Final = 15.0
+#: A machine not heard from for this long is off line.
+OFFLINE_S: Final = 3 * REPORT_S
+#: The weight of the newest task in a measured speed (an exponential moving average).
+SPEED_WEIGHT: Final = 0.3
+#: Bounds on a report, so that one machine cannot flood the store.
+MAX_WORKERS: Final = 64
+MAX_KINDS: Final = 32
+MAX_ROOTS: Final = 64
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}")
+_MB: Final = 2**20
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerState:
+    """One worker of a machine: idle (no ``task_kind``), or running a task since
+    ``since`` (seconds ago, by the machine's clock, so clocks need not agree)."""
+
+    name: str
+    resource: str
+    task_kind: str = ""
+    job_id: str = ""
+    image: str = ""
+    running_s: float = 0.0
+
+    def __post_init__(self) -> None:
+        texts = (self.name, self.resource, self.task_kind, self.job_id, self.image)
+        if not all(isinstance(t, str) and len(t) <= 300 for t in texts):
+            raise ValueError("a worker's names are short texts")
+        if not isinstance(self.running_s, int | float) or not 0 <= self.running_s < 1e9:
+            raise ValueError("a worker's running time is a number of seconds")
+
+
+@dataclass(frozen=True, slots=True)
+class NodeReport:
+    """A machine's latest report. Sizes are in MiB; None where the machine cannot tell."""
+
+    machine: str
+    version: str
+    cpu: str
+    threads: int
+    gpu: str = ""  # the GPU's name; "" for none
+    gpu_total_mb: int | None = None
+    gpu_used_mb: int | None = None
+    ram_total_mb: int | None = None
+    ram_available_mb: int | None = None
+    ram_budget_mb: int | None = None  # the workers' budget (GEOREG_MEMORY_MB or the cgroup)
+    disk_free_mb: Mapping[str, int] = field(default_factory=dict)  # by storage root
+    workers: tuple[WorkerState, ...] = ()
+    #: Seconds per task, by task kind: the moving average of this machine's finished tasks.
+    seconds_per_task: Mapping[str, float] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not _NAME.fullmatch(self.machine):
+            raise ValueError(f"not a machine name: {self.machine!r}")
+        if len(self.version) > 64 or len(self.cpu) > 200 or len(self.gpu) > 200:
+            raise ValueError("a report's version, CPU and GPU names are short texts")
+        if not isinstance(self.threads, int) or self.threads < 0:
+            raise ValueError("a report's threads are a whole number")
+        for n in ("gpu_total_mb", "gpu_used_mb", "ram_total_mb", "ram_available_mb",
+                  "ram_budget_mb"):  # fmt: skip
+            v = getattr(self, n)
+            if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v < 0):
+                raise ValueError(f"a report's {n} is a whole number of MiB")
+        if len(self.workers) > MAX_WORKERS or len(self.seconds_per_task) > MAX_KINDS:
+            raise ValueError("a report names too many workers or task kinds")
+        if len(self.disk_free_mb) > MAX_ROOTS:
+            raise ValueError("a report names too many storage roots")
+        for k, s in self.seconds_per_task.items():
+            if not _NAME.fullmatch(k) or not isinstance(s, int | float) or not 0 <= s < 1e7:
+                raise ValueError(f"a report's speed for {k!r} is not a number of seconds")
+        object.__setattr__(self, "workers", tuple(self.workers))
+
+    def to_json(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_json(cls, d: Mapping[str, Any]) -> NodeReport:
+        """A report from its JSON form; ValueError for anything else."""
+        try:
+            workers = tuple(WorkerState(**w) for w in d.get("workers", ()))
+            disk = {str(k): int(v) for k, v in dict(d.get("disk_free_mb", {})).items()}
+            speeds = {str(k): float(v) for k, v in dict(d.get("seconds_per_task", {})).items()}
+            return cls(**{**d, "workers": workers, "disk_free_mb": disk,
+                          "seconds_per_task": speeds})  # fmt: skip
+        except (TypeError, AttributeError) as exc:
+            raise ValueError(f"not a node report: {exc}") from None
+
+
+@dataclass(frozen=True, slots=True)
+class Node:
+    """A machine as the coordinator knows it: its latest report and when it came (the
+    coordinator's clock)."""
+
+    report: NodeReport
+    seen_at: float
+
+    def view(self, now: float) -> dict[str, Any]:
+        """What the admin API shows."""
+        age = max(now - self.seen_at, 0.0)
+        return {**self.report.to_json(), "seen_at": self.seen_at, "seen_s_ago": round(age, 1),
+                "online": age < OFFLINE_S}  # fmt: skip
+
+
+class NodeStore(Protocol):
+    def report(self, report: NodeReport, now: float) -> None:
+        """Keep ``report`` as its machine's latest, seen at ``now``."""
+        ...
+
+    def nodes(self) -> list[Node]:
+        """Every machine, by name."""
+        ...
+
+    def forget(self, machine: str) -> bool:
+        """Drop a machine taken out of the fleet (it comes back if it reports again)."""
+        ...
+
+
+class MemoryNodeStore:
+    def __init__(self) -> None:
+        self._nodes: dict[str, Node] = {}
+        self._lock = threading.Lock()
+
+    def report(self, report: NodeReport, now: float) -> None:
+        with self._lock:
+            self._nodes[report.machine] = Node(report, now)
+
+    def nodes(self) -> list[Node]:
+        with self._lock:
+            return sorted(self._nodes.values(), key=lambda n: n.report.machine)
+
+    def forget(self, machine: str) -> bool:
+        with self._lock:
+            return self._nodes.pop(machine, None) is not None
+
+
+_TABLE: Final = (
+    "CREATE TABLE IF NOT EXISTS {t} (machine text PRIMARY KEY, seen_at double precision "
+    "NOT NULL, body jsonb NOT NULL)"
+)
+
+
+class PostgresNodeStore:
+    """The store in the queue's database: ``<schema>.nodes``, one row per machine."""
+
+    def __init__(self, connect: Callable[[], pg8000.native.Connection], schema: str) -> None:
+        from georeg.pgstore import PgTable  # noqa: PLC0415 (server side only)
+
+        self._t = PgTable(connect, schema, "nodes", (_TABLE,))
+
+    def report(self, report: NodeReport, now: float) -> None:
+        self._t.run("INSERT INTO {t} (machine, seen_at, body) VALUES (:m, :s, CAST(:b AS jsonb)) "
+                    "ON CONFLICT (machine) DO UPDATE SET seen_at = EXCLUDED.seen_at, "
+                    "body = EXCLUDED.body", m=report.machine, s=now,
+                    b=json.dumps(report.to_json()))  # fmt: skip
+
+    def nodes(self) -> list[Node]:
+        rows = self._t.run("SELECT body, seen_at FROM {t} ORDER BY machine", read=True)
+        found = []
+        for body, seen in rows:
+            try:
+                found.append(Node(NodeReport.from_json(body), float(seen)))
+            except ValueError:  # written by another version: shown once it reports again
+                log.warning("a node report that cannot be read is passed over")
+        return found
+
+    def forget(self, machine: str) -> bool:
+        return bool(self._t.run("DELETE FROM {t} WHERE machine = :m RETURNING machine",
+                                m=machine))  # fmt: skip
+
+    def close(self) -> None:
+        self._t.close()
+
+
+# ------------------------------------------------------------------ the machine's side
+
+
+class Speeds:
+    """How long each kind of task takes this machine: an exponential moving average of
+    the finished tasks' times, so a slow or fast run moves it a little, not all the way."""
+
+    def __init__(self) -> None:
+        self._s: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def add(self, kind: str, seconds: float) -> None:
+        if seconds < 0 or not _NAME.fullmatch(kind):
+            return
+        with self._lock:
+            if kind not in self._s and len(self._s) >= MAX_KINDS:
+                return
+            old = self._s.get(kind)
+            self._s[kind] = seconds if old is None else old + SPEED_WEIGHT * (seconds - old)
+
+    def snapshot(self) -> dict[str, float]:
+        with self._lock:
+            return {k: round(v, 3) for k, v in self._s.items()}
+
+
+def ram_mb() -> tuple[int | None, int | None]:
+    """The machine's RAM and how much of it is available, in MiB (None: cannot tell)."""
+    if sys.platform == "win32":
+        return _windows_ram()
+    total = available = None
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            info = {k: v for k, _, v in (line.partition(":") for line in f)}
+        total = int(info["MemTotal"].split()[0]) // 1024
+        available = int(info["MemAvailable"].split()[0]) // 1024
+    except (OSError, KeyError, ValueError, IndexError):
+        with contextlib.suppress(OSError, ValueError, AttributeError):  # macOS: no available
+            total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // _MB
+    return total, available
+
+
+def _windows_ram() -> tuple[int | None, int | None]:  # pragma: no cover (Windows)
+    class _Status(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]  # fmt: skip
+
+    status = _Status()
+    status.dwLength = ctypes.sizeof(_Status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):  # type: ignore[attr-defined]
+        return None, None
+    return status.ullTotalPhys // _MB, status.ullAvailPhys // _MB
+
+
+def gpu_mb() -> tuple[str, int | None, int | None]:
+    """The GPU's name, its memory and the memory in use, in MiB, when this process has
+    loaded PyTorch (a worker has); ("", None, None) without a GPU."""
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return "", None, None
+    try:
+        if torch.cuda.is_available():
+            free, total = torch.cuda.mem_get_info()
+            return str(torch.cuda.get_device_name()), total // _MB, (total - free) // _MB
+        if torch.backends.mps.is_available():
+            total = int(torch.mps.recommended_max_memory())
+            used = int(torch.mps.driver_allocated_memory())
+            return "Apple GPU (MPS)", total // _MB, used // _MB
+    except Exception:  # a broken driver must not stop the report
+        log.warning("GPU memory cannot be read", exc_info=True)
+    return "", None, None
+
+
+def disk_free_mb(roots: StorageRoots) -> dict[str, int]:
+    """Free space on each storage root, in MiB; a root that cannot be read is left out."""
+    free = {}
+    for name in roots.names[:MAX_ROOTS]:
+        try:
+            free[name] = shutil.disk_usage(roots.folder(name)).free // _MB
+        except OSError:
+            continue
+    return free
+
+
+def gather(
+    machine: str,
+    roots: StorageRoots,
+    workers: Iterable[Worker],
+    speeds: Speeds,
+) -> NodeReport:
+    """This machine's report now."""
+    from georeg.compute.device import cpu_model  # noqa: PLC0415 (loads torch)
+    from georeg.compute.limits import detect_limits  # noqa: PLC0415
+
+    limits = detect_limits()
+    gpu, gpu_total, gpu_used = gpu_mb()
+    total, available = ram_mb()
+    budget = None if limits.memory_bytes is None else limits.memory_bytes // _MB
+    return NodeReport(machine, georeg.__version__, cpu_model()[:200] or platform.machine(),
+                      limits.threads, gpu[:200], gpu_total, gpu_used, total, available, budget,
+                      disk_free_mb(roots), tuple(w.state() for w in workers),
+                      speeds.snapshot())  # fmt: skip
+
+
+class Reporter:
+    """Sends this machine's report every ``every_s`` seconds, from a daemon thread, until
+    ``stop`` is set. A report that cannot be sent is logged and the next one tried."""
+
+    def __init__(
+        self,
+        make: Callable[[], NodeReport],
+        send: Callable[[NodeReport], None],
+        every_s: float = REPORT_S,
+    ) -> None:
+        self._make, self._send, self._every = make, send, every_s
+
+    def once(self) -> None:
+        try:
+            self._send(self._make())
+        except Exception:
+            log.warning("node report not sent", exc_info=True)
+
+    def start(self, stop: threading.Event) -> threading.Thread:
+        def run() -> None:
+            while not stop.is_set():
+                self.once()
+                stop.wait(self._every)
+
+        t = threading.Thread(target=run, name="node-report", daemon=True)
+        t.start()
+        return t
+
+
+def stamped(
+    store: NodeStore, clock: Callable[[], float] = time.time
+) -> Callable[[NodeReport], None]:
+    """A sender for a machine on the coordinator's database: into ``store``, now."""
+    return lambda report: store.report(report, clock())
+
+
+__all__ = ["OFFLINE_S", "REPORT_S", "MemoryNodeStore", "Node", "NodeReport", "NodeStore",
+           "PostgresNodeStore", "Reporter", "Speeds", "WorkerState", "disk_free_mb", "gather",
+           "gpu_mb", "ram_mb", "stamped"]  # fmt: skip

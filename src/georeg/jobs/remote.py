@@ -37,6 +37,7 @@ import os
 import re
 import ssl
 import threading
+import time
 from collections.abc import Callable, Mapping
 from concurrent import futures
 from pathlib import Path
@@ -57,6 +58,7 @@ from georeg.jobs.model import (
     Resource,
     check_worker_resource,
 )
+from georeg.jobs.nodes import MemoryNodeStore, NodeReport, NodeStore
 from georeg.jobs.orchestrator import (
     JobError,
     JobStateError,
@@ -146,7 +148,7 @@ _ERRORS: Final[tuple[tuple[type[Exception], grpc.StatusCode, str], ...]] = (
     (ValueError, grpc.StatusCode.INVALID_ARGUMENT, "invalid"),
 )
 _METHODS: Final = ("Claim", "Renew", "Complete", "Fail", "Ask", "Answers", "Payload", "Status",
-                   "Log", "Record", "Anchor")  # fmt: skip
+                   "Log", "Record", "Anchor", "Report")  # fmt: skip
 #: What workers record in the audit log; the service keeps nothing else from them.
 WORKER_ACTIONS: Final = frozenset(
     {"worker.start", "worker.stop", "task.failed", "task.ask", "image.graded", "image.exported"}
@@ -162,8 +164,11 @@ class WorkerService:
         queue: Orchestrator,
         check: Callable[[str | None], str | None],
         audit: AuditLog,
+        nodes: NodeStore | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self.queue, self._check, self.audit = queue, check, audit
+        self.nodes, self._clock = nodes or MemoryNodeStore(), clock
 
     # Each method takes the request's JSON object and the caller's machine.
 
@@ -241,6 +246,17 @@ class WorkerService:
         held = self._held(machine, r["lease"])
         return self.audit.anchor(f"job {held.job_id} {str(r['image'])[:100]}")
 
+    def report(self, machine: str, r: Mapping[str, Any]) -> object:
+        """The machine's health and speeds (:mod:`georeg.jobs.nodes`), as its own."""
+        try:
+            report = NodeReport.from_json(r["report"])
+        except ValueError as exc:
+            raise _MalformedError(str(exc)) from None
+        if report.machine != machine:
+            raise _not_theirs(machine, report.machine)
+        self.nodes.report(report, self._clock())
+        return None
+
     def _call(self, method: Callable[[str, Mapping[str, Any]], object],
               request: Any, context: Context) -> object:  # fmt: skip
         metadata = dict(context.invocation_metadata())
@@ -281,7 +297,7 @@ class WorkerService:
             "Claim": self.claim, "Renew": self.renew, "Complete": self.complete,
             "Fail": self.fail, "Ask": self.ask, "Answers": self.answers,
             "Payload": self.payload, "Status": self.status, "Log": self.log,
-            "Record": self.record, "Anchor": self.anchor,
+            "Record": self.record, "Anchor": self.anchor, "Report": self.report,
         }  # fmt: skip
 
         def bind(m: Callable[[str, Mapping[str, Any]], object]) -> grpc.RpcMethodHandler[Any, Any]:
@@ -480,6 +496,10 @@ class RemoteQueue:
     def record(self, entry: Mapping[str, object]) -> None:
         """Keep an audit entry (:meth:`AuditLog.record`'s arguments) in the coordinator's log."""
         self._call("Record", entry)
+
+    def report(self, report: NodeReport) -> None:
+        """Send this machine's report (:mod:`georeg.jobs.nodes`)."""
+        self._call("Report", {"report": report.to_json()})
 
     def anchor(self, job_id: str, image: str) -> str | None:
         """The coordinator's log head, noted there for ``image`` of a job of a held task."""

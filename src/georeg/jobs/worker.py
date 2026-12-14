@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 import math
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
@@ -31,6 +32,7 @@ from functools import partial
 import georeg
 from georeg.audit import AuditLog, NullAuditLog, worker_actor
 from georeg.jobs.model import Ask, Lease, Resource, check_worker_resource
+from georeg.jobs.nodes import Speeds, WorkerState
 from georeg.jobs.orchestrator import LeaseLostError, WorkerQueue
 
 log = logging.getLogger(__name__)
@@ -107,6 +109,7 @@ class Worker:
         *,
         poll_s: float = 1.0,
         audit: AuditLog | None = None,
+        speeds: Speeds | None = None,
     ) -> None:
         if not name:
             raise ValueError("a worker needs a name")
@@ -118,6 +121,9 @@ class Worker:
         self.handlers = dict(handlers)
         self.poll_s = poll_s
         self.audit: AuditLog = audit or NullAuditLog()
+        #: How long each kind of task took here, for the machine's report (Phase 5).
+        self.speeds = speeds or Speeds()
+        self._started = 0.0  # when the running task started (monotonic)
         self.actor = worker_actor(name)
         self._cv = threading.Condition()
         self._ctx: TaskContext | None = None
@@ -153,6 +159,16 @@ class Worker:
             beat.join()
         self._closing = False
 
+    def state(self) -> WorkerState:
+        """What this worker is doing now, for the machine's report."""
+        with self._cv:
+            ctx, started = self._ctx, self._started
+        if ctx is None:
+            return WorkerState(self.name, str(self.resource))
+        lease = ctx.lease
+        return WorkerState(self.name, str(self.resource), lease.kind, lease.job_id, lease.image,
+                           round(time.monotonic() - started, 1))  # fmt: skip
+
     def run_once(self) -> bool:
         """Claim and run one task; False when none was ready."""
         lease = self.orchestrator.claim(self.name, self.resource)
@@ -169,6 +185,7 @@ class Worker:
             self._audit_failure(lease, missing, retry=True)
             return True
         self._beat_for(ctx)
+        started = time.monotonic()
         outcome: Callable[[Lease], object]
         error: str | None = None
         retry = True  # whether the queue tries the task again
@@ -176,6 +193,7 @@ class Worker:
         try:
             handler(ctx)
             outcome = self.orchestrator.complete
+            self.speeds.add(lease.kind, time.monotonic() - started)
         except NeedsAnswerError as exc:  # not a failure: the image waits for the user
             outcome = partial(self.orchestrator.ask, ask=exc.ask)
             asked = exc.ask.key
@@ -215,7 +233,7 @@ class Worker:
 
     def _beat_for(self, ctx: TaskContext | None) -> None:
         with self._cv:
-            self._ctx = ctx
+            self._ctx, self._started = ctx, time.monotonic()
             if self._beat is None and ctx is not None:
                 self._beat = threading.Thread(
                     target=self._heartbeat, name=f"{self.name}-heartbeat", daemon=True

@@ -62,6 +62,7 @@ from georeg.coordinator.image_search import DownloadsFolder, mount_image_search
 from georeg.coordinator.mcp_jobs import JobSources, RefusedError
 from georeg.coordinator.mcp_server import PATH as MCP_PATH
 from georeg.coordinator.mcp_server import Sources, build_server, mount_mcp, mount_tokens
+from georeg.coordinator.nodes_api import mount_nodes
 from georeg.coordinator.references import (
     Bounds,
     Fetched,
@@ -109,6 +110,7 @@ from georeg.jobs.model import (
     Resource,
     StageSpec,
 )
+from georeg.jobs.nodes import MemoryNodeStore, NodeStore
 from georeg.jobs.orchestrator import JobStateError, Orchestrator, UnknownJobError
 from georeg.jobs.storage import MAX_STORED, StorageError, StorageRoots, split
 from georeg.qa import pdf
@@ -603,6 +605,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     restricted: Restricted | None = None,
     downloads: DownloadsFolder | None = None,
     worker_tokens: WorkerTokens | None = None,
+    nodes: NodeStore | None = None,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
@@ -622,7 +625,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     ``restricted``, the restricted security mode (None: the standard mode); ``downloads``,
     where held products found by image search are downloaded (None: search only);
     ``worker_tokens``, the worker machines' tokens for the queue's gRPC service (None: in
-    memory), at ``app.state.worker_tokens``."""
+    memory), at ``app.state.worker_tokens``; ``nodes``, the worker machines' latest
+    reports (None: in memory), at ``app.state.nodes``."""
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()
@@ -1331,6 +1335,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     app.state.worker_tokens = worker_tokens or WorkerTokens(MemoryWorkerTokenStore())
     mount_worker_tokens(app, app.state.worker_tokens, log, admin=an_admin)
+    app.state.nodes = nodes or MemoryNodeStore()
+    mount_nodes(app, app.state.nodes, log, admin=an_admin)
 
     # The same rules as the API's own (mine, readable), for the token's user.
 
@@ -1496,6 +1502,7 @@ def serve(
     restricted: Restricted | None = None,
     downloads: DownloadsFolder | None = None,
     worker_tokens: WorkerTokens | None = None,
+    nodes: NodeStore | None = None,
 ) -> None:
     """Run the API until interrupted: on this machine only unless sign-in is on and the
     NGINX in front is named."""
@@ -1507,7 +1514,8 @@ def serve(
                      connections=connections, watch=watch, tokens=tokens, heights=heights,
                      mcp_allow=mcp_allow, deliveries=deliveries, mcc_allow=mcc_allow,
                      reference_cache=reference_cache, restricted=restricted,
-                     downloads=downloads, worker_tokens=worker_tokens)  # fmt: skip
+                     downloads=downloads, worker_tokens=worker_tokens,
+                     nodes=nodes)  # fmt: skip
     app.state.watch.start()  # scans the watch folders that are due
     app.state.delivery.start()  # sends results to MCP targets, when client mode is on
     try:
