@@ -189,7 +189,8 @@ def test_probe_fetches_the_first_tile_without_retrying() -> None:
     p = probe(src, (34.78, 32.07), transport=httpx.MockTransport(handler))
     assert p.png is not None
     assert Image.open(io.BytesIO(p.png)).size == (256, 256)
-    assert (p.open_ms, p.point, len(seen)) == (0.0, (34.78, 32.07), 1)
+    assert (p.point, len(seen)) == ((34.78, 32.07), 1)
+    assert p.open_ms < 50  # opening XYZ reads nothing
     assert p.level.startswith("14 ")  # 8.1 m: the coarsest zoom not coarser than 10 m
 
     def limited(_: httpx.Request) -> httpx.Response:

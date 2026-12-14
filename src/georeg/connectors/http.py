@@ -344,17 +344,18 @@ def _merge_query(base: Mapping[str, str], over: Mapping[str, str]) -> dict[str, 
     return {k: v for k, v in base.items() if k.lower() not in taken} | dict(over)
 
 
+#: The fields of a sign-in that hold a secret.
+SECRET_FIELDS: Final = ("password", "token", "client_secret")
+
+
+def auth_secrets(auth: object) -> dict[str, SecretStr]:
+    """The secret fields of a sign-in (none for None), by name."""
+    return {k: v for k in SECRET_FIELDS if isinstance(v := getattr(auth, k, None), SecretStr)}
+
+
 def _secrets(c: Connection) -> set[str]:
     found = {v for v in c.add_ons.values() if v}
-    match c.auth:
-        case BasicAuth():
-            found |= {c.auth.password.get_secret_value()}
-        case TokenAuth():
-            found |= {c.auth.token.get_secret_value()}
-        case ClientCredentialsAuth():
-            found |= {c.auth.client_secret.get_secret_value()}
-        case None:
-            pass
+    found |= {v.get_secret_value() for v in auth_secrets(c.auth).values()}
     return {s for s in found if len(s) >= 3}
 
 

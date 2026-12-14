@@ -379,6 +379,8 @@ class TileProvider:
     tms: TileMatrixSet
     tile_url: TileUrl
     ident: dict[str, str]
+    #: The layer's extent in degrees (west, south, east, north), when the service says.
+    extent: tuple[float, float, float, float] | None = None
 
     def plan(self, area: Area) -> Plan:
         m = pick_matrix(self.tms, area)
@@ -475,7 +477,7 @@ def _wmts_provider(client: ServiceClient, spec: WmtsLayer) -> TileProvider:
         "crs": tms.crs_name,
         "tile_matrix_set": tms.identifier,
     }
-    return TileProvider(tms, tile_url, ident)
+    return TileProvider(tms, tile_url, ident, layer.wgs84_bbox)
 
 
 def web_mercator_tms() -> TileMatrixSet:
@@ -731,7 +733,8 @@ _PROBE_GSD_M: Final = 10.0
 class Probe:
     """A connection test (FR-CON-005): how long the service took, and its first tile."""
 
-    #: Milliseconds to open the service (its capabilities or description; 0 for XYZ).
+    #: Milliseconds to open the service: read its WMTS capabilities or ArcGIS description
+    #: (about 0 for WMS and XYZ, whose opening reads nothing).
     open_ms: float
     #: Milliseconds for the first tile or map piece.
     tile_ms: float
@@ -751,19 +754,16 @@ def probe(source: ReferenceSource, point: tuple[float, float] | None = None, *,
     with ServiceClient(source.connection, transport=transport, retries=0) as client:
         t0 = time.perf_counter()
         provider = open_provider(client, source.layer)
-        # Opening a WMS reads nothing: its capabilities, read for the centre, are the open.
-        wms = isinstance(source.layer, WmsLayer)
-        centre = _layer_centre(client, source.layer) if wms else None
         t1 = time.perf_counter()
         if point is None:
-            point = (centre if wms else _layer_centre(client, source.layer)) or (0.0, 0.0)
-        t_tile = time.perf_counter()  # the tile's time leaves out reading the extent
+            point = _centre(_extent(client, source.layer, provider)) or (0.0, 0.0)
         lon, lat = point
         h = _PROBE_HALF_DEG
         area = Area(max(lon - h, -180), max(lat - h, -90), min(lon + h, 180), min(lat + h, 90),
                     _PROBE_GSD_M)  # fmt: skip
         plan = provider.plan(area)
         piece = plan.pieces[0]
+        t_tile = time.perf_counter()
         rgba = _decode(client.get(piece.url, piece.params), piece, client)
         t2 = time.perf_counter()
         png = None
@@ -771,21 +771,23 @@ def probe(source: ReferenceSource, point: tuple[float, float] | None = None, *,
             buf = io.BytesIO()
             Image.fromarray(np.ascontiguousarray(rgba.transpose(1, 2, 0)), "RGBA").save(buf, "PNG")
             png = buf.getvalue()
-        open_ms = 0.0 if isinstance(source.layer, XyzLayer) else (t1 - t0) * 1000
-        return Probe(open_ms, (t2 - t_tile) * 1000, png, plan.level, point, client.quota_remaining)
+        return Probe((t1 - t0) * 1000, (t2 - t_tile) * 1000, png, plan.level, point,
+                     client.quota_remaining)  # fmt: skip
 
 
-def _layer_centre(client: ServiceClient, layer: Layer) -> tuple[float, float] | None:
-    """The centre of the layer's extent, as its capabilities give it (cached by none:
-    a test reads them once more)."""
-    bbox: tuple[float, float, float, float] | None = None
-    match layer:
-        case WmsLayer():
-            caps = wms_capabilities(client, layer.version)
-            bbox = next((x.wgs84_bbox for x in caps.layers if x.name == layer.layer), None)
-        case WmtsLayer():
-            wc = wmts_capabilities(client)
-            bbox = next((x.wgs84_bbox for x in wc.layers if x.identifier == layer.layer), None)
-        case _:
-            return None
-    return None if bbox is None else ((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2)
+Box = tuple[float, float, float, float]
+
+
+def _extent(client: ServiceClient, layer: Layer, provider: Provider) -> Box | None:
+    """The layer's extent in degrees, as the service gives it: from the capabilities a
+    WMTS provider already read, or a WMS's (read only now, when needed)."""
+    if isinstance(provider, TileProvider):
+        return provider.extent
+    if isinstance(layer, WmsLayer):
+        caps = wms_capabilities(client, layer.version)
+        return next((x.wgs84_bbox for x in caps.layers if x.name == layer.layer), None)
+    return None
+
+
+def _centre(box: Box | None) -> tuple[float, float] | None:
+    return None if box is None else ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)

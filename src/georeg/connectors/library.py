@@ -16,11 +16,12 @@ database, like the AOI library (:mod:`georeg.aoi_library`).
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Final, Protocol
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
@@ -28,10 +29,13 @@ from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from pydantic import AnyHttpUrl, Field, SecretStr
 
 from georeg.connectors.http import (
+    SECRET_FIELDS,
     BasicAuth,
     ClientCredentialsAuth,
+    Connection,
     TokenAuth,
     _Model,
+    auth_secrets,
     origin,
     redact,
 )
@@ -94,8 +98,7 @@ def _secret_paths(conn: dict[str, Any]) -> list[tuple[dict[str, Any], str, str]]
     found: list[tuple[dict[str, Any], str, str]] = []
     auth = conn.get("auth")
     if isinstance(auth, dict):
-        found.extend((auth, k, k) for k in ("password", "token", "client_secret")
-                     if isinstance(auth.get(k), str))  # fmt: skip
+        found.extend((auth, k, k) for k in SECRET_FIELDS if isinstance(auth.get(k), str))
     add_ons = conn.get("add_ons")
     if isinstance(add_ons, dict):
         found.extend((add_ons, k, f"add_ons.{k}") for k in add_ons)
@@ -105,17 +108,8 @@ def _secret_paths(conn: dict[str, Any]) -> list[tuple[dict[str, Any], str, str]]
 def _revealed(saved: SavedConnection) -> dict[str, Any]:
     """``saved`` as JSON with its secrets in clear (only ever sealed or sent)."""
     body = saved.model_dump(mode="json")
-    auth = saved.source.connection.auth
-    plain = body["source"]["connection"].get("auth")
-    match auth:
-        case BasicAuth():
-            plain["password"] = auth.password.get_secret_value()
-        case TokenAuth():
-            plain["token"] = auth.token.get_secret_value()
-        case ClientCredentialsAuth():
-            plain["client_secret"] = auth.client_secret.get_secret_value()
-        case None:
-            pass
+    for key, value in auth_secrets(saved.source.connection.auth).items():
+        body["source"]["connection"]["auth"][key] = value.get_secret_value()
     return body
 
 
@@ -129,7 +123,7 @@ def seal(saved: SavedConnection, vault: Vault, cid: str) -> dict[str, Any]:
 
 def unseal(body: dict[str, Any], vault: Vault, cid: str) -> SavedConnection:
     """The connection :func:`seal` kept, with its secrets."""
-    plain = _copy(body)
+    plain = copy.deepcopy(body)
     for holder, key, name in _secret_paths(plain["source"]["connection"]):
         holder[key] = vault.open(holder[key], f"{cid}/{name}")
     return SavedConnection.model_validate(plain)
@@ -141,7 +135,7 @@ def merge_hidden(new: SavedConnection, old: SavedConnection) -> SavedConnection:
     and an add-on's value when ``old`` has that add-on. Nothing is kept for a service on
     another origin (scheme, host, port): a stored secret is never sent to a new host."""
     conn, before = new.source.connection, old.source.connection
-    if origin(str(conn.url)) != origin(str(before.url)):
+    if not same_service(conn, before):
         before = before.model_copy(update={"add_ons": {}, "auth": None})
     add_ons = {k: before.add_ons.get(k, v) if v == HIDDEN else v for k, v in conn.add_ons.items()}
     if any(v == HIDDEN for v in add_ons.values()):
@@ -161,22 +155,31 @@ def merge_hidden(new: SavedConnection, old: SavedConnection) -> SavedConnection:
             auth = auth.model_copy(update={"client_secret": before.auth.client_secret})
         case _:
             pass
-    if auth is not None and HIDDEN in _plain_secrets(auth):
+    if _hidden_in(auth_secrets(auth).values()):
         raise ValueError("the sign-in changed: enter its password, token or secret")
     merged = conn.model_copy(update={"add_ons": add_ons, "auth": auth})
     return new.model_copy(update={"source": new.source.model_copy(update={"connection": merged})})
 
 
-def _plain_secrets(auth: BasicAuth | TokenAuth | ClientCredentialsAuth) -> set[str]:
-    values = [v for v in (getattr(auth, k, None) for k in ("password", "token", "client_secret"))
-              if isinstance(v, SecretStr)]  # fmt: skip
-    return {v.get_secret_value() for v in values}
+def _hidden_in(secrets: Iterable[SecretStr]) -> bool:
+    return any(v.get_secret_value() == HIDDEN for v in secrets)
+
+
+def has_hidden(conn: Connection) -> bool:
+    """Whether any secret of ``conn`` is sent as the :data:`HIDDEN` placeholder."""
+    return _hidden_in(auth_secrets(conn.auth).values()) or HIDDEN in conn.add_ons.values()
+
+
+def same_service(a: Connection, b: Connection) -> bool:
+    """Whether two connections reach the same service (scheme, host and port): the rule
+    for keeping stored secrets and the terms acknowledgement across a change."""
+    return origin(str(a.url)) == origin(str(b.url))
 
 
 def public_view(kept: Kept) -> dict[str, Any]:
     """What an administrator sees: the connection with every secret :data:`HIDDEN`, the
     combined request URL with the secrets hidden, and its bookkeeping."""
-    body = _copy(kept.body)
+    body = copy.deepcopy(kept.body)
     conn = body["source"]["connection"]
     for holder, key, _ in _secret_paths(conn):
         holder[key] = HIDDEN
@@ -205,10 +208,6 @@ def combined_url(conn: dict[str, Any]) -> str:
         netloc = f"{quote(auth['username'], safe='')}:{auth['password']}@{netloc}"
     query = urlencode(conn.get("add_ons") or {}, safe="*")
     return urlunsplit((p.scheme, netloc, p.path, query, ""))
-
-
-def _copy(body: dict[str, Any]) -> dict[str, Any]:
-    return copy.deepcopy(body)
 
 
 # --------------------------------------------------------------------- store
@@ -241,9 +240,17 @@ def new_id() -> str:
     return uuid.uuid4().hex
 
 
+def _name_taken(name: str) -> ValueError:
+    return ValueError(f"a connection named {name!r} already exists")
+
+
+def _full() -> ValueError:
+    return ValueError(f"at most {MAX_CONNECTIONS} connections are kept")
+
+
 def _check_name(kept: list[Kept], name: str, cid: str) -> None:
     if any(k.body["name"] == name and k.id != cid for k in kept):
-        raise ValueError(f"a connection named {name!r} already exists")
+        raise _name_taken(name)
 
 
 class MemoryConnectionStore:
@@ -257,10 +264,10 @@ class MemoryConnectionStore:
     def add(self, body: dict[str, Any], by: str, cid: str) -> None:
         with self._lock:
             if len(self._kept) >= MAX_CONNECTIONS:
-                raise ValueError(f"at most {MAX_CONNECTIONS} connections are kept")
+                raise _full()
             _check_name(list(self._kept.values()), body["name"], cid)
             at = self._wall()
-            self._kept[cid] = Kept(cid, _copy(body), at, by, at, by, None, None)
+            self._kept[cid] = Kept(cid, copy.deepcopy(body), at, by, at, by, None, None)
 
     def all(self) -> list[Kept]:
         with self._lock:
@@ -275,18 +282,19 @@ class MemoryConnectionStore:
             if (k := self._kept.get(cid)) is None:
                 return False
             _check_name(list(self._kept.values()), body["name"], cid)
-            ack = (None, None) if reset_terms else (k.terms_acknowledged_by,
-                                                    k.terms_acknowledged_at)  # fmt: skip
-            self._kept[cid] = Kept(cid, _copy(body), k.created_at, k.created_by,
-                                   self._wall(), by, *ack)  # fmt: skip
+            k = dataclasses.replace(k, body=copy.deepcopy(body), changed_at=self._wall(),
+                                    changed_by=by)  # fmt: skip
+            if reset_terms:
+                k = dataclasses.replace(k, terms_acknowledged_by=None, terms_acknowledged_at=None)
+            self._kept[cid] = k
             return True
 
     def acknowledge(self, cid: str, by: str) -> bool:
         with self._lock:
             if (k := self._kept.get(cid)) is None:
                 return False
-            self._kept[cid] = Kept(k.id, k.body, k.created_at, k.created_by, k.changed_at,
-                                   k.changed_by, by, self._wall())  # fmt: skip
+            self._kept[cid] = dataclasses.replace(k, terms_acknowledged_by=by,
+                                                  terms_acknowledged_at=self._wall())  # fmt: skip
             return True
 
     def remove(self, cid: str) -> bool:
@@ -313,9 +321,9 @@ class PostgresConnectionStore:
             run(_LOCK, k=f"georeg.connections.{self._db.schema}")
             [[n]] = run(_COUNT)
             if n >= MAX_CONNECTIONS:
-                raise ValueError(f"at most {MAX_CONNECTIONS} connections are kept")
+                raise _full()
             if run(_NAMED, n=body["name"], i=cid):
-                raise ValueError(f"a connection named {body['name']!r} already exists")
+                raise _name_taken(body["name"])
             at = self._wall()
             run(_INSERT, i=cid, b=json.dumps(body), t=at, by=by)
 
@@ -330,9 +338,9 @@ class PostgresConnectionStore:
         with self._db.transaction() as run:
             run(_LOCK, k=f"georeg.connections.{self._db.schema}")
             if run(_NAMED, n=body["name"], i=cid):
-                raise ValueError(f"a connection named {body['name']!r} already exists")
-            sql = _CHANGE_RESET if reset_terms else _CHANGE
-            return bool(run(sql, i=cid, b=json.dumps(body), t=self._wall(), by=by))
+                raise _name_taken(body["name"])
+            return bool(run(_CHANGE, i=cid, b=json.dumps(body), t=self._wall(), by=by,
+                            r=reset_terms))  # fmt: skip
 
     def acknowledge(self, cid: str, by: str) -> bool:
         return bool(self._db.run(_ACK, i=cid, by=by, t=self._wall()))
@@ -356,7 +364,7 @@ _TABLE = (
     "changed_at double precision NOT NULL, changed_by text NOT NULL, "
     "terms_acknowledged_by text, terms_acknowledged_at double precision)"
 )
-_LOCK = "SELECT pg_advisory_xact_lock(7308, hashtext(:k))"
+_LOCK = "SELECT pg_advisory_xact_lock(7309, hashtext(:k))"  # a class of its own
 _COUNT = "SELECT count(*) FROM {t}"
 _NAMED = "SELECT 1 FROM {t} WHERE body->>'name' = :n AND id <> :i"
 _INSERT = ("INSERT INTO {t} (id, body, created_at, created_by, changed_at, changed_by) "
@@ -365,11 +373,13 @@ _SELECT = ("SELECT id, body, created_at, created_by, changed_at, changed_by, "
            "terms_acknowledged_by, terms_acknowledged_at FROM {t}")  # fmt: skip
 _ALL = _SELECT + " ORDER BY seq DESC"
 _ONE = _SELECT + " WHERE id = :i"
-_CHANGE = ("UPDATE {t} SET body = CAST(:b AS jsonb), changed_at = :t, changed_by = :by "
-           "WHERE id = :i RETURNING id")  # fmt: skip
-_CHANGE_RESET = _CHANGE.replace(
-    "changed_by = :by ",
-    "changed_by = :by, terms_acknowledged_by = NULL, terms_acknowledged_at = NULL ",
+_CHANGE = (
+    "UPDATE {t} SET body = CAST(:b AS jsonb), changed_at = :t, changed_by = :by, "
+    "terms_acknowledged_by = CASE WHEN CAST(:r AS boolean) THEN NULL "
+    "ELSE terms_acknowledged_by END, "
+    "terms_acknowledged_at = CASE WHEN CAST(:r AS boolean) THEN NULL "
+    "ELSE terms_acknowledged_at END "
+    "WHERE id = :i RETURNING id"
 )
 _ACK = ("UPDATE {t} SET terms_acknowledged_by = :by, terms_acknowledged_at = :t "
         "WHERE id = :i RETURNING id")  # fmt: skip

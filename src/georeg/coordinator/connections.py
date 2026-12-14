@@ -15,15 +15,16 @@ from typing import Annotated, Any
 from fastapi import FastAPI, HTTPException, Path, Request, status
 
 from georeg.audit import AuditLog
-from georeg.connectors.http import ConnectorError, ServiceClient, redact
+from georeg.connectors.http import Connection, ConnectorError, ServiceClient, redact
 from georeg.connectors.library import (
-    HIDDEN,
     ConnectionStore,
     Kept,
     SavedConnection,
+    has_hidden,
     merge_hidden,
     new_id,
     public_view,
+    same_service,
     seal,
     unseal,
 )
@@ -55,21 +56,6 @@ def _describe(saved: SavedConnection) -> dict[str, object]:
     """What the audit log keeps about a connection: nothing secret."""
     return {"name": saved.name, "kind": saved.source.layer.kind,
             "url": redact(saved.source.connection.url)}  # fmt: skip
-
-
-def _has_hidden(saved: SavedConnection) -> bool:
-    """Whether any secret is sent as the :data:`HIDDEN` placeholder."""
-    conn = saved.source.connection
-    secrets = [getattr(conn.auth, k).get_secret_value() for k in
-               ("password", "token", "client_secret") if hasattr(conn.auth, k)]  # fmt: skip
-    return HIDDEN in secrets or HIDDEN in conn.add_ons.values()
-
-
-def _no_hidden(saved: SavedConnection) -> None:
-    """A new connection has no stored secrets to keep: refuse a hidden placeholder."""
-    if _has_hidden(saved):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
-                            "enter the password, token and add-on values")  # fmt: skip
 
 
 def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
@@ -112,7 +98,9 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
     @app.post("/connections", status_code=status.HTTP_201_CREATED)
     def connection_add(body: SavedConnection, request: Request) -> dict[str, Any]:
         admin_only(request)
-        _no_hidden(body)
+        if has_hidden(body.source.connection):  # a new connection has nothing stored
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                "enter the password, token and add-on values")  # fmt: skip
         cid, by = new_id(), actor(request)
         stored(lambda: store.add(seal(body, vault, cid), by, cid))
         log.record(by, "connection.add", subject={"connection_id": cid}, detail=_describe(body))
@@ -129,19 +117,25 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
         admin_only(request)
         k = kept(cid)
         try:
-            new = merge_hidden(body, unseal(k.body, vault, k.id))
-        except VaultError as e:
-            if _has_hidden(body):  # the stored secrets are lost: they must all be entered
+            old: SavedConnection | None = unseal(k.body, vault, k.id)
+        except VaultError as e:  # the stored secrets are lost: they must all be entered
+            if has_hidden(body.source.connection):
                 raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
-            new = body
+            old = None
+        try:
+            new = body if old is None else merge_hidden(body, old)
         except ValueError as e:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
         by = actor(request)
-        other = str(new.source.connection.url) != k.body["source"]["connection"]["url"]
+        stored_conn = k.body["source"]["connection"]
+        before = Connection.model_validate({"url": stored_conn["url"]})
+        other = not same_service(new.source.connection, before)
         stored(lambda: store.change(cid, seal(new, vault, cid), by, reset_terms=other))
         log.record(by, "connection.change", subject={"connection_id": cid},
                    detail=_describe(new) | {"terms_reset": other})  # fmt: skip
-        return {**public_view(kept(cid)), "test": check_result(new)}
+        # Tested again only when the service or layer changed (not for a new name).
+        tested = old is None or new.source != old.source
+        return {**public_view(kept(cid)), "test": check_result(new) if tested else None}
 
     @app.delete("/connections/{cid}", status_code=status.HTTP_204_NO_CONTENT)
     def connection_remove(cid: ConnectionId, request: Request) -> None:
