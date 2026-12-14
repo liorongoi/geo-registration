@@ -25,6 +25,7 @@ checks every image's outputs (:mod:`georeg.gate`); the exit status is 0 when it 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import getpass
 import json
 import math
@@ -40,6 +41,7 @@ from rasterio.errors import RasterioError
 
 from georeg.aoi import Aoi, RpcScope
 from georeg.audit import AuditLog
+from georeg.connectors.http import ConnectorError
 from georeg.geometry.ortho import Band
 from georeg.geometry.rpc import RpcModel
 from georeg.jobs.model import Resource, check_worker_resource
@@ -551,7 +553,93 @@ def build_parser() -> argparse.ArgumentParser:
 
     _setup_windows_parser(sub)
     _gate_parsers(sub)
+    _reference_parsers(sub)
     return p
+
+
+def _reference_parsers(sub: Any) -> None:
+    """``georeg reference layers`` and ``georeg reference fetch``
+    (see :mod:`georeg.connectors.reference`)."""
+    sp = sub.add_parser("reference", help="reference orthophotos from WMS, WMTS, XYZ or ArcGIS")
+    ref = sp.add_subparsers(dest="reference", required=True)
+    source_help = (
+        "a JSON file with the source: {connection: {url, add_ons}, layer: {kind, ...}}; "
+        "a password or token comes from GEOREG_SOURCE_PASSWORD or GEOREG_SOURCE_TOKEN, "
+        "never from the file"
+    )
+    ls = ref.add_parser("layers", help="list what a service offers (its capabilities)")
+    ls.add_argument("source", type=Path, help=source_help)
+    ls.add_argument("--user", help="HTTP Basic user name (password from GEOREG_SOURCE_PASSWORD)")
+    ls.set_defaults(fn=cmd_reference_layers)
+    fe = ref.add_parser("fetch", help="fetch an area into a COG (reused when already there)")
+    fe.add_argument("source", type=Path, help=source_help)
+    fe.add_argument("--box", required=True, metavar="W,S,E,N", help="degrees, WGS 84")
+    fe.add_argument("--gsd", type=float, required=True, metavar="M", help="ground pixel, metres")
+    fe.add_argument("--out", type=Path, required=True, help="the cache folder")
+    fe.add_argument("--user", help="HTTP Basic user name (password from GEOREG_SOURCE_PASSWORD)")
+    fe.set_defaults(fn=cmd_reference_fetch)
+
+
+def _reference_source(args: argparse.Namespace) -> Any:
+    """The source file, with the credentials from the environment."""
+    from georeg.connectors.reference import ReferenceSource  # noqa: PLC0415
+
+    body = json.loads(args.source.read_text(encoding="utf-8"))
+    conn = body.get("connection", {}) if isinstance(body, dict) else {}
+    if "auth" in conn:
+        raise ValueError("keep credentials out of the source file: use --user and "
+                         "GEOREG_SOURCE_PASSWORD, or GEOREG_SOURCE_TOKEN")  # fmt: skip
+    password, token = (
+        os.environ.get("GEOREG_SOURCE_PASSWORD"),
+        os.environ.get("GEOREG_SOURCE_TOKEN"),
+    )
+    if args.user:
+        if not password:
+            raise ValueError("--user needs the password in GEOREG_SOURCE_PASSWORD")
+        conn["auth"] = {"kind": "basic", "username": args.user, "password": password}
+    elif token:
+        conn["auth"] = {"kind": "token", "token": token}
+    return ReferenceSource.model_validate(body)
+
+
+def cmd_reference_layers(args: argparse.Namespace) -> int:
+    from georeg.connectors.http import ServiceClient  # noqa: PLC0415
+    from georeg.connectors.ogc import arcgis_info, wms_capabilities, wmts_capabilities  # noqa: PLC0415
+
+    source = _reference_source(args)
+    kind = source.layer.kind
+    with ServiceClient(source.connection) as client:
+        if kind == "wms":
+            caps = wms_capabilities(client, source.layer.version)
+            out: object = {"formats": caps.formats, "max_size": [caps.max_width, caps.max_height],
+                           "layers": [{"name": lyr.name, "title": lyr.title, "styles": lyr.styles,
+                                       "crs": lyr.crs, "bbox": lyr.wgs84_bbox}
+                                      for lyr in caps.layers]}  # fmt: skip
+        elif kind == "wmts":
+            wc = wmts_capabilities(client)
+            out = {"layers": [{"name": lyr.identifier, "title": lyr.title, "styles": lyr.styles,
+                               "formats": lyr.formats, "tile_matrix_sets": lyr.tile_matrix_sets,
+                               "bbox": lyr.wgs84_bbox} for lyr in wc.layers],
+                   "tile_matrix_sets": {k: v.crs_name
+                                        for k, v in wc.tile_matrix_sets.items()}}  # fmt: skip
+        elif kind == "arcgis":
+            out = dataclasses.asdict(arcgis_info(client))
+        else:
+            out = "an XYZ service has no capabilities to list"
+    print(json.dumps(out, indent=1))
+    return 0
+
+
+def cmd_reference_fetch(args: argparse.Namespace) -> int:
+    from georeg.connectors.reference import Area, fetch_reference  # noqa: PLC0415
+
+    w, s, e, n = (float(v) for v in args.box.split(","))
+    ref = fetch_reference(_reference_source(args), Area(w, s, e, n, args.gsd), args.out)
+    g = ref.grid
+    print(json.dumps({"path": str(ref.path), "cached": ref.cached, "level": ref.level,
+                      "size": [g.width, g.height], "pieces": ref.pieces, "missing": ref.missing,
+                      "quota_remaining": ref.quota_remaining}, indent=1))  # fmt: skip
+    return 0
 
 
 def _gate_parsers(sub: Any) -> None:
@@ -653,7 +741,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return int(args.fn(args))
-    except (RpcFormatError, RasterioError, ValueError, OSError) as exc:
+    except (RpcFormatError, RasterioError, ValueError, OSError, ConnectorError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

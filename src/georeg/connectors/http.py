@@ -1,0 +1,379 @@
+"""HTTP access to a configured map or image service (SRS FR-CON-002, 003, 006, 009).
+
+A :class:`Connection` is what an administrator configures: a base URL, optionally a user
+name and password (HTTP Basic) or a bearer token (a fixed API key, or one obtained with
+OAuth2 client credentials and refreshed before it expires), and free-form URL add-ons,
+extra query parameters such as an API key or an instance ID appended to every request.
+
+:class:`ServiceClient` sends the requests. The rules that keep credentials in:
+
+- Credentials and add-ons go only to the connection's own origin (scheme, host, port).
+  A URL on another host, such as a tile template from a capabilities document, is fetched
+  without them, so a document cannot send them elsewhere; httpx also drops
+  ``Authorization`` on a redirect to another origin.
+- Errors, logs and stored metadata name a URL by :func:`redact`, which drops the query,
+  the fragment and any user name or password in it.
+- Secrets are :class:`pydantic.SecretStr`, which prints as ``**********``.
+
+HTTP 429 and 503 are retried after the server's ``Retry-After`` (capped), otherwise with
+exponential backoff; the remaining quota a provider reports is kept (FR-CON-009).
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+# Entity declarations are refused before parsing (parse_xml), as defusedxml does.
+# nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
+import xml.etree.ElementTree as ET
+import xml.parsers.expat  # nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
+from collections.abc import Callable, Generator, Mapping
+from email.utils import parsedate_to_datetime
+from typing import Annotated, Final, Literal
+from urllib.parse import urlsplit, urlunsplit
+
+import httpx
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr, model_validator
+
+USER_AGENT: Final = "georeg-connector/0.1"
+#: Retries after HTTP 429 or 503, or a dropped connection, before giving up.
+RETRIES: Final = 5
+BACKOFF_BASE_S: Final = 1.0
+#: The longest wait a ``Retry-After`` may ask for; past it the request fails, with the
+#: server's wait in the message, rather than holding a job for an hour.
+MAX_RETRY_AFTER_S: Final = 120.0
+#: A capabilities document or an error body is never larger than this.
+MAX_DOCUMENT_BYTES: Final = 16 * 2**20
+#: Seconds before a token's expiry at which it is renewed.
+TOKEN_MARGIN_S: Final = 60.0
+_QUOTA_HEADERS: Final = ("x-ratelimit-remaining", "ratelimit-remaining", "x-quota-remaining")
+
+
+class ConnectorError(RuntimeError):
+    """A service refused, failed or answered with something that is not what was asked."""
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class BasicAuth(_Model):
+    kind: Literal["basic"] = "basic"
+    username: str = Field(min_length=1)
+    password: SecretStr
+
+
+class TokenAuth(_Model):
+    """A fixed bearer token, such as an API key a provider issues."""
+
+    kind: Literal["token"] = "token"
+    token: SecretStr
+
+
+class ClientCredentialsAuth(_Model):
+    """An OAuth2 client-credentials grant (RFC 6749 section 4.4); the token is renewed
+    :data:`TOKEN_MARGIN_S` before it expires."""
+
+    kind: Literal["client_credentials"] = "client_credentials"
+    token_url: AnyHttpUrl
+    client_id: str = Field(min_length=1)
+    client_secret: SecretStr
+    scope: str | None = None
+
+
+Auth = Annotated[BasicAuth | TokenAuth | ClientCredentialsAuth, Field(discriminator="kind")]
+
+
+class Connection(_Model):
+    """A service as an administrator configured it."""
+
+    url: AnyHttpUrl
+    auth: Auth | None = None
+    #: Extra query parameters appended to every request to the service's own origin.
+    add_ons: dict[str, str] = Field(default_factory=dict)
+    #: Requests in flight at once; providers' rate limits are often per second.
+    concurrency: int = Field(default=8, ge=1, le=64)
+    timeout_s: float = Field(default=60.0, gt=0, le=600)
+
+    @model_validator(mode="after")
+    def _plain_url(self) -> Connection:
+        parts = urlsplit(str(self.url))
+        if parts.username or parts.password:
+            raise ValueError("put the user name and password in the sign-in fields, not the URL")
+        if parts.fragment:
+            raise ValueError("the URL must not have a #fragment")
+        return self
+
+
+def redact(url: object) -> str:
+    """``url`` without its query, fragment, user name or password: safe for messages,
+    logs and stored metadata, since add-ons and keys travel in the query."""
+    p = urlsplit(str(url))
+    host = p.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"{host}:{p.port}" if p.port else host
+    return urlunsplit((p.scheme, netloc, p.path, "", ""))
+
+
+def origin(url: str | httpx.URL) -> tuple[str, str, int | None]:
+    """(scheme, host, port) with the scheme's default port filled in."""
+    u = httpx.URL(str(url))
+    return u.scheme, u.host, u.port or {"http": 80, "https": 443}.get(u.scheme)
+
+
+class _BearerFlow(httpx.Auth):
+    """Adds ``Authorization: Bearer`` from ``token()``; on a 401 renews it once."""
+
+    def __init__(self, token: Callable[[bool], str]) -> None:
+        self._token = token
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        request.headers["Authorization"] = f"Bearer {self._token(False)}"
+        response = yield request
+        if response.status_code == 401:
+            request.headers["Authorization"] = f"Bearer {self._token(True)}"
+            yield request
+
+
+class _ClientCredentials:
+    """Thread-safe token cache for :class:`ClientCredentialsAuth`."""
+
+    def __init__(self, spec: ClientCredentialsAuth, http: httpx.Client) -> None:
+        self._spec, self._http = spec, http
+        self._lock = threading.Lock()
+        self._token: str | None = None
+        self._expires = 0.0
+
+    def __call__(self, renew: bool) -> str:
+        with self._lock:
+            if renew or self._token is None or time.monotonic() >= self._expires:
+                self._token, self._expires = self._fetch()
+            return self._token
+
+    def _fetch(self) -> tuple[str, float]:
+        s = self._spec
+        form = {"grant_type": "client_credentials"} | ({"scope": s.scope} if s.scope else {})
+        try:
+            r = self._http.post(
+                str(s.token_url),
+                data=form,
+                auth=(s.client_id, s.client_secret.get_secret_value()),
+                follow_redirects=False,
+            )
+        except httpx.HTTPError as e:
+            raise ConnectorError(
+                f"token service {redact(s.token_url)}: {type(e).__name__}"
+            ) from None
+        if r.status_code != 200:
+            raise ConnectorError(
+                f"token service {redact(s.token_url)} refused the client ID and secret "
+                f"(HTTP {r.status_code})"
+            )
+        try:
+            body = r.json()
+            token = str(body["access_token"])
+            life = float(body.get("expires_in", 3600))
+        except (ValueError, KeyError, TypeError):
+            raise ConnectorError(f"token service {redact(s.token_url)}: no access_token") from None
+        return token, time.monotonic() + max(life - TOKEN_MARGIN_S, 0.0)
+
+
+class ServiceClient:
+    """Requests to one :class:`Connection`. Thread-safe; close it, or use ``with``."""
+
+    def __init__(
+        self,
+        connection: Connection,
+        *,
+        transport: httpx.BaseTransport | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.connection = connection
+        self._origin = origin(str(connection.url))
+        self._sleep = sleep
+        self._http = httpx.Client(
+            transport=transport,
+            follow_redirects=True,
+            max_redirects=5,
+            timeout=httpx.Timeout(connection.timeout_s, connect=min(connection.timeout_s, 30)),
+            headers={"User-Agent": USER_AGENT},
+            limits=httpx.Limits(max_connections=connection.concurrency),
+        )
+        self._auth = self._make_auth(connection.auth)
+        self._secrets = sorted(_secrets(connection), key=len, reverse=True)
+        self._quota_lock = threading.Lock()
+        #: The last remaining-quota figure the service reported, if any (FR-CON-009).
+        self.quota_remaining: int | None = None
+
+    def _make_auth(self, auth: Auth | None) -> httpx.Auth | None:
+        match auth:
+            case None:
+                return None
+            case BasicAuth():
+                return httpx.BasicAuth(auth.username, auth.password.get_secret_value())
+            case TokenAuth():
+                key = auth.token.get_secret_value()
+                return _BearerFlow(lambda _renew: key)
+            case ClientCredentialsAuth():
+                return _BearerFlow(_ClientCredentials(auth, self._http))
+
+    def __enter__(self) -> ServiceClient:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._http.close()
+
+    def own(self, url: str | httpx.URL) -> bool:
+        """Whether ``url`` is on the connection's own origin (so gets its credentials)."""
+        return origin(url) == self._origin
+
+    def get(
+        self, url: str, params: Mapping[str, str | int | float] | None = None
+    ) -> httpx.Response:
+        """GET ``url`` with ``params``; the connection's add-ons and credentials are added
+        when ``url`` is on its origin. Retries 429, 503 and dropped connections. Raises
+        :class:`ConnectorError` for any other status but 200 and 404 (a missing tile)."""
+        own = self.own(url)
+        query = {k: str(v) for k, v in (params or {}).items()}
+        if own:
+            query |= self.connection.add_ons
+        where = redact(url)
+        for attempt in range(RETRIES + 1):
+            try:
+                r = self._http.get(url, params=query or None, auth=self._auth if own else None)
+            except (httpx.TransportError, httpx.TooManyRedirects) as e:
+                if attempt == RETRIES or isinstance(e, httpx.TooManyRedirects):
+                    raise ConnectorError(f"{where}: {_plain(e)}") from None
+                self._sleep(BACKOFF_BASE_S * 2**attempt)
+                continue
+            self._note_quota(r)
+            if r.status_code in {429, 503} and attempt < RETRIES:
+                wait = _retry_after(r) or BACKOFF_BASE_S * 2**attempt
+                if wait > MAX_RETRY_AFTER_S:
+                    raise ConnectorError(
+                        f"{where}: the service asks to wait {wait:.0f} s (HTTP {r.status_code}); "
+                        "its rate limit or quota is used up"
+                    )
+                self._sleep(wait)
+                continue
+            if r.status_code in {200, 404}:
+                return r
+            raise ConnectorError(f"{where}: {_status_words(r.status_code)}")
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def get_xml(
+        self, url: str, params: Mapping[str, str | int | float] | None = None
+    ) -> ET.Element:
+        """GET an XML document (capabilities) and parse it with entities refused."""
+        r = self.get(url, params)
+        if r.status_code == 404:
+            raise ConnectorError(f"{redact(url)}: not found (HTTP 404); check the URL")
+        return parse_xml(r.content, redact(url))
+
+    def get_json(self, url: str, params: Mapping[str, str | int | float] | None = None) -> object:
+        r = self.get(url, params)
+        if r.status_code == 404:
+            raise ConnectorError(f"{redact(url)}: not found (HTTP 404); check the URL")
+        if len(r.content) > MAX_DOCUMENT_BYTES:
+            raise ConnectorError(f"{redact(url)}: the answer is too large")
+        try:
+            return r.json()
+        except ValueError:
+            raise ConnectorError(f"{redact(url)}: the answer is not JSON") from None
+
+    def scrub(self, text: str) -> str:
+        """``text`` (a service's error message, which may echo the request) with every
+        secret and add-on value of the connection replaced by ``***``."""
+        for secret in self._secrets:
+            text = text.replace(secret, "***")
+        return text[:500]
+
+    def _note_quota(self, r: httpx.Response) -> None:
+        for h in _QUOTA_HEADERS:
+            if (v := r.headers.get(h)) is not None and v.strip().isdigit():
+                with self._quota_lock:
+                    self.quota_remaining = int(v)
+                return
+
+
+def _secrets(c: Connection) -> set[str]:
+    found = {v for v in c.add_ons.values() if v}
+    match c.auth:
+        case BasicAuth():
+            found |= {c.auth.password.get_secret_value()}
+        case TokenAuth():
+            found |= {c.auth.token.get_secret_value()}
+        case ClientCredentialsAuth():
+            found |= {c.auth.client_secret.get_secret_value()}
+        case None:
+            pass
+    return {s for s in found if len(s) >= 3}
+
+
+def parse_xml(data: bytes, where: str) -> ET.Element:
+    """Parse ``data``, refusing any entity declaration (so nothing is expanded or
+    fetched). A DOCTYPE alone is allowed: WMS 1.1.1 capabilities carry one."""
+    if len(data) > MAX_DOCUMENT_BYTES:
+        raise ConnectorError(f"{where}: the document is too large")
+
+    def refuse(*_: object) -> None:
+        raise ConnectorError(f"{where}: the document declares entities, which are refused")
+
+    # A first pass with expat refuses entity declarations; ElementTree then builds the
+    # tree (its C parser does not expose expat's handlers).
+    scan = xml.parsers.expat.ParserCreate()
+    scan.SetParamEntityParsing(xml.parsers.expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    scan.EntityDeclHandler = refuse
+    scan.UnparsedEntityDeclHandler = refuse
+    try:
+        scan.Parse(data, True)
+        return ET.fromstring(data)  # noqa: S314 (entities refused above)
+    except (xml.parsers.expat.ExpatError, ET.ParseError):
+        raise ConnectorError(f"{where}: the answer is not valid XML") from None
+
+
+def local(tag: str) -> str:
+    """An element's name without its namespace."""
+    return tag.rpartition("}")[2]
+
+
+def _retry_after(r: httpx.Response) -> float | None:
+    v = r.headers.get("retry-after")
+    if v is None:
+        return None
+    v = v.strip()
+    if v.isdigit():
+        return float(v)
+    try:
+        return max(parsedate_to_datetime(v).timestamp() - time.time(), 0.0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _status_words(status: int) -> str:
+    words = {
+        400: "the service refused the request (HTTP 400); check the layer, style and format",
+        401: "the user name, password or token was refused (HTTP 401)",
+        403: "the account may not use this service or layer (HTTP 403)",
+        429: "the service's rate limit or quota is used up (HTTP 429)",
+        503: "the service is unavailable (HTTP 503)",
+    }
+    return words.get(status, f"the service answered HTTP {status}")
+
+
+def _plain(e: httpx.HTTPError) -> str:
+    """An httpx error in words, without the URL (which may carry add-ons)."""
+    match e:
+        case httpx.TimeoutException():
+            return "the service did not answer in time"
+        case httpx.ConnectError():
+            return "could not connect (check the address, the network and the certificate)"
+        case httpx.TooManyRedirects():
+            return "too many redirects"
+        case _:
+            return f"the connection failed ({type(e).__name__})"
