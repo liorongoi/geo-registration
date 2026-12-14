@@ -35,6 +35,7 @@ from georeg.coordinator.chips import percentiles, png, to_8bit
 from georeg.geometry.height import HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
 from georeg.geometry.rpc import RpcModel, corners_to_ground
+from georeg.jobs.model import PROVISIONAL
 from georeg.parsers.rpc import open_image, read_rpc
 from georeg.parsers.rpc_write import read_rpc_file
 
@@ -215,7 +216,7 @@ def review(
     ValueError when the image has no QA JSON yet."""
     qa_path = output / job_id / unit / f"{unit}_qa.json"
     if not qa_path.is_file():  # a joint mission's early result, until its final export
-        qa_path = output / job_id / unit / "provisional" / f"{unit}_qa.json"
+        qa_path = output / job_id / unit / PROVISIONAL / f"{unit}_qa.json"
     if not qa_path.is_file():
         raise ValueError(f"{unit} has no results yet")
     qa = load_qa(qa_path)

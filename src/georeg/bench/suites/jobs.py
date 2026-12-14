@@ -212,7 +212,8 @@ def export_provisional(ctx: BenchContext) -> Workload:
     from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model  # noqa: PLC0415
     from georeg.jobs import TaskContext  # noqa: PLC0415
     from georeg.jobs.mission import Mission  # noqa: PLC0415
-    from georeg.jobs.registration import PROVISIONAL, MissionTasks  # noqa: PLC0415
+    from georeg.jobs.model import PROVISIONAL  # noqa: PLC0415
+    from georeg.jobs.registration import MissionTasks  # noqa: PLC0415
     from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
     from georeg.parsers.rpc import rpc_to_text  # noqa: PLC0415
 

@@ -50,7 +50,8 @@ NFS share), with Network Service when none is given.
   geometry in the database.
 - WinSW 2.12 is the last stable release. Version 3 is still in alpha.
 - The API listens on 127.0.0.1 until AD sign-in (Phase 3). Other machines then reach it
-  through NGINX.
+  through the organisation's own NGINX: the MSI installs no web server, and none is to be
+  bundled (Lior, 13 Dec: sites may not install their own).
 - `ROLE=worker` is ready, but a worker on another machine needs the coordinator's PostgreSQL
   opened to it, with TLS and a firewall rule. That comes with the multi-node work in Phase 5.
   Until then, one machine runs the coordinator and its workers.
