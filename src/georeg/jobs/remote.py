@@ -1,0 +1,474 @@
+"""Workers on other machines: the coordinator serves the worker side of the queue over
+gRPC (plan, Phase 5; SRS FR-JOB-003, NFR-OPS-012).
+
+A worker machine needs only the coordinator's address and a worker token an administrator
+issued for it (:mod:`georeg.coordinator.worker_tokens`), never a database login. On every
+site the calls go through the organization's NGINX, which terminates TLS with the site's
+certificate and passes gRPC over HTTP/2 to the coordinator (``grpc_pass``); the coordinator
+can also serve TLS itself where there is no NGINX in front.
+
+The service is :class:`WorkerService`, at ``/georeg.WorkerQueue/<Method>``; its client
+is :class:`RemoteQueue`, a :class:`~georeg.jobs.orchestrator.WorkerQueue` a
+:class:`~georeg.jobs.worker.Worker` and the task handlers run on unchanged. Messages are
+JSON objects (a reply is ``{"r": <result>}``), so the service needs no generated code.
+
+What the token allows, checked on every call:
+
+* **its own workers only**: a worker is named after its machine, or
+  ``<machine>/<resource>``, and the machine must be the token's. A lease is checked
+  against the queue before anything is done with it, and the queue's own record of the
+  task (its job, image and stage) is used, never the one the caller sent;
+* **its own jobs only**: the job a worker reads (the payload, answers, status) or logs to
+  must be the job of a task it holds at that moment;
+* **no user actions**: submitting, pausing, stopping, deleting and answering stay with the
+  API and its users.
+
+A worker's audit entries (task failures, questions asked, data read in restricted mode)
+are sent to the coordinator's log through the same service, as ``worker/<resource>``.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import ipaddress
+import json
+import logging
+import re
+import threading
+from collections.abc import Callable, Mapping
+from concurrent import futures
+from pathlib import Path
+from typing import Any, Final, NoReturn
+from urllib.parse import urlsplit
+
+import grpc
+
+from georeg.audit import AuditLog, Outcome
+from georeg.jobs.model import (
+    Ask,
+    ImageState,
+    ImageStatus,
+    JobState,
+    JobStatus,
+    Lease,
+    Resource,
+    check_worker_resource,
+)
+from georeg.jobs.orchestrator import (
+    JobError,
+    JobStateError,
+    LeaseLostError,
+    Orchestrator,
+    UnknownJobError,
+)
+
+log = logging.getLogger(__name__)
+
+SERVICE: Final = "georeg.WorkerQueue"
+#: The largest message either side takes: a job's payload is at most 8 MB.
+MAX_MESSAGE: Final = 16 * 1024 * 1024
+#: How long a call may take before the worker gives up on it and tries again later.
+CALL_TIMEOUT_S: Final = 60.0
+_OPTIONS: Final = [
+    ("grpc.max_send_message_length", MAX_MESSAGE),
+    ("grpc.max_receive_message_length", MAX_MESSAGE),
+    ("grpc.keepalive_time_ms", 30_000),
+    ("grpc.keepalive_permit_without_calls", 0),
+]
+#: The kind of a refusal, in the trailing metadata, so the client raises the same error the
+#: queue did.
+_KIND: Final = "georeg-error"
+_ACTOR = re.compile(r"^worker/(gpu|cpu)$")
+
+
+class RemoteError(JobError):
+    """The coordinator refused a call for a reason other than the queue's own (a token it
+    does not know, a call the token does not allow)."""
+
+
+# ------------------------------------------------------------------------------- wire
+
+
+def _lease_out(lease: Lease) -> dict[str, Any]:
+    return dataclasses.asdict(lease)
+
+
+def _lease_in(d: Mapping[str, Any]) -> Lease:
+    try:
+        lease = Lease(**d)
+        return dataclasses.replace(lease, resource=Resource(lease.resource))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"not a lease: {exc}") from None
+
+
+def _status_out(s: JobStatus) -> dict[str, Any]:
+    return dataclasses.asdict(s)
+
+
+def _status_in(d: Mapping[str, Any]) -> JobStatus:
+    images = tuple(ImageStatus(**{**i, "state": ImageState(i["state"])}) for i in d["images"])
+    return JobStatus(**{**d, "state": JobState(d["state"]), "images": images,
+                        "events": tuple(d["events"])})  # fmt: skip
+
+
+def _encode(value: object) -> bytes:
+    return json.dumps(value, separators=(",", ":")).encode()
+
+
+def _decode(data: bytes) -> Any:
+    return json.loads(data)
+
+
+# ----------------------------------------------------------------------------- server
+
+Context = grpc.ServicerContext
+
+
+class _RefusedError(Exception):
+    def __init__(self, code: grpc.StatusCode, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.code, self.kind = code, kind
+
+
+_ERRORS: Final[tuple[tuple[type[Exception], grpc.StatusCode, str], ...]] = (
+    (LeaseLostError, grpc.StatusCode.FAILED_PRECONDITION, "lease-lost"),
+    (UnknownJobError, grpc.StatusCode.NOT_FOUND, "unknown-job"),
+    (JobStateError, grpc.StatusCode.FAILED_PRECONDITION, "job-state"),
+    (ValueError, grpc.StatusCode.INVALID_ARGUMENT, "invalid"),
+)
+
+
+class WorkerService:
+    """The worker side of ``queue``, for the machines ``check`` (a worker token's secret
+    to its machine's name, or None) lets in. Audit entries from workers go to ``audit``."""
+
+    def __init__(
+        self,
+        queue: Orchestrator,
+        check: Callable[[str | None], str | None],
+        audit: AuditLog,
+    ) -> None:
+        self.queue, self._check, self.audit = queue, check, audit
+
+    # Each method takes the request's JSON object and the caller's machine.
+
+    def _held(self, machine: str, d: Mapping[str, Any]) -> Lease:
+        lease = _lease_in(d)
+        if not _owns(machine, lease.worker):
+            raise _RefusedError(grpc.StatusCode.PERMISSION_DENIED, "denied",
+                           f"worker {lease.worker!r} is not machine {machine!r}'s")  # fmt: skip
+        return self.queue.check(lease)
+
+    def claim(self, machine: str, r: Mapping[str, Any]) -> object:
+        worker, resource = str(r["worker"]), check_worker_resource(r["resource"])
+        if not _owns(machine, worker):
+            raise _RefusedError(grpc.StatusCode.PERMISSION_DENIED, "denied",
+                           f"worker {worker!r} is not machine {machine!r}'s")  # fmt: skip
+        lease = self.queue.claim(worker, resource)
+        return None if lease is None else _lease_out(lease)
+
+    def renew(self, machine: str, r: Mapping[str, Any]) -> object:
+        p = r.get("progress")
+        progress = None if p is None else float(p)
+        lease = self.queue.renew(self._held(machine, r["lease"]), progress, str(r["message"]))
+        return _lease_out(lease)
+
+    def complete(self, machine: str, r: Mapping[str, Any]) -> object:
+        self.queue.complete(self._held(machine, r["lease"]))
+        return None
+
+    def fail(self, machine: str, r: Mapping[str, Any]) -> object:
+        lease = self._held(machine, r["lease"])
+        self.queue.fail(lease, str(r["error"]), retry=bool(r["retry"]))
+        return None
+
+    def ask(self, machine: str, r: Mapping[str, Any]) -> object:
+        a = r["ask"]
+        ask = Ask(**{**a, "options": tuple(a["options"])})
+        return self.queue.ask(self._held(machine, r["lease"]), ask)
+
+    def answers(self, machine: str, r: Mapping[str, Any]) -> object:
+        return self.queue.answers(self._held(machine, r["lease"]).job_id, str(r["image"]))
+
+    def payload(self, machine: str, r: Mapping[str, Any]) -> object:
+        return self.queue.payload(self._held(machine, r["lease"]).job_id)
+
+    def status(self, machine: str, r: Mapping[str, Any]) -> object:
+        return _status_out(self.queue.status(self._held(machine, r["lease"]).job_id))
+
+    def log(self, machine: str, r: Mapping[str, Any]) -> object:
+        self.queue.log(self._held(machine, r["lease"]).job_id, str(r["event"]))
+        return None
+
+    def record(self, machine: str, r: Mapping[str, Any]) -> object:
+        actor = str(r["actor"])
+        if not _ACTOR.match(actor):
+            raise ValueError(f"a worker records as worker/gpu or worker/cpu, not {actor!r}")
+        outcome: Outcome = "failed" if r.get("outcome") == "failed" else "ok"
+        detail = {**(r.get("detail") or {}), "machine": machine}
+        self.audit.record(actor, str(r["action"]), outcome, subject=r.get("subject"),
+                          detail=detail, duration_ms=r.get("duration_ms"))  # fmt: skip
+        return None
+
+    def _call(self, method: Callable[[str, Mapping[str, Any]], object],
+              request: Any, context: Context) -> object:  # fmt: skip
+        metadata = dict(context.invocation_metadata())
+        auth = str(metadata.get("authorization", ""))
+        machine = self._check(auth.removeprefix("Bearer ") if auth.startswith("Bearer ") else None)
+        if machine is None:
+            _abort(
+                context,
+                grpc.StatusCode.UNAUTHENTICATED,
+                "denied",
+                "no valid worker token: an administrator issues one for this machine",
+            )
+        try:
+            if not isinstance(request, dict):
+                raise ValueError("a request is a JSON object")
+            return {"r": method(machine, request)}
+        except _RefusedError as exc:
+            _abort(context, exc.code, exc.kind, str(exc))
+        except Exception as exc:
+            for kind, code, name in _ERRORS:  # the queue's own errors first
+                if isinstance(exc, kind):
+                    _abort(context, code, name, str(exc))
+            if isinstance(exc, (KeyError, TypeError)):  # a field missing or of a wrong type
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "invalid",
+                       f"a malformed request: {type(exc).__name__}: {exc}")  # fmt: skip
+            log.exception("worker call %s failed", method.__name__)
+            _abort(
+                context,
+                grpc.StatusCode.INTERNAL,
+                "internal",
+                "the coordinator could not carry out the call: see its log",
+            )
+
+    def handler(self) -> grpc.GenericRpcHandler:
+        methods = {
+            "Claim": self.claim, "Renew": self.renew, "Complete": self.complete,
+            "Fail": self.fail, "Ask": self.ask, "Answers": self.answers,
+            "Payload": self.payload, "Status": self.status, "Log": self.log,
+            "Record": self.record,
+        }  # fmt: skip
+
+        def bind(m: Callable[[str, Mapping[str, Any]], object]) -> grpc.RpcMethodHandler[Any, Any]:
+            return grpc.unary_unary_rpc_method_handler(
+                lambda req, ctx: self._call(m, req, ctx),
+                request_deserializer=_decode,
+                response_serializer=_encode,
+            )
+
+        return grpc.method_handlers_generic_handler(
+            SERVICE, {name: bind(m) for name, m in methods.items()}
+        )
+
+
+def _owns(machine: str, worker: str) -> bool:
+    """Whether ``worker`` is ``machine``'s: named after it, or ``<machine>/<resource>``."""
+    name, sep, rest = worker.partition("/")
+    return name == machine and (not sep or (bool(rest) and "/" not in rest))
+
+
+def _abort(context: Context, code: grpc.StatusCode, kind: str, message: str) -> NoReturn:
+    context.set_trailing_metadata(((_KIND, kind),))
+    context.abort(code, message)
+    raise AssertionError("unreachable")  # abort raises
+
+
+def serve_workers(
+    service: WorkerService,
+    address: str,
+    *,
+    tls: tuple[bytes, bytes] | None = None,
+    threads: int = 32,
+) -> tuple[grpc.Server, int]:
+    """Start serving ``service`` on ``address`` (``host:port``, port 0 for any free one);
+    returns the started server (``.stop(grace)`` ends it) and its port. ``tls`` is the
+    certificate chain and key (PEM) for a coordinator with no NGINX in front; without it
+    the server speaks plain HTTP/2, for NGINX (or a test) on the same machine or network
+    to reach."""
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=threads,
+                                                    thread_name_prefix="worker-rpc"),
+                         options=_OPTIONS)  # fmt: skip
+    server.add_generic_rpc_handlers((service.handler(),))
+    if tls is None:
+        port = server.add_insecure_port(address)
+    else:
+        port = server.add_secure_port(address, grpc.ssl_server_credentials([tls]))
+    if port == 0:
+        raise ValueError(f"cannot listen on {address}")
+    server.start()
+    return server, port
+
+
+# ----------------------------------------------------------------------------- client
+
+
+def _target(url: str) -> tuple[str, bool]:
+    """``host:port`` and whether to use TLS, for a coordinator address: ``https://host``
+    (port 443 unless given), or ``http://host:port`` for this machine only."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("https", "http") or not parts.hostname:
+        raise ValueError(f"the coordinator's address is https://host[:port], got {url!r}")
+    if parts.path not in ("", "/") or parts.query or parts.username:
+        raise ValueError(f"the coordinator's address is https://host[:port], got {url!r}")
+    tls = parts.scheme == "https"
+    if not tls and not _loopback(parts.hostname):
+        raise ValueError("plain http reaches only this machine: give the coordinator's "
+                         "https:// address (through the site's NGINX)")  # fmt: skip
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    return f"{host}:{parts.port or (443 if tls else 80)}", tls
+
+
+def _loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class RemoteQueue:
+    """A :class:`~georeg.jobs.orchestrator.WorkerQueue` on the coordinator at ``url``,
+    reached with the worker ``token``; ``ca`` is the PEM of the site's CA when the system's
+    trust store does not hold it.
+
+    The client remembers the tasks it holds, so that a handler's reads of its job (the
+    payload, answers, status) and its log lines are sent with the lease that allows them."""
+
+    def __init__(self, url: str, token: str, *, ca: bytes | None = None) -> None:
+        target, tls = _target(url)
+        if tls:
+            creds = grpc.ssl_channel_credentials(root_certificates=ca)
+            self._channel = grpc.secure_channel(target, creds, options=_OPTIONS)
+        else:
+            self._channel = grpc.insecure_channel(target, options=_OPTIONS)
+        self._auth = (("authorization", f"Bearer {token}"),)
+        self._held: dict[str, Lease] = {}
+        self._lock = threading.Lock()
+
+    def close(self) -> None:
+        self._channel.close()
+
+    def _call(self, method: str, request: Mapping[str, Any]) -> Any:
+        stub = self._channel.unary_unary(f"/{SERVICE}/{method}", request_serializer=_encode,
+                                         response_deserializer=_decode)  # fmt: skip
+        try:
+            reply = stub(request, timeout=CALL_TIMEOUT_S, metadata=self._auth)
+        except grpc.RpcError as exc:
+            raise _error(exc) from None
+        if not isinstance(reply, dict) or "r" not in reply:
+            raise RemoteError(f"the coordinator answered {method} with no result")
+        return reply["r"]
+
+    def _keep(self, lease: Lease) -> Lease:
+        with self._lock:
+            self._held[lease.task_id] = lease
+        return lease
+
+    def _drop(self, lease: Lease) -> None:
+        with self._lock:
+            self._held.pop(lease.task_id, None)
+
+    def _for_job(self, job_id: str) -> dict[str, Any]:
+        with self._lock:
+            lease = next((x for x in self._held.values() if x.job_id == job_id), None)
+        if lease is None:
+            raise LeaseLostError(f"this worker holds no task of job {job_id}")
+        return _lease_out(lease)
+
+    def claim(self, worker: str, resource: Resource) -> Lease | None:
+        found = self._call("Claim", {"worker": worker, "resource": str(resource)})
+        return None if found is None else self._keep(_lease_in(found))
+
+    def renew(self, lease: Lease, progress: float | None = None, message: str = "") -> Lease:
+        try:
+            got = self._call("Renew", {"lease": _lease_out(lease), "progress": progress,
+                                       "message": message})  # fmt: skip
+        except LeaseLostError:
+            self._drop(lease)
+            raise
+        return self._keep(_lease_in(got))
+
+    def _settle(self, method: str, lease: Lease, **more: object) -> Any:
+        try:
+            return self._call(method, {"lease": _lease_out(lease), **more})
+        finally:  # settled or not, a worker reports a task once
+            self._drop(lease)
+
+    def complete(self, lease: Lease) -> None:
+        self._settle("Complete", lease)
+
+    def fail(self, lease: Lease, error: str, *, retry: bool = True) -> None:
+        self._settle("Fail", lease, error=error, retry=retry)
+
+    def ask(self, lease: Lease, ask: Ask) -> str:
+        return str(self._settle("Ask", lease, ask=dataclasses.asdict(ask)))
+
+    def answers(self, job_id: str, image: str) -> dict[str, str]:
+        got = self._call("Answers", {"lease": self._for_job(job_id), "image": image})
+        return {str(k): str(v) for k, v in got.items()}
+
+    def payload(self, job_id: str) -> str:
+        return str(self._call("Payload", {"lease": self._for_job(job_id)}))
+
+    def status(self, job_id: str) -> JobStatus:
+        return _status_in(self._call("Status", {"lease": self._for_job(job_id)}))
+
+    def log(self, job_id: str, event: str) -> None:
+        self._call("Log", {"lease": self._for_job(job_id), "event": event})
+
+
+class RemoteAuditLog(AuditLog):
+    """A worker's audit log, kept by the coordinator: each entry is sent as it is recorded.
+    Like every audit log it never raises; an entry that cannot be sent is logged here."""
+
+    durable = False
+
+    def __init__(self, queue: RemoteQueue) -> None:
+        super().__init__()
+        self._queue = queue
+
+    def record(
+        self,
+        actor: str,
+        action: str,
+        outcome: Outcome = "ok",
+        *,
+        subject: Mapping[str, object] | None = None,
+        detail: Mapping[str, object] | None = None,
+        duration_ms: float | None = None,
+    ) -> None:
+        try:
+            self._queue._call("Record", {"actor": actor, "action": action, "outcome": outcome,
+                                         "subject": subject, "detail": detail,
+                                         "duration_ms": duration_ms})  # fmt: skip
+        except Exception:
+            log.warning("audit entry %s not sent to the coordinator", action, exc_info=True)
+
+
+def _error(exc: grpc.RpcError) -> Exception:
+    """The error a refused call raises here: the queue's own, or :class:`RemoteError`."""
+    call: Any = exc  # a grpc.Call as well
+    kind = dict(call.trailing_metadata() or ()).get(_KIND, "")
+    message = str(call.details() or call.code())
+    for error, _, name in _ERRORS:
+        if kind == name:
+            return error(message)
+    if call.code() in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
+        return ConnectionError(f"the coordinator cannot be reached: {message}")
+    return RemoteError(message)
+
+
+def read_token(path: Path) -> str:
+    """The worker token on ``path``'s first line."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    token = lines[0].strip() if lines else ""
+    if not token:
+        raise ValueError(f"{path} holds no worker token")
+    return token
+
+
+__all__ = ["SERVICE", "RemoteAuditLog", "RemoteError", "RemoteQueue", "WorkerService",
+           "read_token", "serve_workers"]  # fmt: skip

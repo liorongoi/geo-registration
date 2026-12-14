@@ -1237,8 +1237,7 @@ def test_worker_and_serve_options(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     assert args.workers == [Resource.CPU]
     with pytest.raises(SystemExit):
         parser.parse_args(["serve", "--workers", "tpu"])
-    with pytest.raises(SystemExit):
-        parser.parse_args(["worker"])  # needs the shared queue
+    assert cli.main(["worker"]) == 1  # needs the shared queue: --dsn or --coordinator
     assert cli.main(["worker", "--dsn", "u@h:1/d", "--root", "bad"]) == 1
 
 

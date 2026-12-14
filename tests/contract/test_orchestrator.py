@@ -15,6 +15,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
+from georeg.audit import NullAuditLog
 from georeg.jobs import (
     Ask,
     ImageSpec,
@@ -36,6 +37,7 @@ from georeg.jobs import (
 )
 from georeg.jobs.model import IMAGE_ENDED, MAX_PAYLOAD_BYTES
 from georeg.jobs.postgres import PostgresOrchestrator
+from georeg.jobs.remote import RemoteQueue, WorkerService, serve_workers
 
 GPU, CPU = Resource.GPU, Resource.CPU
 LEASE_S = 10.0
@@ -50,7 +52,7 @@ class Clock:
 
 
 Factory = Callable[..., Orchestrator]
-IMPLEMENTATIONS = ("memory", "postgres")
+IMPLEMENTATIONS = ("memory", "postgres", "remote")
 
 
 @pytest.fixture(params=IMPLEMENTATIONS)
@@ -58,6 +60,19 @@ def make(request: pytest.FixtureRequest) -> Iterator[Factory]:
     """Makes orchestrators of one implementation, each on fresh state."""
     if request.param == "memory":
         yield MemoryOrchestrator
+        return
+    if request.param == "remote":
+        servers: list[_RemoteWorkers] = []
+
+        def remote(**kw: Any) -> Orchestrator:
+            for old in servers:
+                old.close()
+            servers.append(_RemoteWorkers(MemoryOrchestrator(**kw)))
+            return servers[-1]  # type: ignore[return-value]  # an Orchestrator by delegation
+
+        yield remote
+        for old in servers:
+            old.close()
         return
     connect, prefix = request.getfixturevalue("pg_schema")
     made: list[PostgresOrchestrator] = []
@@ -71,6 +86,42 @@ def make(request: pytest.FixtureRequest) -> Iterator[Factory]:
     yield factory
     for old in made:
         old.close()
+
+
+class _RemoteWorkers:
+    """An orchestrator whose workers' calls go through the gRPC service (one client per
+    worker, its token naming it) and whose users' calls go to the queue behind it."""
+
+    _WORKER_CALLS = frozenset({"renew", "complete", "fail", "ask"})
+
+    def __init__(self, queue: MemoryOrchestrator) -> None:
+        self._queue = queue
+        service = WorkerService(queue, lambda token: token, NullAuditLog())
+        self._server, port = serve_workers(service, "127.0.0.1:0", threads=8)
+        self._url = f"http://127.0.0.1:{port}"
+        self._clients: dict[str, RemoteQueue] = {}
+
+    def _client(self, worker: str) -> RemoteQueue:
+        if worker not in self._clients:
+            self._clients[worker] = RemoteQueue(self._url, worker)
+        return self._clients[worker]
+
+    def claim(self, worker: str, resource: Resource) -> Lease | None:
+        return self._client(worker).claim(worker, resource)
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._WORKER_CALLS:
+
+            def call(lease: Lease, *args: Any, **kw: Any) -> Any:
+                return getattr(self._client(lease.worker), name)(lease, *args, **kw)
+
+            return call
+        return getattr(self._queue, name)
+
+    def close(self) -> None:
+        for c in self._clients.values():
+            c.close()
+        self._server.stop(None)
 
 
 @pytest.fixture

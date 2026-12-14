@@ -74,7 +74,7 @@ from georeg.jobs.mission import (
     licence_tag,
 )
 from georeg.jobs.model import MAX_OPTIONS, PROVISIONAL, Ask, Lease, Resource
-from georeg.jobs.orchestrator import Orchestrator
+from georeg.jobs.orchestrator import WorkerQueue
 from georeg.jobs.storage import StorageRoots
 from georeg.jobs.worker import Handler, NeedsAnswerError, PermanentTaskError, TaskContext
 from georeg.matching.route import JobRoute, choose_route
@@ -228,7 +228,7 @@ class MissionTasks:
     files under ``roots`` (this machine's storage roots)."""
 
     def __init__(
-        self, orchestrator: Orchestrator, roots: StorageRoots, audit: AuditLog | None = None
+        self, orchestrator: WorkerQueue, roots: StorageRoots, audit: AuditLog | None = None
     ) -> None:
         self.orchestrator, self.roots = orchestrator, roots
         self.audit: AuditLog = audit or NullAuditLog()

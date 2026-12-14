@@ -233,6 +233,10 @@ class MemoryOrchestrator:
             raise LeaseLostError(f"task {lease.task_id}: the lease of {lease.worker} ran out")
         return job, image, task
 
+    def check(self, lease: Lease) -> Lease:
+        with self._lock:
+            return self._lease(*self._held(lease))
+
     def renew(self, lease: Lease, progress: float | None = None, message: str = "") -> Lease:
         with self._lock:
             job, image, task = self._held(lease)

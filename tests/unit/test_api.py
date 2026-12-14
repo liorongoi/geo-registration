@@ -18,6 +18,7 @@ from georeg.connectors.vault import Vault
 from georeg.coordinator import api
 from georeg.coordinator import delivery as delivery_mod
 from georeg.coordinator import tokens as tokens_mod
+from georeg.coordinator import worker_tokens as worker_tokens_mod
 from georeg.jobs import (
     Ask,
     MemoryOrchestrator,
@@ -351,6 +352,12 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch, tmp_
 
     monkeypatch.setattr(tokens_mod, "PostgresTokenStore", FakeTokens)
 
+    class FakeWorkerTokens:
+        def __init__(self, connect: object, schema: str) -> None:
+            made.append(f"worker tokens in {schema}")
+
+    monkeypatch.setattr(worker_tokens_mod, "PostgresWorkerTokenStore", FakeWorkerTokens)
+
     class FakeDeliveries:
         def __init__(self, connect: object, schema: str) -> None:
             made.append(f"MCP targets in {schema}")
@@ -372,6 +379,7 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch, tmp_
         "audit log in s1",
         "watch folders in s1",
         "MCP tokens in s1",
+        "worker tokens in s1",
         "audit log closed",
     ]  # with the queue
     assert served == [None]  # no key file: connections in memory

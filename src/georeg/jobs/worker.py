@@ -14,8 +14,9 @@ worker has no handler for. A handler that cannot go on without the user raises
 answer (FR-ASK-001), which the handler reads with :meth:`TaskContext.answer` when the task
 runs again.
 
-The worker talks to the queue only through :class:`~georeg.jobs.orchestrator.Orchestrator`,
-so it runs the same against the in-memory queue, PostgreSQL, or (from Phase 5) a remote one.
+The worker talks to the queue only through :class:`~georeg.jobs.orchestrator.WorkerQueue`,
+so it runs the same against the in-memory queue, PostgreSQL, or a coordinator on another
+machine (:mod:`georeg.jobs.remote`).
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from functools import partial
 import georeg
 from georeg.audit import AuditLog, NullAuditLog, worker_actor
 from georeg.jobs.model import Ask, Lease, Resource, check_worker_resource
-from georeg.jobs.orchestrator import LeaseLostError, Orchestrator
+from georeg.jobs.orchestrator import LeaseLostError, WorkerQueue
 
 log = logging.getLogger(__name__)
 
@@ -99,7 +100,7 @@ class Worker:
 
     def __init__(
         self,
-        orchestrator: Orchestrator,
+        orchestrator: WorkerQueue,
         name: str,
         resource: Resource,
         handlers: Mapping[str, Handler],

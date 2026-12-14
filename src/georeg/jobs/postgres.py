@@ -472,6 +472,16 @@ class PostgresOrchestrator:
                 f"task {lease.task_id}: the lease of {lease.worker} ran out"
             ) from None
 
+    def check(self, lease: Lease) -> Lease:
+        with self._holding(lease) as (t, *_):
+            rows = t.run(
+                "SELECT t.id, t.job_id, i.name, t.stage, t.kind, t.idx, t.resource, t.worker, "
+                "t.expires_at, t.attempts FROM {s}.tasks t JOIN {s}.images i "
+                "ON i.job_id = t.job_id AND i.idx = t.image_idx WHERE t.id = :id",
+                id=lease.task_id,
+            )
+            return self._to_lease(rows[0])
+
     def renew(self, lease: Lease, progress: float | None = None, message: str = "") -> Lease:
         if progress is not None and not 0.0 <= progress <= 1.0:
             raise ValueError(f"progress is 0 to 1, got {progress}")

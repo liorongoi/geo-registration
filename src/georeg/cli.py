@@ -45,7 +45,7 @@ from georeg.connectors.http import ConnectorError
 from georeg.geometry.ortho import Band
 from georeg.geometry.rpc import RpcModel
 from georeg.jobs.model import Resource, check_worker_resource
-from georeg.jobs.orchestrator import Orchestrator
+from georeg.jobs.orchestrator import Orchestrator, WorkerQueue
 from georeg.jobs.storage import StorageRoots
 from georeg.parsers.metadata import parse_band
 from georeg.parsers.rpc import RpcFormatError, open_image
@@ -219,7 +219,7 @@ def _queue(args: argparse.Namespace) -> Orchestrator:
 
 
 def _start_workers(
-    orchestrator: Orchestrator,
+    orchestrator: WorkerQueue,
     roots: StorageRoots,
     resources: Sequence[Resource],
     name: str,
@@ -318,7 +318,30 @@ def cmd_admin_password(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store after another)
+def _serve_workers(
+    args: argparse.Namespace, queue: Orchestrator, tokens: Any, audit: AuditLog
+) -> Any:
+    """The queue's gRPC service for worker machines, started on ``--worker-port``."""
+    from georeg.jobs.remote import WorkerService, serve_workers  # noqa: PLC0415
+
+    def machine(secret: str | None) -> str | None:
+        token = tokens.check(secret)
+        return None if token is None else str(token.machine)
+
+    tls = None
+    if (args.worker_tls_cert is None) != (args.worker_tls_key is None):
+        raise ValueError("--worker-tls-cert and --worker-tls-key go together")
+    if args.worker_tls_cert is not None:
+        tls = (args.worker_tls_cert.read_bytes(), args.worker_tls_key.read_bytes())
+    host = f"[{args.host}]" if ":" in args.host else args.host
+    server, port = serve_workers(WorkerService(queue, machine, audit), f"{host}:{args.worker_port}",
+                                 tls=tls)  # fmt: skip
+    print(f"worker machines: gRPC on {host}:{port}{' with TLS' if tls else ''}",
+          file=sys.stderr)  # fmt: skip
+    return server
+
+
+def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one store after another)
     from georeg.aoi_library import (  # noqa: PLC0415
         AoiLibrary,
         MemoryAoiLibrary,
@@ -334,6 +357,12 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store afte
     from georeg.coordinator.delivery import DeliveryStore, PostgresDeliveryStore  # noqa: PLC0415
     from georeg.coordinator.image_search import DownloadsFolder  # noqa: PLC0415
     from georeg.coordinator.tokens import PostgresTokenStore, TokenStore  # noqa: PLC0415
+    from georeg.coordinator.worker_tokens import (  # noqa: PLC0415
+        MemoryWorkerTokenStore,
+        PostgresWorkerTokenStore,
+        WorkerTokens,
+        WorkerTokenStore,
+    )
     from georeg.gcp_library import (  # noqa: PLC0415
         GcpLibrary,
         MemoryGcpLibrary,
@@ -361,6 +390,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store afte
     connections: tuple[ConnectionStore, Vault] | None = None
     watch: WatchStore | None = None
     tokens: TokenStore | None = None
+    worker_store: WorkerTokenStore = MemoryWorkerTokenStore()
     deliveries: DeliveryStore | None = None
     if args.dsn:
         orchestrator = _queue(args)
@@ -370,6 +400,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store afte
         audit = _pg_store(args, PostgresAuditLog, "audit log")
         watch = _pg_store(args, PostgresWatchStore, "watch folders")
         tokens = _pg_store(args, PostgresTokenStore, "MCP tokens")
+        worker_store = _pg_store(args, PostgresWorkerTokenStore, "worker tokens")
         if args.secret_key_file is not None:
             try:
                 key = load_or_create_key(args.secret_key_file)
@@ -394,6 +425,9 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store afte
             if args.audit_file
             else MemoryAuditLog()
         )
+    worker_tokens = WorkerTokens(worker_store)
+    rpc = None if args.worker_port is None else _serve_workers(args, orchestrator, worker_tokens,
+                                                                audit)  # fmt: skip
     stop = None
     if args.workers is not None:  # the engine loads into this process
         resources = args.workers or _local_resources()
@@ -406,8 +440,11 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store afte
               mcc_allow=tuple(args.mcc_allow),
               reference_cache=args.reference_cache, restricted=restricted,
               downloads=None if args.downloads is None else DownloadsFolder(
-                  args.downloads, int(args.download_max_gb * 2**30)))  # fmt: skip
+                  args.downloads, int(args.download_max_gb * 2**30)),
+              worker_tokens=worker_tokens)  # fmt: skip
     finally:
+        if rpc is not None:
+            rpc.stop(grace=5.0)
         if stop is not None:
             stop.set()  # the threads are daemons: a running task ends with the process
         audit.close()
@@ -428,10 +465,26 @@ def _local_resources() -> list[Resource]:
 def cmd_worker(args: argparse.Namespace) -> int:
     roots = StorageRoots.parse(args.root)
     resources = args.resource or _local_resources()
-    from georeg.audit import PostgresAuditLog  # noqa: PLC0415
+    queue: WorkerQueue
+    audit: AuditLog
+    if args.coordinator is not None:  # another machine's queue, over gRPC (Phase 5)
+        from georeg.jobs.remote import RemoteAuditLog, RemoteQueue, read_token  # noqa: PLC0415
 
-    audit = _pg_store(args, PostgresAuditLog, "audit log")
-    stop, threads = _start_workers(_queue(args), roots, resources, args.name, audit)
+        if args.dsn is not None:
+            raise ValueError("give --coordinator or --dsn, not both")
+        if args.token_file is None:
+            raise ValueError("--coordinator needs --token-file: the worker token an "
+                             "administrator issued for this machine")  # fmt: skip
+        ca = None if args.ca_file is None else args.ca_file.read_bytes()
+        remote = RemoteQueue(args.coordinator, read_token(args.token_file), ca=ca)
+        queue, audit = remote, RemoteAuditLog(remote)
+    else:
+        if args.dsn is None:
+            raise ValueError("give --coordinator (another machine's queue) or --dsn")
+        from georeg.audit import PostgresAuditLog  # noqa: PLC0415
+
+        queue, audit = _queue(args), _pg_store(args, PostgresAuditLog, "audit log")
+    stop, threads = _start_workers(queue, roots, resources, args.name, audit)
     print(f"worker {args.name}: running {', '.join(resources)} tasks; Ctrl+C stops",
           file=sys.stderr)  # fmt: skip
     try:
@@ -598,6 +651,15 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
         metavar="GB",
         help="the most one downloaded product may take (default 100)",
     )
+    sp.add_argument("--worker-port", type=int, metavar="PORT",
+                    help="serve the queue to worker machines over gRPC on this port, on "
+                         "--host; each needs a worker token an administrator issues "
+                         "(POST /admin/worker-tokens). Off by default")  # fmt: skip
+    sp.add_argument("--worker-tls-cert", type=Path, metavar="PEM",
+                    help="with --worker-port: serve TLS with this certificate chain, where "
+                         "no NGINX in front terminates it")  # fmt: skip
+    sp.add_argument("--worker-tls-key", type=Path, metavar="PEM",
+                    help="the key of --worker-tls-cert")  # fmt: skip
     sp.add_argument("--mcc-allow", action="append", default=[], metavar="NETWORK",
                     help="turns MCP client mode on: a site network (10.30.0.0/16) result "
                          "targets may be on; others are refused. Repeatable")  # fmt: skip
@@ -605,8 +667,19 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
 
     _admin_password_parser(sub)
 
-    sp = sub.add_parser("worker", help="run missions' tasks from the PostgreSQL queue")
-    _queue_args(sp, dsn_required=True, dsn_help="the PostgreSQL queue (password from PGPASSWORD)")
+    sp = sub.add_parser("worker", help="run missions' tasks from the coordinator's queue")
+    _queue_args(sp, dsn_required=False,
+                dsn_help="the PostgreSQL queue (password from PGPASSWORD), on the "
+                         "coordinator's own machine; others use --coordinator")  # fmt: skip
+    sp.add_argument("--coordinator", metavar="URL",
+                    help="the coordinator's address, https://host[:port] (through the "
+                         "site's NGINX): the queue over gRPC, with no database login")  # fmt: skip
+    sp.add_argument("--token-file", type=Path, metavar="PATH",
+                    help="with --coordinator: the worker token an administrator issued for "
+                         "this machine, on the file's first line")  # fmt: skip
+    sp.add_argument("--ca-file", type=Path, metavar="PEM",
+                    help="with --coordinator: the site's CA certificate, when this "
+                         "machine's trust store does not hold it")  # fmt: skip
     sp.add_argument(
         "--resource",
         type=_resources,
