@@ -48,9 +48,12 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from georeg.aoi_library import Aoi, AoiLibrary, MemoryAoiLibrary
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
+from georeg.connectors.library import ConnectionStore, MemoryConnectionStore
+from georeg.connectors.vault import Vault
 from georeg.coordinator import chips, gcp_files, review
 from georeg.coordinator.auth import COOKIE, MAX_S, Sessions, Throttle, User
 from georeg.coordinator.browse import list_folder
+from georeg.coordinator.connections import mount_connections
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
 from georeg.coordinator.web import mount_web
 from georeg.gcp import Use
@@ -500,13 +503,15 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     basemaps: bool = True,
     aois: AoiLibrary | None = None,
     access: Access | None = None,
+    connections: tuple[ConnectionStore, Vault] | None = None,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
     ``library`` keeps the GCPs of each area; ``audit`` records every change made through
     the API and every request it refuses; ``basemaps`` lets the map use online basemaps;
     ``aois`` keeps the saved AOIs; ``access``, sign-in (None: this machine only, no
-    sign-in)."""
+    sign-in); ``connections``, the saved map-service connections and the vault that
+    seals their secrets (None: in memory)."""
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()
@@ -972,6 +977,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         readable(request, path)
         return _tile(_read_file(roots, path, review.geo_tile, z, x, y))
 
+    links, vault = connections or (MemoryConnectionStore(), Vault.ephemeral())
+    mount_connections(app, links, vault, log, admin_only=admin_only,
+                      is_admin=lambda r: sees_all(user_of(r)), actor=actor)  # fmt: skip
+
     # The AOI library (FR-AOI-013): areas of interest saved for anyone to pick again.
 
     @app.get("/aois")
@@ -1185,6 +1194,7 @@ def serve(
     basemaps: bool = True,
     aois: AoiLibrary | None = None,
     access: Access | None = None,
+    connections: tuple[ConnectionStore, Vault] | None = None,
 ) -> None:
     """Run the API until interrupted: on this machine only unless sign-in is on and the
     NGINX in front is named."""
@@ -1192,5 +1202,6 @@ def serve(
     import uvicorn  # noqa: PLC0415 (only the server needs it)
 
     app = create_app(orchestrator, roots, settings, library=library, audit=audit,
-                     basemaps=basemaps, aois=aois, access=access)  # fmt: skip
+                     basemaps=basemaps, aois=aois, access=access,
+                     connections=connections)  # fmt: skip
     uvicorn.run(app, host=host, port=port, log_level="info")

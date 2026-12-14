@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pg8000.exceptions
@@ -11,6 +12,8 @@ from fastapi.testclient import TestClient
 
 from georeg import aoi_library, audit, gcp_library, settings
 from georeg.cli import main
+from georeg.connectors import library as library_mod
+from georeg.connectors.vault import Vault
 from georeg.coordinator import api
 from georeg.jobs import (
     Ask,
@@ -224,9 +227,7 @@ def test_the_cli_serves_an_in_memory_queue_on_this_machine(
     monkeypatch.setattr(
         api,
         "serve",
-        lambda q, host, port, roots, settings, library, audit, basemaps, aois, access: (
-            served.append((q, host, port))
-        ),
+        lambda q, host, port, *_, **__: served.append((q, host, port)),
     )
     assert main(["serve", "--port", "8124"]) == 0
     assert isinstance(served[0][0], MemoryOrchestrator)
@@ -296,7 +297,7 @@ def test_the_cli_refuses_a_network_address(capsys: pytest.CaptureFixture[str]) -
     assert "only on this machine" in capsys.readouterr().err
 
 
-def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     made: list[str] = []
 
     class Fake:
@@ -328,10 +329,17 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(gcp_library, "PostgresGcpLibrary", FakeLibrary)
     monkeypatch.setattr(aoi_library, "PostgresAoiLibrary", FakeAois)
     monkeypatch.setattr(audit, "PostgresAuditLog", FakeAudit)
+
+    class FakeConnections:
+        def __init__(self, connect: object, schema: str) -> None:
+            made.append(f"connections in {schema}")
+
+    monkeypatch.setattr(library_mod, "PostgresConnectionStore", FakeConnections)
+    served: list[object] = []
     monkeypatch.setattr(
         api,
         "serve",
-        lambda q, host, port, roots, settings, library, audit, basemaps, aois, access: None,
+        lambda *_, connections, **__: served.append(connections),
     )
     monkeypatch.setenv("PGPASSWORD", "x")
     assert main(["serve", "--dsn", "u@h:1/d", "--schema", "s1"]) == 0
@@ -343,6 +351,14 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch) -> N
         "audit log in s1",
         "audit log closed",
     ]  # with the queue
+    assert served == [None]  # no key file: connections in memory
+    key = tmp_path / "keys" / "georeg.key"
+    assert main(["serve", "--dsn", "u@h:1/d", "--schema", "s1", "--secret-key-file", str(key)]) == 0
+    assert "connections in s1" in made
+    store, vault = served[-1]
+    assert isinstance(store, FakeConnections)
+    assert isinstance(vault, Vault)
+    assert len(key.read_text().strip()) == 64
 
     def unreachable(connect: object, schema: str) -> None:
         raise pg8000.exceptions.InterfaceError("communication error")

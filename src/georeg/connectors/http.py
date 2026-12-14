@@ -216,8 +216,10 @@ class ServiceClient:
         *,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        retries: int = RETRIES,
     ) -> None:
         self.connection = connection
+        self._retries = retries
         self._origin = origin(str(connection.url))
         self._sleep = sleep
         self._http = httpx.Client(
@@ -274,16 +276,16 @@ class ServiceClient:
         if own:
             query = _merge_query(self.connection.add_ons, query)
         where = redact(url)
-        for attempt in range(RETRIES + 1):
+        for attempt in range(self._retries + 1):
             try:
                 r = self._http.get(url, params=query or None, auth=self._auth if own else None)
             except httpx.RequestError as e:
-                if attempt == RETRIES or isinstance(e, httpx.TooManyRedirects):
+                if attempt == self._retries or isinstance(e, httpx.TooManyRedirects):
                     raise ConnectorError(f"{where}: {_plain(e)}") from None
                 self._sleep(BACKOFF_BASE_S * 2**attempt)
                 continue
             self._note_quota(r)
-            if r.status_code in {429, 503} and attempt < RETRIES:
+            if r.status_code in {429, 503} and attempt < self._retries:
                 wait = _retry_after(r) or BACKOFF_BASE_S * 2**attempt
                 if wait > MAX_RETRY_AFTER_S:
                     raise ConnectorError(

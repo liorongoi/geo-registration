@@ -29,6 +29,7 @@ dependencies = [
     # The coordinator draws the review screen's chips and the report's pictures.
     "pillow>=13.0.0",
     "ldap3>=2.9",
+    "cryptography>=46",
 ]
 
 [project.optional-dependencies]
