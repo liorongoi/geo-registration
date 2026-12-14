@@ -10,7 +10,6 @@ the hidden value on a change keeps it, unless the address moves to another serve
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import replace
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
@@ -116,8 +115,7 @@ def mount_delivery(  # noqa: PLR0915 (the routes, a few statements each)
                 raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, why)
             kept = token_of(old, service.vault)
             spec = spec.model_copy(update={"token": None if kept is None else SecretStr(kept)})
-        new = replace(old, spec=seal_target(spec, service.vault, old.id), tested_at=None,
-                      test=None)  # fmt: skip
+        new = old.changed(seal_target(spec, service.vault, old.id), service.wall())
         stored(lambda: store.change_target(new))
         log.record(actor(request), "mcc.target.change", subject={"target": tid},
                    detail=described(new))  # fmt: skip
@@ -140,6 +138,8 @@ def mount_delivery(  # noqa: PLR0915 (the routes, a few statements each)
         t = target(request, tid)
         if not service.on:
             raise HTTPException(status.HTTP_409_CONFLICT, "MCP client mode is off")
+        if not t.spec.get("enabled"):
+            raise HTTPException(status.HTTP_409_CONFLICT, "the target is switched off")
         job = mine(request, body.job_id.lower())
         if not service.receives(t, job):
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -153,7 +153,10 @@ def mount_delivery(  # noqa: PLR0915 (the routes, a few statements each)
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 "the job has no finished image yet")  # fmt: skip
         by = actor(request)
-        queued = [service.queue(t, job.job_id, unit, by).view() for unit in done]
+        try:
+            queued = [service.queue(t, job.job_id, unit, by).view() for unit in done]
+        except DeliveryError as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
         log.record(by, "mcc.queue", subject={"job_id": job.job_id, "target": tid},
                    detail={"units": done[:50]})  # fmt: skip
         return {"deliveries": queued}

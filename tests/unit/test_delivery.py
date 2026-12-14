@@ -253,3 +253,117 @@ def test_the_store_keeps_one_delivery_per_image() -> None:
     assert not store.add_delivery(Delivery("b" * 32, "t", "j", "raw", "dana", "queued", 2.0))
     assert store.sent_keys("t") == {("j", "raw")}
     assert [x.id for x in store.due(5.0)] == [d.id]
+
+
+def _serve(target: Any) -> tuple[Any, threading.Thread, int]:
+    import uvicorn  # noqa: PLC0415
+    from mcp.server.transport_security import TransportSecuritySettings  # noqa: PLC0415
+
+    open_host = TransportSecuritySettings(enable_dns_rebinding_protection=False)  # any name
+    app = target.streamable_http_app(stateless_http=True, json_response=True,
+                                     transport_security=open_host)  # fmt: skip
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    while not server.started:
+        time.sleep(0.02)
+    return server, thread, port
+
+
+def test_the_address_checked_is_the_one_connected_to() -> None:
+    """A name is looked up once, checked, and that address connected to: a name that
+    changes after the check cannot lead outside (DNS rebinding)."""
+    from mcp.server import MCPServer  # noqa: PLC0415
+
+    from georeg.coordinator.delivery import allowed_addresses, guarded  # noqa: PLC0415
+
+    target = MCPServer("archive")
+
+    @target.tool()
+    def ping() -> str:
+        return "pong"
+
+    server, thread, port = _serve(target)
+    local = (ipaddress.ip_network("127.0.0.0/8"),)
+    url = f"http://archive.site.test:{port}/mcp"  # a name no DNS knows: only our lookup
+    try:
+
+        def pinned(to: str) -> Any:
+            return mcp_call(lambda: guarded(lambda h: allowed_addresses(h, local, lambda _: [to])))
+
+        inside = pinned("127.0.0.1")
+        assert inside(url, None, "ping", {}) == "pong"
+        outside = pinned("192.0.2.7")
+        with pytest.raises(DeliveryError, match="outside the site"):
+            outside(url, None, "ping", {})
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+
+def test_arming_paths_only_and_final_refusals(tmp_path: Path) -> None:
+    site, sender, fake, now = _site(tmp_path)
+    early = site.job("dana")  # submitted before the target, verified after it was set up
+    old = site.job("dana")
+    _finish(site, old)  # verified before: never sent by itself
+    folder = site.root / "out" / old / "raw" / "raw_qa.json"
+    qa = json.loads(folder.read_text(encoding="utf-8"))
+    qa["job"]["exported_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now[0] - 60))
+    folder.write_text(json.dumps(qa), encoding="utf-8")
+    site.sign_in("dana")
+    now[0] += 10
+    paths_only = _target(arguments={"where": "{paths}"}, results=["rpc", "report"])
+    tid = site.client.post("/mcp-targets", json=paths_only).json()["id"]
+    _finish(site, early)
+    qa_early = site.root / "out" / early / "raw" / "raw_qa.json"
+    qa = json.loads(qa_early.read_text(encoding="utf-8"))
+    qa["job"]["exported_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now[0] + 5))
+    qa_early.write_text(json.dumps(qa), encoding="utf-8")
+    assert sender.tick() == 1
+    [(_, _, _, args)] = fake.calls
+    assert {p["name"] for p in args["where"]} == {"raw.RPB", "raw_report.pdf"}
+    assert all("content_base64" not in p for p in args["where"])
+    assert (site.root / "out" / early / "raw" / "raw_report.pdf").is_file()  # made for it
+    assert site.client.get(f"/jobs/{old}/deliveries").json()["deliveries"] == []
+    # Switched off: Send is refused; a provisional result fails at once, not six times.
+    off = site.client.put(f"/mcp-targets/{tid}", json=paths_only | {"token": HIDDEN,
+                                                                    "enabled": False})  # fmt: skip
+    assert off.status_code == 200, off.text
+    assert site.client.post(f"/mcp-targets/{tid}/send", json={"job_id": early}).status_code == 409
+    on = _target(name="b", mode="on_demand")
+    t2 = site.client.post("/mcp-targets", json=on).json()["id"]
+    qa["provisional"] = True
+    qa_early.write_text(json.dumps(qa), encoding="utf-8")
+    site.client.post(f"/mcp-targets/{t2}/send", json={"job_id": early})
+    sender.tick()
+    d = next(d for d in site.client.get(f"/jobs/{early}/deliveries").json()["deliveries"]
+             if d["target_id"] == t2)  # fmt: skip
+    assert (d["state"], d["attempts"]) == ("failed", 1)
+    assert "provisional" in d["error"]
+
+
+def test_a_send_cut_short_is_taken_up_again(tmp_path: Path) -> None:
+    from georeg.coordinator.delivery import CALL_TIMEOUT_S  # noqa: PLC0415
+
+    site, sender, fake, now = _site(tmp_path)
+    job_id = site.job("dana")
+    _finish(site, job_id)
+    site.sign_in("dana")
+    tid = site.client.post("/mcp-targets", json=_target(mode="on_demand")).json()["id"]
+    [d] = site.client.post(f"/mcp-targets/{tid}/send", json={"job_id": job_id}).json()["deliveries"]
+    stuck = sender.store.delivery(d["id"])
+    assert stuck is not None
+    from dataclasses import replace  # noqa: PLC0415
+
+    # The sender stopped mid-way: its claim lapses, and the delivery is due again.
+    assert sender.store.claim(replace(stuck, state="sending", attempts=1,
+                                      next_at=now[0] + 2 * CALL_TIMEOUT_S), 0)  # fmt: skip
+    assert sender.tick() == 0
+    assert not sender.store.claim(replace(stuck, state="sending", attempts=1), 0)  # one sender
+    now[0] += 3 * CALL_TIMEOUT_S
+    assert sender.tick() == 1
+    assert sender.store.delivery(d["id"]).state == "sent"  # type: ignore[union-attr]
+    assert len(fake.calls) == 1

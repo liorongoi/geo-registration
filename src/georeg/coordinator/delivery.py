@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import calendar
 import ipaddress
 import json
 import logging
@@ -47,6 +48,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol
 from urllib.parse import urlsplit
 
+import httpcore2
 import httpx2
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr, field_validator
 
@@ -89,7 +91,12 @@ _MIME: Final = {".rpb": "text/plain", ".rpc": "text/plain", ".txt": "text/plain"
 
 
 class DeliveryError(ValueError):
-    """A target or a transfer refused, in words a user can act on."""
+    """A target or a transfer refused, in words a user can act on. ``final``: trying
+    again later would not help (the target is off, the image has no such result)."""
+
+    def __init__(self, message: str, *, final: bool = False) -> None:
+        super().__init__(message)
+        self.final = final
 
 
 class TargetIn(BaseModel):
@@ -134,10 +141,24 @@ class Target:
     #: The last connection test: when, and its outcome.
     tested_at: float | None = None
     test: dict[str, Any] | None = None
+    #: Since when it has been automatic and on: images verified before are not sent by
+    #: themselves (None: it is not).
+    armed_at: float | None = None
 
     @property
     def name(self) -> str:
         return str(self.spec["name"])
+
+    @property
+    def automatic(self) -> bool:
+        return bool(self.spec.get("enabled")) and self.spec.get("mode") == "automatic"
+
+    def changed(self, spec: dict[str, Any], at: float) -> Target:
+        """This target with new settings ``spec`` (sealed), set at ``at``: its test
+        cleared, and armed anew only when it becomes automatic and on."""
+        new = replace(self, spec=spec, tested_at=None, test=None)
+        armed = self.armed_at if self.automatic else at
+        return replace(new, armed_at=armed if new.automatic else None)
 
     def settings(self) -> TargetIn:
         """The settings, the token left sealed (for everything but sending)."""
@@ -202,6 +223,10 @@ class DeliveryStore(Protocol):
     def targets(self) -> list[Target]: ...
     def target(self, tid: str) -> Target | None: ...
     def change_target(self, target: Target) -> bool: ...
+    def tested(self, tid: str, at: float, test: dict[str, Any]) -> bool:
+        """Keep a connection test's outcome, and nothing else of the target."""
+        ...
+
     def remove_target(self, tid: str) -> bool:
         """Remove the target and its deliveries."""
         ...
@@ -212,12 +237,18 @@ class DeliveryStore(Protocol):
 
     def delivery(self, did: str) -> Delivery | None: ...
     def change_delivery(self, delivery: Delivery) -> bool: ...
+    def claim(self, delivery: Delivery, attempts: int) -> bool:
+        """Store ``delivery`` (being sent) only if the stored one has still made
+        ``attempts`` attempts and is queued or its sending lapsed: one sender only."""
+        ...
+
     def deliveries(self, job_id: str | None = None) -> list[Delivery]:
         """Newest first; of one job, or all."""
         ...
 
     def due(self, now: float) -> list[Delivery]:
-        """The queued deliveries whose attempt is due."""
+        """The deliveries whose attempt is due: queued, or sending past their lease (the
+        sender stopped mid-way)."""
         ...
 
     def sent_keys(self, tid: str) -> set[tuple[str, str]]:
@@ -265,6 +296,13 @@ class MemoryDeliveryStore:
             self._targets[target.id] = target
             return True
 
+    def tested(self, tid: str, at: float, test: dict[str, Any]) -> bool:
+        with self._lock:
+            if (t := self._targets.get(tid)) is None:
+                return False
+            self._targets[tid] = replace(t, tested_at=at, test=test)
+            return True
+
     def remove_target(self, tid: str) -> bool:
         with self._lock:
             self._deliveries = {k: d for k, d in self._deliveries.items() if d.target_id != tid}
@@ -288,13 +326,21 @@ class MemoryDeliveryStore:
             self._deliveries[delivery.id] = delivery
             return True
 
+    def claim(self, delivery: Delivery, attempts: int) -> bool:
+        with self._lock:
+            now = self._deliveries.get(delivery.id)
+            if now is None or now.attempts != attempts or now.state not in _OPEN:
+                return False
+            self._deliveries[delivery.id] = delivery
+            return True
+
     def deliveries(self, job_id: str | None = None) -> list[Delivery]:
         found = [d for d in self._deliveries.values() if job_id in {None, d.job_id}]
         return sorted(found, key=lambda d: -d.created_at)
 
     def due(self, now: float) -> list[Delivery]:
         return sorted((d for d in self._deliveries.values()
-                       if d.state == "queued" and (d.next_at or 0) <= now),
+                       if d.state in _OPEN and (d.next_at or 0) <= now),
                       key=lambda d: d.next_at or 0)  # fmt: skip
 
     def sent_keys(self, tid: str) -> set[tuple[str, str]]:
@@ -313,9 +359,12 @@ _DELIVERIES = (
     "next_at double precision, created_at double precision NOT NULL, body jsonb NOT NULL, "
     "UNIQUE (target_id, job_id, unit))",
     "CREATE INDEX IF NOT EXISTS mcc_deliveries_job ON {t} (job_id)",
-    "CREATE INDEX IF NOT EXISTS mcc_deliveries_due ON {t} (next_at) WHERE state = 'queued'",
+    "CREATE INDEX IF NOT EXISTS mcc_deliveries_due ON {t} (next_at) "
+    "WHERE state IN ('queued', 'sending')",
 )
 _LOCK = "SELECT pg_advisory_xact_lock(7312, hashtext(:k))"  # a class of its own
+#: The states a delivery is taken from to be sent (sending: when its lease has lapsed).
+_OPEN: Final = frozenset({"queued", "sending"})
 
 
 def _target_of(body: Any) -> Target:
@@ -369,6 +418,11 @@ class PostgresDeliveryStore:
                             "RETURNING id", i=target.id, n=target.name,
                             b=json.dumps(asdict(target))))  # fmt: skip
 
+    def tested(self, tid: str, at: float, test: dict[str, Any]) -> bool:
+        return bool(self._t.run("UPDATE {t} SET body = body || CAST(:b AS jsonb) WHERE id = :i "
+                                "RETURNING id", i=tid,
+                                b=json.dumps({"tested_at": at, "test": test})))  # fmt: skip
+
     def remove_target(self, tid: str) -> bool:
         self._d.run("DELETE FROM {t} WHERE target_id = :i", i=tid)
         return bool(self._t.run("DELETE FROM {t} WHERE id = :i RETURNING id", i=tid))
@@ -394,6 +448,14 @@ class PostgresDeliveryStore:
             b=json.dumps(delivery.view()),
         ))  # fmt: skip
 
+    def claim(self, delivery: Delivery, attempts: int) -> bool:
+        return bool(self._d.run(
+            "UPDATE {t} SET state = :s, next_at = :n, body = CAST(:b AS jsonb) WHERE id = :i "
+            "AND state IN ('queued', 'sending') AND (body->>'attempts')::int = :a RETURNING id",
+            i=delivery.id, s=delivery.state, n=delivery.next_at, a=attempts,
+            b=json.dumps(delivery.view()),
+        ))  # fmt: skip
+
     def deliveries(self, job_id: str | None = None) -> list[Delivery]:
         if job_id is None:
             rows = self._d.run("SELECT body FROM {t} ORDER BY created_at DESC LIMIT 2000",
@@ -404,7 +466,7 @@ class PostgresDeliveryStore:
         return [_delivery_of(r[0]) for r in rows]
 
     def due(self, now: float) -> list[Delivery]:
-        rows = self._d.run("SELECT body FROM {t} WHERE state = 'queued' AND "
+        rows = self._d.run("SELECT body FROM {t} WHERE state IN ('queued', 'sending') AND "
                            "coalesce(next_at, 0) <= :n ORDER BY next_at", read=True,
                            n=now)  # fmt: skip
         return [_delivery_of(r[0]) for r in rows]
@@ -420,20 +482,18 @@ class PostgresDeliveryStore:
 
 # ---------------------------------------------------------------- where targets may be
 
+Networks = tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
 
-def check_address(url: str, allow: Iterable[ipaddress.IPv4Network | ipaddress.IPv6Network],
-                  resolve: Callable[[str], list[str]] | None = None) -> None:  # fmt: skip
-    """Refuse ``url`` unless its host is, and every address it resolves to is, on one of
-    the ``allow`` networks (FR-MCC-003)."""
-    nets = list(allow)
-    if not nets:
+
+def allowed_addresses(host: str, allow: Networks,
+                      resolve: Callable[[str], list[str]] | None = None) -> list[str]:  # fmt: skip
+    """The addresses of ``host``, when every one is on an ``allow`` network
+    (FR-MCC-003); DeliveryError otherwise."""
+    if not allow:
         raise DeliveryError("MCP client mode is off: the administrator has named no internal "
-                            "networks for targets (serve --mcc-allow)")  # fmt: skip
-    host = urlsplit(url).hostname
-    if not host:
-        raise DeliveryError("the target's address has no host")
+                            "networks for targets (serve --mcc-allow)", final=True)  # fmt: skip
     try:
-        addresses = [ipaddress.ip_address(host)]
+        addresses = [ipaddress.ip_address(host.strip("[]"))]
     except ValueError:
         try:
             addresses = [ipaddress.ip_address(a) for a in (resolve or _resolve)(host)]
@@ -442,13 +502,63 @@ def check_address(url: str, allow: Iterable[ipaddress.IPv4Network | ipaddress.IP
     if not addresses:
         raise DeliveryError(f"{host} cannot be found on this network")
     for a in addresses:
-        if not any(a in n for n in nets):
+        if not any(a in n for n in allow):
             raise DeliveryError(f"{host} ({a}) is outside the site's internal networks: "
-                                "results are sent only inside the site")  # fmt: skip
+                                "results are sent only inside the site", final=True)  # fmt: skip
+    return [str(a) for a in addresses]
+
+
+def check_address(url: str, allow: Iterable[ipaddress.IPv4Network | ipaddress.IPv6Network],
+                  resolve: Callable[[str], list[str]] | None = None) -> None:  # fmt: skip
+    """Refuse ``url`` unless its host is, and every address it resolves to is, on one of
+    the ``allow`` networks."""
+    nets = tuple(allow)
+    host = urlsplit(url).hostname
+    if not nets:
+        allowed_addresses("", nets)  # client mode off: says so
+    if not host:
+        raise DeliveryError("the target's address has no host", final=True)
+    allowed_addresses(host, nets, resolve)
 
 
 def _resolve(host: str) -> list[str]:
     return sorted({str(info[4][0]) for info in socket.getaddrinfo(host, None)})
+
+
+class _Checked(httpcore2.AsyncNetworkBackend):
+    """Connects only to an address checked at that moment: the name is looked up once,
+    each address checked, and the connection made to that address (TLS still checks the
+    name), so a name that changes after the check cannot lead outside (no DNS
+    rebinding)."""
+
+    def __init__(self, inner: httpcore2.AsyncNetworkBackend,
+                 addresses: Callable[[str], list[str]]) -> None:  # fmt: skip
+        self._inner, self._addresses = inner, addresses
+
+    async def connect_tcp(self, host: str, port: int, timeout: float | None = None,
+                          local_address: str | None = None,
+                          socket_options: Iterable[Any] | None = None) -> Any:  # fmt: skip
+        import anyio  # noqa: PLC0415
+
+        [first, *_] = await anyio.to_thread.run_sync(self._addresses, host)
+        return await self._inner.connect_tcp(first, port, timeout=timeout,
+                                             local_address=local_address,
+                                             socket_options=socket_options)  # fmt: skip
+
+    async def connect_unix_socket(self, *_: Any, **__: Any) -> Any:
+        raise DeliveryError("a target is reached over the network only", final=True)
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+def guarded(addresses: Callable[[str], list[str]]) -> httpx2.AsyncBaseTransport:
+    """A transport that reaches only the addresses ``addresses`` (host) allows, directly
+    (never through a proxy the environment names)."""
+    transport = httpx2.AsyncHTTPTransport(trust_env=False)
+    pool = transport._pool  # the one way to give it a network backend
+    pool._network_backend = _Checked(pool._network_backend, addresses)
+    return transport
 
 
 # ---------------------------------------------------------------- calling a target
@@ -458,28 +568,32 @@ def _resolve(host: str) -> list[str]:
 Call = Callable[[str, str | None, str, dict[str, Any]], str]
 #: Lists a target's tools: (url, token) to {name: input schema}.
 ListTools = Callable[[str, str | None], dict[str, Any]]
+#: Makes the transport of one call (None: httpx's own).
+Transport = Callable[[], httpx2.AsyncBaseTransport | None]
 
 
-def _client(url: str, token: str | None, transport: httpx2.AsyncBaseTransport | None) -> Any:
+def _client(url: str, token: str | None, transport: Transport) -> Any:
     from mcp import Client  # noqa: PLC0415 (only when client mode is used)
     from mcp.client.streamable_http import streamable_http_client  # noqa: PLC0415
 
     headers = {} if token is None else {"Authorization": f"Bearer {token}"}
-    http = httpx2.AsyncClient(headers=headers, timeout=CALL_TIMEOUT_S, transport=transport,
-                              follow_redirects=False)  # fmt: skip
+    http = httpx2.AsyncClient(headers=headers, timeout=CALL_TIMEOUT_S, transport=transport(),
+                              follow_redirects=False, trust_env=False)  # fmt: skip
     return http, Client(streamable_http_client(url, http_client=http))
 
 
-def _plain(exc: BaseException) -> str:
+def _plain(exc: BaseException) -> DeliveryError:
     """An exception (an exception group's first leaf) in a few words."""
     while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
         exc = exc.exceptions[0]
+    if isinstance(exc, DeliveryError):
+        return exc
     text = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-    return f"the target cannot be reached: {text[:200]}"
+    return DeliveryError(f"the target cannot be reached: {text[:200]}")
 
 
-def mcp_call(transport: httpx2.AsyncBaseTransport | None = None) -> Call:
-    """Calls over MCP Streamable HTTP (``transport`` for tests)."""
+def mcp_call(transport: Transport = lambda: None) -> Call:
+    """Calls over MCP Streamable HTTP."""
 
     def call(url: str, token: str | None, tool: str, arguments: dict[str, Any]) -> str:
         async def run() -> Any:
@@ -490,7 +604,7 @@ def mcp_call(transport: httpx2.AsyncBaseTransport | None = None) -> Call:
         try:
             result = asyncio.run(run())
         except Exception as exc:
-            raise DeliveryError(_plain(exc)) from None
+            raise _plain(exc) from None
         text = " ".join(getattr(c, "text", "") for c in result.content)[:500]
         if result.is_error:
             raise DeliveryError(f"the target refused: {text or 'no reason given'}")
@@ -499,7 +613,7 @@ def mcp_call(transport: httpx2.AsyncBaseTransport | None = None) -> Call:
     return call
 
 
-def mcp_tools(transport: httpx2.AsyncBaseTransport | None = None) -> ListTools:
+def mcp_tools(transport: Transport = lambda: None) -> ListTools:
     def tools(url: str, token: str | None) -> dict[str, Any]:
         async def run() -> Any:
             http, client = _client(url, token, transport)
@@ -509,7 +623,7 @@ def mcp_tools(transport: httpx2.AsyncBaseTransport | None = None) -> ListTools:
         try:
             listed = asyncio.run(run())
         except Exception as exc:
-            raise DeliveryError(_plain(exc)) from None
+            raise _plain(exc) from None
         return {t.name: t.input_schema for t in listed.tools}
 
     return tools
@@ -532,15 +646,32 @@ def fill(template: Any, values: dict[str, Any]) -> Any:
     return template
 
 
+def carries_content(template: Any) -> bool:
+    """Whether ``template`` sends the files' content (``{files}`` or ``{result}``)."""
+    text = json.dumps(template)
+    return '"{files}"' in text or '"{result}"' in text
+
+
+def _exported(found: dict[str, Any]) -> float | None:
+    """When a result was exported (its QA JSON says), as a time."""
+    at = found.get("exported_at")
+    if not isinstance(at, str):
+        return None
+    try:
+        return float(calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ")))
+    except (TypeError, ValueError):
+        return None
+
+
 # ---------------------------------------------------------------- the service
 
 
 class DeliveryService:
     """Plans and sends deliveries.
 
-    ``report`` makes one image's PDF report as the app does (the job, the unit); it
-    raises ``ValueError`` when it cannot. ``record`` writes an audit entry (actor,
-    action, outcome, subject, detail)."""
+    ``report`` makes one image's PDF report as the app does (the job, the unit) and
+    writes it beside its QA JSON; it raises ``ValueError`` when it cannot. ``record``
+    writes an audit entry (actor, action, outcome, subject, detail)."""
 
     def __init__(
         self,
@@ -558,11 +689,17 @@ class DeliveryService:
         wall: Callable[[], float] = time.time,
     ) -> None:
         self.store, self.vault, self.orchestrator, self.roots = store, vault, orchestrator, roots
-        self.allow = tuple(ipaddress.ip_network(n, strict=False) for n in allow)
+        self.allow: Networks = tuple(ipaddress.ip_network(n, strict=False) for n in allow)
         self.report, self.record = report, record
-        self.call = call or mcp_call()
-        self.list_tools = list_tools or mcp_tools()
+
+        def transport() -> httpx2.AsyncBaseTransport:
+            return guarded(lambda host: allowed_addresses(host, self.allow, self.resolve))
+
+        self.call = call or mcp_call(transport)
+        self.list_tools = list_tools or mcp_tools(transport)
         self.resolve, self.wall = resolve, wall
+        #: Images too old for an automatic target: (target, job, unit), not looked at again.
+        self._old: set[tuple[str, str, str]] = set()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._busy = threading.Lock()
@@ -597,7 +734,7 @@ class DeliveryService:
                    else {"ok": False, "error": f"the target has no tool {tool!r}",
                          "tools": sorted(tools)[:100]})  # fmt: skip
         out["ms"] = round((self.wall() - at) * 1e3, 1)
-        self.store.change_target(replace(target, tested_at=at, test=out))
+        self.store.tested(target.id, at, out)
         return out
 
     # Planning.
@@ -608,21 +745,25 @@ class DeliveryService:
         now = self.wall()
         fresh = Delivery(uuid.uuid4().hex, target.id, job_id, unit, by, "queued", now,
                          next_at=now)  # fmt: skip
-        if self.store.add_delivery(fresh):
-            return fresh
-        old = next(d for d in self.store.deliveries(job_id)
-                   if d.target_id == target.id and d.unit == unit)  # fmt: skip
-        if old.state in {"queued", "sending"}:
-            return old
-        again = replace(old, state="queued", by=by, attempts=0, next_at=now, error=None)
-        self.store.change_delivery(again)
-        return again
+        for _ in range(3):
+            if self.store.add_delivery(fresh):
+                return fresh
+            old = next((d for d in self.store.deliveries(job_id)
+                        if d.target_id == target.id and d.unit == unit), None)  # fmt: skip
+            if old is None:  # removed meanwhile: add it again
+                continue
+            if old.state == "queued" or (old.state == "sending" and (old.next_at or 0) > now):
+                return old
+            again = replace(old, state="queued", by=by, attempts=0, next_at=now, error=None)
+            if self.store.claim(again, old.attempts) or old.state != "sending":
+                self.store.change_delivery(again)
+                return again
+        raise DeliveryError("the target is changing: try again")
 
     def plan(self) -> int:
-        """Queue every image that has passed verification since each automatic target
-        was set up and that it has not had yet; returns how many were queued."""
-        targets = [t for t in self.store.targets()
-                   if t.spec.get("enabled") and t.spec.get("mode") == "automatic"]  # fmt: skip
+        """Queue every image verified since each automatic target was armed that it has
+        not had yet; returns how many were queued."""
+        targets = [t for t in self.store.targets() if t.automatic]
         if not targets or not self.on:
             return 0
         jobs = self.orchestrator.jobs()
@@ -630,49 +771,79 @@ class DeliveryService:
         for t in targets:
             had = self.store.sent_keys(t.id)
             for job in jobs:
-                if job.submitted_at < t.created_at or not self.receives(t, job):
+                if not self.receives(t, job):
                     continue
                 for image in job.images:
-                    if image.state is ImageState.SUCCEEDED and (job.job_id, image.name) not in had:
-                        self.queue(t, job.job_id, image.name, t.owner)
-                        queued += 1
+                    key = (job.job_id, image.name)
+                    if (image.state is not ImageState.SUCCEEDED or key in had
+                            or (t.id, *key) in self._old):  # fmt: skip
+                        continue
+                    if self._before(t, job, image.name):
+                        self._old.add((t.id, *key))
+                        continue
+                    self.queue(t, job.job_id, image.name, t.owner)
+                    queued += 1
         return queued
+
+    def _before(self, target: Target, job: JobStatus, unit: str) -> bool:
+        """Whether the image's result was exported before ``target`` was armed."""
+        armed = target.armed_at or target.created_at
+        if job.submitted_at >= armed:
+            return False
+        try:
+            mission = Mission.model_validate_json(self.orchestrator.payload(job.job_id))
+            found = unit_results(self.roots.resolve(mission.output) / job.job_id, unit,
+                                 self.roots)  # fmt: skip
+        except (ValueError, StorageError, UnknownJobError):
+            return True
+        exported = _exported(found)
+        return exported is None or exported < armed
 
     # Sending.
 
     def tick(self) -> int:
-        """Plan, then send every delivery that is due; returns how many were tried."""
+        """Plan, then send every delivery that is due; returns how many were tried. A
+        target that cannot be reached is not tried again in the same round, so one
+        server that is down does not hold the others up."""
         with self._busy:
             self.plan()
-            due = self.store.due(self.wall())
-            for d in due:
-                self.send(d)
-            return len(due)
+            down: set[str] = set()
+            tried = 0
+            for d in self.store.due(self.wall()):
+                if d.target_id in down:
+                    continue
+                done = self.send(d)
+                tried += 1
+                if done.error and done.error.startswith("the target cannot be reached"):
+                    down.add(d.target_id)
+            return tried
 
     def send(self, delivery: Delivery) -> Delivery:
-        """One attempt at ``delivery``."""
+        """One attempt at ``delivery``, unless another sender has taken it."""
         target = self.store.target(delivery.target_id)
         started = self.wall()
         attempt = replace(delivery, state="sending", attempts=delivery.attempts + 1,
-                          next_at=None)  # fmt: skip
-        self.store.change_delivery(attempt)
+                          next_at=started + 2 * CALL_TIMEOUT_S)  # fmt: skip
+        if not self.store.claim(attempt, delivery.attempts):
+            return self.store.delivery(delivery.id) or delivery
         files: tuple[str, ...] = ()
         try:
             if target is None:
-                raise DeliveryError("the target was removed")
+                raise DeliveryError("the target was removed", final=True)
             if not target.spec.get("enabled"):
-                raise DeliveryError("the target is switched off")
+                raise DeliveryError("the target is switched off", final=True)
             self.check(target.spec["url"])
             arguments, files = self._arguments(target, delivery)
             answer = self.call(target.spec["url"], token_of(target, self.vault),
                                target.spec["tool"], arguments)  # fmt: skip
         except DeliveryError as exc:
-            return self._failed(attempt, target, files, str(exc), started)
+            return self._failed(attempt, target, files, exc, started)
         except Exception as exc:  # a fault of ours: logged, and tried again like the rest
             _log.exception("mcc: delivery %s failed", delivery.id)
-            return self._failed(attempt, target, files, type(exc).__name__, started)
+            return self._failed(attempt, target, files, DeliveryError(type(exc).__name__),
+                                started)  # fmt: skip
         done = replace(attempt, state="sent", sent_at=self.wall(), files=files, error=None,
-                       answer=answer or None,
+                       next_at=None, answer=answer or None,
                        history=(*attempt.history[-19:],
                                 {"at": started, "ok": True, "files": len(files)}))  # fmt: skip
         self.store.change_delivery(done)
@@ -680,9 +851,10 @@ class DeliveryService:
         return done
 
     def _failed(self, attempt: Delivery, target: Target | None, files: tuple[str, ...],
-                why: str, started: float) -> Delivery:  # fmt: skip
-        last = attempt.attempts >= MAX_ATTEMPTS or target is None
+                exc: DeliveryError, started: float) -> Delivery:  # fmt: skip
+        last = exc.final or attempt.attempts >= MAX_ATTEMPTS
         wait = min(FIRST_BACKOFF_S * 2 ** (attempt.attempts - 1), MAX_BACKOFF_S)
+        why = str(exc)
         done = replace(attempt, state="failed" if last else "queued", files=files, error=why,
                        next_at=None if last else self.wall() + wait,
                        history=(*attempt.history[-19:],
@@ -704,23 +876,24 @@ class DeliveryService:
         try:
             job = self.orchestrator.status(d.job_id)
         except UnknownJobError:
-            raise DeliveryError(f"the job {d.job_id} is gone") from None
+            raise DeliveryError(f"the job {d.job_id} is gone", final=True) from None
         if not self.receives(target, job):
-            raise DeliveryError("the target does not receive this user's jobs")
+            raise DeliveryError("the target does not receive this user's jobs", final=True)
         try:
             mission = Mission.model_validate_json(self.orchestrator.payload(d.job_id))
             unit = mission.unit(d.unit)
             output = self.roots.resolve(mission.output) / d.job_id
         except (ValueError, KeyError, StorageError):
-            raise DeliveryError(
-                "the job has no such image, or its results cannot be read"
-            ) from None
+            raise DeliveryError("the job has no such image, or its results cannot be read",
+                                final=True) from None  # fmt: skip
         found = unit_results(output, d.unit, self.roots)
         if not found["results"]:
             raise DeliveryError("the image has no results yet")
         if found["provisional"] and not target.spec.get("provisional"):
-            raise DeliveryError("the result is provisional: the target takes verified ones only")
-        files = list(self._files(target, job, d.unit, found))
+            raise DeliveryError("the result is provisional: the target takes verified ones only",
+                                final=True)  # fmt: skip
+        content = carries_content(target.spec["arguments"])
+        files = list(self._files(target, job, d.unit, found, content=content))
         sent = tuple(f["path"] for f in files)
         values: dict[str, Any] = {
             "job_id": d.job_id, "unit": d.unit, "image": unit.image.path, "owner": job.owner,
@@ -732,20 +905,25 @@ class DeliveryService:
         values["result"] = {k: v for k, v in values.items() if k != "paths"}
         return fill(target.spec["arguments"], values), sent
 
-    def _files(self, target: Target, job: JobStatus, unit: str,
-               found: dict[str, Any]) -> Iterator[dict[str, Any]]:  # fmt: skip
+    def _files(self, target: Target, job: JobStatus, unit: str, found: dict[str, Any], *,
+               content: bool) -> Iterator[dict[str, Any]]:  # fmt: skip
+        """The result files ``target`` takes, their content read only when its arguments
+        carry it."""
         total = 0
 
-        def entry(kind: str, stored: str, data: bytes) -> dict[str, Any]:
+        def entry(kind: str, stored: str, data: bytes | None) -> dict[str, Any]:
             nonlocal total
-            total += len(data)
-            if total > MAX_DELIVERY_BYTES:
-                raise DeliveryError(f"the files are over {MAX_DELIVERY_BYTES // 1_000_000} MB: "
-                                    "send paths ({paths}) instead of content")  # fmt: skip
             name = stored.rpartition("/")[2]
             mime = _MIME.get(Path(name).suffix.lower(), "application/octet-stream")
-            return {"kind": kind, "name": name, "path": stored, "mime_type": mime,
-                    "content_base64": base64.b64encode(data).decode("ascii")}  # fmt: skip
+            out = {"kind": kind, "name": name, "path": stored, "mime_type": mime}
+            if data is not None:
+                total += len(data)
+                if total > MAX_DELIVERY_BYTES:
+                    why = f"the files are over {MAX_DELIVERY_BYTES // 10**6} MB"
+                    raise DeliveryError(f"{why}: send paths ({{paths}}) instead of content",
+                                        final=True)  # fmt: skip
+                out["content_base64"] = base64.b64encode(data).decode("ascii")
+            return out
 
         kinds = set(target.spec["results"])
         for kind in ("rpc", "qa", "chip", "ortho"):
@@ -753,24 +931,29 @@ class DeliveryService:
                 continue
             for role in _FILES[kind]:
                 if stored := found["files"].get(role):
-                    yield entry(kind, stored, self._read(stored, job))
+                    yield entry(kind, stored, self._read(stored, job, content=content))
         if "report" in kinds:
             try:
-                pdf = self.report(job, unit)
+                pdf = self.report(job, unit)  # made and kept beside the QA JSON
             except ValueError as exc:
                 raise DeliveryError(f"the PDF report cannot be made: {exc}") from None
             folder = found["files"]["qa"].rpartition("/")[0]
-            yield entry("report", f"{folder}/{unit}_report.pdf", pdf)
+            yield entry("report", f"{folder}/{unit}_report.pdf", pdf if content else None)
 
-    def _read(self, stored: str, job: JobStatus) -> bytes:
-        """A result file, only inside its job's own folder (never through a link out)."""
+    def _read(self, stored: str, job: JobStatus, *, content: bool) -> bytes | None:
+        """A result file (None: only checked to be there), only inside its job's own
+        folder and never through a link out of its root."""
         if f"/{job.job_id}/" not in f"/{stored}/":
-            raise DeliveryError(f"{stored} is not in the job's folder")
+            raise DeliveryError(f"{stored} is not in the job's folder", final=True)
         root = stored.partition(":")[0]
         try:
             path = self.roots.resolve(stored)
             if not inside(path, self.roots.folder(root).resolve()):
-                raise DeliveryError(f"{stored} leads outside its storage root")
+                raise DeliveryError(f"{stored} leads outside its storage root", final=True)
+            if not content:
+                if not path.is_file():
+                    raise OSError(stored)
+                return None
             return path.read_bytes()
         except (StorageError, OSError):
             raise DeliveryError(f"{stored} cannot be read") from None
@@ -801,9 +984,11 @@ class DeliveryService:
 
 def new_target(spec: TargetIn, owner: str, vault: Vault, at: float) -> Target:
     tid = uuid.uuid4().hex
-    return Target(tid, owner, seal_target(spec, vault, tid), created_at=at)
+    target = Target(tid, owner, seal_target(spec, vault, tid), created_at=at)
+    return replace(target, armed_at=at if target.automatic else None)
 
 
 __all__ = ["HIDDEN", "MAX_ATTEMPTS", "DeliveryError", "DeliveryService", "DeliveryStore",
            "MemoryDeliveryStore", "PostgresDeliveryStore", "Target", "TargetIn",
-           "check_address", "fill", "new_target", "seal_target"]  # fmt: skip
+           "allowed_addresses", "check_address", "fill", "guarded", "new_target",
+           "seal_target"]  # fmt: skip

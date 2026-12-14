@@ -366,7 +366,8 @@ def unit_results(output: Path, unit: str, roots: StorageRoots) -> dict[str, Any]
             files[name] = entry["path"]
     return {"unit": unit, "results": True, "report": True,
             "provisional": qa.get("provisional") is True, "grade": grade,
-            "ce90_m": qa.get("ce90_m"), "files": files}  # fmt: skip
+            "ce90_m": qa.get("ce90_m"), "files": files,
+            "exported_at": (qa.get("job") or {}).get("exported_at")}  # fmt: skip
 
 
 __all__ = [
