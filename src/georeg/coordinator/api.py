@@ -55,6 +55,7 @@ from georeg.coordinator.auth import COOKIE, MAX_S, Sessions, Throttle, User
 from georeg.coordinator.browse import list_folder
 from georeg.coordinator.connections import mount_connections
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
+from georeg.coordinator.watch_api import mount_watch
 from georeg.coordinator.web import mount_web
 from georeg.gcp import Use
 from georeg.gcp_library import (
@@ -74,6 +75,7 @@ from georeg.jobs.mission import (
     MissionModel,
 )
 from georeg.jobs.model import (
+    JOB_ACTIVE,
     MAX_IMAGES,
     MAX_OPTION,
     MAX_STAGES,
@@ -89,6 +91,7 @@ from georeg.jobs.orchestrator import JobStateError, Orchestrator, UnknownJobErro
 from georeg.jobs.storage import MAX_STORED, StorageError, StorageRoots, split
 from georeg.qa import pdf
 from georeg.settings import ChangedBy, MemorySettings, Settings, SettingsStore
+from georeg.watch import MemoryWatchStore, WatchService, WatchStore
 
 #: Host names a request may carry (TrustedHostMiddleware compares them without the port).
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
@@ -412,6 +415,14 @@ class _JobFeed:
             self.listeners -= 1
 
 
+class MissionRefusedError(ValueError):
+    """A mission that is not queued: its missing files, or the rule it breaks."""
+
+    def __init__(self, detail: str | list[str]) -> None:
+        super().__init__(detail if isinstance(detail, str) else "\n".join(detail))
+        self.detail = detail
+
+
 def missing_files(mission: Mission, roots: StorageRoots) -> list[str]:
     """What the mission names that this machine cannot find: unknown roots, missing input
     files, a missing output root. The coordinator sees the same shared storage as the
@@ -504,6 +515,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     aois: AoiLibrary | None = None,
     access: Access | None = None,
     connections: tuple[ConnectionStore, Vault] | None = None,
+    watch: WatchStore | None = None,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
@@ -511,7 +523,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     the API and every request it refuses; ``basemaps`` lets the map use online basemaps;
     ``aois`` keeps the saved AOIs; ``access``, sign-in (None: this machine only, no
     sign-in); ``connections``, the saved map-service connections and the vault that
-    seals their secrets (None: in memory)."""
+    seals their secrets (None: in memory); ``watch``, the watch folders (None: in memory),
+    scanned by ``app.state.watch`` once it is started (:func:`serve` starts it)."""
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()
@@ -580,6 +593,11 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         user = user_of(request)
         if sees_all(user):
             return
+        if (path := foreign(None if user is None else user.name, *stored)) is not None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"no file {path}")
+
+    def foreign(name: str | None, *stored: str | None) -> str | None:
+        """The first of ``stored`` in a job folder that is not ``name``'s, or None."""
         for path in stored:
             for part in _PARTS.split(path or ""):
                 if not _JOB_DIR.fullmatch(part):
@@ -591,8 +609,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                         owner = owners[job_id] = orchestrator.status(job_id).owner
                     except UnknownJobError:
                         continue
-                if user is None or owner != user.name:
-                    raise HTTPException(status.HTTP_404_NOT_FOUND, f"no file {path}")
+                if name is None or owner != name:
+                    return path
+        return None
 
     def visible(user: User | None, statuses: list[JobStatus]) -> str:
         if sees_all(user):
@@ -657,24 +676,31 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                    detail={"images": [i.name for i in job.images]})  # fmt: skip
         return {"job_id": job_id}
 
-    @app.post("/missions", status_code=status.HTTP_201_CREATED)
-    def submit_mission(mission: Mission, request: Request) -> dict[str, str]:
-        readable(request, *mission.inputs())
-        if (user := user_of(request)) is not None:
-            mission = mission.model_copy(update={"owner": user.name})
+    def queue_mission(mission: Mission) -> str:
+        """Check ``mission``'s files and limits, queue it and log it; returns its job id."""
         if problems := missing_files(mission, roots):
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, problems[:50])
+            raise MissionRefusedError(problems[:50])
         try:
             spec = mission.with_settings(store.get()).job_spec()
         except ValueError as exc:  # the model's rules (limits)
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+            raise MissionRefusedError(str(exc)) from exc
         job_id = orchestrator.submit(spec)
         log.record(mission.owner, "mission.submit", subject={"job_id": job_id},
                    detail={"images": [i.name for i in mission.images],
                            "adjustment": mission.adjustment,
                            "orthophoto": mission.ortho is not None,
                            "gcps": mission.gcps.mode if mission.gcps else None})  # fmt: skip
-        return {"job_id": job_id}
+        return job_id
+
+    @app.post("/missions", status_code=status.HTTP_201_CREATED)
+    def submit_mission(mission: Mission, request: Request) -> dict[str, str]:
+        readable(request, *mission.inputs())
+        if (user := user_of(request)) is not None:
+            mission = mission.model_copy(update={"owner": user.name})
+        try:
+            return {"job_id": queue_mission(mission)}
+        except MissionRefusedError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, exc.detail) from exc
 
     @app.get("/jobs")
     def jobs(request: Request) -> Response:
@@ -981,6 +1007,33 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     mount_connections(app, links, vault, log, admin_only=admin_only,
                       is_admin=lambda r: sees_all(user_of(r)), actor=actor)  # fmt: skip
 
+    # Watch folders (SRS 4.1): deliveries picked up from folders on the shares.
+    def ended(job_id: str) -> str | None:
+        try:
+            state = orchestrator.status(job_id).state
+        except UnknownJobError:
+            return "gone"  # deleted: nothing more will come of it
+        return None if state in JOB_ACTIVE else str(state)
+
+    def queue_watched(mission: Mission) -> str:
+        """Queue a watch folder's mission: never on another user's results (the folder's
+        owner reads only their own, as in :func:`readable`)."""
+        if access is not None and (path := foreign(mission.owner, *mission.inputs())):
+            raise MissionRefusedError(f"no file {path}")
+        return queue_mission(mission)
+
+    watcher = WatchService(watch or MemoryWatchStore(), roots, queue_watched, log.record,
+                           job_state=ended,
+                           may_read=lambda owner, path: access is None
+                           or foreign(owner, path) is None)  # fmt: skip
+    app.state.watch = watcher
+
+    def owner_of(request: Request) -> str | None:
+        user = user_of(request)
+        return None if sees_all(user) else (user.name if user else ANYONE)
+
+    mount_watch(app, watcher, log, owner_of=owner_of, actor=actor, readable=readable)
+
     # The AOI library (FR-AOI-013): areas of interest saved for anyone to pick again.
 
     @app.get("/aois")
@@ -1195,6 +1248,7 @@ def serve(
     aois: AoiLibrary | None = None,
     access: Access | None = None,
     connections: tuple[ConnectionStore, Vault] | None = None,
+    watch: WatchStore | None = None,
 ) -> None:
     """Run the API until interrupted: on this machine only unless sign-in is on and the
     NGINX in front is named."""
@@ -1203,5 +1257,9 @@ def serve(
 
     app = create_app(orchestrator, roots, settings, library=library, audit=audit,
                      basemaps=basemaps, aois=aois, access=access,
-                     connections=connections)  # fmt: skip
-    uvicorn.run(app, host=host, port=port, log_level="info")
+                     connections=connections, watch=watch)  # fmt: skip
+    app.state.watch.start()  # scans the watch folders that are due
+    try:
+        uvicorn.run(app, host=host, port=port, log_level="info")
+    finally:
+        app.state.watch.stop()
