@@ -342,7 +342,7 @@ class ServiceClient:
                 self._note_quota(r)
                 if r.status_code != 200:
                     raise ConnectorError(f"{where}: {_status_words(r.status_code)}")
-                media = r.headers.get("content-type", "").split(";")[0].strip().lower()
+                media: str = r.headers.get("content-type", "").split(";")[0].strip().lower()
                 if types and media not in types:
                     raise ConnectorError(f"{where}: not {' or '.join(types)}")
                 for chunk in r.iter_bytes(1 << 20):
