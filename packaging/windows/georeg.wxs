@@ -15,6 +15,19 @@
     msiexec /i georeg.msi /qn ROLE=worker DSN=georeg@coordinator:55433/postgres
             DBPASSWORDFILE=C:\Users\admin\db.txt ...
 
+  Sign-in (a coordinator): ADCONFIG names the Active Directory settings (a JSON file:
+  url, domain, base_dn, users_group, admins_group, optional ca_file), copied to
+  <data>\secrets\ad.json. The local administrator's password is set with
+  georeg admin-password "<data>\secrets\admin.hash". Behind the site's NGINX on another
+  server, which needs sign-in:
+
+    msiexec /i georeg.msi /qn ADCONFIG=C:\Users\admin\ad.json
+            PUBLICHOST=georeg.example.org TRUSTEDPROXY=10.0.0.5 ...
+
+  The coordinator then listens on the network, and a firewall rule lets the NGINX
+  servers alone reach its port. An upgrade keeps PUBLICHOST and TRUSTEDPROXY; give
+  TRUSTEDPROXY=none (PUBLICHOST=none) to go back to this machine only.
+
   With no SERVICEACCOUNT the services run as Network Service. The account's password
   goes to Windows only (it is a hidden property: never logged, never written to a file).
   The other choices are kept in HKLM\Software\georeg, so an upgrade (msiexec /i of a
@@ -37,6 +50,9 @@
     <Property Id="PGPORT" Secure="yes" />
     <Property Id="DSN" Secure="yes" />
     <Property Id="DBPASSWORDFILE" Secure="yes" />
+    <Property Id="ADCONFIG" Secure="yes" />
+    <Property Id="PUBLICHOST" Secure="yes" />
+    <Property Id="TRUSTEDPROXY" Secure="yes" />
     <!-- The last install's choices, used where this one gives none. -->
     <Property Id="SAVED_ROLE"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Role" Type="raw" /></Property>
     <Property Id="SAVED_ACCOUNT"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="ServiceAccount" Type="raw" /></Property>
@@ -44,12 +60,16 @@
     <Property Id="SAVED_PORT"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Port" Type="raw" /></Property>
     <Property Id="SAVED_PGPORT"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="PgPort" Type="raw" /></Property>
     <Property Id="SAVED_DSN"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Dsn" Type="raw" /></Property>
+    <Property Id="SAVED_PUBLICHOST"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="PublicHost" Type="raw" /></Property>
+    <Property Id="SAVED_TRUSTEDPROXY"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="TrustedProxy" Type="raw" /></Property>
     <SetProperty Id="ROLE" Action="RestoreROLE" Value="[SAVED_ROLE]" After="AppSearch" Sequence="both" Condition="NOT ROLE AND SAVED_ROLE" />
     <SetProperty Id="SERVICEACCOUNT" Action="RestoreSERVICEACCOUNT" Value="[SAVED_ACCOUNT]" After="AppSearch" Sequence="both" Condition="NOT SERVICEACCOUNT AND SAVED_ACCOUNT" />
     <SetProperty Id="ROOTS" Action="RestoreROOTS" Value="[SAVED_ROOTS]" After="AppSearch" Sequence="both" Condition="NOT ROOTS AND SAVED_ROOTS" />
     <SetProperty Id="PORT" Action="RestorePORT" Value="[SAVED_PORT]" After="AppSearch" Sequence="both" Condition="NOT PORT AND SAVED_PORT" />
     <SetProperty Id="PGPORT" Action="RestorePGPORT" Value="[SAVED_PGPORT]" After="AppSearch" Sequence="both" Condition="NOT PGPORT AND SAVED_PGPORT" />
     <SetProperty Id="DSN" Action="RestoreDSN" Value="[SAVED_DSN]" After="AppSearch" Sequence="both" Condition="NOT DSN AND SAVED_DSN" />
+    <SetProperty Id="PUBLICHOST" Action="RestorePUBLICHOST" Value="[SAVED_PUBLICHOST]" After="AppSearch" Sequence="both" Condition="NOT PUBLICHOST AND SAVED_PUBLICHOST" />
+    <SetProperty Id="TRUSTEDPROXY" Action="RestoreTRUSTEDPROXY" Value="[SAVED_TRUSTEDPROXY]" After="AppSearch" Sequence="both" Condition="NOT TRUSTEDPROXY AND SAVED_TRUSTEDPROXY" />
     <!-- Then the defaults. -->
     <SetProperty Id="ROLE" Action="DefaultROLE" Value="coordinator" Before="LaunchConditions" Sequence="both" Condition="NOT ROLE" />
     <SetProperty Id="SERVICEACCOUNT" Action="DefaultSERVICEACCOUNT" Value="NT AUTHORITY\NetworkService" Before="LaunchConditions" Sequence="both" Condition="NOT SERVICEACCOUNT" />
@@ -128,6 +148,8 @@
         <RegistryValue Name="Port" Type="string" Value="[PORT]" />
         <RegistryValue Name="PgPort" Type="string" Value="[PGPORT]" />
         <RegistryValue Name="Dsn" Type="string" Value="[DSN]" />
+        <RegistryValue Name="PublicHost" Type="string" Value="[PUBLICHOST]" />
+        <RegistryValue Name="TrustedProxy" Type="string" Value="[TRUSTEDPROXY]" />
       </RegistryKey>
     </Component>
 
@@ -145,11 +167,18 @@
          in a backslash before its closing quote (";" or " " follows, which the step
          ignores), so a root such as D:\dem\ cannot swallow the arguments after it. -->
     <SetProperty Id="GeoregSetup" Sequence="execute" Before="GeoregSetup"
-                 Value="&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli setup-windows --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot; --role [ROLE] --account &quot;[SERVICEACCOUNT]&quot; --port [PORT] --pg-port [PGPORT] --dsn &quot;[DSN] &quot; --roots &quot;[ROOTS];&quot; --password-source &quot;[DBPASSWORDFILE] &quot;" />
+                 Value="&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli setup-windows --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot; --role [ROLE] --account &quot;[SERVICEACCOUNT]&quot; --port [PORT] --pg-port [PGPORT] --dsn &quot;[DSN] &quot; --roots &quot;[ROOTS];&quot; --password-source &quot;[DBPASSWORDFILE] &quot; --ad-config &quot;[ADCONFIG] &quot; --public-hosts &quot;[PUBLICHOST];&quot; --trusted-proxies &quot;[TRUSTEDPROXY];&quot;" />
     <CustomAction Id="GeoregSetup" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
                   Execute="deferred" Impersonate="no" Return="check" />
+    <!-- Uninstalled: the firewall rule for the site's NGINX goes too (none: nothing). -->
+    <SetProperty Id="GeoregFirewallRemove" Sequence="execute" Before="GeoregFirewallRemove"
+                 Value="&quot;[System64Folder]netsh.exe&quot; advfirewall firewall delete rule &quot;name=georeg coordinator (from the site's NGINX)&quot;" />
+    <CustomAction Id="GeoregFirewallRemove" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
     <InstallExecuteSequence>
       <Custom Action="GeoregSetup" After="InstallFiles" Condition="NOT REMOVE" />
+      <Custom Action="GeoregFirewallRemove" Before="RemoveFiles"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
   </Package>
 </Wix>

@@ -627,19 +627,35 @@ def _setup_windows_parser(sub: Any) -> None:
     sp.add_argument("--no-basemap", action="store_true")
     sp.add_argument("--password-source", default="",
                     help="worker: where the coordinator's db.txt was copied")  # fmt: skip
+    sp.add_argument("--ad-config", default="",
+                    help="coordinator: the AD settings to sign users in with")  # fmt: skip
+    sp.add_argument("--public-hosts", default="",
+                    help="coordinator: the site's names, separated by ';'")  # fmt: skip
+    sp.add_argument("--trusted-proxies", default="",
+                    help="coordinator: its NGINX servers, separated by ';'")  # fmt: skip
     sp.set_defaults(fn=cmd_setup_windows)
 
 
 def cmd_setup_windows(args: argparse.Namespace) -> int:
-    from georeg.deploy.windows import DEFAULT_ACCOUNT, Layout, Options, setup  # noqa: PLC0415
+    from georeg.deploy.windows import (  # noqa: PLC0415
+        DEFAULT_ACCOUNT,
+        Layout,
+        Options,
+        listed,
+        setup,
+    )
 
-    roots = tuple(r.strip() for r in args.roots.split(";") if r.strip())
-    source = Path(args.password_source) if args.password_source.strip() else None
-    options = Options(args.role, args.account.strip() or DEFAULT_ACCOUNT, args.port,
-                      args.pg_port, roots, args.dsn.strip(), not args.no_basemap,
-                      source)  # fmt: skip
-    for path in setup(Layout(args.home, args.data), options):
-        print(f"wrote {path}")
+    def path(text: str) -> Path | None:
+        return Path(text.strip()) if text.strip() else None
+
+    options = Options(role=args.role, account=args.account.strip() or DEFAULT_ACCOUNT,
+                      port=args.port, pg_port=args.pg_port, roots=listed(args.roots),
+                      dsn=args.dsn.strip(), basemap=not args.no_basemap,
+                      password_source=path(args.password_source),
+                      ad_config=path(args.ad_config), public_hosts=listed(args.public_hosts),
+                      proxies=listed(args.trusted_proxies))  # fmt: skip
+    for written in setup(Layout(args.home, args.data), options):
+        print(f"wrote {written}")
     return 0
 
 
