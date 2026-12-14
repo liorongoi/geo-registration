@@ -347,3 +347,23 @@ def test_a_send_cut_short_is_taken_up_again(tmp_path: Path) -> None:
     assert sender.tick() == 1
     assert sender.store.delivery(d["id"]).state == "sent"  # type: ignore[union-attr]
     assert len(fake.calls) == 1
+
+
+def test_a_link_out_of_the_jobs_folder_is_not_followed(tmp_path: Path) -> None:
+    site, sender, fake, _ = _site(tmp_path)
+    mine, theirs = site.job("dana"), site.job("noa")
+    _finish(site, mine)
+    link = site.root / "out" / mine / "raw" / "link.RPB"
+    link.symlink_to(site.root / "out" / theirs / "raw" / "raw.RPB")
+    qa = _qa(site, mine)
+    _qa(site, mine, rpc_out={**qa["rpc_out"], "rpb": {"path": f"in:out/{mine}/raw/link.RPB"}})
+    site.sign_in("dana")
+    tid = site.client.post("/mcp-targets", json=_target(mode="on_demand")).json()["id"]
+    site.client.post(f"/mcp-targets/{tid}/send", json={"job_id": mine})
+    sender.tick()
+    [d] = site.client.get(f"/jobs/{mine}/deliveries").json()["deliveries"]
+    assert (d["state"], d["error"]) == (
+        "failed",
+        f"in:out/{mine}/raw/link.RPB is not in the job's folder",
+    )
+    assert fake.calls == []

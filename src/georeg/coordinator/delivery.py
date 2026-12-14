@@ -915,7 +915,7 @@ class DeliveryService:
             raise DeliveryError("the result is provisional: the target takes verified ones only",
                                 final=True)  # fmt: skip
         content = carries_content(target.spec["arguments"])
-        files = list(self._files(target, job, d.unit, found, content=content))
+        files = list(self._files(target, job, d.unit, found, output, content=content))
         sent = tuple(f["path"] for f in files)
         values: dict[str, Any] = {
             "job_id": d.job_id, "unit": d.unit, "image": unit.image.path, "owner": job.owner,
@@ -927,7 +927,8 @@ class DeliveryService:
         values["result"] = {k: v for k, v in values.items() if k != "paths"}
         return fill(target.spec["arguments"], values), sent
 
-    def _files(self, target: Target, job: JobStatus, unit: str, found: dict[str, Any], *,
+    def _files(self, target: Target, job: JobStatus, unit: str, found: dict[str, Any],
+               output: Path, *,
                content: bool) -> Iterator[dict[str, Any]]:  # fmt: skip
         """The result files ``target`` takes, their content read only when its arguments
         carry it."""
@@ -953,7 +954,7 @@ class DeliveryService:
                 continue
             for role in _FILES[kind]:
                 if stored := found["files"].get(role):
-                    yield entry(kind, stored, self._read(stored, job, content=content))
+                    yield entry(kind, stored, self._read(stored, output, content=content))
         if "report" in kinds:
             try:
                 path, pdf = self.report(job, unit)  # made and kept beside the QA JSON
@@ -962,16 +963,13 @@ class DeliveryService:
                 raise DeliveryError(f"the PDF report cannot be made: {exc}") from None
             yield entry("report", stored, pdf if content else None)
 
-    def _read(self, stored: str, job: JobStatus, *, content: bool) -> bytes | None:
-        """A result file (None: only checked to be there), only inside its job's own
-        folder and never through a link out of its root."""
-        if f"/{job.job_id}/" not in f"/{stored}/":
-            raise DeliveryError(f"{stored} is not in the job's folder", final=True)
-        root = stored.partition(":")[0]
+    def _read(self, stored: str, output: Path, *, content: bool) -> bytes | None:
+        """A result file (None: only checked to be there), only where it really is
+        inside its job's own output folder ``output``, a link followed."""
         try:
             path = self.roots.resolve(stored)
-            if not inside(path, self.roots.folder(root).resolve()):
-                raise DeliveryError(f"{stored} leads outside its storage root", final=True)
+            if not inside(path, output.resolve()):
+                raise DeliveryError(f"{stored} is not in the job's folder", final=True)
             if not content:
                 if not path.is_file():
                     raise OSError(stored)
