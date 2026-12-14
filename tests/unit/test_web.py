@@ -238,6 +238,22 @@ def test_a_big_folder_is_cut(shared: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert m1["cut"] is True
 
 
+def test_a_big_folder_keeps_its_first_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lior (14 Dec 2026): sorted by name before the cut, so the same entries show."""
+    big = tmp_path / "big"
+    big.mkdir()
+    for name in ("d.tif", "B.tif", "a.tif", "c.tif"):
+        (big / name).write_bytes(b"x")
+    (big / "zz").mkdir()
+    monkeypatch.setattr(browse, "MAX_ENTRIES", 3)
+    found = _browse(tmp_path).get("/storage/inputs", params={"path": "big"}).json()
+    assert [f["name"] for f in found["folders"]] == ["zz"]
+    assert [f["name"] for f in found["files"]] == ["a.tif", "B.tif"]
+    assert found["cut"] is True
+
+
 def test_missing_web_app_files_are_not_audited_as_refusals() -> None:
     from georeg.audit import MemoryAuditLog  # noqa: PLC0415
 
