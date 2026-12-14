@@ -403,9 +403,10 @@ class PostgresOrchestrator:
         resource = check_worker_resource(resource)
         with self._txn() as t:
             self._expire(t)
-            # The admitted jobs are the first max_admitted active ones, so a running job
-            # is always among them. Pick, lease and mark the image running in one round
-            # trip; a GPU worker also notes itself on line (see model.takes for the rule).
+            # Jobs start running when admitted (_admit); one waiting only on answers gives
+            # its slot up meanwhile and goes on once answered. Pick, lease and mark the
+            # image running in one round trip; a GPU worker also notes itself on line (see
+            # model.takes for the rule).
             if resource is Resource.CPU:
                 sql, more = _CLAIM_CPU, {"since": t.now - self.lease_s}
             elif self._due(worker, t.now):

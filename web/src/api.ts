@@ -1,7 +1,14 @@
 // The coordinator's API (src/georeg/coordinator/api.py), as the screens use it.
 
 export type JobState = "queued" | "running" | "paused" | "stopped" | "done";
-export type ImageState = "waiting" | "running" | "paused" | "stopped" | "succeeded" | "failed";
+export type ImageState =
+  | "waiting"
+  | "running"
+  | "paused"
+  | "needs-input" // a task asked the owner a question and waits for the answer
+  | "stopped"
+  | "succeeded"
+  | "failed";
 
 export interface ImageStatus {
   name: string;
@@ -113,6 +120,37 @@ export interface Me {
   sign_in: boolean; // whether this server asks for a sign-in
   user: { name: string; display: string; admin: boolean } | null;
 }
+
+/** A question a job asked its owner (ask, don't guess: FR-ASK-001 to 005). */
+export interface Question {
+  id: string;
+  job_id: string;
+  owner: string;
+  image: string;
+  key: string;
+  text: string;
+  options: string[];
+  suggestion: string; // the app's own pick, one of the options or free text
+  evidence: string; // what the user needs to decide: text, or a JSON object
+  free: boolean; // any text is an answer too
+  asked_at: number; // seconds since the epoch
+  state: "open" | "answered" | "withdrawn";
+  answer: string;
+  answered_by: string;
+}
+
+export const questionApi = {
+  /** Open questions, oldest first: the user's own when signed in, else ``owner``'s. */
+  list: (owner?: string) => call<Question[]>(`/questions${owner ? `?${q({ owner })}` : ""}`),
+  answer: (question: Question, answer: string, by: string) =>
+    call<undefined>(
+      `/jobs/${encodeURIComponent(question.job_id)}/questions/${encodeURIComponent(question.id)}`,
+      {
+        method: "POST",
+        body: JSON.stringify({ answer, by: by || "local" }),
+      },
+    ),
+};
 
 export const authApi = {
   me: () => call<Me>("/me"),

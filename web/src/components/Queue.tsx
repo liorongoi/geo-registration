@@ -1,22 +1,14 @@
 // The queue and progress (SRS FR-PRG-001 to 004, FR-JOB-006): every job with its bar,
 // state, place in line, time taken and left, each image's step, and its controls.
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useState, type ReactNode } from "react";
 import { api, ApiError, reviewApi, type ImageStatus, type JobStatus, type Review } from "../api";
 import { duration, percent, remaining } from "../format";
 import { t, type Key } from "../i18n";
 import type { Feed, Sample } from "../useJobs";
+import { useNow } from "../useNow";
 import { Icon } from "./Icon";
 
 type Action = "pause" | "resume" | "stop" | "rerun" | "delete";
-
-function useNow(every = 1000): number {
-  const [now, setNow] = useState(() => Date.now() / 1000);
-  useEffect(() => {
-    const id = setInterval(() => setNow(Date.now() / 1000), every);
-    return () => clearInterval(id);
-  }, [every]);
-  return now;
-}
 
 /** The job's time taken and left, the only parts of a card that change every second. */
 function Times({ job, first }: { job: JobStatus; first: Sample | undefined }) {
@@ -36,9 +28,10 @@ function Times({ job, first }: { job: JobStatus; first: Sample | undefined }) {
 /** What a job, or one of its images, can be told to do in its state. */
 export function actions(state: string, image: boolean): Action[] {
   const can: Action[] = [];
-  if (["running", "queued", "waiting"].includes(state)) can.push("pause");
+  const active = ["running", "queued", "waiting", "needs-input"].includes(state);
+  if (active) can.push("pause");
   if (state === "paused") can.push("resume");
-  if (["running", "queued", "paused", "waiting"].includes(state)) can.push("stop");
+  if (active || state === "paused") can.push("stop");
   if (!image && (state === "stopped" || state === "done")) can.push("rerun", "delete");
   return can;
 }
@@ -125,6 +118,7 @@ const Job = memo(function Job({ job, first, onError, onReview }: JobProps) {
   const showImages = open ?? (job.state === "running" || job.state === "paused");
   const done = job.images.filter((i) => i.state === "succeeded").length;
   const failed = job.images.filter((i) => i.state === "failed").length;
+  const asking = job.images.filter((i) => i.state === "needs-input").length;
   const last = job.events[job.events.length - 1];
   const short = job.job_id.slice(0, 8);
   const other = job.anonymous === true; // another user's: its place and progress only
@@ -153,6 +147,7 @@ const Job = memo(function Job({ job, first, onError, onReview }: JobProps) {
       <div className="facts">
         <span>{t("job.images", { done, n: job.images.length })}</span>
         {failed > 0 && <span className="bad">{t("job.failed", { n: failed })}</span>}
+        {asking > 0 && <span className="warn">{t("job.asking", { n: asking })}</span>}
         {job.state === "queued" && job.position !== null && (
           <span>
             {job.position <= 1 ? t("job.position") : t("job.positionN", { n: job.position })}
@@ -228,6 +223,17 @@ function JobDetails({
               </span>
               {i.state === "succeeded" ? (
                 <Result jobId={job.job_id} unit={i.name} />
+              ) : i.state === "needs-input" ? (
+                <button
+                  type="button"
+                  className="chip needs-input"
+                  title={t("ask.answer")}
+                  onClick={() =>
+                    document.getElementById("questions")?.scrollIntoView({ behavior: "smooth" })
+                  }
+                >
+                  {t("state.needs-input")}
+                </button>
               ) : (
                 <span className={`chip ${i.state}`}>{t(`state.${i.state}` as Key)}</span>
               )}
@@ -260,9 +266,10 @@ interface QueueProps {
   first: ReadonlyMap<string, Sample>;
   feed: Feed;
   onReview: (jobId: string, unit: string) => void;
+  inbox?: ReactNode; // what the user's jobs ask them, above the jobs
 }
 
-export function Queue({ jobs, first, feed, onReview }: QueueProps) {
+export function Queue({ jobs, first, feed, onReview, inbox }: QueueProps) {
   const [error, setError] = useState<string | null>(null);
   const [cls, label] =
     feed === "live"
@@ -291,6 +298,7 @@ export function Queue({ jobs, first, feed, onReview }: QueueProps) {
             {error}
           </p>
         )}
+        {inbox}
         {ordered.length ? (
           <ul className="jobs">
             {ordered.map((j) => (

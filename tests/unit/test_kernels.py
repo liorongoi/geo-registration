@@ -70,3 +70,17 @@ def test_kernels_follow_the_decided_layer(take: bool, monkeypatch: pytest.Monkey
     radiometry._stretch(img, 0.0, 1.0, out)
     np.testing.assert_allclose(out, 0.5)
     assert _kernels._take_lock is take  # decided once, not again
+
+
+def test_the_lock_stays_undecided_until_a_layer_is_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A launch that started no threads loads no layer: the next launch decides, under the
+    lock meanwhile (it was turned off for good, unsafe on the workqueue layer)."""
+
+    def unloaded() -> str:
+        raise ValueError("Threading layer is not initialized.")
+
+    monkeypatch.setattr(_kernels, "threading_layer", unloaded)
+    monkeypatch.setattr(_kernels.numba.config, "DISABLE_JIT", False)
+    assert _kernels._workqueue() is None
+    monkeypatch.setattr(_kernels.numba.config, "DISABLE_JIT", True)
+    assert _kernels._workqueue() is False
