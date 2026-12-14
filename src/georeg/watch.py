@@ -270,6 +270,8 @@ class PostgresWatchStore:
     def change_folder(self, folder: WatchFolder) -> bool:
         with self._f.transaction() as run:
             run(_LOCK, k=f"georeg.watch.{self._f.schema}")
+            if not run("SELECT 1 FROM {t} WHERE id = :i", i=folder.id):
+                return False
             if run(_NAMED, n=folder.spec.name, i=folder.id):
                 raise _name_taken(folder.spec.name)
             return bool(run("UPDATE {t} SET body = CAST(:b AS jsonb) WHERE id = :i RETURNING id",

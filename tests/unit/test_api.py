@@ -11,6 +11,7 @@ import uvicorn
 from fastapi.testclient import TestClient
 
 from georeg import aoi_library, audit, gcp_library, settings
+from georeg import watch as watch_mod
 from georeg.cli import main
 from georeg.connectors import library as library_mod
 from georeg.connectors.vault import Vault
@@ -335,6 +336,12 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch, tmp_
             made.append(f"connections in {schema}")
 
     monkeypatch.setattr(library_mod, "PostgresConnectionStore", FakeConnections)
+
+    class FakeWatch:
+        def __init__(self, connect: object, schema: str) -> None:
+            made.append(f"watch folders in {schema}")
+
+    monkeypatch.setattr(watch_mod, "PostgresWatchStore", FakeWatch)
     served: list[object] = []
     monkeypatch.setattr(
         api,
@@ -349,6 +356,7 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch, tmp_
         "GCP library in s1",
         "AOI library in s1",
         "audit log in s1",
+        "watch folders in s1",
         "audit log closed",
     ]  # with the queue
     assert served == [None]  # no key file: connections in memory

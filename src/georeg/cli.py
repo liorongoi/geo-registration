@@ -317,7 +317,7 @@ def cmd_admin_password(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_serve(args: argparse.Namespace) -> int:
+def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0915 (one store after another)
     from georeg.aoi_library import (  # noqa: PLC0415
         AoiLibrary,
         MemoryAoiLibrary,
@@ -337,6 +337,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     )
     from georeg.jobs import MemoryOrchestrator  # noqa: PLC0415
     from georeg.settings import MemorySettings, PostgresSettings, SettingsStore  # noqa: PLC0415
+    from georeg.watch import PostgresWatchStore, WatchStore  # noqa: PLC0415
 
     access = _access(args)  # before connecting to anything
     check_local(args.host, access)
@@ -347,12 +348,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
     audit: AuditLog
     aois: AoiLibrary
     connections: tuple[ConnectionStore, Vault] | None = None
+    watch: WatchStore | None = None
     if args.dsn:
         orchestrator = _queue(args)
         settings = _pg_store(args, PostgresSettings, "settings")  # kept with the queue
         library = _pg_store(args, PostgresGcpLibrary, "GCP library")
         aois = _pg_store(args, PostgresAoiLibrary, "AOI library")
         audit = _pg_store(args, PostgresAuditLog, "audit log")
+        watch = _pg_store(args, PostgresWatchStore, "watch folders")
         if args.secret_key_file is not None:
             try:
                 key = load_or_create_key(args.secret_key_file)
@@ -363,8 +366,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             print("warning: no --secret-key-file: saved map-service connections are kept "
                   "in memory and a restart empties them", file=sys.stderr)  # fmt: skip
     else:
-        print("warning: no --dsn: the queue, the settings and the libraries are in memory "
-              "and a restart empties them", file=sys.stderr)  # fmt: skip
+        print("warning: no --dsn: the queue, the settings, the libraries and the watch "
+              "folders are in memory and a restart empties them", file=sys.stderr)  # fmt: skip
         if args.secret_key_file is not None:
             print("warning: --secret-key-file is used with --dsn only: saved map-service "
                   "connections are kept in memory", file=sys.stderr)  # fmt: skip
@@ -382,7 +385,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     try:
         serve(orchestrator, args.host, args.port, roots, settings=settings, library=library,
               audit=audit, basemaps=not args.no_basemap, aois=aois,
-              access=access, connections=connections)  # fmt: skip
+              access=access, connections=connections, watch=watch)  # fmt: skip
     finally:
         if stop is not None:
             stop.set()  # the threads are daemons: a running task ends with the process
