@@ -173,7 +173,7 @@ def test_every_change_through_the_api_is_recorded(client: TestClient, log: Memor
     assert entries[3].detail == {"ortho_export": {"from": settings["ortho_export"],
                                                   "to": changed["ortho_export"]}}  # fmt: skip
     assert entries[4].detail == {"points": 1, "names": ["bm1"]}  # no position
-    assert "35.21" not in _dump(log)
+    assert "35.21234" not in _dump(log)  # whole: a timestamp can hold "35.21"
 
 
 def test_refused_requests_are_recorded(client: TestClient, log: MemoryAuditLog) -> None:
