@@ -178,8 +178,15 @@ def solve(block: Sequence[Member], *, huber_px: float) -> JointResult | None:
     """The joint adjustment of ``block``; None when no two of its images are tied (each
     image's own fit is then the answer). ValueError when the block cannot be solved."""
     index = {m.name: k for k, m in enumerate(block)}
-    pairs = [(index[m.name], index[o], t) for m in block for o, t in m.pairs.items()
-             if o in index and t.count]  # fmt: skip
+    # Each pair once: both its images can hold it (one matched it after the other's band
+    # answer, then the other's register task was tried again and matched it too).
+    pairs: list[tuple[int, int, PairTies]] = []
+    seen: set[frozenset[str]] = set()
+    for m in block:
+        for o, t in m.pairs.items():
+            if o in index and t.count and (key := frozenset((m.name, o))) not in seen:
+                seen.add(key)
+                pairs.append((index[m.name], index[o], t))
     if not pairs:
         return None
     sigma = float(np.median([m.height_sigma_m for m in block]))
