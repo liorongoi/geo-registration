@@ -75,7 +75,7 @@ def test_results_are_listed_and_fetched(site: Site) -> None:
                    "dem": ["in:height/glo30/dem.tif"], "geoid": None, "area": None}}  # fmt: skip
     (folder / "raw_qa.json").write_text(json.dumps(qa), encoding="utf-8")
     (folder / "raw.tif").write_bytes(b"pixels")
-    (folder / "raw.RPC").write_text("LINE_OFF: 1\n", encoding="ascii")
+    (folder / "raw.RPC").write_bytes(b"LINE_OFF: 1\n")  # as written, on Windows too
     (site.root / "elsewhere.json").write_text("{}", encoding="utf-8")
     (site.root / "link.json").symlink_to(folder / "raw_qa.json")
     (site.root / "out" / "tif.json").symlink_to(folder / "raw.tif")
