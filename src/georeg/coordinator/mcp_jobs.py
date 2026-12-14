@@ -29,7 +29,7 @@ from mcp.types import BlobResourceContents, EmbeddedResource, TextResourceConten
 from pydantic import Field, ValidationError
 from rasterio.errors import RasterioError
 
-from georeg.coordinator.browse import list_folder
+from georeg.coordinator.browse import inside, list_folder
 from georeg.coordinator.footprints import footprints
 from georeg.coordinator.review import load_qa
 from georeg.coordinator.tokens import McpToken
@@ -39,6 +39,7 @@ from georeg.jobs.orchestrator import JobStateError, Orchestrator, UnknownJobErro
 from georeg.jobs.storage import StorageError, StorageRoots
 from georeg.parsers.metadata import read_metadata
 from georeg.parsers.rpc import open_image, read_rpc
+from georeg.transforms import TransformError
 
 #: The most images one ``image_info`` call looks at.
 MAX_INFO: Final = 50
@@ -61,13 +62,15 @@ class JobSources:
     orchestrator: Orchestrator
     roots: StorageRoots
     #: Whether the token's user may see the job.
-    sees_job: Callable[[McpToken, str], bool]
+    sees_job: Callable[[McpToken, JobStatus], bool]
     #: Whether the token's user may read the stored path.
     may_read: Callable[[McpToken, str], bool]
-    #: Queue a mission for the token's user (the API's checks); its job id, or RefusedError.
-    submit: Callable[[McpToken, Mission], str]
-    #: One finished image's PDF report (job id, unit), as the app makes it; or RefusedError.
-    report: Callable[[str, str], bytes]
+    #: Queue a mission (its owner the token's user; the API's checks): its job id, or
+    #: RefusedError.
+    submit: Callable[[Mission], str]
+    #: One finished image's PDF report (the job, the unit), as the app makes it; or
+    #: RefusedError.
+    report: Callable[[JobStatus, str], bytes]
     #: The saved connections, as any user sees them.
     connections: Callable[[], list[dict[str, Any]]]
 
@@ -82,9 +85,6 @@ def token_of(ctx: Context) -> McpToken:
     return token
 
 
-_token = token_of
-
-
 def _job_view(s: JobStatus) -> dict[str, Any]:
     return {"job_id": s.job_id, "state": str(s.state), "submitted_at": s.submitted_at,
             "position": s.position, "progress": round(s.progress, 4),
@@ -93,10 +93,17 @@ def _job_view(s: JobStatus) -> dict[str, Any]:
             "events": list(s.events[-50:])}  # fmt: skip
 
 
-def _refusing[T](fn: Callable[[], T]) -> T:
+#: The hints of a tool that only reads.
+READ_ONLY: Final = ToolAnnotations(read_only_hint=True, idempotent_hint=True,
+                                   open_world_hint=False)  # fmt: skip
+
+
+def refusing[T](fn: Callable[[], T]) -> T:
+    """``fn()``, its refusal (RefusedError, TransformError) passed to the agent as the
+    tool's error text."""
     try:
         return fn()
-    except RefusedError as exc:
+    except (RefusedError, TransformError) as exc:
         raise ToolError(str(exc)) from None
 
 
@@ -127,16 +134,16 @@ def _image(path: Path, stored: str) -> dict[str, Any]:
 
 def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (one tool each)
     """Add the job tools to ``server``."""
-    read_only = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
 
     def own_job(token: McpToken, job_id: str) -> JobStatus:
         job_id = job_id.lower()
         try:
-            if s.sees_job(token, job_id):
-                return s.orchestrator.status(job_id)
+            job = s.orchestrator.status(job_id)
         except UnknownJobError:
-            pass
-        raise RefusedError(f"no job {job_id}")
+            raise RefusedError(f"no job {job_id}") from None
+        if not s.sees_job(token, job):
+            raise RefusedError(f"no job {job_id}")
+        return job
 
     def readable(token: McpToken, stored: str) -> Path:
         """The file ``stored`` names, when the token's user may read it: checked again
@@ -152,19 +159,19 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
             raise RefusedError(str(exc)) from None
         except (OSError, RuntimeError):  # missing, or a link loop
             raise RefusedError(f"no file {stored}") from None
-        if not real.is_relative_to(base) or not s.may_read(
+        if not inside(real, base) or not s.may_read(
             token, f"{root}:{real.relative_to(base).as_posix()}"
         ):
             raise RefusedError(f"no file {stored}")
         return real
 
-    @server.tool(annotations=read_only)
+    @server.tool(annotations=READ_ONLY)
     def list_connectors() -> dict[str, Any]:
         """The map-service connections an administrator saved (reference orthophotos):
         each one's id, name and kind. Their addresses and sign-in stay in the app."""
         return {"connections": s.connections()}
 
-    @server.tool(annotations=read_only)
+    @server.tool(annotations=READ_ONLY)
     def list_folder_contents(
         ctx: Context, path: Annotated[str, Field(max_length=2000)] = ""
     ) -> dict[str, Any]:
@@ -177,7 +184,7 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
                 return {"roots": list(s.roots.names)}
             root, _, rel = path.partition(":")
             if rel:
-                readable(_token(ctx), path)
+                readable(token_of(ctx), path)
             try:
                 return dict(list_folder(s.roots, root, rel))
             except StorageError as exc:
@@ -185,16 +192,16 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
             except OSError:  # its message names this machine's folders
                 raise RefusedError(f"no folder {path}") from None
 
-        return _refusing(run)
+        return refusing(run)
 
-    @server.tool(annotations=read_only)
+    @server.tool(annotations=READ_ONLY)
     def image_info(
         paths: Annotated[list[StoredPath], Field(min_length=1, max_length=MAX_INFO)],
         ctx: Context,
     ) -> dict[str, Any]:
         """Each image's size, whether it has an RPC, its sensor metadata (satellite,
         time, view and sun angles, GSD, bands) and its footprint (WGS 84 lon, lat ring)."""
-        token = _token(ctx)
+        token = token_of(ctx)
         out = []
         for stored in paths:
             try:
@@ -212,31 +219,31 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
         images). The owner is always you. Returns the job id."""
 
         def run() -> dict[str, Any]:
-            token = _token(ctx)
+            token = token_of(ctx)
             try:
                 m = Mission.model_validate({**mission, "owner": token.owner})
             except ValidationError as exc:
                 why = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}"
                                 for e in exc.errors(include_input=False)[:10])  # fmt: skip
                 raise RefusedError(f"the mission does not fit: {why}") from None
-            return {"job_id": s.submit(token, m)}
+            return {"job_id": s.submit(m)}
 
-        return _refusing(run)
+        return refusing(run)
 
-    @server.tool(annotations=read_only)
+    @server.tool(annotations=READ_ONLY)
     def list_jobs(ctx: Context) -> dict[str, Any]:
         """Your jobs, newest first: state, place in the queue and progress."""
-        token = _token(ctx)
-        mine = [j for j in s.orchestrator.jobs() if s.sees_job(token, j.job_id)]
+        token = token_of(ctx)
+        mine = [j for j in s.orchestrator.jobs() if s.sees_job(token, j)]
         mine.sort(key=lambda j: -j.submitted_at)
         return {"jobs": [{k: v for k, v in _job_view(j).items() if k != "events"}
                          for j in mine[:200]]}  # fmt: skip
 
-    @server.tool(annotations=read_only)
+    @server.tool(annotations=READ_ONLY)
     def job_status(job_id: Annotated[str, Field(max_length=64)], ctx: Context) -> dict[str, Any]:
         """One of your jobs: its state, place in the queue, each image's progress and step,
         and the decisions and warnings logged for it."""
-        return _refusing(lambda: _job_view(own_job(_token(ctx), job_id)))
+        return refusing(lambda: _job_view(own_job(token_of(ctx), job_id)))
 
     @server.tool(annotations=ToolAnnotations(destructive_hint=True, idempotent_hint=True,
                                               open_world_hint=False))  # fmt: skip
@@ -244,17 +251,20 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
         """Stop one of your jobs: nothing more of it runs; what it finished stays."""
 
         def run() -> dict[str, Any]:
-            job = own_job(_token(ctx), job_id)
+            job = own_job(token_of(ctx), job_id)
+            refused: JobStateError | None = None
             try:
                 s.orchestrator.stop(job.job_id)
             except JobStateError as exc:
-                if s.orchestrator.status(job.job_id).state in JOB_ACTIVE:  # not ended
-                    raise RefusedError(str(exc)) from None
-            return _job_view(s.orchestrator.status(job.job_id))
+                refused = exc
+            now = s.orchestrator.status(job.job_id)
+            if refused is not None and now.state in JOB_ACTIVE:  # not ended: really refused
+                raise RefusedError(str(refused))
+            return _job_view(now)
 
-        return _refusing(run)
+        return refusing(run)
 
-    @server.tool(annotations=read_only)
+    @server.tool(annotations=READ_ONLY)
     def job_results(job_id: Annotated[str, Field(max_length=64)], ctx: Context) -> dict[str, Any]:
         """Each image (or image area) of one of your jobs: whether it has results yet,
         its grade, CE90, and its result files as stored paths: the corrected RPC and the
@@ -262,7 +272,7 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
         pixels are not sent). ``report``: job_report can make its PDF report."""
 
         def run() -> dict[str, Any]:
-            job = own_job(_token(ctx), job_id)
+            job = own_job(token_of(ctx), job_id)
             try:
                 mission = Mission.model_validate_json(s.orchestrator.payload(job.job_id))
             except ValueError:
@@ -275,9 +285,9 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
                     "images": [_unit_results(output, u.name, s.roots)
                                for u in mission.units()]}  # fmt: skip
 
-        return _refusing(run)
+        return refusing(run)
 
-    @server.tool(annotations=read_only)
+    @server.tool(annotations=READ_ONLY)
     def fetch_result(path: StoredPath, ctx: Context) -> EmbeddedResource:
         """One result file, by the stored path job_results gave: a corrected RPC (.RPB,
         _RPC.TXT, .XML), a QA JSON or a PDF report. Image files are not sent."""
@@ -291,7 +301,7 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
                                    f"({', '.join(FETCHED)})")  # fmt: skip
             if (mime := kind(path)) is None:
                 raise refused
-            file = readable(_token(ctx), path)
+            file = readable(token_of(ctx), path)
             if kind(file.name) != mime:  # a link to another kind of file
                 raise refused
             try:
@@ -303,9 +313,9 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
                 raise RefusedError(f"{path} is over {MAX_FETCH // 1_000_000} MB")
             return _resource(f"georeg:///{quote(path, safe='')}", mime, data)
 
-        return _refusing(run)
+        return refusing(run)
 
-    @server.tool(annotations=read_only)
+    @server.tool(annotations=READ_ONLY)
     def job_report(
         job_id: Annotated[str, Field(max_length=64)],
         unit: Annotated[str, Field(max_length=300)],
@@ -315,12 +325,12 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
         as the app makes it, so its grade and log are the latest."""
 
         def run() -> EmbeddedResource:
-            job = own_job(_token(ctx), job_id)
-            data = s.report(job.job_id, unit)
+            job = own_job(token_of(ctx), job_id)
+            data = s.report(job, unit)
             uri = f"georeg:///jobs/{job.job_id}/{quote(unit, safe='')}/report.pdf"
             return _resource(uri, "application/pdf", data)
 
-        return _refusing(run)
+        return refusing(run)
 
 
 def _resource(uri: str, mime: str, data: bytes) -> EmbeddedResource:
@@ -348,19 +358,16 @@ def _unit_results(output: Path, unit: str, roots: StorageRoots) -> dict[str, Any
     grade = grade.get("grade") if isinstance(grade, dict) else grade
     rpc = qa.get("rpc_out") or {}
     files: dict[str, Any] = {"qa": roots.store(qa_path)}
-    for role in ("rpb", "native", "image"):
-        entry = rpc.get(role)
+    found = {"rpc_rpb": rpc.get("rpb"), "rpc_native": rpc.get("native"),
+             "image": rpc.get("image"), "clip": rpc.get("clip"),
+             "ortho": qa.get("ortho_out")}  # fmt: skip
+    for name, entry in found.items():
         if isinstance(entry, dict) and entry.get("path"):
-            files[f"rpc_{role}" if role != "image" else "image"] = entry["path"]
-    if isinstance(rpc.get("clip"), dict):
-        files["clip"] = rpc["clip"].get("path")
-    ortho = qa.get("ortho_out")
-    if isinstance(ortho, dict) and ortho.get("path"):
-        files["ortho"] = ortho["path"]
+            files[name] = entry["path"]
     return {"unit": unit, "results": True, "report": True,
             "provisional": qa.get("provisional") is True, "grade": grade,
             "ce90_m": qa.get("ce90_m"), "files": files}  # fmt: skip
 
 
-__all__ = ["FETCHED", "MAX_FETCH", "SCOPE_USER", "JobSources", "RefusedError", "add_job_tools",
-           "token_of"]  # fmt: skip
+__all__ = ["FETCHED", "MAX_FETCH", "READ_ONLY", "SCOPE_USER", "JobSources", "RefusedError",
+           "add_job_tools", "refusing", "token_of"]  # fmt: skip

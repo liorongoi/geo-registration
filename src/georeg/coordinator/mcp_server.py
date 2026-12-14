@@ -35,10 +35,8 @@ from fastapi import Path as PathParam
 from mcp.server import MCPServer
 from mcp.server.context import CallNext, ServerRequestContext
 from mcp.server.mcpserver import Context
-from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
@@ -49,11 +47,18 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 import georeg
 from georeg.audit import AuditLog, Outcome
 from georeg.coordinator.auth import User
-from georeg.coordinator.mcp_jobs import SCOPE_USER, JobSources, add_job_tools, token_of
+from georeg.coordinator.mcp_jobs import (
+    READ_ONLY,
+    SCOPE_USER,
+    JobSources,
+    add_job_tools,
+    refusing,
+    token_of,
+)
 from georeg.coordinator.review import load_qa
 from georeg.coordinator.tokens import McpToken, TokenIn, Tokens
 from georeg.jobs.mission import Mission, StoredPath
-from georeg.jobs.model import PROVISIONAL
+from georeg.jobs.model import PROVISIONAL, JobStatus
 from georeg.jobs.orchestrator import Orchestrator, UnknownJobError
 from georeg.jobs.storage import StorageError, StorageRoots
 from georeg.parsers.rpc import open_image, read_rpc
@@ -183,7 +188,7 @@ class Sources:
     roots: StorageRoots
     share: HeightShare
     #: Whether the user may see the job (their own, or any for an administrator).
-    sees_job: Callable[[McpToken, str], bool]
+    sees_job: Callable[[McpToken, JobStatus], bool]
     #: Whether the user may read every one of these stored paths.
     may_read: Callable[[McpToken, str], bool]
 
@@ -256,7 +261,7 @@ def camera_for(ref: ImageRef, token: McpToken, s: Sources) -> tuple[Camera, RpcU
                     raise TransformError(f"no file {stored}")
             return _original(ref.path, ref.rpc_file, s)
         job, unit = (ref.job or "").lower(), ref.unit or ""
-        if not s.sees_job(token, job):
+        if not s.sees_job(token, s.orchestrator.status(job)):
             raise TransformError(f"no job {job}")
         try:
             mission = Mission.model_validate_json(s.orchestrator.payload(job))
@@ -278,9 +283,6 @@ def camera_for(ref: ImageRef, token: McpToken, s: Sources) -> tuple[Camera, RpcU
         raise TransformError("the image or its RPC cannot be read") from None
 
 
-_token = token_of
-
-
 _REF_KEYS: Final = frozenset(ImageRef.model_fields)
 #: The most paths of one call kept in its audit entry.
 _MAX_LOGGED: Final = 50
@@ -298,8 +300,9 @@ def _error_text(result: Any) -> str | None:
     return str(text).removeprefix("Error executing tool ")[:200]
 
 
-def _subject(args: dict[str, Any], image: object) -> dict[str, Any]:
-    """What a tool call names, for the audit log: the image, the job or the path."""
+def _subject(args: dict[str, Any]) -> dict[str, Any]:
+    """What a tool call names, for the audit log: the image, the job, the paths."""
+    image = args.get("image")
     found = {k: v for k, v in image.items() if k in _REF_KEYS} if isinstance(image, dict) else {}
     found |= {k: args[k][:300] for k in ("job_id", "path", "unit") if isinstance(args.get(k), str)}
     mission = args.get("mission")
@@ -337,12 +340,11 @@ def _call_audit(log: AuditLog) -> Callable[..., Any]:
             params = ctx.params if isinstance(ctx.params, dict) else {}
             args = params.get("arguments")
             args = args if isinstance(args, dict) else {}
-            image = args.get("image")
             points = args.get("points")
             token: McpToken = ctx.request.scope[SCOPE_USER]  # type: ignore[union-attr]
             await run_in_threadpool(
                 log.record, token.owner, f"mcp.{str(params.get('name'))[:60]}", outcome,
-                subject=_subject(args, image),
+                subject=_subject(args),
                 detail={"agent": token.name, "grant": token.id,
                         "points": len(points) if isinstance(points, list) else 0,
                         **({"error": why} if why else {})},
@@ -366,14 +368,6 @@ def _arrays(points: list[Pixel] | list[GroundIn], a: str, b: str) -> tuple[F64, 
     )
 
 
-def _refusing[T](fn: Callable[[], T]) -> T:
-    """``fn()``, its TransformError passed to the caller as the tool's error text."""
-    try:
-        return fn()
-    except TransformError as exc:
-        raise ToolError(str(exc)) from None
-
-
 def build_server(s: Sources, log: AuditLog, jobs: JobSources | None = None) -> MCPServer:
     """The MCP server: the point transforms, and with ``jobs`` the job tools."""
     server: MCPServer = MCPServer(
@@ -393,17 +387,16 @@ def build_server(s: Sources, log: AuditLog, jobs: JobSources | None = None) -> M
             )
         ),
     )
-    read_only = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
 
     server.middleware.append(_call_audit(log))
 
-    @server.tool(annotations=read_only)
+    @server.tool(annotations=READ_ONLY)
     def height_datums() -> Datums:
         """The vertical datums heights may be given and returned in, and whether the
         terrain (the height share) can supply heights left out."""
         return Datums(datums=list(s.share.datums), terrain=s.share.terrain)
 
-    @server.tool(name="image_to_ground", annotations=read_only)
+    @server.tool(name="image_to_ground", annotations=READ_ONLY)
     def to_ground(
         image: ImageRef,
         points: Annotated[list[Pixel], Field(min_length=1, max_length=MAX_POINTS)],
@@ -416,7 +409,7 @@ def build_server(s: Sources, log: AuditLog, jobs: JobSources | None = None) -> M
         finds no ground comes back with nulls."""
 
         def run() -> GroundAnswer:
-            camera, used = camera_for(image, _token(ctx), s)
+            camera, used = camera_for(image, token_of(ctx), s)
             line, sample, heights = _arrays(points, "line", "sample")
             g = image_to_ground(camera, line, sample, heights, datum=datum, share=s.share)
             return GroundAnswer(rpc=used, datum=datum, points=[
@@ -425,9 +418,9 @@ def build_server(s: Sources, log: AuditLog, jobs: JobSources | None = None) -> M
                                           g.source, strict=True)
             ])  # fmt: skip
 
-        return _refusing(run)
+        return refusing(run)
 
-    @server.tool(name="ground_to_image", annotations=read_only)
+    @server.tool(name="ground_to_image", annotations=READ_ONLY)
     def to_image(
         image: ImageRef,
         points: Annotated[list[GroundIn], Field(min_length=1, max_length=MAX_POINTS)],
@@ -440,7 +433,7 @@ def build_server(s: Sources, log: AuditLog, jobs: JobSources | None = None) -> M
         takes the terrain's."""
 
         def run() -> PixelAnswer:
-            camera, used = camera_for(image, _token(ctx), s)
+            camera, used = camera_for(image, token_of(ctx), s)
             lon, lat, heights = _arrays(points, "lon", "lat")
             r = ground_to_image(camera, lon, lat, heights, datum=datum, share=s.share)
             return PixelAnswer(rpc=used, datum=datum, points=[
@@ -451,7 +444,7 @@ def build_server(s: Sources, log: AuditLog, jobs: JobSources | None = None) -> M
                                                strict=True)
             ])  # fmt: skip
 
-        return _refusing(run)
+        return refusing(run)
 
     if jobs is not None:
         add_job_tools(server, jobs)

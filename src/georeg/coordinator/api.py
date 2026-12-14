@@ -1179,13 +1179,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     # The same rules as the API's own (mine, readable), for the token's user.
 
-    def sees_job(token: McpToken, job_id: str) -> bool:
-        if sees_all(token.user):
-            return True
-        try:
-            return orchestrator.status(job_id).owner == token.owner
-        except UnknownJobError:
-            return False
+    def sees_job(token: McpToken, job: JobStatus) -> bool:
+        return sees_all(token.user) or job.owner == token.owner
 
     def token_reads(token: McpToken, path: str) -> bool:
         return sees_all(token.user) or foreign(token.owner, path) is None
@@ -1193,27 +1188,25 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     sources = Sources(orchestrator, roots, heights or HeightShare(None, roots, None),
                       sees_job=sees_job, may_read=token_reads)  # fmt: skip
 
-    def mcp_submit(token: McpToken, mission: Mission) -> str:
-        """Queue an agent's mission as the API queues the user's (queue_mission)."""
-        if access is not None and (path := foreign(token.owner, *mission.inputs())):
-            raise RefusedError(f"no file {path}")
+    def mcp_submit(mission: Mission) -> str:
+        """Queue an agent's mission as a watch folder's is: never on another user's
+        results (its owner, the token's user, reads only their own)."""
         try:
-            return queue_mission(mission)
+            return queue_watched(mission)
         except MissionRefusedError as exc:
-            why = exc.detail if isinstance(exc.detail, str) else "; ".join(exc.detail)
-            raise RefusedError(why) from None
+            raise RefusedError(str(exc)) from None
 
-    def mcp_report(job_id: str, unit: str) -> bytes:
+    def mcp_report(job: JobStatus, unit: str) -> bytes:
         """One finished image's PDF report, as the app's own report link makes it."""
         try:
-            mission = Mission.model_validate_json(orchestrator.payload(job_id))
+            mission = Mission.model_validate_json(orchestrator.payload(job.job_id))
             found = mission.unit(unit)
         except ValueError:
             raise RefusedError("the job is not a mission: it has no report") from None
         except KeyError:
             raise RefusedError(f"the job has no image {unit}") from None
         try:
-            return make_report(orchestrator.status(job_id), mission, found)[1]
+            return make_report(job, mission, found)[1]
         except (StorageError, ValueError, KeyError, UnicodeDecodeError, OSError) as exc:
             readable = isinstance(exc, ValueError) and not isinstance(exc, StorageError)
             raise RefusedError(f"{unit}: {exc}" if readable  # OSError names our folders
