@@ -10,20 +10,26 @@ import json
 import socket
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
+import uvicorn
+from mcp.server import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 from tests.unit.test_mcp import Site
 
+from georeg.connectors.library import HIDDEN
 from georeg.coordinator.delivery import (
-    HIDDEN,
+    CALL_TIMEOUT_S,
     MAX_ATTEMPTS,
     DeliveryError,
     DeliveryService,
-    MemoryDeliveryStore,
+    allowed_addresses,
     check_address,
     fill,
+    guarded,
     mcp_call,
     mcp_tools,
 )
@@ -67,12 +73,23 @@ def _finish(site: Site, job_id: str) -> None:
     for resource in (Resource.CPU, Resource.GPU, Resource.CPU, Resource.GPU):
         while (lease := q.claim("w", resource)) is not None:
             q.complete(lease)
-    folder = site.root / "out" / job_id / "raw"
-    qa = json.loads((folder / "raw_qa.json").read_text(encoding="utf-8"))
-    qa |= {"image": "raw", "grade": "B", "ce90_m": 2.5,
-           "job": {**qa["job"], "image": "in:raw.tif", "ortho": "in:height/glo30/dem.tif",
-                   "dem": ["in:height/glo30/dem.tif"], "geoid": None, "area": None}}  # fmt: skip
-    (folder / "raw_qa.json").write_text(json.dumps(qa), encoding="utf-8")
+    qa = _qa(site, job_id)
+    _qa(site, job_id, image="raw", grade="B", ce90_m=2.5,
+        job={**qa["job"], "image": "in:raw.tif", "ortho": "in:height/glo30/dem.tif",
+             "dem": ["in:height/glo30/dem.tif"], "geoid": None, "area": None})  # fmt: skip
+
+
+def _qa(site: Site, job_id: str, **changes: Any) -> dict[str, Any]:
+    """Change the image's QA JSON; returns it as it now is."""
+    path = site.root / "out" / job_id / "raw" / "raw_qa.json"
+    qa = json.loads(path.read_text(encoding="utf-8")) | changes
+    path.write_text(json.dumps(qa), encoding="utf-8")
+    return qa
+
+
+def _exported(site: Site, job_id: str, at: float) -> None:
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+    _qa(site, job_id, job={**_qa(site, job_id)["job"], "exported_at": stamp})
 
 
 def _target(**over: Any) -> dict[str, Any]:
@@ -207,11 +224,8 @@ def test_serve_takes_the_client_networks(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert main(["serve", *root, "--mcc-allow", "nowhere"]) == 1
 
 
-def test_a_real_mcp_target(tmp_path: Path) -> None:
-    """A watch-folder-style automatic delivery reaches a real MCP server over HTTP."""
-    import uvicorn  # noqa: PLC0415
-    from mcp.server import MCPServer  # noqa: PLC0415
-
+def test_a_real_mcp_target() -> None:
+    """Deliveries reach a real MCP server over HTTP."""
     received: list[dict[str, Any]] = []
     target = MCPServer("archive")
 
@@ -220,16 +234,8 @@ def test_a_real_mcp_target(tmp_path: Path) -> None:
         received.append({"job": job, "files": files})
         return f"kept {len(files)} files"
 
-    app = target.streamable_http_app(stateless_http=True, json_response=True)
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
+    server, thread, port = _serve(target)
     try:
-        while not server.started:
-            time.sleep(0.02)
         url = f"http://127.0.0.1:{port}/mcp"
         assert "receive_result" in mcp_tools()(url, None)
         answer = mcp_call()(url, None, "receive_result", {"job": "j", "files": [{"a": 1}]})
@@ -237,28 +243,15 @@ def test_a_real_mcp_target(tmp_path: Path) -> None:
         assert received == [{"job": "j", "files": [{"a": 1}]}]
         with pytest.raises(DeliveryError, match="refused"):
             mcp_call()(url, None, "receive_result", {"job": "j"})  # files missing
-        with pytest.raises(DeliveryError, match="cannot be reached"):
+        with pytest.raises(DeliveryError, match="cannot be reached") as down:
             mcp_call()(f"http://127.0.0.1:{port}/nothing", None, "receive_result", {})
+        assert down.value.unreachable
     finally:
         server.should_exit = True
         thread.join(timeout=10)
 
 
-def test_the_store_keeps_one_delivery_per_image() -> None:
-    from georeg.coordinator.delivery import Delivery  # noqa: PLC0415
-
-    store = MemoryDeliveryStore()
-    d = Delivery("a" * 32, "t", "j", "raw", "dana", "queued", 1.0, next_at=1.0)
-    assert store.add_delivery(d)
-    assert not store.add_delivery(Delivery("b" * 32, "t", "j", "raw", "dana", "queued", 2.0))
-    assert store.sent_keys("t") == {("j", "raw")}
-    assert [x.id for x in store.due(5.0)] == [d.id]
-
-
-def _serve(target: Any) -> tuple[Any, threading.Thread, int]:
-    import uvicorn  # noqa: PLC0415
-    from mcp.server.transport_security import TransportSecuritySettings  # noqa: PLC0415
-
+def _serve(target: MCPServer) -> tuple[uvicorn.Server, threading.Thread, int]:
     open_host = TransportSecuritySettings(enable_dns_rebinding_protection=False)  # any name
     app = target.streamable_http_app(stateless_http=True, json_response=True,
                                      transport_security=open_host)  # fmt: skip
@@ -276,10 +269,6 @@ def _serve(target: Any) -> tuple[Any, threading.Thread, int]:
 def test_the_address_checked_is_the_one_connected_to() -> None:
     """A name is looked up once, checked, and that address connected to: a name that
     changes after the check cannot lead outside (DNS rebinding)."""
-    from mcp.server import MCPServer  # noqa: PLC0415
-
-    from georeg.coordinator.delivery import allowed_addresses, guarded  # noqa: PLC0415
-
     target = MCPServer("archive")
 
     @target.tool()
@@ -309,25 +298,21 @@ def test_arming_paths_only_and_final_refusals(tmp_path: Path) -> None:
     early = site.job("dana")  # submitted before the target, verified after it was set up
     old = site.job("dana")
     _finish(site, old)  # verified before: never sent by itself
-    folder = site.root / "out" / old / "raw" / "raw_qa.json"
-    qa = json.loads(folder.read_text(encoding="utf-8"))
-    qa["job"]["exported_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now[0] - 60))
-    folder.write_text(json.dumps(qa), encoding="utf-8")
+    _exported(site, old, now[0] - 60)
     site.sign_in("dana")
     now[0] += 10
     paths_only = _target(arguments={"where": "{paths}"}, results=["rpc", "report"])
     tid = site.client.post("/mcp-targets", json=paths_only).json()["id"]
     _finish(site, early)
-    qa_early = site.root / "out" / early / "raw" / "raw_qa.json"
-    qa = json.loads(qa_early.read_text(encoding="utf-8"))
-    qa["job"]["exported_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now[0] + 5))
-    qa_early.write_text(json.dumps(qa), encoding="utf-8")
+    _exported(site, early, now[0] + 5)
     assert sender.tick() == 1
     [(_, _, _, args)] = fake.calls
     assert {p["name"] for p in args["where"]} == {"raw.RPB", "raw_report.pdf"}
     assert all("content_base64" not in p for p in args["where"])
     assert (site.root / "out" / early / "raw" / "raw_report.pdf").is_file()  # made for it
-    assert site.client.get(f"/jobs/{old}/deliveries").json()["deliveries"] == []
+    [skipped] = site.client.get(f"/jobs/{old}/deliveries").json()["deliveries"]
+    assert skipped["state"] == "skipped"
+    assert sender.tick() == 0  # not looked at again
     # Switched off: Send is refused; a provisional result fails at once, not six times.
     off = site.client.put(f"/mcp-targets/{tid}", json=paths_only | {"token": HIDDEN,
                                                                     "enabled": False})  # fmt: skip
@@ -335,8 +320,7 @@ def test_arming_paths_only_and_final_refusals(tmp_path: Path) -> None:
     assert site.client.post(f"/mcp-targets/{tid}/send", json={"job_id": early}).status_code == 409
     on = _target(name="b", mode="on_demand")
     t2 = site.client.post("/mcp-targets", json=on).json()["id"]
-    qa["provisional"] = True
-    qa_early.write_text(json.dumps(qa), encoding="utf-8")
+    _qa(site, early, provisional=True)
     site.client.post(f"/mcp-targets/{t2}/send", json={"job_id": early})
     sender.tick()
     d = next(d for d in site.client.get(f"/jobs/{early}/deliveries").json()["deliveries"]
@@ -346,8 +330,6 @@ def test_arming_paths_only_and_final_refusals(tmp_path: Path) -> None:
 
 
 def test_a_send_cut_short_is_taken_up_again(tmp_path: Path) -> None:
-    from georeg.coordinator.delivery import CALL_TIMEOUT_S  # noqa: PLC0415
-
     site, sender, fake, now = _site(tmp_path)
     job_id = site.job("dana")
     _finish(site, job_id)
@@ -356,8 +338,6 @@ def test_a_send_cut_short_is_taken_up_again(tmp_path: Path) -> None:
     [d] = site.client.post(f"/mcp-targets/{tid}/send", json={"job_id": job_id}).json()["deliveries"]
     stuck = sender.store.delivery(d["id"])
     assert stuck is not None
-    from dataclasses import replace  # noqa: PLC0415
-
     # The sender stopped mid-way: its claim lapses, and the delivery is due again.
     assert sender.store.claim(replace(stuck, state="sending", attempts=1,
                                       next_at=now[0] + 2 * CALL_TIMEOUT_S), 0)  # fmt: skip

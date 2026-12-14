@@ -11,14 +11,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Annotated, Any
-from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Path, Request, status
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from georeg.audit import AuditLog
+from georeg.connectors.http import origin
+from georeg.connectors.library import HIDDEN
 from georeg.coordinator.delivery import (
-    HIDDEN,
     DeliveryError,
     DeliveryService,
     Target,
@@ -41,9 +41,9 @@ class SendIn(BaseModel):
     unit: Annotated[str, Field(min_length=1, max_length=300)] | None = None
 
 
-def _origin(url: str) -> tuple[str, str | None, int | None]:
-    p = urlsplit(url)
-    return p.scheme, p.hostname, p.port
+def _hidden(spec: TargetIn) -> bool:
+    """Whether the token is sent as the hidden placeholder (keep the stored one)."""
+    return spec.token is not None and spec.token.get_secret_value() == HIDDEN
 
 
 def mount_delivery(  # noqa: PLR0915 (the routes, a few statements each)
@@ -83,9 +83,8 @@ def mount_delivery(  # noqa: PLR0915 (the routes, a few statements each)
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
 
     def described(t: Target) -> dict[str, Any]:
-        return {"name": t.name, "url": t.spec["url"], "tool": t.spec["tool"],
-                "mode": t.spec["mode"], "scope": t.spec["scope"],
-                "results": sorted(t.spec["results"])}  # fmt: skip
+        view = t.view()
+        return {k: view[k] for k in ("name", "url", "tool", "mode", "scope", "results")}
 
     @app.get("/mcp-targets")
     def targets(request: Request) -> dict[str, Any]:
@@ -95,7 +94,7 @@ def mount_delivery(  # noqa: PLR0915 (the routes, a few statements each)
 
     @app.post("/mcp-targets", status_code=status.HTTP_201_CREATED)
     def add(spec: TargetIn, request: Request) -> dict[str, Any]:
-        if spec.token is not None and spec.token.get_secret_value() == HIDDEN:
+        if _hidden(spec):
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "enter the token")
         checked(spec, request)
         by = actor(request)
@@ -109,8 +108,8 @@ def mount_delivery(  # noqa: PLR0915 (the routes, a few statements each)
     def change(tid: TargetId, spec: TargetIn, request: Request) -> dict[str, Any]:
         old = target(request, tid)
         checked(spec, request)
-        if spec.token is not None and spec.token.get_secret_value() == HIDDEN:
-            if _origin(str(spec.url)) != _origin(old.spec["url"]):  # never to another server
+        if _hidden(spec):
+            if origin(str(spec.url)) != origin(old.spec["url"]):  # never to another server
                 why = "the address moved to another server: enter the token"
                 raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, why)
             kept = token_of(old, service.vault)

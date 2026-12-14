@@ -451,6 +451,17 @@ def build_server(s: Sources, log: AuditLog, jobs: JobSources | None = None) -> M
     return server
 
 
+def address_of(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """The IP address ``text`` names (an IPv4-mapped IPv6 one as IPv4), else None."""
+    try:
+        address = ipaddress.ip_address(text.strip().strip("[]"))
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
+
+
 class _Gate:
     """In front of the MCP endpoint: the address allow-list, then the token. A plain ASGI
     layer, as the API's own."""
@@ -461,16 +472,6 @@ class _Gate:
         self.allow = [ipaddress.ip_network(a, strict=False) for a in allow]
         self.proxies = [ipaddress.ip_network(p, strict=False) for p in proxies]
 
-    @staticmethod
-    def _address(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-        try:
-            address = ipaddress.ip_address(text.strip())
-        except ValueError:
-            return None
-        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-            return address.ipv4_mapped
-        return address
-
     def allowed(self, scope: Scope) -> bool:
         """Whether the caller may connect: this machine itself, or an address in the
         allow-list. From one of the site's NGINX servers or from this machine (an NGINX
@@ -478,13 +479,13 @@ class _Gate:
         X-Forwarded-For), and only the allow-list admits it: a forwarded loopback
         address is a claim, not this machine."""
         peer = scope.get("client")
-        address = None if peer is None else self._address(peer[0])
+        address = None if peer is None else address_of(peer[0])
         if address is None:
             return False
         if address.is_loopback or any(address in p for p in self.proxies):
             forwarded = Headers(scope=scope).get("x-forwarded-for")
             if forwarded:
-                caller = self._address(forwarded.split(",")[-1])
+                caller = address_of(forwarded.split(",")[-1])
                 return caller is not None and any(caller in n for n in self.allow)
         return address.is_loopback or any(address in n for n in self.allow)
 

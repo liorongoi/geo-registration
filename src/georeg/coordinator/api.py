@@ -1203,8 +1203,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         except MissionRefusedError as exc:
             raise RefusedError(str(exc)) from None
 
-    def mcp_report(job: JobStatus, unit: str) -> bytes:
-        """One finished image's PDF report, as the app's own report link makes it."""
+    def report_file(job: JobStatus, unit: str) -> tuple[Path, bytes]:
+        """One finished image's PDF report, as the app's own report link makes it: where
+        it is kept, and its bytes."""
         try:
             mission = Mission.model_validate_json(orchestrator.payload(job.job_id))
             found = mission.unit(unit)
@@ -1213,21 +1214,21 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         except KeyError:
             raise RefusedError(f"the job has no image {unit}") from None
         try:
-            return make_report(job, mission, found)[1]
+            return make_report(job, mission, found)
         except (StorageError, ValueError, KeyError, UnicodeDecodeError, OSError) as exc:
             readable = isinstance(exc, ValueError) and not isinstance(exc, StorageError)
             raise RefusedError(f"{unit}: {exc}" if readable  # OSError names our folders
                                else f"{unit}'s report cannot be made") from None  # fmt: skip
 
     job_sources = JobSources(orchestrator, roots, sees_job=sees_job, may_read=token_reads,
-                             submit=mcp_submit, report=mcp_report,
+                             submit=mcp_submit, report=lambda j, u: report_file(j, u)[1],
                              connections=lambda: [user_view(k) for k in links.all()])  # fmt: skip
     mount_mcp(app, build_server(sources, log, job_sources), issued, allow=mcp_allow,
               proxies=access.proxies if access else ())  # fmt: skip
 
     # MCP client mode (SRS 11.1): results sent to MCP servers on the site's network.
     sender = DeliveryService(deliveries or MemoryDeliveryStore(), vault, orchestrator, roots,
-                             mcc_allow, report=mcp_report, record=log.record)  # fmt: skip
+                             mcc_allow, report=report_file, record=log.record)  # fmt: skip
     app.state.delivery = sender
     mount_delivery(app, sender, log, owner_of=owner_of, actor=actor, mine=mine)
 
