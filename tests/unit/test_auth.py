@@ -30,6 +30,7 @@ from georeg.coordinator.auth import (
 from georeg.coordinator.ldap import LdapDirectory, LdapSettings
 from georeg.jobs.memory import MemoryOrchestrator
 from georeg.jobs.model import Ask, Resource
+from georeg.jobs.storage import StorageRoots
 
 ADMIN_PASSWORD = "correct horse battery"
 
@@ -236,6 +237,39 @@ def test_signed_in_users_see_and_answer_only_their_own_questions(served: tuple) 
 
     _sign_in(client, "root", "root-pw")  # an administrator sees everyone's
     assert len(client.get("/questions", params={"include_closed": True}).json()) == 1
+
+
+def test_signed_in_users_open_only_their_own_results(tmp_path: Path) -> None:
+    """Lior (14 Dec 2026): another user's results are not found; input data stays open."""
+    path = tmp_path / "admin.hash"
+    set_admin_password(path, ADMIN_PASSWORD)
+    orchestrator = MemoryOrchestrator()
+    access = api.Access(SignIn(Directory(), LocalAdmin(path)), Sessions(),
+                        hosts=("georeg.example.test",), secure=False)  # fmt: skip
+    roots = StorageRoots.parse([f"out={tmp_path}"])
+    app = api.create_app(orchestrator, roots, access=access)
+    client = TestClient(app, base_url="http://georeg.example.test")
+    _sign_in(client, "dana", "dana-pw")
+    jid = client.post("/jobs", json=_job()).json()["job_id"]
+    for folder in (tmp_path / jid / "a", tmp_path / "inputs"):
+        folder.mkdir(parents=True)
+    (tmp_path / jid / "a" / "a_gcps.csv").write_text("id,lon,lat,h\n")
+
+    def opens(user: str, url: str, **params: str) -> int:
+        _sign_in(client, user, f"{user}-pw")
+        return client.get(url, params=params).status_code
+
+    assert opens("dana", "/storage/out", path=jid) == 200
+    assert opens("dana", "/gcp-file", path=f"out:{jid}/a/a_gcps.csv") == 200
+    assert opens("noa", "/storage/out", path=jid) == 404
+    assert opens("noa", "/storage/out", path=f"{jid.upper()}/a") == 404  # Windows shares
+    assert opens("noa", "/gcp-file", path=f"out:{jid}/a/a_gcps.csv") == 404
+    assert opens("noa", "/tiles/geo/1/0/0.png", path=f"out:{jid}/a/a.tif") == 404
+    assert opens("noa", "/storage/out", path="inputs") == 200  # input data
+    put = client.put("/gcp-file", params={"path": f"out:{jid}/a/a_gcps.csv"},
+                     json={"rows": []})  # fmt: skip
+    assert put.status_code == 404
+    assert opens("root", "/gcp-file", path=f"out:{jid}/a/a_gcps.csv") == 200  # administrator
 
 
 def test_only_the_named_proxies_and_this_machine_may_connect(tmp_path: Path) -> None:

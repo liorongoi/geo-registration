@@ -26,6 +26,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import time
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable
@@ -155,6 +156,10 @@ class GcpFileIn(_Model):
     rows: Annotated[list[gcp_files.GcpRow], Field(max_length=gcp_files.MAX_EDITOR_ROWS)]
     by: ChangedBy = "local"
 
+
+#: A job's folder under a mission's output (its id), and what splits a stored path.
+_JOB_DIR: Final = re.compile(r"[0-9a-f]{32}", re.IGNORECASE)
+_PARTS: Final = re.compile(r"[\\/:]")
 
 StoredQuery = Annotated[str, Query(description="a file, as root:path", max_length=MAX_STORED)]
 OptionalStored = Annotated[str | None, Query(max_length=MAX_STORED)]
@@ -561,6 +566,29 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"no job {job_id}")
         return found
 
+    owners: dict[str, str] = {}  # job id: its owner, which never changes
+
+    def readable(request: Request, *stored: str | None) -> None:
+        """Refuse a file in another user's job folder (``<output>/<job id>/``) as not found:
+        a user opens only their own results (Lior, 14 Dec 2026). Input data stays open to
+        everyone, and so does a folder whose job is gone."""
+        user = user_of(request)
+        if sees_all(user):
+            return
+        for path in stored:
+            for part in _PARTS.split(path or ""):
+                if not _JOB_DIR.fullmatch(part):
+                    continue
+                job_id = part.lower()
+                owner = owners.get(job_id)
+                if owner is None:
+                    try:
+                        owner = owners[job_id] = orchestrator.status(job_id).owner
+                    except UnknownJobError:
+                        continue
+                if user is None or owner != user.name:
+                    raise HTTPException(status.HTTP_404_NOT_FOUND, f"no file {path}")
+
     def visible(user: User | None, statuses: list[JobStatus]) -> str:
         if sees_all(user):
             return _dumps([_status(s) for s in statuses])
@@ -626,6 +654,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     @app.post("/missions", status_code=status.HTTP_201_CREATED)
     def submit_mission(mission: Mission, request: Request) -> dict[str, str]:
+        readable(request, *mission.inputs())
         if (user := user_of(request)) is not None:
             mission = mission.model_copy(update={"owner": user.name})
         if problems := missing_files(mission, roots):
@@ -757,8 +786,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     @app.get("/storage/{root}")
     def storage_folder(
-        root: str, path: Annotated[str, Query(max_length=MAX_STORED)] = ""
+        root: str, request: Request, path: Annotated[str, Query(max_length=MAX_STORED)] = ""
     ) -> Response:
+        readable(request, path)
         try:
             return _json(list_folder(roots, root, path))
         except StorageError as exc:
@@ -770,9 +800,11 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     @app.get("/footprints")
     def file_footprints(
         path: Annotated[list[str], Query(max_length=MAX_FOOTPRINTS)],
+        request: Request,
     ) -> Response:
         """Where each file (root:path) lies, for the map: its outline in WGS 84, or why it
         has none."""
+        readable(request, *path)
         files: dict[str, Path] = {}
         for stored in path:
             try:
@@ -788,7 +820,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     @app.get("/chips/image")
     def image_chip(path: StoredQuery, line: Coord, sample: Coord, size: ChipSize = 256,
-                   zoom: ChipZoom = 1.0) -> Response:  # fmt: skip
+                   zoom: ChipZoom = 1.0, *, request: Request) -> Response:  # fmt: skip
+        readable(request, path)
         chip = _read_file(roots, path, chips.image_chip, line, sample, size, zoom)
         line0, sample0, z = chip.origin or (0.0, 0.0, zoom)
         return Response(chip.png, media_type="image/png",
@@ -796,22 +829,26 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     @app.get("/chips/ortho")
     def ortho_chip(path: StoredQuery, lon: Lon, lat: Lat, size: ChipSize = 256,
-                   zoom: ChipZoom = 1.0) -> Response:  # fmt: skip
+                   zoom: ChipZoom = 1.0, *, request: Request) -> Response:  # fmt: skip
+        readable(request, path)
         chip = _read_file(roots, path, chips.ortho_chip, lon, lat, size, zoom)
         corners = ";".join(f"{x!r},{y!r}" for x, y in chip.corners or ())
         return Response(chip.png, media_type="image/png", headers={"X-Chip-Corners": corners})
 
     @app.get("/locate")
-    def locate(path: StoredQuery, lon: Lon, lat: Lat) -> dict[str, float]:
+    def locate(path: StoredQuery, lon: Lon, lat: Lat, request: Request) -> dict[str, float]:
+        readable(request, path)
         line, sample = _read_file(roots, path, chips.locate, lon, lat)
         return {"line": line, "sample": sample}
 
     @app.get("/gcp-file")
-    def gcp_file(path: StoredQuery) -> Response:
+    def gcp_file(path: StoredQuery, request: Request) -> Response:
+        readable(request, path)
         return _json(_read_file(roots, path, gcp_files.load))
 
     @app.put("/gcp-file", status_code=status.HTTP_204_NO_CONTENT)
     def gcp_file_save(path: StoredQuery, body: GcpFileIn, request: Request) -> None:
+        readable(request, path)
         by = actor(request, body.by)
         try:
             target = roots.resolve(path)
@@ -826,9 +863,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                            "off": sum(r.use is Use.OFF for r in body.rows)})  # fmt: skip
 
     @app.get("/qa")
-    def qa_report(path: StoredQuery) -> Response:
+    def qa_report(path: StoredQuery, request: Request) -> Response:
         """An image's QA JSON from a run (``<image>_qa.json``): its grade and its GCPs'
         residuals and outlier flags, for the point editor."""
+        readable(request, path)
         return _json(_read_file(roots, path, _qa_summary))
 
     # The before/after review (FR-REV-002): a finished image through the supplier's RPC
@@ -914,10 +952,11 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     @app.get("/tiles/image/{z}/{x}/{y}.png")
     def image_tile(z: TileZ, x: TileXY, y: TileXY, *, image: StoredQuery, dem: DemQuery,
-                   rpc: OptionalStored = None, geoid: OptionalStored = None,
+                   request: Request, rpc: OptionalStored = None, geoid: OptionalStored = None,
                    whole: OptionalStored = None) -> Response:  # fmt: skip
         """A tile of ``image`` orthorectified through ``rpc`` (its own RPC if not given) over
         the DEM; ``whole``, the image a clip was cut from, sets its stretch."""
+        readable(request, image, rpc, geoid, whole, *dem)
         if not dem:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "give the DEM tiles")
         files = {"rpc": rpc, "geoid": geoid, "whole": whole}
@@ -928,8 +967,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         return _tile(png)
 
     @app.get("/tiles/geo/{z}/{x}/{y}.png")
-    def geo_tile(z: TileZ, x: TileXY, y: TileXY, path: StoredQuery) -> Response:
+    def geo_tile(z: TileZ, x: TileXY, y: TileXY, path: StoredQuery, request: Request) -> Response:
         """A tile of a georeferenced file: the orthophoto."""
+        readable(request, path)
         return _tile(_read_file(roots, path, review.geo_tile, z, x, y))
 
     # The AOI library (FR-AOI-013): areas of interest saved for anyone to pick again.
@@ -1002,6 +1042,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         *,
         request: Request,
     ) -> Response:
+        readable(request, image, geoid, *(dem or []))
         response, found = _proposals(gcps, roots, area, image, csv_as=csv_as, dem=dem or [],
                                      geoid=geoid)  # fmt: skip
         log.record(actor(request), "gcp.propose",
