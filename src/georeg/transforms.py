@@ -117,6 +117,28 @@ class HeightShare:
             raise TransformError("the height share has no tiles where the points are")
         return HeightService.from_sources(plan.height_sources(self.roots), bounds)
 
+    def mission_dem(self, bounds: Bounds) -> tuple[tuple[str, ...], str | None]:
+        """A mission's DEM tiles over ``bounds`` (stored paths, in the config's order) and
+        their geoid (None: above the ellipsoid); TransformError, in words a user can act
+        on, when the share does not cover all of it on one datum."""
+        if self.config is None or self.cache is None:
+            raise TransformError("name the DEM tiles: no height share is set up")
+        indexes = {f.name: i for f in self.config.folders
+                   if (i := self._index(self.cache, f)) is not None}  # fmt: skip
+        try:
+            plan = plan_heights(self.config, indexes, bounds)
+        except ValueError as exc:
+            raise TransformError(str(exc)) from None
+        if not plan.complete:
+            raise TransformError(f"the height share covers {plan.covered:.0%} of the images' "
+                                 "area: name the DEM tiles")  # fmt: skip
+        datums = {s.datum for s in plan.sources}
+        if len(datums) > 1:
+            raise TransformError(f"the height share covers the images' area with heights on "
+                                 f"several datums ({', '.join(sorted(datums))}): name the "
+                                 "DEM tiles")  # fmt: skip
+        return tuple(t for s in plan.sources for t in s.tiles), plan.sources[0].geoid
+
     def _index(self, cache: Path, folder: HeightFolder) -> FolderIndex | None:
         """``folder``'s index, parsed again only when ``georeg height index`` rewrote it."""
         try:

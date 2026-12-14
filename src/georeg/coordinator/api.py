@@ -98,7 +98,7 @@ from georeg.jobs.orchestrator import JobStateError, Orchestrator, UnknownJobErro
 from georeg.jobs.storage import MAX_STORED, StorageError, StorageRoots, split
 from georeg.qa import pdf
 from georeg.settings import ChangedBy, MemorySettings, Settings, SettingsStore
-from georeg.transforms import HeightShare
+from georeg.transforms import HeightShare, TransformError
 from georeg.watch import MemoryWatchStore, WatchService, WatchStore
 
 #: Host names a request may carry (TrustedHostMiddleware compares them without the port).
@@ -700,8 +700,36 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                    detail={"images": [i.name for i in job.images]})  # fmt: skip
         return {"job_id": job_id}
 
+    share = heights or HeightShare(None, roots, None)
+
+    def with_heights(mission: Mission) -> Mission:
+        """``mission`` with DEM tiles and their geoid from the height share over its
+        images, when it names none (FR-DEM: the share is the site's terrain)."""
+        if mission.dem:
+            return mission
+        if mission.geoid is not None:
+            raise MissionRefusedError("a geoid is named without DEM tiles: name both, or "
+                                      "neither to take them from the height share")  # fmt: skip
+        rings = footprints({i.path: roots.resolve(i.path) for i in mission.images})
+        if bad := [f"{p}: {r}" for p, r in rings.items() if isinstance(r, str)]:
+            raise MissionRefusedError([f"no outline for the height share, name the DEM tiles: "
+                                       f"{b}" for b in bad[:50]])  # fmt: skip
+        lons = [pt[0] for r in rings.values() if not isinstance(r, str) for pt in r]
+        lats = [pt[1] for r in rings.values() if not isinstance(r, str) for pt in r]
+        m = 0.01  # degrees: the images' edges, with room for their errors
+        bounds = (min(lons) - m, min(lats) - m, max(lons) + m, max(lats) + m)
+        try:
+            tiles, geoid = share.mission_dem(bounds)
+        except TransformError as exc:
+            raise MissionRefusedError(str(exc)) from None
+        return mission.model_copy(update={"dem": tiles, "geoid": geoid})
+
     def queue_mission(mission: Mission) -> str:
         """Check ``mission``'s files and limits, queue it and log it; returns its job id."""
+        try:
+            mission = with_heights(mission)
+        except StorageError as exc:
+            raise MissionRefusedError(str(exc)) from None
         if problems := missing_files(mission, roots):
             raise MissionRefusedError(problems[:50])
         try:
@@ -1192,7 +1220,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     def token_reads(token: McpToken, path: str) -> bool:
         return sees_all(token.user) or foreign(token.owner, path) is None
 
-    sources = Sources(orchestrator, roots, heights or HeightShare(None, roots, None),
+    sources = Sources(orchestrator, roots, share,
                       sees_job=sees_job, may_read=token_reads)  # fmt: skip
 
     def mcp_submit(mission: Mission) -> str:

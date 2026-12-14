@@ -207,7 +207,6 @@ def test_a_mission_becomes_a_job() -> None:
         ({"target_ce90_m": 2}, "greater than or equal"),
         ({"target_ce90_m": 11}, "less than or equal"),
         ({"ortho": "refs:../x.tif"}, "'..' parts"),
-        ({"dem": []}, "at least 1"),
         ({"route": "tpu"}, "route"),
         ({"adjustment": "bundle"}, "adjustment"),
         ({"matcher": "Robust Matcher"}, "pattern"),
@@ -218,6 +217,12 @@ def test_a_mission_becomes_a_job() -> None:
 def test_missions_are_checked(change: dict[str, Any], error: str) -> None:
     with pytest.raises(ValidationError, match=error):
         Mission.model_validate(_mission(**change))
+
+
+def test_a_mission_is_queued_only_with_dem_tiles() -> None:
+    # Left out, the coordinator takes them from the height share (test_mission_heights).
+    with pytest.raises(ValueError, match="no DEM tiles"):
+        Mission.model_validate(_mission(dem=[])).job_spec()
 
 
 # --------------------------------------------------------------- running a mission

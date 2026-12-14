@@ -200,7 +200,9 @@ class Mission(MissionModel):
     #: other alone, with the vendor's accuracy as the block's anchor; each is graded C at
     #: best and marked as not checked against an orthophoto (Lior, 12 Dec).
     ortho: StoredPath | None
-    dem: Annotated[tuple[StoredPath, ...], Field(min_length=1, max_length=MAX_DEM_TILES)]
+    #: The DEM tiles. Left out (empty), the coordinator takes them, and their geoid, from
+    #: the height share over the images (serve --height); a job is never queued without.
+    dem: Annotated[tuple[StoredPath, ...], Field(max_length=MAX_DEM_TILES)] = ()
     #: The geoid grid, when the DEM's heights are above the geoid.
     geoid: StoredPath | None = None
     #: The output folder; each job writes under ``<output>/<job id>/<image>/``.
@@ -313,6 +315,8 @@ class Mission(MissionModel):
 
     def job_spec(self) -> JobSpec:
         """The queue's job for this mission, carrying the mission as its payload."""
+        if not self.dem:  # the coordinator fills them from the height share first
+            raise ValueError("the mission names no DEM tiles")
         where = _WHERE.get(self.route, Resource.GPU_PREFERRED)
         stages: tuple[StageSpec, ...]
         if self.joint:
