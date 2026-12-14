@@ -17,7 +17,14 @@ import Draw from "ol/interaction/Draw";
 import Modify from "ol/interaction/Modify";
 import MultiPolygon from "ol/geom/MultiPolygon";
 import { useEffect, useRef, useState } from "react";
-import { mapApi, type Basemap, type Footprint, type Polygons, type SavedAoi } from "../api";
+import {
+  mapApi,
+  type Basemap,
+  type FoundImage,
+  type Footprint,
+  type Polygons,
+  type SavedAoi,
+} from "../api";
 import { boxOf, type Box } from "../aoi";
 import { degrees, DMS_KEY, savedDms } from "../format";
 import { t } from "../i18n";
@@ -140,11 +147,38 @@ interface Props {
   showAll: number; // each change moves the view to every saved AOI
   marks: { key: string; lon: number; lat: number; label: string; on: boolean }[]; // GCPs
   onSpot: ((lon: number, lat: number) => void) | undefined; // a click, for the point editor
+  found?: FoundImage[]; // images an image search found: their footprints
+  foundOn?: string | undefined; // the one pointed at in the list
+  onView?: (box: Box) => void; // what the map shows, after each move
+}
+
+const FOUND_STYLE = [
+  new Style({ stroke: HALO }),
+  new Style({
+    stroke: new Stroke({ color: "#4ade80", width: 1.75 }),
+    fill: new Fill({ color: "rgba(74, 222, 128, 0.06)" }),
+  }),
+];
+const FOUND_ON = [
+  new Style({ stroke: HALO }),
+  new Style({
+    stroke: new Stroke({ color: "#4ade80", width: 3 }),
+    fill: new Fill({ color: "rgba(74, 222, 128, 0.22)" }),
+  }),
+];
+
+/** A found image's GeoJSON footprint on the map, if it is a polygon. */
+function footprintOf(f: FoundImage): MultiPolygon | null {
+  const g = f.footprint;
+  if (g?.type === "Polygon") return toMap([g.coordinates as Polygons[number]]);
+  if (g?.type === "MultiPolygon") return toMap(g.coordinates as Polygons);
+  return null;
 }
 
 export function MapView(props: Props) {
   const { images, ortho, aois, aoiId, sketch, drawing, showAll, marks } = props;
   const pins = useRef(new VectorSource());
+  const founds = useRef(new VectorSource());
   // The latest callbacks, for the map's own listeners, which are made once.
   const calls = useRef(props);
   useEffect(() => {
@@ -174,6 +208,11 @@ export function MapView(props: Props) {
       target: target.current,
       layers: [
         tiles.current,
+        new VectorLayer({
+          source: founds.current,
+          zIndex: 1,
+          style: (f) => (f.get("on") ? FOUND_ON : FOUND_STYLE),
+        }),
         new VectorLayer({ source: outlines.current, zIndex: 1, declutter: true }),
         new VectorLayer({ source: areas.current, zIndex: 2, style: aoiStyle }),
         new VectorLayer({ source: sketched.current, zIndex: 3, style: AOI_PICKED }),
@@ -214,6 +253,13 @@ export function MapView(props: Props) {
         if (id) calls.current.onPickAoi(id);
         return !!id;
       });
+    });
+    m.on("moveend", () => {
+      const extent = m.getView().calculateExtent(m.getSize());
+      const [w, s] = toLonLat([extent[0] ?? 0, extent[1] ?? 0]);
+      const [e, n] = toLonLat([extent[2] ?? 0, extent[3] ?? 0]);
+      const clamp = (v: number | undefined, lim: number) => Math.max(-lim, Math.min(lim, v ?? 0));
+      calls.current.onView?.([clamp(w, 180), clamp(s, 90), clamp(e, 180), clamp(n, 90)]);
     });
     const modify = new Modify({ source: sketched.current });
     modify.on("modifyend", (e) => {
@@ -341,6 +387,27 @@ export function MapView(props: Props) {
     if (showAll) fitTo(map.current, areas.current.getExtent(), 15);
   }, [showAll]);
 
+  // An image search's footprints, the one pointed at in its list lit up.
+  const found = props.found;
+  const foundById = useRef(new Map<string, Feature>());
+  useEffect(() => {
+    const features = new Map<string, Feature>();
+    for (const f of found ?? []) {
+      const g = footprintOf(f);
+      if (g) features.set(f.id, new Feature(g));
+    }
+    foundById.current = features;
+    founds.current.clear();
+    founds.current.addFeatures([...features.values()]);
+    if (features.size) fitTo(map.current, founds.current.getExtent(), 15);
+  }, [found]);
+  const foundOn = props.foundOn;
+  useEffect(() => {
+    const f = foundOn ? foundById.current.get(foundOn) : undefined;
+    f?.set("on", true);
+    return () => f?.set("on", false);
+  }, [found, foundOn]);
+
   // The AOI being drawn or imported, editable by its corners. A corner moved on the map is
   // already there: only a sketch from elsewhere (drawn, imported) is rebuilt and fitted.
   const sent = useRef<Polygons | null>(null);
@@ -423,7 +490,7 @@ export function MapView(props: Props) {
           </button>
         </div>
       )}
-      {!wanted.length && <p className="map-hint">{t("map.empty")}</p>}
+      {!wanted.length && !found?.length && <p className="map-hint">{t("map.empty")}</p>}
       {missing.length > 0 && (
         <div className="map-missing" role="status">
           <strong>{t("map.noFootprint", { n: missing.length })}</strong>

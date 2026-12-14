@@ -215,6 +215,16 @@ def mount_image_search(  # noqa: PLR0915 (the routes, a few statements each)
     jobs = None if downloads is None else Downloads(catalogue, roots, downloads, site=site,
                                                     record=log.record)  # fmt: skip
 
+    @app.get("/image-search/catalogues")
+    def image_search_catalogues() -> dict[str, Any]:
+        """The image catalogues, by name, and whether products may be downloaded."""
+        found = [{"id": k.id, "name": k.body["name"],
+                  "held": bool(layer.get("held")) and jobs is not None,
+                  "terms_acknowledged": k.terms_acknowledged_by is not None}
+                 for k in refs.store.all()
+                 if (layer := k.body["source"]["layer"])["kind"] == "stac"]  # fmt: skip
+        return {"catalogues": found, "downloads": jobs is not None}
+
     @app.post("/image-search")
     def image_search_run(body: SearchRequest, request: Request) -> dict[str, Any]:
         saved, layer = opened(body.connection)

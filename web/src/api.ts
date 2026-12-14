@@ -404,3 +404,68 @@ export const reviewApi = {
   get: (jobId: string, unit: string) =>
     call<Review>(`/jobs/${encodeURIComponent(jobId)}/review?${new URLSearchParams({ unit })}`),
 };
+
+/** An image catalogue (STAC) users search (FR-SRC-001). */
+export interface Catalogue {
+  id: string;
+  name: string;
+  held: boolean; // its products may be downloaded (FR-SRC-003)
+  terms_acknowledged: boolean;
+}
+
+/** One image a search found; null where the catalogue does not say. */
+export interface FoundImage {
+  id: string;
+  collection: string | null;
+  datetime: string | null;
+  footprint: { type: string; coordinates: unknown } | null;
+  bbox: number[] | null;
+  cloud_cover: number | null;
+  off_nadir: number | null;
+  gsd: number | null;
+  sensor: string | null;
+  preview: boolean;
+  downloadable: boolean;
+}
+
+export interface ImageQuery {
+  connection: string;
+  bbox: Box;
+  start?: string | undefined;
+  end?: string | undefined;
+  max_cloud?: number | undefined;
+  max_off_nadir?: number | undefined;
+  sensors?: string[];
+}
+
+export interface ImageDownload {
+  id: string;
+  connection: string;
+  collection: string;
+  item: string;
+  folder: string; // stored: root:a/b
+  state: "queued" | "running" | "done" | "failed";
+  bytes: number;
+  files: string[];
+  error: string | null;
+}
+
+export const searchApi = {
+  catalogues: () =>
+    call<{ catalogues: Catalogue[]; downloads: boolean }>("/image-search/catalogues"),
+  search: (q: ImageQuery) =>
+    call<{ catalogue: string; downloads: boolean; items: FoundImage[] }>("/image-search", {
+      method: "POST",
+      body: JSON.stringify(q),
+    }),
+  previewUrl: (cid: string, collection: string, item: string) =>
+    `/image-search/${encodeURIComponent(cid)}/preview?collection=${encodeURIComponent(
+      collection,
+    )}&item=${encodeURIComponent(item)}`,
+  download: (connection: string, collection: string, item: string) =>
+    call<ImageDownload>("/image-search/downloads", {
+      method: "POST",
+      body: JSON.stringify({ connection, collection, item }),
+    }),
+  downloads: () => call<ImageDownload[]>("/image-search/downloads"),
+};

@@ -285,6 +285,9 @@ def test_search_shows_footprints_and_previews(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = App(tmp_path, monkeypatch)
+    listed = app.client.get("/image-search/catalogues").json()
+    assert listed == {"downloads": True, "catalogues": [
+        {"id": app.cid, "name": "Vendor", "held": True, "terms_acknowledged": True}]}  # fmt: skip
     r = app.search(max_cloud=10)
     assert r.status_code == 200
     body = r.json()

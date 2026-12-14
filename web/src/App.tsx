@@ -1,7 +1,8 @@
 // The one screen (SRS NFR-UI-002): the mission on the left, the map in the middle, the
 // queue with live progress on the right; nothing important behind a menu or a tab.
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { aoiApi, type Box, type Me, type Polygons, type SavedAoi } from "./api";
+import { aoiApi, type Box, type FoundImage, type Me, type Polygons, type SavedAoi } from "./api";
+import { ImageSearch } from "./components/ImageSearch";
 import { AreaStep } from "./components/AreaStep";
 import { MapView } from "./components/MapView";
 import { MissionForm } from "./components/MissionForm";
@@ -18,6 +19,7 @@ import { useJobs } from "./useJobs";
 
 const OWNER_KEY = "georeg.owner";
 const NO_AOIS: SavedAoi[] = [];
+const NO_FOUND: FoundImage[] = [];
 
 interface Props {
   user?: Me["user"]; // signed in; null when the server asks for no sign-in
@@ -63,6 +65,11 @@ export function App({ user = null, onSignOut }: Props) {
     [editing, points, selected],
   );
   const [imageBoxes, setImageBoxes] = useState<Box[]>([]);
+  // Image search (FR-SRC-001): open in the map's pane, its footprints on the map.
+  const [searching, setSearching] = useState(false);
+  const [view, setView] = useState<Box | null>(null);
+  const [found, setFound] = useState<FoundImage[]>([]);
+  const [foundOn, setFoundOn] = useState<string | undefined>(undefined);
   const reloadAois = useCallback(() => aoiApi.list().then(setAois, () => setAois(NO_AOIS)), []);
   useEffect(() => {
     void reloadAois();
@@ -165,6 +172,10 @@ export function App({ user = null, onSignOut }: Props) {
             }
             draft={draft}
             setDraft={setDraft}
+            onFind={() => {
+              setEditing(false);
+              setSearching(true);
+            }}
             onSubmitted={() => {
               setPoints([]); // the draft's GCP file goes with the mission sent
               setSelected(undefined);
@@ -179,7 +190,10 @@ export function App({ user = null, onSignOut }: Props) {
             }}
           />
         </section>
-        <section className={`pane map${editing ? " editing" : ""}`} aria-label={t("map.title")}>
+        <section
+          className={`pane map${editing || searching ? " editing" : ""}`}
+          aria-label={t("map.title")}
+        >
           <MapView
             images={draft.images}
             ortho={draft.ortho}
@@ -193,6 +207,9 @@ export function App({ user = null, onSignOut }: Props) {
             onCancelDraw={() => setDrawing(false)}
             showAll={showAll}
             marks={marks}
+            found={searching ? found : NO_FOUND}
+            foundOn={foundOn}
+            onView={setView}
             onSpot={
               editing ? (lon, lat) => setSpot((s) => ({ lon, lat, n: (s?.n ?? 0) + 1 })) : undefined
             }
@@ -203,6 +220,22 @@ export function App({ user = null, onSignOut }: Props) {
               jobId={reviewing.jobId}
               unit={reviewing.unit}
               onClose={() => setReviewing(null)}
+            />
+          )}
+          {searching && !editing && (
+            <ImageSearch
+              view={view}
+              aoiBox={aois.find((a) => a.id === draft.aoiId)?.box ?? null}
+              onFound={setFound}
+              hovered={foundOn}
+              onHover={setFoundOn}
+              onAdd={(paths) =>
+                setDraft((d) => ({ ...d, images: [...new Set([...d.images, ...paths])] }))
+              }
+              onClose={() => {
+                setSearching(false);
+                setFound(NO_FOUND);
+              }}
             />
           )}
           {editing && (
