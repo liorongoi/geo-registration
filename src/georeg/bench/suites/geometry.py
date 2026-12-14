@@ -117,7 +117,8 @@ def height_sources(ctx: BenchContext) -> Workload:
 @register(
     "geometry.points_on_terrain",
     "10,000 image positions of a WorldView-size scene to the ground on a GLO-30 tile from "
-    "the height share, then back: one image_to_ground and one ground_to_image MCP call.",
+    "the height share, then back: one image_to_ground and one ground_to_image transform "
+    "(not the MCP layer).",
 )
 def points_on_terrain(ctx: BenchContext) -> Workload:
     from georeg.connectors.height import HeightConfig, update_index  # noqa: PLC0415

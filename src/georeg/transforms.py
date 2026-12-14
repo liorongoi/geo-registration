@@ -1,7 +1,7 @@
 """Point transforms through an image's RPC: image to ground and ground to image
 (SRS 11.2, FR-XFM-001 to FR-XFM-008).
 
-The MCP tools in :mod:`georeg.coordinator.mcp` call :func:`image_to_ground` and
+The MCP tools in :mod:`georeg.coordinator.mcp_server` call :func:`image_to_ground` and
 :func:`ground_to_image` with a :class:`Camera`, the RPC chosen for the call. Heights are
 the caller's, in the vertical datum the caller names (FR-XFM-006); without one, a ray is
 intersected with the terrain from the height share (FR-XFM-003, :class:`HeightShare`).
@@ -18,7 +18,14 @@ from typing import Final, Literal
 import numpy as np
 from numpy.typing import NDArray
 
-from georeg.connectors.height import HeightConfig, load_index, plan_heights
+from georeg.connectors.height import (
+    FolderIndex,
+    HeightConfig,
+    HeightFolder,
+    index_path,
+    load_index,
+    plan_heights,
+)
 from georeg.geometry.height import NO_SOURCE, Bounds, HeightService, read_geoid
 from georeg.geometry.rpc import RpcModel
 from georeg.jobs.storage import StorageRoots
@@ -26,7 +33,7 @@ from georeg.jobs.storage import StorageRoots
 F64 = NDArray[np.float64]
 
 Datum = Literal["ellipsoid", "egm2008", "egm96"]
-#: The most points one call takes (FR-XFM-008; the transforms.batch benchmark).
+#: The most points one call takes (FR-XFM-008; the geometry.points_on_terrain benchmark).
 MAX_POINTS: Final = 10_000
 #: The largest area, in degrees on a side, whose heights one call reads.
 MAX_SPAN_DEG: Final = 2.0
@@ -68,6 +75,8 @@ class HeightShare:
         self.config = config
         self.roots = roots
         self.cache = cache
+        #: Each folder's index, with the index file's mtime: read again once it changes.
+        self._indexes: dict[str, tuple[int, FolderIndex | None]] = {}
 
     @property
     def datums(self) -> tuple[str, ...]:
@@ -100,7 +109,7 @@ class HeightShare:
         if self.config is None or self.cache is None:
             raise TransformError("give a height for each point: no height share is set up")
         indexes = {f.name: i for f in self.config.folders
-                   if (i := load_index(self.cache, f)) is not None}  # fmt: skip
+                   if (i := self._index(self.cache, f)) is not None}  # fmt: skip
         try:
             plan = plan_heights(self.config, indexes, bounds)
         except ValueError as exc:
@@ -108,6 +117,19 @@ class HeightShare:
         if not plan.sources:
             raise TransformError("the height share has no tiles where the points are")
         return HeightService.from_sources(plan.height_sources(self.roots), bounds)
+
+    def _index(self, cache: Path, folder: HeightFolder) -> FolderIndex | None:
+        """``folder``'s index, parsed again only when ``georeg height index`` rewrote it."""
+        try:
+            stamp = index_path(cache, folder).stat().st_mtime_ns
+        except FileNotFoundError:
+            return None
+        kept = self._indexes.get(folder.name)
+        if kept is not None and kept[0] == stamp:
+            return kept[1]
+        index = load_index(cache, folder)
+        self._indexes[folder.name] = (stamp, index)
+        return index
 
 
 def _bounds(lon: F64, lat: F64) -> Bounds:
@@ -172,12 +194,15 @@ def image_to_ground(
         # The datum's undulation moves the point a little; two passes are well under 1 mm.
         h = np.asarray(height, np.float64).copy()
         g = m.image_to_ground(li, sa, h)
-        if datum != "ellipsoid" and g.converged.any():
-            ok = g.converged
+        ok = g.converged
+        if datum != "ellipsoid" and ok.any():
             h[ok] = height[ok] + share.undulation(datum, g.lon[ok], g.lat[ok])
             g = m.image_to_ground(li, sa, h)
-        return GroundPoints(g.lon, g.lat, np.where(g.converged, height, np.nan),
-                            ["request"] * n, g.converged)  # fmt: skip
+            # A point the first pass missed has no undulation in its height: no answer.
+            ok = ok & g.converged
+        nan = np.full(n, np.nan)
+        return GroundPoints(np.where(ok, g.lon, nan), np.where(ok, g.lat, nan),
+                            np.where(ok, height, nan), ["request"] * n, ok)  # fmt: skip
     # The terrain: the area the rays cross between the model's lowest and highest heights.
     lo, hi = m.height_off - m.height_scale, m.height_off + m.height_scale
     ends = [m.image_to_ground(li, sa, np.full(n, z)) for z in (lo, hi)]

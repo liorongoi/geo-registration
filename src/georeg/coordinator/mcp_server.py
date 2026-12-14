@@ -26,6 +26,7 @@ import contextlib
 import ipaddress
 import time
 from collections.abc import AsyncIterator, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Annotated, Any, Final, Literal
 
@@ -33,6 +34,7 @@ import numpy as np
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi import Path as PathParam
 from mcp.server import MCPServer
+from mcp.server.context import CallNext, ServerRequestContext
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -70,6 +72,8 @@ PATH: Final = "/mcp"
 #: The most bytes one request body may hold: 10,000 points with room to spare.
 MAX_BODY: Final = 2_000_000
 _SCOPE_USER: Final = "mcp_token"
+#: Set by the tool's own audit: the call reached the tool (see ``refused_early``).
+_RAN: ContextVar[list[bool]] = ContextVar("georeg_mcp_ran")
 
 Points = Annotated[int, Field(ge=1, le=MAX_POINTS)]
 
@@ -89,8 +93,9 @@ class ImageRef(_In):
     path: StoredPath | None = None
     #: With ``path``: an RPC sidecar to read instead of the image's own.
     rpc_file: StoredPath | None = None
-    #: With ``job``: the job's corrected RPC (``refined``) or the supplier's.
-    rpc: Literal["refined", "original"] = "refined"
+    #: With ``job``: the job's corrected RPC (``refined``, the default) or the supplier's.
+    #: An image given by path has only its supplier's.
+    rpc: Literal["refined", "original"] | None = None
 
     @model_validator(mode="after")
     def _one(self) -> ImageRef:
@@ -98,8 +103,8 @@ class ImageRef(_In):
             raise ValueError("give job and unit together")
         if (self.job is None) == (self.path is None):
             raise ValueError("give either job and unit, or path")
-        if self.path is not None and self.rpc != "original":
-            raise ValueError("an image given by path has only its supplier's RPC: rpc='original'")
+        if self.path is not None and self.rpc == "refined":
+            raise ValueError("an image given by path has only its supplier's RPC: name its job")
         if self.rpc_file is not None and self.path is None:
             raise ValueError("rpc_file goes with path")
         return self
@@ -192,6 +197,14 @@ def _num(v: float) -> float | None:
 
 
 def _refined(job: str, unit_name: str, mission: Mission, s: Sources) -> tuple[Camera, RpcUsed]:
+    try:
+        return _refined_from(job, unit_name, mission, s)
+    except FileNotFoundError:
+        # The final export removes the provisional result it replaces: read it again.
+        return _refined_from(job, unit_name, mission, s)
+
+
+def _refined_from(job: str, unit_name: str, mission: Mission, s: Sources) -> tuple[Camera, RpcUsed]:
     resolve = s.roots.resolve
     unit = mission.unit(unit_name)
     folder = resolve(mission.output) / job / unit_name
@@ -257,7 +270,7 @@ def camera_for(ref: ImageRef, token: McpToken, s: Sources) -> tuple[Camera, RpcU
             image = mission.unit(unit).image
         except KeyError:
             raise TransformError(f"the job has no image {unit}") from None
-        if ref.rpc == "original":
+        if ref.rpc == "original":  # else the corrected one
             return _original(image.path, image.rpc, s, job=job, unit=unit)
         return _refined(job, unit, mission, s)
     except UnknownJobError:
@@ -272,6 +285,41 @@ def camera_for(ref: ImageRef, token: McpToken, s: Sources) -> tuple[Camera, RpcU
 def _token(ctx: Context) -> McpToken:
     token: McpToken = ctx.request_context.request.scope[_SCOPE_USER]  # type: ignore[union-attr]
     return token
+
+
+def _refusal_audit(log: AuditLog) -> Callable[..., Any]:
+    """The SDK middleware that records a tool call refused before the tool ran."""
+
+    async def refused_early(ctx: ServerRequestContext[Any, Any], call_next: CallNext) -> Any:
+        """Records a tool call the SDK refuses before the tool runs (an unknown tool, or
+        arguments that do not fit its schema): every call is in the log (FR-MCP-004)."""
+        if ctx.method != "tools/call":
+            return await call_next(ctx)
+        ran, started = [False], time.perf_counter()
+        mark = _RAN.set(ran)
+        why = "refused before the tool ran"
+        try:
+            result = await call_next(ctx)
+        except Exception as exc:
+            why = f"{type(exc).__name__}: {str(exc)[:200]}"
+            raise
+        else:
+            return result
+        finally:
+            _RAN.reset(mark)
+            if not ran[0]:
+                params = ctx.params if isinstance(ctx.params, dict) else {}
+                args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                points = args.get("points") if isinstance(args, dict) else None
+                token: McpToken = ctx.request.scope[_SCOPE_USER]  # type: ignore[union-attr]
+                await run_in_threadpool(
+                    log.record, token.owner, f"mcp.{str(params.get('name'))[:60]}", "refused",
+                    detail={"agent": token.name, "grant": token.id, "error": why,
+                            "points": len(points) if isinstance(points, list) else 0},
+                    duration_ms=(time.perf_counter() - started) * 1e3,
+                )  # fmt: skip
+
+    return refused_early
 
 
 def build_server(s: Sources, log: AuditLog) -> MCPServer:
@@ -289,8 +337,11 @@ def build_server(s: Sources, log: AuditLog) -> MCPServer:
     )
     read_only = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
 
+    server.middleware.append(_refusal_audit(log))
+
     def audited[T](ctx: Context, tool: str, ref: ImageRef | None, n: int,
                    fn: Callable[[], T]) -> T:  # fmt: skip
+        _RAN.get([False])[0] = True  # this call is logged here
         token, started = _token(ctx), time.perf_counter()
         outcome: Outcome = "ok"
         why = None
@@ -306,7 +357,7 @@ def build_server(s: Sources, log: AuditLog) -> MCPServer:
             subject = {} if ref is None else ref.model_dump(exclude_none=True)
             log.record(token.owner, f"mcp.{tool}", outcome,
                        subject=subject,
-                       detail={"agent": token.name, "token": token.id, "points": n,
+                       detail={"agent": token.name, "grant": token.id, "points": n,
                                **({"error": why} if why else {})},
                        duration_ms=(time.perf_counter() - started) * 1e3)  # fmt: skip
 
@@ -415,10 +466,12 @@ class _Gate:
 
     def client(self, scope: Scope) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
         """The caller's address: the connection's, or, from one of the site's NGINX
-        servers, the last one that NGINX saw (its X-Forwarded-For)."""
+        servers or from this machine (an NGINX beside the API), the last one that NGINX
+        saw (its X-Forwarded-For)."""
         peer = scope.get("client")
         address = None if peer is None else self._address(peer[0])
-        if address is not None and any(address in p for p in self.proxies):
+        if address is not None and (address.is_loopback
+                                    or any(address in p for p in self.proxies)):  # fmt: skip
             forwarded = Headers(scope=scope).get("x-forwarded-for")
             if forwarded:
                 return self._address(forwarded.split(",")[-1])
@@ -497,7 +550,7 @@ def mount_tokens(
             secret, token = tokens.issue(user, body)
         except ValueError as exc:
             raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
-        log.record(user.name, "mcp.token.issued", subject={"token": token.id},
+        log.record(user.name, "mcp.token.issued", subject={"grant": token.id},
                    detail={"name": token.name, "expires_at": token.expires_at})  # fmt: skip
         return {"token": secret, **token.view()}
 
@@ -513,7 +566,7 @@ def mount_tokens(
         mine = tokens.store.tokens(None if sees_all(user) else user.name)
         if not any(t.id == token_id for t in mine) or not tokens.store.remove(token_id):
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"no token {token_id}")
-        log.record(user.name, "mcp.token.removed", subject={"token": token_id})
+        log.record(user.name, "mcp.token.removed", subject={"grant": token_id})
 
 
 __all__ = ["PATH", "ImageRef", "Sources", "build_server", "camera_for", "mount_mcp",

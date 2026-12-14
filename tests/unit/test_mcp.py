@@ -209,7 +209,7 @@ def test_an_image_by_path_and_refusals_in_plain_words(site: Site) -> None:
 
     async def work(c: Client) -> list[Any]:
         calls = [
-            ("image_to_ground", {"image": {"path": "in:raw.tif", "rpc": "original"},
+            ("image_to_ground", {"image": {"path": "in:raw.tif"},
                                  "points": [{"line": 10, "sample": 10, "height": 400}],
                                  "datum": "ellipsoid"}),
             ("image_to_ground", {"image": {"path": "in:raw.tif", "rpc": "original"},
@@ -222,10 +222,13 @@ def test_an_image_by_path_and_refusals_in_plain_words(site: Site) -> None:
                                  "points": [{"lat": 31.77, "lon": 35.21, "height": 1},
                                             {"lat": 31.77, "lon": 35.21}],
                                  "datum": "ellipsoid"}),
+            ("image_to_ground", {"image": {"path": "in:raw.tif", "rpc": "refined"},
+                                 "points": [{"line": 10, "sample": 10}], "datum": "ellipsoid"}),
         ]  # fmt: skip
         return [await c.call_tool(name, args) for name, args in calls]
 
-    ok, datum, missing, job, mixed = run(site, token, work)
+    ok, datum, missing, job, mixed, bad = run(site, token, work)
+    assert bad.is_error  # the arguments do not fit: refused by the SDK, and logged
     assert _answer(ok)["rpc"] == {**_answer(ok)["rpc"], "kind": "original", "job": None}
     for refused, words in ((datum, "vertical datum"), (missing, "cannot be read"),
                            (job, "no job"), (mixed, "every point or for none")):  # fmt: skip
@@ -233,8 +236,11 @@ def test_an_image_by_path_and_refusals_in_plain_words(site: Site) -> None:
         text = refused.content[0].text
         assert words in text
         assert str(site.root) not in text
-    refused = [e for e in site.log.entries(100, None, None) if e.outcome == "refused"]
-    assert any(e.action == "mcp.image_to_ground" for e in refused)
+    refused = [e for e in site.log.entries(100, None, None)
+               if e.outcome == "refused" and e.action == "mcp.image_to_ground"]  # fmt: skip
+    assert len(refused) == 4  # once each, the SDK's own refusal too
+    assert any("rpc" not in e.subject and e.detail["agent"] == "test agent" for e in refused)
+    assert all(len(e.detail["grant"]) == 32 for e in refused)  # the token's id, not redacted
 
 
 def test_users_see_only_their_own_results(site: Site) -> None:

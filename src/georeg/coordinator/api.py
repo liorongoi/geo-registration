@@ -297,7 +297,11 @@ class _SignedIn:
             user = self.sessions.user(cookies.get(COOKIE), touch=path != "/jobs/stream")
             scope.setdefault("state", {})["user"] = user
             # /mcp checks its own (bearer) tokens
-            if user is None and path not in {"/", MCP_PATH} and not path.startswith(_OPEN):
+            if (
+                user is None
+                and path.rstrip("/") not in {"", MCP_PATH}
+                and not path.startswith(_OPEN)
+            ):
                 response = JSONResponse({"detail": "sign in first"}, 401)
                 await response(scope, receive, send)
                 return
