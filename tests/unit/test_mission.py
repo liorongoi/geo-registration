@@ -1273,6 +1273,8 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
         tokens: object = None,
         heights: object = None,
         mcp_allow: object = (),
+        deliveries: object = None,
+        mcc_allow: object = (),
     ) -> None:
         seen["settings"] = settings
         seen["roots"] = roots

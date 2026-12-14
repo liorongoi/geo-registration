@@ -54,6 +54,8 @@ from georeg.coordinator import chips, gcp_files, review
 from georeg.coordinator.auth import COOKIE, MAX_S, Sessions, Throttle, User
 from georeg.coordinator.browse import list_folder
 from georeg.coordinator.connections import mount_connections, user_view
+from georeg.coordinator.delivery import DeliveryService, DeliveryStore, MemoryDeliveryStore
+from georeg.coordinator.delivery_api import mount_delivery
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
 from georeg.coordinator.mcp_jobs import JobSources, RefusedError
 from georeg.coordinator.mcp_server import PATH as MCP_PATH
@@ -530,6 +532,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     tokens: TokenStore | None = None,
     heights: HeightShare | None = None,
     mcp_allow: tuple[str, ...] = (),
+    deliveries: DeliveryStore | None = None,
+    mcc_allow: tuple[str, ...] = (),
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
@@ -541,7 +545,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     scanned by ``app.state.watch`` once it is started (:func:`serve` starts it);
     ``tokens``, agents' MCP tokens (None: in memory); ``heights``, the height share the
     MCP point transforms read the terrain from (None: heights only from the caller);
-    ``mcp_allow``, the networks agents may reach ``/mcp`` from (this machine always)."""
+    ``mcp_allow``, the networks agents may reach ``/mcp`` from (this machine always);
+    ``deliveries``, the MCP client mode's targets and transfers (None: in memory), sent by
+    ``app.state.delivery`` once it is started, to targets on the ``mcc_allow`` networks
+    only (none: client mode off)."""
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()
@@ -1218,6 +1225,12 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     mount_mcp(app, build_server(sources, log, job_sources), issued, allow=mcp_allow,
               proxies=access.proxies if access else ())  # fmt: skip
 
+    # MCP client mode (SRS 11.1): results sent to MCP servers on the site's network.
+    sender = DeliveryService(deliveries or MemoryDeliveryStore(), vault, orchestrator, roots,
+                             mcc_allow, report=mcp_report, record=log.record)  # fmt: skip
+    app.state.delivery = sender
+    mount_delivery(app, sender, log, owner_of=owner_of, actor=actor, mine=mine)
+
     mount_web(app, basemaps=basemaps)
     return app
 
@@ -1327,6 +1340,8 @@ def serve(
     tokens: TokenStore | None = None,
     heights: HeightShare | None = None,
     mcp_allow: tuple[str, ...] = (),
+    deliveries: DeliveryStore | None = None,
+    mcc_allow: tuple[str, ...] = (),
 ) -> None:
     """Run the API until interrupted: on this machine only unless sign-in is on and the
     NGINX in front is named."""
@@ -1336,9 +1351,11 @@ def serve(
     app = create_app(orchestrator, roots, settings, library=library, audit=audit,
                      basemaps=basemaps, aois=aois, access=access,
                      connections=connections, watch=watch, tokens=tokens, heights=heights,
-                     mcp_allow=mcp_allow)  # fmt: skip
+                     mcp_allow=mcp_allow, deliveries=deliveries, mcc_allow=mcc_allow)  # fmt: skip
     app.state.watch.start()  # scans the watch folders that are due
+    app.state.delivery.start()  # sends results to MCP targets, when client mode is on
     try:
         uvicorn.run(app, host=host, port=port, log_level="info")
     finally:
         app.state.watch.stop()
+        app.state.delivery.stop()
