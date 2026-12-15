@@ -153,6 +153,12 @@ class Layout:
     def numba(self) -> Path:
         return self.data / "numba"
 
+    @property
+    def drain_file(self) -> Path:
+        """The worker's ``--drain-file``: ``georeg drain`` writes it before an update, and
+        the worker renames it to ``drain.done`` once its running tasks are done."""
+        return self.data / "control" / "drain"
+
 
 @dataclass(frozen=True, slots=True)
 class Options:
@@ -309,6 +315,9 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
     else:
         argv = (_remote_worker(layout, options, account, run) if options.coordinators
                 else _database_worker(layout, options))  # fmt: skip
+        layout.drain_file.parent.mkdir(exist_ok=True)  # the account answers drains there
+        _restrict(layout.drain_file.parent, account, run, write=True)
+        argv += ["--drain-file", str(layout.drain_file)]
         service, depends = WORKER, None
     for r in options.roots:
         argv += ["--root", r]
@@ -458,6 +467,8 @@ def service_xml(layout: Layout, service: str, argv: Sequence[str], depends: str 
         f'  <env name="NUMBA_CACHE_DIR" value="{escape(str(layout.numba))}"/>\n'
         # One JSON object a line, naming each task's job and image, for Alloy (ADR 0017).
         '  <env name="GEOREG_LOG_FORMAT" value="json"/>\n'
+        # Warnings and errors to the Event Log too, under the source the MSI registers.
+        '  <env name="GEOREG_EVENT_LOG" value="georeg"/>\n'
         f"{dep}"
         "  <stoptimeout>60 sec</stoptimeout>\n"
         '  <onfailure action="restart" delay="10 sec"/>\n'

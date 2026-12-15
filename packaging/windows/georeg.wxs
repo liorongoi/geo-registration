@@ -182,6 +182,10 @@
         <RegistryValue Name="Coordinator" Type="string" Value="[COORDINATOR]" />
         <RegistryValue Name="CacheGb" Type="string" Value="[CACHEGB]" />
       </RegistryKey>
+      <!-- The services' warnings and errors in the Application log (GEOREG_EVENT_LOG);
+           .NET's message file shows each event's own text. -->
+      <util:EventSource Name="georeg" Log="Application"
+                        EventMessageFile="[WindowsFolder]Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll" />
     </Component>
 
     <Feature Id="Main" Title="georeg">
