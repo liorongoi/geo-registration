@@ -25,8 +25,9 @@
 #
 # Its wheels, npm cache and weights then stand for the internet, with the same hashes and
 # checksums checked; the base images' packages are taken as mirrored (no apt). Each RUN
-# that would download mounts the kit and sources its offline.env, which points pip, uv and
-# npm at it and sets GEOREG_OFFLINE (without the kit, there is no such file).
+# that would download mounts the kit and, when the kit is there (its SHA256SUMS), sources
+# offline.env beside this file, which points pip, uv and npm at it. Nothing in the kit
+# runs: its files are only read, and checked.
 
 ARG PYTHON_IMAGE=python:3.12-slim-bookworm
 ARG NODE_IMAGE=node:22-bookworm-slim
@@ -39,9 +40,9 @@ FROM ${NODE_IMAGE} AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 # (rw: npm writes to its cache; what it writes is dropped with the step)
-RUN --mount=type=secret,id=ca,required=false --mount=type=bind,from=offline,target=/offline,rw \
+RUN --mount=type=secret,id=ca,required=false --mount=type=bind,from=offline,target=/offline,rw --mount=type=bind,source=packaging/container/offline.env,target=/offline.env \
     if [ -f /run/secrets/ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/ca; fi \
- && if [ -f /offline/offline.env ]; then . /offline/offline.env; fi \
+ && if [ -f /offline/SHA256SUMS ]; then . /offline.env; fi \
  && npm ci --no-audit --no-fund
 COPY web/ ./
 RUN mkdir -p ../src/georeg/coordinator && npm run build
@@ -53,9 +54,9 @@ RUN mkdir -p ../src/georeg/coordinator && npm run build
 FROM ${PYTHON_IMAGE} AS deps
 # The build tools, hashed like everything else: uv, and hatchling to build georeg's wheel.
 COPY packaging/container/build-requirements.txt /tmp/
-RUN --mount=type=secret,id=ca,required=false --mount=type=bind,from=offline,target=/offline \
+RUN --mount=type=secret,id=ca,required=false --mount=type=bind,from=offline,target=/offline --mount=type=bind,source=packaging/container/offline.env,target=/offline.env \
     if [ -f /run/secrets/ca ]; then export PIP_CERT=/run/secrets/ca SSL_CERT_FILE=/run/secrets/ca REQUESTS_CA_BUNDLE=/run/secrets/ca; fi \
- && if [ -f /offline/offline.env ]; then . /offline/offline.env; fi \
+ && if [ -f /offline/SHA256SUMS ]; then . /offline.env; fi \
  && pip install --no-cache-dir --root-user-action=ignore --require-hashes \
       -r /tmp/build-requirements.txt
 ENV UV_PYTHON_DOWNLOADS=never UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
@@ -63,9 +64,9 @@ WORKDIR /src
 COPY pyproject.toml uv.lock README.md ./
 # The locked dependencies alone: this layer changes only with uv.lock. Nothing in it is
 # left writable by others (uv's own .lock file is).
-RUN --mount=type=secret,id=ca,required=false --mount=type=bind,from=offline,target=/offline \
+RUN --mount=type=secret,id=ca,required=false --mount=type=bind,from=offline,target=/offline --mount=type=bind,source=packaging/container/offline.env,target=/offline.env \
     if [ -f /run/secrets/ca ]; then export PIP_CERT=/run/secrets/ca SSL_CERT_FILE=/run/secrets/ca REQUESTS_CA_BUNDLE=/run/secrets/ca; fi \
- && if [ -f /offline/offline.env ]; then . /offline/offline.env; fi \
+ && if [ -f /offline/SHA256SUMS ]; then . /offline.env; fi \
  && uv venv /opt/georeg \
  && uv export --frozen --no-dev --no-emit-project --format requirements-txt -o /tmp/req.txt \
  && uv pip install --python /opt/georeg/bin/python --require-hashes --no-deps -r /tmp/req.txt \
@@ -77,9 +78,9 @@ COPY --from=web /src/src/georeg/coordinator/static/ src/georeg/coordinator/stati
 # georeg itself goes under /opt/app, laid out as the venv is, so the runtime adds it to the
 # dependencies as a small layer of its own; then the matcher weights (the build kit's, when
 # given: the fetch checks each against its checksum and downloads none of them).
-RUN --mount=type=secret,id=ca,required=false --mount=type=bind,from=offline,target=/offline \
+RUN --mount=type=secret,id=ca,required=false --mount=type=bind,from=offline,target=/offline --mount=type=bind,source=packaging/container/offline.env,target=/offline.env \
     if [ -f /run/secrets/ca ]; then export PIP_CERT=/run/secrets/ca SSL_CERT_FILE=/run/secrets/ca REQUESTS_CA_BUNDLE=/run/secrets/ca; fi \
- && if [ -f /offline/offline.env ]; then . /offline/offline.env \
+ && if [ -f /offline/SHA256SUMS ]; then . /offline.env \
       && mkdir -p /opt/georeg-data && cp -r /offline/data/. /opt/georeg-data/; fi \
  && umask 022 \
  && uv build --wheel --no-build-isolation --python /usr/local/bin/python --out-dir /tmp/wheel \
@@ -95,7 +96,7 @@ FROM ${PYTHON_IMAGE} AS runtime
 # Air-gapped there is no apt: the base image, mirrored when the kit was made, must already
 # have expat (the official Python images do: Python's own XML parser links it).
 RUN --mount=type=bind,from=offline,target=/offline \
-    if [ -f /offline/offline.env ]; then dpkg -s libexpat1 >/dev/null; else \
+    if [ -f /offline/SHA256SUMS ]; then dpkg -s libexpat1 >/dev/null; else \
       apt-get update && apt-get upgrade -y \
       && apt-get install -y --no-install-recommends libexpat1 \
       && rm -rf /var/lib/apt/lists/*; fi

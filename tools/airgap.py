@@ -45,14 +45,6 @@ CONTAINERFILE = REPO / "packaging" / "container" / "Containerfile"
 BUILD_REQUIREMENTS = REPO / "packaging" / "container" / "build-requirements.txt"
 WEIGHTS = REPO / "src" / "georeg" / "matching" / "weights.toml"
 WEB = REPO / "web"
-#: What the image's build sources from the kit (mounted at /offline): no index for pip, uv
-#: or npm, only the kit's files (hashes still checked).
-OFFLINE_ENV = """\
-export GEOREG_OFFLINE=1
-export PIP_NO_INDEX=1 PIP_FIND_LINKS=/offline/wheels
-export UV_NO_INDEX=1 UV_FIND_LINKS=/offline/wheels
-export npm_config_offline=true npm_config_cache=/offline/npm-cache
-"""
 #: What the kit's packages are made from: they must be the commit's.
 KIT_INPUTS = (REPO / "uv.lock", BUILD_REQUIREMENTS, WEB / "package-lock.json", WEIGHTS,
               CONTAINERFILE)  # fmt: skip
@@ -260,7 +252,6 @@ def buildkit(out: Path, run: Run = _run) -> list[Path]:
     run([sys.executable, "-m", "georeg.data.cli", "fetch", str(WEIGHTS),
          "--root", str(out / "data")], REPO)  # fmt: skip
     (out / "base-images.txt").write_text("\n".join(base_images()) + "\n")
-    (out / "offline.env").write_text(OFFLINE_ENV)
     return _with_sums(out)
 
 
