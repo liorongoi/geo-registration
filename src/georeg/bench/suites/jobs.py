@@ -259,6 +259,23 @@ def gcp_read(ctx: BenchContext) -> Workload:
 
 
 @register(
+    "jobs.headroom",
+    "A busy worker's check, before each claim, that its machine has RAM and GPU memory to "
+    "spare: /proc/meminfo and the process's resident size read each time.",
+)
+def headroom(ctx: BenchContext) -> Workload:
+    from georeg.jobs.nodes import Headroom  # noqa: PLC0415
+
+    checks = 100 if ctx.quick else 1000
+    check = Headroom(lambda: True, budget_mb=2**40, device=0)
+
+    def run() -> object:
+        return [check() for _ in range(checks)]
+
+    return Workload(run, items=checks / 1e3, unit="kchecks", params={"checks": checks})
+
+
+@register(
     "jobs.export_provisional",
     "A joint mission's provisional exports, at the end of each register task: 50 images' "
     "corrected RPC files (.RPB) and QA JSON written from their own fits.",

@@ -63,6 +63,8 @@ class TaskContext:
     lease: Lease
     #: What the worker runs on: a CPU worker runs a GPU-preferred task on the CPU.
     resource: Resource
+    #: The GPU a worker of a machine with several runs on (``cuda:1``); None for the best.
+    device: str | None = None
     cancelled: threading.Event = field(default_factory=threading.Event)
     #: Reads the answers given for the task's image (see :meth:`answer`).
     _answers: Callable[[], Mapping[str, str]] = dict
@@ -98,7 +100,9 @@ class TaskContext:
 
 class Worker:
     """Runs tasks of ``resource`` from ``orchestrator`` with ``handlers`` (task kind →
-    handler). ``name`` must be unique among the workers of a queue."""
+    handler). ``name`` must be unique among the workers of a queue. ``device`` pins a GPU
+    worker to one GPU of several (``cuda:1``); ``hold`` gives a reason not to take a task
+    now (its machine is short of memory: :class:`~georeg.jobs.nodes.Headroom`), or ""."""
 
     def __init__(
         self,
@@ -110,6 +114,8 @@ class Worker:
         poll_s: float = 1.0,
         audit: AuditLog | None = None,
         speeds: Speeds | None = None,
+        device: str | None = None,
+        hold: Callable[[], str] | None = None,
     ) -> None:
         if not name:
             raise ValueError("a worker needs a name")
@@ -123,6 +129,9 @@ class Worker:
         self.audit: AuditLog = audit or NullAuditLog()
         #: How long each kind of task took here, for the machine's report (Phase 5).
         self.speeds = speeds or Speeds()
+        self.device = device
+        self._hold = hold
+        self._held = ""  # the reason last logged, so that a long hold is logged once
         self._started = 0.0  # when the running task started (monotonic)
         self.actor = worker_actor(name)
         self._cv = threading.Condition()
@@ -170,13 +179,20 @@ class Worker:
                            lease.job_id[:MAX_TEXT], lease.image[-MAX_TEXT:],
                            round(time.monotonic() - started, 1))  # fmt: skip
 
+    @property
+    def busy(self) -> bool:
+        """Whether a task is running here."""
+        return self._ctx is not None
+
     def run_once(self) -> bool:
-        """Claim and run one task; False when none was ready."""
+        """Claim and run one task; False when none was ready, or the worker holds back."""
+        if self._holds_back():
+            return False
         lease = self.orchestrator.claim(self.name, self.resource)
         if lease is None:
             return False
         answers = partial(self.orchestrator.answers, lease.job_id, lease.image)
-        ctx = TaskContext(lease, self.resource, _answers=answers)
+        ctx = TaskContext(lease, self.resource, self.device, _answers=answers)
         handler = self.handlers.get(lease.kind)
         if handler is None:
             # Retried, not failed for good: another worker of this resource (a newer
@@ -220,6 +236,17 @@ class Worker:
                                            "stage": lease.kind},
                                   detail={"key": asked})  # fmt: skip
         return True
+
+    def _holds_back(self) -> bool:
+        """Whether to take no task now; a hold's start and end are logged once each."""
+        held = self._hold() if self._hold is not None else ""
+        if held != self._held:
+            if held:
+                log.info("worker %s holds back new tasks: %s", self.name, held)
+            else:
+                log.info("worker %s takes tasks again", self.name)
+            self._held = held
+        return bool(held)
 
     def _audit_failure(self, lease: Lease, error: str, retry: bool) -> None:
         self.audit.record(self.actor, "task.failed", "failed",

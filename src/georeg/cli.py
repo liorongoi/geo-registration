@@ -229,23 +229,48 @@ def _start_workers(
     *,
     send: Callable[[NodeReport], None],
 ) -> tuple[threading.Event, list[threading.Thread]]:
-    """One worker thread per resource, running missions' tasks, and the machine's report
-    sent with ``send`` every few seconds; set the event to stop."""
+    """One worker thread per resource, and per GPU on a machine with several CUDA GPUs
+    (``<name>/gpu0``, ``<name>/gpu1``, each pinned to its GPU), running missions' tasks,
+    each holding back new tasks while its machine is short of memory; and the machine's
+    report sent with ``send`` every few seconds. Set the event to stop."""
     from georeg.jobs import Worker  # noqa: PLC0415
-    from georeg.jobs.nodes import Reporter, Speeds, gather  # noqa: PLC0415
+    from georeg.jobs.nodes import Headroom, Reporter, Speeds, budget_mb, gather  # noqa: PLC0415
     from georeg.jobs.registration import MissionTasks  # noqa: PLC0415 (loads the engine)
 
     handlers = MissionTasks(orchestrator, roots, audit).handlers()
     stop = threading.Event()
     speeds = Speeds()  # the machine's, shared by its workers
-    workers = [Worker(orchestrator, f"{name}/{r}", r, handlers, audit=audit, speeds=speeds)
-               for r in resources]  # fmt: skip
+    budget = budget_mb()
+    workers: list[Worker] = []
+
+    def busy() -> bool:
+        return any(w.busy for w in workers)
+
+    for r, label, device, index in _slots(resources):
+        hold = Headroom(busy, budget_mb=budget, device=index)
+        workers.append(Worker(orchestrator, f"{name}/{label}", r, handlers, audit=audit,
+                              speeds=speeds, device=device, hold=hold))  # fmt: skip
     threads = []
     for w in workers:
         threads.append(threading.Thread(target=w.run, args=(stop,), name=w.name, daemon=True))
         threads[-1].start()
     Reporter(lambda: gather(name, roots, workers, speeds), send).start(stop)
     return stop, threads
+
+
+def _slots(resources: Sequence[Resource]) -> list[tuple[Resource, str, str | None, int | None]]:
+    """Each worker to start: its resource, the last part of its name, the device it is
+    pinned to and its CUDA index. A GPU worker per CUDA GPU when there are several."""
+    from georeg.compute.device import cuda_count  # noqa: PLC0415 (loads torch)
+
+    gpus = cuda_count() if Resource.GPU in resources else 0
+    slots: list[tuple[Resource, str, str | None, int | None]] = []
+    for r in resources:
+        if r is Resource.GPU and gpus > 1:
+            slots += [(r, f"gpu{i}", f"cuda:{i}", i) for i in range(gpus)]
+        else:
+            slots.append((r, str(r), None, 0 if r is Resource.GPU and gpus else None))
+    return slots
 
 
 def _resources(text: str) -> list[Resource]:
