@@ -294,7 +294,18 @@ class _FromProxies:
 
 
 #: What answers without a session: the sign-in, the web app's files and what they need.
-_OPEN: Final = ("/health", "/login", "/logout", "/me", "/web-config", "/app/", "/favicon")
+#: Whole paths, so that a route added later (say /messages) is not open by its prefix;
+#: the web app's files are the one open folder.
+_OPEN: Final = frozenset({"/health", "/login", "/logout", "/me", "/web-config", "/favicon.ico"})
+_OPEN_FOLDER: Final = "/app/"
+#: Also without a session, but read as data: / (it redirects to the web app) and /mcp,
+#: which checks its own (bearer) tokens.
+_SELF_GUARDED: Final = frozenset({"", MCP_PATH})
+
+
+def _open(path: str) -> bool:
+    """Whether ``path`` answers without a session."""
+    return path.rstrip("/") in _OPEN or path.startswith(_OPEN_FOLDER)
 
 
 class _SignedIn:
@@ -312,12 +323,7 @@ class _SignedIn:
             # the live job list's reconnects are not the user at work: no idle reset
             user = self.sessions.user(cookies.get(COOKIE), touch=path != "/jobs/stream")
             scope.setdefault("state", {})["user"] = user
-            # /mcp checks its own (bearer) tokens
-            if (
-                user is None
-                and path.rstrip("/") not in {"", MCP_PATH}
-                and not path.startswith(_OPEN)
-            ):
+            if user is None and not _open(path) and path.rstrip("/") not in _SELF_GUARDED:
                 response = JSONResponse({"detail": "sign in first"}, 401)
                 await response(scope, receive, send)
                 return
@@ -569,7 +575,7 @@ class _AuditReads:
 
         await self.app(scope, receive, note)
         path = str(scope.get("path", ""))
-        if code >= 400 or path == "/" or path.startswith(_OPEN):  # not data
+        if code >= 400 or path == "/" or _open(path):  # not data
             return
         user = (scope.get("state") or {}).get("user")
         query = bytes(scope.get("query_string", b"")).decode("latin-1")[:2000]
