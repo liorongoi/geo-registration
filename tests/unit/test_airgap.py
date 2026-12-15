@@ -67,19 +67,33 @@ def test_an_unpinned_or_doubled_image_and_a_lone_operator_are_named() -> None:
               "operator": [{"package": "p"}]}  # fmt: skip
     found = airgap.problems(listed, [])
     assert any(line.startswith("a: ") and "sha256" in line for line in found)
-    assert "b: listed twice" in found
+    assert "b: name listed twice" in found
+    assert "registry.example.test/team/thing: image listed twice" in found
     assert any("needs a package and a catalog" in line for line in found)
 
 
 def test_a_shipped_file_that_points_outside_the_site_is_named(tmp_path: Path) -> None:
     bad = tmp_path / "loki.yml"
-    bad.write_text("# no S3 here, a comment\nurl: https://grafana.com/api\n"
+    bad.write_text("# no S3 here, a comment\n{{- /* nor MinIO,\n over two lines */}}\n"
+                   "url: https://grafana.com/api  # nor azure\n"
+                   "endpoint: grpc://otel.vendor.test:4317\nstorage: gcs\n"
                    "store: s3://bucket\nok: http://loki.site.example:3100 {{ .x }}\n")  # fmt: skip
     assert airgap.outside([bad]) == [f"{bad}: names grafana.com, outside the site",
+                                     f"{bad}: names otel.vendor.test, outside the site",
+                                     f"{bad}: names bucket, outside the site",
+                                     f"{bad}: names gcs, object storage",
                                      f"{bad}: names s3, object storage"]  # fmt: skip
 
 
 @needs_helm
+def test_an_image_the_bundle_lists_may_run(tmp_path: Path) -> None:
+    site = tmp_path / "site.yaml"
+    values = yaml.safe_load((airgap.CHART / "ci" / "ingress-values.yaml").read_text())
+    values.setdefault("database", {})["cloudnativepg"] = {"imageName": GOOD}
+    site.write_text(yaml.safe_dump(values))
+    assert airgap.problems({"image": [{"name": "pg", "ref": GOOD}], "operator": []}, [site]) == []
+
+
 def test_the_repository_passes_its_own_check() -> None:
     sites = sorted((airgap.CHART / "ci").glob("*.yaml"))
     assert airgap.problems(airgap.load(), sites) == []

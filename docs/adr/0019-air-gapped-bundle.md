@@ -41,10 +41,16 @@ images.
   - an operator lacks its catalog;
   - the chart, rendered for each CI site with every optional part on, runs an image the
     bundle does not carry;
-  - a shipped file names a host outside the site (only `*.site.example` examples,
-    `*.svc.cluster.local`, localhost and placeholders pass) or any object storage.
+  - a shipped file names a host outside the site in any `scheme://` address (only
+    `*.site.example` examples, `*.svc.cluster.local`, localhost and placeholders pass);
+  - a shipped file names any object storage (S3, MinIO, Google's, Azure's).
+
+  Comments are not counted, since they may say what is not there ("no S3"). The rendered
+  chart is read as YAML, so every `image` and `imageName` is found however it is
+  written.
 - **Grafana off the internet.** `observability/grafana/grafana.ini` turns off Grafana's
-  update checks, usage reports, news feed and external snapshots. The README starts
+  update checks, usage reports, news feed, external snapshots, Gravatar avatars and the
+  plugin signing key fetched from grafana.com. The README starts
   Alloy with `--disable-reporting`. Loki's reporting was already off (ADR 0017).
 
 ## Consequences
@@ -53,6 +59,8 @@ images.
 - Updating a third-party image is one line in `images.toml`, with its new digest.
 - georeg's own images are listed by the chart's `appVersion`, from the registry given to
   `--georeg-registry`. CI builds them (ADR 0015) but pushes them nowhere yet.
+- An address with no scheme (a bare `host:port`) is not recognised as an address. Such a
+  setting needs a reviewer's eye.
 - oc-mirror has not run here. Mirroring into OpenShift Local is a gate item for Lior's
   hardware.
 
@@ -61,5 +69,6 @@ images.
 - Where CI should push georeg's images for the bundle to take them from (the registry's
   name, already open from ADR 0015).
 - Which OpenShift version the site runs, which names the catalogs (`--ocp`).
-- The catalogs: the site confirms with `oc get packagemanifests -n openshift-marketplace`
-  that CloudNativePG comes from `certified-operators`.
+- The catalogs: CloudNativePG's package and catalog are unconfirmed. A Red Hat bug report
+  (OCPBUGS-52871) shows `cloudnative-pg` subscribed from `certified-operators`, which the
+  list follows. The site confirms with `oc get packagemanifests -n openshift-marketplace`.

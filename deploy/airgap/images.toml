@@ -30,6 +30,8 @@ package = "openshift-custom-metrics-autoscaler-operator"
 catalog = "redhat-operator-index"
 for = "KEDA: workers scaled on the queue (ADR 0018)"
 
+# Unconfirmed (ADR 0019, a question for Lior): the site checks the package's catalog with
+# `oc get packagemanifests -n openshift-marketplace | grep -i cloudnative`.
 [[operator]]
 package = "cloudnative-pg"
 catalog = "certified-operator-index"

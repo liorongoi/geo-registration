@@ -28,6 +28,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+import yaml  # type: ignore[import-untyped]
+
 REPO = Path(__file__).resolve().parents[1]
 CHART = REPO / "deploy" / "helm" / "georeg"
 LIST = REPO / "deploy" / "airgap" / "images.toml"
@@ -95,7 +97,21 @@ def rendered_images(values: Path, helm: str = "helm") -> set[str]:
     for api in APIS:
         command += ["--api-versions", api]
     out = subprocess.run(command, capture_output=True, text=True, check=True).stdout
-    return set(re.findall(r'^\s*(?:image|imageName):\s*"?([^"\s]+)"?\s*$', out, re.M))
+    found: set[str] = set()
+
+    def walk(node: object) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in {"image", "imageName"} and isinstance(value, str):
+                    found.add(value)
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    for doc in yaml.safe_load_all(out):
+        walk(doc)
+    return found
 
 
 #: The hosts a shipped file may name: the site's own (the examples a site replaces), the
@@ -104,20 +120,25 @@ LOCAL_HOST = re.compile(
     r"^([<{%].*|.*\.site\.example|.*\.svc\.cluster\.local|localhost|127\.0\.0\.1)$"
 )
 
-#: Object storage, which no site has (Lior, 14 Dec).
-OBJECT_STORAGE = re.compile(r"\b(s3|amazonaws|minio)\b", re.I)
+#: Object storage, which no site has (Lior, 14 Dec): S3 and its look-alikes, Google's
+#: and Azure's.
+OBJECT_STORAGE = re.compile(
+    r"\b(s3|amazonaws|minio|gcs|googleapis|azure|blob\.core\.windows\.net)\b", re.I
+)
+
+#: Comments, which may say what is not there ("no S3"): Helm's {{/* */}} blocks, and lines
+#: or line ends after #, ; or //.
+COMMENT = re.compile(r"\{\{-?\s*/\*(?s:.*?)\*/\s*-?\}\}|^\s*(#|;|//).*$|\s#\s.*$", re.M)
 
 
 def outside(paths: list[Path]) -> list[str]:
     """Every place a shipped file points at the internet or at object storage."""
     found = []
     for path in paths:
-        # What the files say, not what their comments say ("no S3").
-        text = "\n".join(line for line in path.read_text(encoding="utf-8").splitlines()
-                         if not line.lstrip().startswith(("#", ";", "//", "{{/*")))  # fmt: skip
+        text = COMMENT.sub("", path.read_text(encoding="utf-8"))
         name = path.relative_to(REPO) if path.is_relative_to(REPO) else path
         found += [f"{name}: names {host}, outside the site"
-                  for host in re.findall(r"\bhttps?://([^/:'\"\s)]+)", text)
+                  for host in re.findall(r"\b[a-z][a-z0-9+.-]*://([^/:'\"\s)]+)", text)
                   if not LOCAL_HOST.match(host)]  # fmt: skip
         found += [f"{name}: names {m.group(0)}, object storage"
                   for m in OBJECT_STORAGE.finditer(text)]  # fmt: skip
@@ -135,17 +156,26 @@ def problems(listed: dict[str, Any], sites: list[Path], helm: str = "helm") -> l
     found = [f"{entry.get('name', '?')}: {entry.get('ref')!r} is not registry/name:tag@sha256:…"
              for entry in listed.get("image", [])
              if not PINNED.match(str(entry.get("ref", "")))]  # fmt: skip
-    names = [entry.get("name") for entry in listed.get("image", [])]
-    found += [f"{n}: listed twice" for n in sorted({n for n in names if names.count(n) > 1})]
+    entries = listed.get("image", [])
+    repositories = [_repository(str(e.get("ref", ""))) for e in entries]
+    for what, values in (("name", [e.get("name") for e in entries]), ("image", repositories)):
+        twice = sorted({v for v in values if values.count(v) > 1})
+        found += [f"{v}: {what} listed twice" for v in twice]
     for op in listed.get("operator", []):
         if not (op.get("package") and op.get("catalog")):
             found.append(f"an operator needs a package and a catalog: {op}")
     found += outside(shipped())
-    ours = set(own_images("registry.site.example/georeg"))
+    carried = set(images("registry.site.example/georeg", listed))
     for site in sites:
-        for image in sorted(rendered_images(site, helm) - ours):
+        for image in sorted(rendered_images(site, helm) - carried):
             found.append(f"{site.name}: the chart runs {image}, which the bundle does not carry")
     return found
+
+
+def _repository(ref: str) -> str:
+    """``registry/name`` of ``registry/name:tag@sha256:…``, a registry's port kept."""
+    head, _, name = ref.split("@", maxsplit=1)[0].rpartition("/")
+    return f"{head}/{name.split(':')[0]}"
 
 
 def _sha256(path: Path) -> str:
