@@ -7,7 +7,8 @@ what they point to, and let the install checks tell you whether it is ready.
 
 ```
 Does the site run OpenShift, and will its DevOps team host georeg there?
-├── yes → the Helm chart (deploy/helm/georeg), through the site's Argo CD.
+├── yes → the Helm chart (deploy/helm/georeg), through the site's Argo CD
+│         (the runbook: install-openshift.md).
 │         The coordinators, the database and the worker pools all run in the cluster.
 └── no  → Is the coordinator's machine Windows or Linux?
           ├── Windows → the MSI, ROLE=coordinator (PostgreSQL comes with it)
@@ -91,3 +92,5 @@ Each failure says what to do. Where they run:
 
   It exits 0 when every check passed and 2 when one failed. `georeg check --json worker
   ...` gives the findings as JSON (`--json` goes before the service's name).
+
+Handing georeg over to the site's team: [the handover pack](handover.md).
