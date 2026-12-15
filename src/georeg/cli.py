@@ -191,14 +191,9 @@ def _write_outputs(
 def _connect(args: argparse.Namespace, timeout: float | None = None) -> Callable[[], Any]:
     """Connections to the database ``--dsn`` names (password from ``--password-file``,
     else ``PGPASSWORD``); a call waits ``timeout`` seconds at most (None: no limit)."""
-    from georeg.jobs.postgres import connect_from_dsn, read_password  # noqa: PLC0415
+    from georeg.jobs.postgres import connect_from_dsn  # noqa: PLC0415
 
-    password: str | None
-    if args.password_file is not None:
-        password = read_password(args.password_file)
-    else:
-        password = os.environ.get("PGPASSWORD")
-    return connect_from_dsn(args.dsn, password, timeout=timeout)
+    return connect_from_dsn(args.dsn, _password(args), timeout=timeout)
 
 
 def _lead(args: argparse.Namespace) -> Callable[..., Any] | None:
@@ -352,6 +347,139 @@ def _sign_in_args(sp: argparse.ArgumentParser) -> None:
                     help="the address or network (10.0.0.0/24) of an NGINX in front of the "
                          "app; others are refused. Needed to listen beyond this machine; "
                          "repeatable")  # fmt: skip
+
+
+def _backup_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """``georeg backup ...`` and ``georeg restore`` (Phase 5, NFR-OPS-004)."""
+    sp = sub.add_parser("backup", help="back up the database: base backups and its WAL")
+    bp = sp.add_subparsers(dest="backup_cmd", required=True)
+    base = bp.add_parser("base", help="take a base backup now (run daily, or more often)")
+    base.add_argument("--dsn", required=True, metavar="USER@HOST:PORT/DB",
+                      help="the database; its user needs the REPLICATION right")  # fmt: skip
+    _password_arg(base)
+    base.add_argument("--to", required=True, type=Path, metavar="FOLDER",
+                      help="the backups' folder, on the share")  # fmt: skip
+    base.add_argument("--file", action="append", type=Path, default=[], metavar="PATH",
+                      help="a file to keep with it (the secret key, the AD settings); "
+                           "repeatable")  # fmt: skip
+    base.add_argument("--keep-days", type=float, default=None, metavar="DAYS",
+                      help="then remove base backups older than this, and the WAL they "
+                           "alone need (the newest always stays)")  # fmt: skip
+    base.set_defaults(fn=cmd_backup_base)
+    conf = bp.add_parser("configure", help="set the server to archive its WAL to a folder "
+                                           "(a superuser; restart PostgreSQL after)")  # fmt: skip
+    conf.add_argument("--dsn", required=True, metavar="USER@HOST:PORT/DB")
+    _password_arg(conf)
+    conf.add_argument("--to", required=True, type=Path, metavar="FOLDER")
+    conf.set_defaults(fn=cmd_backup_configure)
+    wal = bp.add_parser("wal", help="PostgreSQL's archive_command: keep one WAL file")
+    wal.add_argument("path", type=Path, help="%%p")
+    wal.add_argument("name", help="%%f")
+    wal.add_argument("--to", required=True, type=Path, metavar="FOLDER")
+    wal.set_defaults(fn=cmd_backup_wal)
+    get = bp.add_parser("wal-get", help="PostgreSQL's restore_command: give back a WAL file")
+    get.add_argument("name", help="%%f")
+    get.add_argument("path", type=Path, help="%%p")
+    get.add_argument("--from", dest="source", required=True, type=Path, metavar="FOLDER")
+    get.set_defaults(fn=cmd_backup_wal_get)
+    chk = bp.add_parser("check", help="the restore drill: the newest backup restored into a "
+                        "scratch folder, started, and the queue read back")  # fmt: skip
+    chk.add_argument("--from", dest="source", required=True, type=Path, metavar="FOLDER")
+    chk.add_argument("--dsn", required=True, metavar="USER@HOST:PORT/DB",
+                     help="the backed-up database's user and name (not its host)")  # fmt: skip
+    _password_arg(chk)
+    chk.add_argument("--schema", default="georeg_jobs")
+    chk.set_defaults(fn=cmd_backup_check)
+    rs = sub.add_parser("restore", help="restore the database into a new data folder; "
+                        "PostgreSQL started there replays the WAL")  # fmt: skip
+    rs.add_argument("--from", dest="source", required=True, type=Path, metavar="FOLDER")
+    rs.add_argument("--data", required=True, type=Path, metavar="FOLDER",
+                    help="PostgreSQL's new data folder (empty or not there yet)")  # fmt: skip
+    rs.add_argument("--at", type=_moment, default=None, metavar="TIME",
+                    help="the moment to restore to, ISO 8601 with its zone "
+                         "(2026-12-15T09:30+02:00), within the archive; default: "
+                         "its end")  # fmt: skip
+    rs.set_defaults(fn=cmd_restore)
+
+
+def _moment(text: str) -> float:
+    from datetime import datetime  # noqa: PLC0415
+
+    try:
+        when = datetime.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an ISO 8601 time: {text!r}") from None
+    if when.tzinfo is None:
+        raise argparse.ArgumentTypeError("give the time's zone (Z or +02:00)")
+    return when.timestamp()
+
+
+def _password(args: argparse.Namespace) -> str | None:
+    from georeg.jobs.postgres import read_password  # noqa: PLC0415
+
+    if args.password_file is not None:
+        return read_password(args.password_file)
+    return os.environ.get("PGPASSWORD")
+
+
+def cmd_backup_base(args: argparse.Namespace) -> int:
+    from georeg import backup  # noqa: PLC0415
+
+    taken = backup.take_base(args.dsn, _password(args), args.to, args.file)
+    print(f"base backup {taken.folder}")
+    if args.keep_days is not None:
+        for gone in backup.prune(args.to, args.keep_days):
+            print(f"removed {gone}")
+    return 0
+
+
+def cmd_backup_configure(args: argparse.Namespace) -> int:
+    from georeg import backup  # noqa: PLC0415
+
+    if backup.Dsn.parse(args.dsn).host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("run backup configure on the database's own machine (a DSN on "
+                         "127.0.0.1): PostgreSQL runs the archive command there")  # fmt: skip
+    args.to.mkdir(parents=True, exist_ok=True)
+    conn = _connect(args)()
+    try:
+        backup.configure(conn, args.to)
+    finally:
+        conn.close()
+    print(f"the server archives its WAL to {args.to} once PostgreSQL restarts")
+    return 0
+
+
+def cmd_backup_wal(args: argparse.Namespace) -> int:
+    from georeg import backup  # noqa: PLC0415
+
+    backup.archive_wal(args.path, args.name, args.to)
+    return 0
+
+
+def cmd_backup_wal_get(args: argparse.Namespace) -> int:
+    from georeg import backup  # noqa: PLC0415
+
+    return 0 if backup.fetch_wal(args.name, args.path, args.source) else 1
+
+
+def cmd_backup_check(args: argparse.Namespace) -> int:
+    from georeg import backup  # noqa: PLC0415
+
+    d = backup.Dsn.parse(args.dsn)
+    found = backup.check(args.source, d.user, _password(args), database=d.database,
+                         schema=args.schema)  # fmt: skip
+    print(json.dumps(found, indent=2))
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    from georeg import backup  # noqa: PLC0415
+
+    base = backup.restore(args.source, args.data, args.at)
+    kept = f"; the kept files are in {args.data / 'georeg-files'}" if base.files else ""
+    print(f"restored base backup {base.folder.name} into {args.data}; start PostgreSQL "
+          f"there and it replays the archived WAL{kept}")  # fmt: skip
+    return 0
 
 
 def _admin_password_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -775,6 +903,7 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
     sp.set_defaults(fn=cmd_serve)
 
     _admin_password_parser(sub)
+    _backup_parsers(sub)
 
     sp = sub.add_parser("worker", help="run missions' tasks from the coordinator's queue")
     _queue_args(sp, dsn_required=False,
