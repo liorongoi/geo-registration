@@ -1,6 +1,6 @@
 [project]
 name = "georeg"
-version = "0.0.1"
+version = "1.0.0rc1"
 description = "Geo-registration of Level-1 satellite images (RPC refinement against an orthophoto)."
 readme = "README.md"
 requires-python = ">=3.12"
