@@ -19,7 +19,6 @@ the job's map grid, where membership and distance are one lookup per tie point.
 
 from __future__ import annotations
 
-import json
 import math
 from dataclasses import dataclass
 from enum import StrEnum
@@ -34,6 +33,7 @@ from affine import Affine
 from numpy.typing import ArrayLike
 from rasterio.windows import Window, from_bounds
 
+from georeg import untrusted_json
 from georeg.geometry._kernels import F64
 from georeg.geometry.ortho import TargetGrid
 
@@ -48,16 +48,29 @@ class RpcScope(StrEnum):
     AOI_FOCUS = "aoi-focus"
 
 
-def _polygons(obj: Any) -> list[dict[str, Any]]:
-    """The Polygon and MultiPolygon geometries of a GeoJSON object."""
+def _kind(obj: Any) -> str | None:
     kind = obj.get("type") if isinstance(obj, dict) else None
-    if kind == "FeatureCollection":
-        return [g for f in obj.get("features") or [] for g in _polygons(f)]
-    if kind == "Feature":
-        return _polygons(obj.get("geometry"))
-    if kind in {"Polygon", "MultiPolygon"} and isinstance(obj.get("coordinates"), list):
-        return [{"type": kind, "coordinates": obj["coordinates"]}]
-    raise ValueError(f"AOI: expected a Polygon or MultiPolygon, got {kind!r}")
+    return kind if isinstance(kind, str) else None
+
+
+def _polygons(obj: Any) -> list[dict[str, Any]]:
+    """The Polygon and MultiPolygon geometries of a GeoJSON object: a geometry, a Feature
+    or a FeatureCollection of Features (GeoJSON nests no deeper)."""
+    if _kind(obj) == "FeatureCollection":
+        features = obj.get("features") or []
+        if not isinstance(features, list):
+            raise ValueError("AOI: a FeatureCollection's features must be a list")
+        if any(_kind(f) != "Feature" for f in features):
+            raise ValueError("AOI: a FeatureCollection holds Features only")
+    else:
+        features = [obj]
+    geometries = [f.get("geometry") if _kind(f) == "Feature" else f for f in features]
+    for g in geometries:
+        if _kind(g) not in {"Polygon", "MultiPolygon"} or not isinstance(
+            g.get("coordinates"), list
+        ):
+            raise ValueError(f"AOI: expected a Polygon or MultiPolygon, got {_kind(g)!r}")
+    return [{"type": g["type"], "coordinates": g["coordinates"]} for g in geometries]
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,17 +117,22 @@ class Aoi:
         if not path.is_file():
             raise ValueError(f"AOI: {path.name} is not a file")
         with path.open("rb") as f:
-            data = f.read(MAX_AOI_BYTES + 1)
+            return cls.from_bytes(f.read(MAX_AOI_BYTES + 1), path.name)
+
+    @classmethod
+    def from_bytes(cls, data: bytes, name: str) -> Aoi:
+        """From the bytes of the GeoJSON file ``name`` (untrusted: size capped, polygons
+        only)."""
         if len(data) > MAX_AOI_BYTES:
-            raise ValueError(f"AOI: {path.name} is over {MAX_AOI_BYTES} bytes")
+            raise ValueError(f"AOI: {name} is over {MAX_AOI_BYTES} bytes")
         try:
-            obj = json.loads(data)
-        except (UnicodeDecodeError, json.JSONDecodeError) as e:
-            raise ValueError(f"AOI: {path.name} is not GeoJSON ({e})") from None
+            obj = untrusted_json.loads(data)
+        except ValueError as e:  # bad UTF-8 or JSON, or nested too deeply
+            raise ValueError(f"AOI: {name} is not GeoJSON ({e})") from None
         try:
             return cls.from_geojson(obj)
         except ValueError as e:
-            raise ValueError(f"AOI: {path.name}: {str(e).removeprefix('AOI: ')}") from None
+            raise ValueError(f"AOI: {name}: {str(e).removeprefix('AOI: ')}") from None
 
     def bounds(self) -> tuple[float, float, float, float]:
         """(lon0, lat0, lon1, lat1)."""
@@ -163,13 +181,14 @@ def _burn(shapes: tuple[dict[str, Any], ...], grid: TargetGrid) -> np.ndarray:
     return out
 
 
-def _points(coords: Any) -> list[list[float]]:
-    """All positions in nested GeoJSON coordinates."""
+def _points(coords: Any, depth: int = 0) -> list[list[float]]:
+    """All positions in nested GeoJSON coordinates (a MultiPolygon's are the deepest:
+    polygons of rings of positions)."""
     if isinstance(coords, list) and coords and isinstance(coords[0], (int, float)):
         return [coords]
-    if not isinstance(coords, list):
+    if not isinstance(coords, list) or depth == 3:
         raise ValueError("AOI: malformed coordinates")
-    return [p for c in coords for p in _points(c)]
+    return [p for c in coords for p in _points(c, depth + 1)]
 
 
 @dataclass(frozen=True, slots=True, eq=False)

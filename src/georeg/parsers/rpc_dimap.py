@@ -155,21 +155,29 @@ def fit_direct(model: RpcModel, n: int = 15) -> tuple[np.ndarray, float]:
     return coeffs, error
 
 
-def _read_dimap(
-    image: Path,
-) -> tuple[Path, bytes, dict[str, list[tuple[int, int]]], tuple[str, str, str, str]]:
-    """The DIMAP ``RPC_*.XML`` found with ``image``: its path, bytes, leaf spans (see
-    :func:`_leaf_spans`) and layout (an entry of :data:`_LAYOUTS`)."""
-    source = dimap_rpc_file(image)
-    with source.open("rb") as f:
-        data = f.read(MAX_XML_BYTES + 1)
+def parse_dimap(
+    name: str, data: bytes
+) -> tuple[dict[str, list[tuple[int, int]]], tuple[str, str, str, str]]:
+    """The leaf spans (see :func:`_leaf_spans`) and layout (an entry of :data:`_LAYOUTS`)
+    of the DIMAP ``RPC_*.XML`` bytes ``data``, read from the file ``name``."""
     if len(data) > MAX_XML_BYTES:
-        raise RpcFormatError(f"{source.name}: over {MAX_XML_BYTES} bytes")
+        raise RpcFormatError(f"{name}: over {MAX_XML_BYTES} bytes")
     spans = _leaf_spans(data)
     layout = next((lay for lay in _LAYOUTS if _one(spans, f"{lay[0]}/LINE_NUM_COEFF_1")), None)
     if layout is None:
-        raise RpcFormatError(f"{source.name}: no ground-to-image RPC model")
-    return source, data, spans, layout
+        raise RpcFormatError(f"{name}: no ground-to-image RPC model")
+    return spans, layout
+
+
+def _read_dimap(
+    image: Path,
+) -> tuple[Path, bytes, dict[str, list[tuple[int, int]]], tuple[str, str, str, str]]:
+    """The DIMAP ``RPC_*.XML`` found with ``image``: its path, bytes, leaf spans and
+    layout (:func:`parse_dimap`)."""
+    source = dimap_rpc_file(image)
+    with source.open("rb") as f:
+        data = f.read(MAX_XML_BYTES + 1)
+    return source, data, *parse_dimap(source.name, data)
 
 
 def check_dimap(image: Path) -> None:

@@ -1,0 +1,3 @@
+id,image,line,sample,lon,lat,height,source,accuracy_m,useu,ocsre_name,x,y,epsg
+p1,a.tif,10.5,20.25,30.05,40.05,120,gnss,0.5,chec,
+p2,b.tif,11,21,,,,orthophoto,2,,,50000040,40000,32636

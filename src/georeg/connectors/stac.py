@@ -11,17 +11,24 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Final
 from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from georeg import untrusted_json
 from georeg.data.fetch import make_client
 from georeg.data.manifest import Item as ManifestItem
 from georeg.data.manifest import Role
 
 MAX_PAGE = 1000
 MAX_REDIRECTS = 5
+
+
+#: The most pages one search follows. A next link that is relative to the page's own URL
+#: and grows by a path segment each time never repeats, so the loop check alone would
+#: page forever (found by fuzzing).
+MAX_PAGES: Final = 1000
 
 
 class StacError(RuntimeError):
@@ -50,8 +57,16 @@ class StacItem:
     def from_json(cls, d: Mapping[str, Any], base_url: str = "") -> StacItem:
         """Parse a STAC item. Relative asset hrefs resolve against the item's ``self``
         link when it has one, otherwise against ``base_url``."""
-        if d.get("type") != "Feature" or "id" not in d:
+        if not isinstance(d, Mapping) or d.get("type") != "Feature" or "id" not in d:
             raise StacError("not a STAC item (missing type=Feature or id)")
+        try:
+            return cls._from_json(d, base_url)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            # A service's answer: any shape it takes is an error in its answer, not ours.
+            raise StacError(f"STAC item {str(d['id'])[:64]!r} is malformed ({exc!r})") from None
+
+    @classmethod
+    def _from_json(cls, d: Mapping[str, Any], base_url: str) -> StacItem:
         self_link = next(
             (ln.get("href") for ln in d.get("links") or [] if ln.get("rel") == "self"), None
         )
@@ -68,6 +83,8 @@ class StacItem:
             for k, a in (d.get("assets") or {}).items()
         }
         bbox = d.get("bbox")
+        if bbox is not None and (not isinstance(bbox, list) or len(bbox) not in (4, 6)):
+            raise ValueError("bbox is not 4 or 6 numbers")
         return cls(
             id=str(d["id"]),
             collection=d.get("collection"),
@@ -197,7 +214,12 @@ class StacClient:
             if resp.status_code >= 400:
                 # Do not echo response bodies: they can reflect credentials or tokens.
                 raise StacError(f"STAC search failed: HTTP {resp.status_code} from {url}")
-            return resp.json()
+            try:
+                return untrusted_json.loads(resp.content)
+            except ValueError:
+                raise StacError(
+                    f"STAC search answered with something not JSON from {url}"
+                ) from None
 
         return search_pages(send, self.root_url, query.body(), max_items=max_items)
 
@@ -220,19 +242,30 @@ def search_pages(
         page = send(method, url, body if method == "POST" else None)
         if not isinstance(page, dict):
             raise StacError("STAC search answered something that is not a page of items")
-        for feature in page.get("features", []):
+        features, links = page.get("features", []), page.get("links", [])
+        if not isinstance(features, list) or not isinstance(links, list):
+            raise StacError("a STAC search page's features and links must be lists")
+        for feature in features:
             yield StacItem.from_json(feature, base_url=root_url)
             yielded += 1
             if max_items is not None and yielded >= max_items:
                 return
-        nxt = next((ln for ln in page.get("links", []) if ln.get("rel") == "next"), None)
+        nxt = next((ln for ln in links if isinstance(ln, dict) and ln.get("rel") == "next"),
+                   None)  # fmt: skip
         if nxt is None:
             return
+        if not isinstance(nxt.get("href"), str):
+            raise StacError("a STAC search page's next link has no href")
         url = urljoin(url, nxt["href"])
         key = f"{url}|{nxt.get('body')}"
         if key in seen_pages:
             raise StacError("STAC paging loop detected")
+        if len(seen_pages) >= MAX_PAGES:
+            raise StacError(f"the STAC search goes on past {MAX_PAGES} pages; narrow it")
         seen_pages.add(key)
         method = str(nxt.get("method", "GET")).upper()
         if method == "POST":
-            body = {**body, **nxt["body"]} if nxt.get("merge") else nxt.get("body", body)
+            given = nxt.get("body", body)
+            if not isinstance(given, dict):
+                raise StacError("a STAC search page's next link has a body that is not an object")
+            body = {**body, **given} if nxt.get("merge") else given

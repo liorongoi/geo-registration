@@ -74,6 +74,10 @@ images.
 
 Settled: sites run OpenShift 4.18 or later (Lior, 10 Dec, implementation plan), so the
 bundle is made with `--ocp 4.18` or the site's newer version, which names the catalogs.
-- The catalogs: CloudNativePG's package and catalog are unconfirmed. A Red Hat bug report
-  (OCPBUGS-52871) shows `cloudnative-pg` subscribed from `certified-operators`, which the
-  list follows. The site confirms with `oc get packagemanifests -n openshift-marketplace`.
+Settled: the bundle carries the CloudNativePG operator (Lior, 15 Dec), so the cluster
+installs it from the mirror. A Red Hat bug report (OCPBUGS-52871) shows `cloudnative-pg`
+subscribed from `certified-operators`, which the list follows; the site can check with
+`oc get packagemanifests -n openshift-marketplace`.
+
+Settled: georeg's registry is set per site by its deploy pipeline (Lior, 15 Dec):
+`image.registry` is required and has no default (`deploy/argocd/README.md`).

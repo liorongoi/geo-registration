@@ -39,6 +39,8 @@ from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit, urlunsplit
 import httpx
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr, model_validator
 
+from georeg import untrusted_json
+
 USER_AGENT: Final = "georeg-connector/0.1"
 #: Retries after HTTP 429 or 503, or a dropped connection, before giving up.
 RETRIES: Final = 5
@@ -432,7 +434,7 @@ def _json(r: httpx.Response, url: str) -> object:
     if len(r.content) > MAX_DOCUMENT_BYTES:
         raise ConnectorError(f"{redact(url)}: the answer is too large")
     try:
-        return r.json()
+        return untrusted_json.loads(r.content)
     except ValueError:
         raise ConnectorError(f"{redact(url)}: the answer is not JSON") from None
 

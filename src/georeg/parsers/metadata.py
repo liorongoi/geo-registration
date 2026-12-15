@@ -14,7 +14,6 @@ Values a product does not give are None: nothing is inferred from the sensor's t
 
 from __future__ import annotations
 
-import json
 import math
 import re
 import warnings
@@ -29,6 +28,7 @@ from rasterio.enums import ColorInterp
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.io import DatasetReader
 
+from georeg import untrusted_json
 from georeg.geometry.ortho import Band
 
 #: A downloaded product's licence tag (georeg.connectors.image_search.LICENCE_FILE).
@@ -184,11 +184,17 @@ def _met_file(image: Path) -> Path | None:
 
 
 def _nrsc(path: Path) -> SensorMetadata:
-    """Cartosat (NRSC) ``*_MET.TXT``: satellite, pass date, incidence and sun elevation."""
+    """Cartosat (NRSC) ``*_MET.TXT``: :func:`nrsc_metadata` of the file at ``path``."""
     try:
         text = path.read_text(encoding="ascii", errors="replace")
     except OSError:
         return SensorMetadata()
+    return nrsc_metadata(text)
+
+
+def nrsc_metadata(text: str) -> SensorMetadata:
+    """Cartosat (NRSC) ``*_MET.TXT`` text: satellite, pass date, incidence and sun
+    elevation."""
     # Whole keys only: SatelliteHeading sits next to SunElevation.
     pairs = (line.partition("=") for line in text.splitlines() if "=" in line)
     met = {k.strip(): v.strip() for k, _, v in pairs}
@@ -266,8 +272,18 @@ def _licence_file(image: Path) -> dict[str, str]:
     the image, :mod:`georeg.connectors.image_search`): provider, licence and order ID,
     the ones it gives as text. Empty when there is none or it does not read."""
     try:
-        tag = json.loads((image.parent / LICENCE_FILE).read_text(encoding="utf-8")[:100_000])
+        text = (image.parent / LICENCE_FILE).read_text(encoding="utf-8")
     except (OSError, ValueError):
+        return {}
+    return parse_licence_tag(text)
+
+
+def parse_licence_tag(text: str) -> dict[str, str]:
+    """The provider, licence and order ID a licence tag's JSON ``text`` gives as text;
+    empty when it does not read."""
+    try:
+        tag = untrusted_json.loads(text[:100_000])
+    except ValueError:
         return {}
     if not isinstance(tag, dict):
         return {}

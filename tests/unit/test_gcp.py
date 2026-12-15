@@ -67,6 +67,10 @@ def test_a_file_of_points_in_both_forms(tmp_path: Path) -> None:
         ("p,side,1,2,200,31,,,,,gnss,0.1,,", "WGS 84 degrees"),
         ("p,side,1,2,,,1,2,4.5,,gnss,0.1,,", "EPSG code"),
         ("p,side,1,2,,,1,2,99999,,gnss,0.1,,", "unknown CRS"),
+        # Found by fuzzing: PROJ refuses a point far outside a UTM zone.
+        ("p,side,1,2,,,50000040,40000,32636,,gnss,0.1,,", "'p': x, y are outside EPSG:32636"),
+        # ... and gives a plausible but wrong lon, lat for a northing of 1e12.
+        ("p,side,1,2,,,500000,1e12,32636,,gnss,0.1,,", "'p': x, y are outside EPSG:32636"),
         ("p,side,1,2,35,31,,,,,lidar,0.1,,", "source must be one of orthophoto, gnss"),
         ("p,side,1,2,35,31,,,,,gnss,0,,", "accuracy_m must be over 0"),
         ("p,side,1,2,35,31,,,,,gnss,,,", "accuracy_m is missing"),

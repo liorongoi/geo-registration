@@ -1,0 +1,1 @@
+{"features": [{"type": "Feature", "id": "a", "bbox": [30, 40, 81, 41], "properties": {}, "links": [{"rel": "self", "href": "items/a"}], "assets": {"image": {"href": "a.tif", "type": "idage/tiff", "roles": ["data"]}}}], "links": [{"rel": "next", "lref": "?page=1"}]}
