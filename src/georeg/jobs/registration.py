@@ -329,12 +329,20 @@ class MissionTasks:
                    f"{lease.index + 1} of {n})")  # fmt: skip
         resolve = self.roots.resolve
         image = resolve(img.path)
-        model, band, heights = self._prepare(ctx, image, m, resolve(img.rpc) if img.rpc else None)
+        try:
+            rpc = resolve(img.rpc) if img.rpc else None
+            model, band, heights = self._prepare(ctx, image, m, rpc)
+        except NeedsAnswerError:  # register asks, once: then matches every tile itself
+            why = "left to the register task, which asks for the bands"
+            self.orchestrator.log(
+                lease.job_id, f"{lease.image}: tile batch {lease.index + 1} {why}"
+            )
+            return
         ctx.check()
         ctx.report(0.1, f"orthorectifying and matching tile batch {lease.index + 1} of {n}")
         match_batch(image, resolve(m.ortho), heights, model, ties, (lease.index, n),
                     params=_params(m, band), device=_device(ctx.resource), route=m.route,
-                    matcher=m.matcher)  # fmt: skip
+                    matcher=m.matcher, ortho_name=m.ortho)  # fmt: skip
 
     # -------------------------------------------------------------------------- register
 
@@ -377,7 +385,8 @@ class MissionTasks:
                               vendor_ce90_m=m.vendor_ce90(img), eros_c=img.eros_c,
                               params=params, route=m.route, matcher=m.matcher, device=dev,
                               gcps=gcps, gcp_only=only and control, aoi=aoi,
-                              ties=self._ties(m, lease.job_id, img.name))  # fmt: skip
+                              ties=self._ties(m, lease.job_id, img.name),
+                              ortho_name=m.ortho)  # fmt: skip
         ctx.check()
         if given:  # the report says what the user chose (FR-ASK-005)
             note = f"bands {given}, as answered by the user"

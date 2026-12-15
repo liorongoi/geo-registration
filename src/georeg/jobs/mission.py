@@ -421,4 +421,6 @@ class Mission(MissionModel):
             stages = (StageSpec(MATCH, where, tasks=n), *stages)
         images = tuple(ImageSpec(u.name, stages) for u in self.units())
         # Every field, defaults included: a worker of a later version reads the same mission.
-        return JobSpec(self.owner, images, self.model_dump_json())
+        # But match_batches only when set: a worker of the version before reads the rest.
+        unset = {"match_batches"} if self.match_batches == 1 else None
+        return JobSpec(self.owner, images, self.model_dump_json(exclude=unset))

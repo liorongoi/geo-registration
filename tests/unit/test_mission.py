@@ -394,6 +394,9 @@ def test_images_are_matched_in_tile_batches_when_the_coordinator_asks() -> None:
     assert sum(s.tasks for i in big.job_spec().images for s in i.stages) <= MAX_TASKS
     with pytest.raises(ValidationError, match="less than or equal"):
         Mission.model_validate(_mission(match_batches=257))
+    # Unsplit, the payload leaves the field out: a worker of the version before reads it.
+    assert "match_batches" not in Mission.model_validate(_mission()).job_spec().payload
+    assert '"match_batches":4' in m.job_spec().payload
 
 
 def test_tile_batches_on_several_machines_give_the_single_task_result(
@@ -1014,13 +1017,18 @@ def _four_bands(share: Path) -> None:
         open_rpc_image(share / "inputs" / "four.tif", BIASED, np.stack([data] * 4)).close()
 
 
-def test_an_image_of_unknown_colours_asks_which_bands(roots: StorageRoots, share: Path) -> None:
+@pytest.mark.parametrize("batches", [1, 3])
+def test_an_image_of_unknown_colours_asks_which_bands(
+    roots: StorageRoots, share: Path, batches: int
+) -> None:
     """FR-ASK-001: four bands with no colours in the file or its metadata: the image asks,
-    the job waits for it alone, and the answer is used and reported."""
+    the job waits for it alone, and the answer is used and reported. Split into tile
+    batches, it asks once: the batches leave their tiles to the register task."""
     _four_bands(share)
     q = MemoryOrchestrator()
     m = Mission.model_validate(_mission(images=[{"path": "inputs:four.tif"}], route="cpu",
-                                        matcher="sift", adjustment="image"))  # fmt: skip
+                                        matcher="sift", adjustment="image",
+                                        match_batches=batches))  # fmt: skip
     roots.folder("outputs").mkdir(exist_ok=True)
     job_id = q.submit(m.job_spec())
     tasks = MissionTasks(q, roots)
@@ -1035,6 +1043,8 @@ def test_an_image_of_unknown_colours_asks_which_bands(roots: StorageRoots, share
     s = q.status(job_id)
     assert s.images[0].state is ImageState.SUCCEEDED, s.images[0].message
     assert "four: bands answered '1' by lior" in s.events
+    left = [e for e in s.events if "left to the register task" in e]
+    assert len(left) == (3 if batches > 1 else 0)
     (qa,) = roots.folder("outputs").rglob("*_qa.json")
     assert "bands 1, as answered by the user" in json.loads(qa.read_text())["warnings"]
 
@@ -1249,6 +1259,8 @@ def test_the_coordinator_sets_the_tile_batches(roots: StorageRoots) -> None:
     assert r.status_code == 201, r.text
     job_id = r.json()["job_id"]
     assert Mission.model_validate_json(q.payload(job_id)).match_batches == 2
+    with pytest.raises(ValueError, match="match_batches"):
+        create_app(q, roots, match_batches=0)
     assert q.status(job_id).images[0].tasks_total == 4  # two batches, register, export
 
 

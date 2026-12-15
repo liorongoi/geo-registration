@@ -91,6 +91,7 @@ from georeg.gcp_proposals import image_proposals, proposals_csv
 from georeg.jobs.mission import (
     IMAGE_NAME_PATTERN,
     MAX_DEM_TILES,
+    MAX_MATCH_BATCHES,
     NAME_PATTERN,
     LicenceText,
     Mission,
@@ -629,6 +630,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     memory), at ``app.state.worker_tokens``; ``nodes``, the worker machines' latest
     reports (None: in memory), at ``app.state.nodes``; ``match_batches``, the tile
     batches each image's matching is split into, for workers to share (1: none)."""
+    if not 1 <= match_batches <= MAX_MATCH_BATCHES:
+        raise ValueError(f"match_batches: from 1 to {MAX_MATCH_BATCHES}")
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()

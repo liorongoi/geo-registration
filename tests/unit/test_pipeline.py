@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import json
+import logging
 import math
 import os
 import threading
@@ -253,12 +254,18 @@ def test_tile_batches_on_several_workers_give_the_single_node_result(
     assert joined.grade == single.grade
 
 
-def test_tile_batches_are_joined_only_when_all_are_kept(tmp_path: Path) -> None:
+def test_tile_batches_are_joined_only_when_all_are_kept(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     job = cast(JobRoute, SimpleNamespace(route=Route.CPU, matcher="cfog"))
     keep = pipeline._write_ties
     keep(pipeline._ties_path(tmp_path, job, (0, 3)), "k", _ties(2))
     keep(pipeline._ties_path(tmp_path, job, (2, 3)), "k", _ties(1))
     assert pipeline._joined_batches(tmp_path, job, "k") is None  # batch 1 is missing
+    with caplog.at_level(logging.WARNING, logger="georeg.pipeline"):
+        assert pipeline._kept_ties(tmp_path, job, "k", lambda: _ties(4)).count == 4
+    assert "matching every tile again" in caplog.text
+    (tmp_path / "ties-cpu-cfog.npz").unlink()
     keep(pipeline._ties_path(tmp_path, job, (1, 3)), "other inputs", _ties(1))
     assert pipeline._joined_batches(tmp_path, job, "k") is None
     keep(pipeline._ties_path(tmp_path, job, (1, 3)), "k", TiePoints.empty())

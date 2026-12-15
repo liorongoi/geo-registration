@@ -40,8 +40,17 @@ def register_aoi_area(ctx: BenchContext) -> Workload:
     return _register_scene(ctx, vendor_ce90_m=10.0, kept_ties=True)
 
 
-def _register_scene(
-    ctx: BenchContext, *, vendor_ce90_m: float, kept_ties: bool = False
+@register(
+    "pipeline.register_tile_batches",
+    "georeg register in 4 tile batches (Phase 5): each batch matched and kept, then joined "
+    "for one fit; one machine, so the cost of the split over pipeline.register_scene.",
+)
+def register_tile_batches(ctx: BenchContext) -> Workload:
+    return _register_scene(ctx, vendor_ce90_m=10.0, batches=4)
+
+
+def _register_scene(  # noqa: PLR0915 (the scene, then the run)
+    ctx: BenchContext, *, vendor_ce90_m: float, kept_ties: bool = False, batches: int = 1
 ) -> Workload:
     from rasterio.crs import CRS  # noqa: PLC0415 (keep suite import light)
     from rasterio.transform import from_origin  # noqa: PLC0415
@@ -56,7 +65,7 @@ def _register_scene(
         scene_model,
         texture,
     )
-    from georeg.pipeline import RegisterParams  # noqa: PLC0415
+    from georeg.pipeline import RegisterParams, match_batch  # noqa: PLC0415
     from georeg.pipeline import register as register_image  # noqa: PLC0415
 
     model = scene_model(scene=SMALL_SCENE)
@@ -86,8 +95,17 @@ def _register_scene(
                                      block_spacing_px=200)  # fmt: skip
         aoi = Aoi.box(35.2070, 31.7670, 35.2130, 31.7730)
         ties = Path(tempfile.mkdtemp(prefix="georeg-bench-ties-"))
+    if batches > 1:
+        ties = Path(tempfile.mkdtemp(prefix="georeg-bench-batches-"))
 
     def run() -> object:
+        if batches > 1:
+            assert ties is not None  # noqa: S101 (made above)
+            for f in ties.iterdir():  # the last run's: matched again
+                f.unlink()
+            for i in range(batches):
+                match_batch(img, ref, heights, biased, ties, (i, batches), params=params,
+                            device=ctx.device)  # fmt: skip
         return register_image(img, ref, heights, biased, vendor_ce90_m=vendor_ce90_m,
                               params=params, device=ctx.device, aoi=aoi,
                               ties=ties)  # fmt: skip
@@ -105,9 +123,10 @@ def _register_scene(
             close()
             raise
 
-    return Workload(
-        run, items=1.0, unit="images", close=close, params={"mpx": n * n / 1e6, "tile": tile}
-    )
+    shape: dict[str, object] = {"mpx": n * n / 1e6, "tile": tile}
+    if batches > 1:
+        shape["batches"] = batches
+    return Workload(run, items=1.0, unit="images", close=close, params=shape)
 
 
 @register(
