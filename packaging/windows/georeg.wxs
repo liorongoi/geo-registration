@@ -48,12 +48,19 @@
   <data>\logs\install-check.txt. The checks run as SYSTEM: a share the service account
   alone may read is checked as this computer's account.
 
+  AVEXCLUSIONS=1 adds the Microsoft Defender exclusions the Windows operations guide
+  recommends (this machine's data folders and a coordinator's postgres.exe, not the
+  shares), and an upgrade keeps it; 0 removes them once; by default Defender is left as
+  it is. Uninstalling removes the ones it added.
+  The site's antivirus policy (Group Policy, Intune) still decides.
+
   With no SERVICEACCOUNT the services run as Network Service. The account's password
   goes to Windows only (it is a hidden property: never logged, never written to a file).
   The other choices are kept in HKLM\Software\georeg, so an upgrade (msiexec /i of a
   newer MSI) keeps them; an AD account's SERVICEPASSWORD must be given again, because
   the services are registered again.
 -->
+<?define DefenderRemove = "&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli defender-exclusions --remove --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot;" ?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package Name="georeg" Manufacturer="georeg" Version="$(Version)" Scope="perMachine"
@@ -78,6 +85,7 @@
     <Property Id="CAFILE" Secure="yes" />
     <Property Id="CACHEGB" Secure="yes" />
     <Property Id="CHECKS" Secure="yes" />
+    <Property Id="AVEXCLUSIONS" Secure="yes" />
     <!-- The last install's choices, used where this one gives none. -->
     <Property Id="SAVED_ROLE"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Role" Type="raw" /></Property>
     <Property Id="SAVED_ACCOUNT"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="ServiceAccount" Type="raw" /></Property>
@@ -89,6 +97,7 @@
     <Property Id="SAVED_TRUSTEDPROXY"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="TrustedProxy" Type="raw" /></Property>
     <Property Id="SAVED_COORDINATOR"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Coordinator" Type="raw" /></Property>
     <Property Id="SAVED_CACHEGB"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="CacheGb" Type="raw" /></Property>
+    <Property Id="SAVED_AVEXCLUSIONS"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="AvExclusions" Type="raw" /></Property>
     <SetProperty Id="ROLE" Action="RestoreROLE" Value="[SAVED_ROLE]" After="AppSearch" Sequence="both" Condition="NOT ROLE AND SAVED_ROLE" />
     <SetProperty Id="SERVICEACCOUNT" Action="RestoreSERVICEACCOUNT" Value="[SAVED_ACCOUNT]" After="AppSearch" Sequence="both" Condition="NOT SERVICEACCOUNT AND SAVED_ACCOUNT" />
     <SetProperty Id="ROOTS" Action="RestoreROOTS" Value="[SAVED_ROOTS]" After="AppSearch" Sequence="both" Condition="NOT ROOTS AND SAVED_ROOTS" />
@@ -99,6 +108,7 @@
     <SetProperty Id="TRUSTEDPROXY" Action="RestoreTRUSTEDPROXY" Value="[SAVED_TRUSTEDPROXY]" After="AppSearch" Sequence="both" Condition="NOT TRUSTEDPROXY AND SAVED_TRUSTEDPROXY" />
     <SetProperty Id="COORDINATOR" Action="RestoreCOORDINATOR" Value="[SAVED_COORDINATOR]" After="AppSearch" Sequence="both" Condition="NOT COORDINATOR AND SAVED_COORDINATOR" />
     <SetProperty Id="CACHEGB" Action="RestoreCACHEGB" Value="[SAVED_CACHEGB]" After="AppSearch" Sequence="both" Condition="NOT CACHEGB AND SAVED_CACHEGB" />
+    <SetProperty Id="AVEXCLUSIONS" Action="RestoreAVEXCLUSIONS" Value="[SAVED_AVEXCLUSIONS]" After="AppSearch" Sequence="both" Condition="NOT AVEXCLUSIONS AND SAVED_AVEXCLUSIONS=&quot;1&quot;" />
     <!-- Then the defaults. -->
     <SetProperty Id="ROLE" Action="DefaultROLE" Value="coordinator" Before="LaunchConditions" Sequence="both" Condition="NOT ROLE" />
     <SetProperty Id="SERVICEACCOUNT" Action="DefaultSERVICEACCOUNT" Value="NT AUTHORITY\NetworkService" Before="LaunchConditions" Sequence="both" Condition="NOT SERVICEACCOUNT" />
@@ -181,7 +191,12 @@
         <RegistryValue Name="TrustedProxy" Type="string" Value="[TRUSTEDPROXY]" />
         <RegistryValue Name="Coordinator" Type="string" Value="[COORDINATOR]" />
         <RegistryValue Name="CacheGb" Type="string" Value="[CACHEGB]" />
+        <RegistryValue Name="AvExclusions" Type="string" Value="[AVEXCLUSIONS]" />
       </RegistryKey>
+      <!-- The services' warnings and errors in the Application log (GEOREG_EVENT_LOG);
+           .NET's message file shows each event's own text. -->
+      <util:EventSource Name="georeg" Log="Application"
+                        EventMessageFile="[WindowsFolder]Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll" />
     </Component>
 
     <Feature Id="Main" Title="georeg">
@@ -198,7 +213,7 @@
          in a backslash before its closing quote (";" or " " follows, which the step
          ignores), so a root such as D:\dem\ cannot swallow the arguments after it. -->
     <SetProperty Id="GeoregSetup" Sequence="execute" Before="GeoregSetup"
-                 Value="&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli setup-windows --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot; --role [ROLE] --account &quot;[SERVICEACCOUNT]&quot; --port [PORT] --pg-port [PGPORT] --dsn &quot;[DSN] &quot; --roots &quot;[ROOTS];&quot; --password-source &quot;[DBPASSWORDFILE] &quot; --ad-config &quot;[ADCONFIG] &quot; --public-hosts &quot;[PUBLICHOST];&quot; --trusted-proxies &quot;[TRUSTEDPROXY];&quot; --coordinators &quot;[COORDINATOR];&quot; --token-source &quot;[WORKERTOKENFILE] &quot; --ca-source &quot;[CAFILE] &quot; --cache-gb &quot;[CACHEGB] &quot; --checks &quot;[CHECKS] &quot;" />
+                 Value="&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli setup-windows --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot; --role [ROLE] --account &quot;[SERVICEACCOUNT]&quot; --port [PORT] --pg-port [PGPORT] --dsn &quot;[DSN] &quot; --roots &quot;[ROOTS];&quot; --password-source &quot;[DBPASSWORDFILE] &quot; --ad-config &quot;[ADCONFIG] &quot; --public-hosts &quot;[PUBLICHOST];&quot; --trusted-proxies &quot;[TRUSTEDPROXY];&quot; --coordinators &quot;[COORDINATOR];&quot; --token-source &quot;[WORKERTOKENFILE] &quot; --ca-source &quot;[CAFILE] &quot; --cache-gb &quot;[CACHEGB] &quot; --checks &quot;[CHECKS] &quot; --av-exclusions &quot;[AVEXCLUSIONS] &quot;" />
     <CustomAction Id="GeoregSetup" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
                   Execute="deferred" Impersonate="no" Return="check" />
     <!-- Uninstalled: the firewall rule for the site's NGINX goes too (none: nothing). -->
@@ -206,10 +221,25 @@
                  Value="&quot;[System64Folder]netsh.exe&quot; advfirewall firewall delete rule &quot;name=georeg coordinator (from the site's NGINX)&quot;" />
     <CustomAction Id="GeoregFirewallRemove" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
                   Execute="deferred" Impersonate="no" Return="ignore" />
+    <!-- Uninstalled with AVEXCLUSIONS=1, or a first install with it rolled back: the
+         Defender exclusions it added go too. Only 1 is kept for an upgrade, so 0 does
+         not remove, at each upgrade, exclusions an administrator added since. -->
+    <SetProperty Id="GeoregDefenderRemove" Sequence="execute" Before="GeoregDefenderRemove"
+                 Value="$(var.DefenderRemove)" />
+    <CustomAction Id="GeoregDefenderRemove" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <SetProperty Id="GeoregDefenderRollback" Sequence="execute" Before="GeoregDefenderRollback"
+                 Value="$(var.DefenderRemove)" />
+    <CustomAction Id="GeoregDefenderRollback" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
     <InstallExecuteSequence>
+      <Custom Action="GeoregDefenderRollback" Before="GeoregSetup"
+              Condition="NOT REMOVE AND AVEXCLUSIONS=&quot;1&quot; AND NOT SAVED_AVEXCLUSIONS=&quot;1&quot;" />
       <Custom Action="GeoregSetup" After="InstallFiles" Condition="NOT REMOVE" />
       <Custom Action="GeoregFirewallRemove" Before="RemoveFiles"
               Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="GeoregDefenderRemove" Before="RemoveFiles"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND AVEXCLUSIONS=&quot;1&quot;" />
     </InstallExecuteSequence>
   </Package>
 </Wix>

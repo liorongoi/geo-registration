@@ -35,6 +35,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from html import escape  # XML-safe: & < > " ' (writing only; nothing is parsed)
@@ -42,6 +43,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Final, Literal
 
 from georeg.connectors.vault import load_or_create_key
+from georeg.install_check import powershell
 from georeg.jobs.postgres import connect_from_dsn, read_password
 from georeg.jobs.storage import ROOT_NAME
 from georeg.qa.report import atomic_write
@@ -153,6 +155,12 @@ class Layout:
     def numba(self) -> Path:
         return self.data / "numba"
 
+    @property
+    def drain_file(self) -> Path:
+        """The worker's ``--drain-file``: ``georeg drain`` writes it before an update, and
+        the worker renames it to ``drain.done`` once its running tasks are done."""
+        return self.data / "control" / "drain"
+
 
 @dataclass(frozen=True, slots=True)
 class Options:
@@ -184,6 +192,8 @@ class Options:
     #: FORGET (CAFILE=none): drop the CA copied before, for the machine's trust store.
     ca_source: Path | Literal["none"] | None = None
     cache_gb: float | None = None
+    #: AVEXCLUSIONS: add (True) or remove (False) the Defender exclusions; None: leave them.
+    defender: bool | None = None
 
     def __post_init__(self) -> None:
         if self.role not in {"coordinator", "worker"}:
@@ -309,6 +319,9 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
     else:
         argv = (_remote_worker(layout, options, account, run) if options.coordinators
                 else _database_worker(layout, options))  # fmt: skip
+        layout.drain_file.parent.mkdir(exist_ok=True)  # the account answers drains there
+        _restrict(layout.drain_file.parent, account, run, write=True)
+        argv += ["--drain-file", str(layout.drain_file)]
         service, depends = WORKER, None
     for r in options.roots:
         argv += ["--root", r]
@@ -316,6 +329,8 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
     xml = layout.services / f"{service}.xml"
     text = service_xml(layout, service, argv, depends)
     atomic_write(xml, lambda p: p.write_text(text, encoding="utf-8"))
+    if options.defender is not None:
+        defender_or_warn(layout, options.role, add=options.defender, run=run)
     return [xml]
 
 
@@ -434,6 +449,56 @@ def _firewall(options: Options, run: Run) -> None:
              f"remoteip={','.join(options.proxies)}"])  # fmt: skip
 
 
+def defender_exclusions(layout: Layout, role: str | None) -> tuple[list[Path], list[Path]]:
+    """The folders and processes the Windows operations guide recommends excluding from
+    on-access scanning for ``role`` (None: both, to remove whatever was added): the data
+    folders and, on a coordinator, the database process. The shares are the site's to
+    decide (inputs arrive from outside: keep scanning them)."""
+    folders, processes = [layout.numba], []
+    if role != "worker":
+        folders.append(layout.pgdata)
+        processes.append(layout.home / "pgsql" / "bin" / "postgres.exe")
+    if role != "coordinator":
+        folders.append(layout.cache)
+    return folders, processes
+
+
+def defender(layout: Layout, role: str | None, *, add: bool, run: Run | None = None) -> None:
+    """Adds (or removes) :func:`defender_exclusions` to Microsoft Defender's own settings
+    on this machine, through PowerShell's Add-MpPreference (Remove-MpPreference). The
+    site's policy (Group Policy, Intune) still wins; with no Defender the command fails."""
+    folders, processes = defender_exclusions(layout, role)
+    verb = "Add-MpPreference" if add else "Remove-MpPreference"
+    command = f"{verb} -ExclusionPath {_ps_list(folders)}"
+    if processes:
+        command += f" -ExclusionProcess {_ps_list(processes)}"
+    (run or _run)([powershell(), "-NoProfile", "-NonInteractive", "-Command", command])
+
+
+#: The characters PowerShell reads as a single quote (doubled inside a quoted string).
+_PS_QUOTES: Final = re.compile("['\u2018\u2019\u201a\u201b]")
+
+
+def defender_or_warn(layout: Layout, role: str | None, *, add: bool,
+                     run: Run | None = None) -> bool:  # fmt: skip
+    """:func:`defender`; a failure (no Defender, or the site's policy forbids it) is a
+    warning in the MSI's log: the site's antivirus is the site's to manage."""
+    done = "added" if add else "removed"
+    try:
+        defender(layout, role, add=add, run=run)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"warning: the Defender exclusions were not {done} ({exc}); see the Windows "
+              "operations guide", file=sys.stderr)  # fmt: skip
+        return False
+    print(f"Defender exclusions {done}")
+    return True
+
+
+def _ps_list(paths: list[Path]) -> str:
+    """``paths`` as a PowerShell list of verbatim strings."""
+    return ",".join("'" + _PS_QUOTES.sub(lambda m: m[0] * 2, str(p)) + "'" for p in paths)
+
+
 def _walk(folder: Path) -> list[Path]:
     """``folder`` and everything under it."""
     return [folder] + [Path(d) / n for d, dirs, files in os.walk(folder) for n in dirs + files]
@@ -458,6 +523,8 @@ def service_xml(layout: Layout, service: str, argv: Sequence[str], depends: str 
         f'  <env name="NUMBA_CACHE_DIR" value="{escape(str(layout.numba))}"/>\n'
         # One JSON object a line, naming each task's job and image, for Alloy (ADR 0017).
         '  <env name="GEOREG_LOG_FORMAT" value="json"/>\n'
+        # Warnings and errors to the Event Log too, under the source the MSI registers.
+        '  <env name="GEOREG_EVENT_LOG" value="georeg"/>\n'
         f"{dep}"
         "  <stoptimeout>60 sec</stoptimeout>\n"
         '  <onfailure action="restart" delay="10 sec"/>\n'

@@ -79,7 +79,14 @@ kind.
 Run it once while the site is idle, and once during a soak to see how answers hold up
 while jobs run.
 
-## Pen test (plan: pen test)
+## 3. Migration drills (plan: setup migration tool)
+
+Move a test site from Windows to the Linux containers and back, as
+[migration.md](migration.md) describes under "The drill". Each import prints its row
+counts and verification as JSON; keep both, with `georeg audit-verify` from the new
+coordinator, for the gate review.
+
+## 4. Pen test (plan: pen test)
 
 The independent pen test runs at the site, on the pilot install. Give the tester
 [security/pen-test.md](security/pen-test.md) (scope and rules) and

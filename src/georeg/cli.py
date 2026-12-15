@@ -30,9 +30,11 @@ import ipaddress
 import json
 import math
 import os
+import signal
 import socket
 import sys
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -309,6 +311,73 @@ def _password_arg(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--password-file", type=Path, metavar="PATH",
                     help="the database password, on this file's first line (in place of "
                          "PGPASSWORD; the Windows services use one)")  # fmt: skip
+
+
+def _migrate_parsers(sub: Any) -> None:
+    """``georeg migrate export|import|verify``: moving a site to another setup
+    (:mod:`georeg.migrate`, NFR-OPS-011)."""
+    mp = sub.add_parser("migrate", help="move a site to another setup: export its database, "
+                        "import it there, verify")  # fmt: skip
+    mp.set_defaults(fn=cmd_migrate)
+    msub = mp.add_subparsers(dest="step", required=True)
+
+    def database(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--dsn", required=True, metavar="USER@HOST:PORT/DB",
+                        help="the site's database (password from --password-file or "
+                             "PGPASSWORD)")  # fmt: skip
+        _password_arg(sp)
+        sp.add_argument("--schema", default="georeg_jobs", help="the queue's schema")
+
+    def renames(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--rename-root", action="append", default=[], metavar="OLD=NEW",
+                        help="a root the new setup names otherwise; repeatable")  # fmt: skip
+
+    ex = msub.add_parser("export", help="the old setup's tables to a folder (workers "
+                         "drained, the coordinator stopped)")  # fmt: skip
+    database(ex)
+    ex.add_argument("--to", type=Path, required=True, help="a new folder for the export")
+    ex.add_argument("--secret-key-file", type=Path, metavar="PATH",
+                    help="the coordinator's map-service key, carried with the export")  # fmt: skip
+    im = msub.add_parser("import", help="an export into the new setup's database, verified")
+    database(im)
+    im.add_argument("--from", dest="source", type=Path, required=True)
+    renames(im)
+    im.add_argument("--replace", action="store_true",
+                    help="replace a site already there (its jobs and audit log go)")  # fmt: skip
+    ve = msub.add_parser("verify", help="the database against an export, and the audit "
+                         "log's chain")  # fmt: skip
+    database(ve)
+    ve.add_argument("--from", dest="source", type=Path, required=True)
+    renames(ve)
+
+
+def cmd_migrate(args: argparse.Namespace) -> int:
+    """Each step prints what it did (JSON); 0 when done, 2 when it stopped (it says why)."""
+    import pg8000.exceptions  # noqa: PLC0415
+
+    from georeg import migrate  # noqa: PLC0415
+
+    connect = _connect(args)
+    try:
+        if args.step == "export":
+            manifest = migrate.export(connect, args.schema, args.to,
+                                      key_file=args.secret_key_file)  # fmt: skip
+            done: dict[str, Any] = {"exported": str(args.to), **manifest}
+        elif args.step == "import":
+            done = migrate.import_(connect, args.schema, args.source,
+                                   rename=migrate.parse_renames(args.rename_root),
+                                   replace=args.replace)  # fmt: skip
+            if (args.source / migrate.KEY_FILE).exists():
+                done["key"] = (f"copy {args.source / migrate.KEY_FILE} to the new "
+                               "coordinator's --secret-key-file before it starts")  # fmt: skip
+        else:
+            done = migrate.verify(connect, args.schema, args.source,
+                                  rename=migrate.parse_renames(args.rename_root))  # fmt: skip
+    except (migrate.MigrateError, OSError, pg8000.exceptions.Error) as exc:
+        print(f"migrate {args.step}: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(done, indent=1))
+    return 0
 
 
 def _queue_args(sp: argparse.ArgumentParser, *, dsn_help: str, dsn_required: bool) -> None:
@@ -733,16 +802,62 @@ def cmd_worker(args: argparse.Namespace) -> int:
     print(f"worker {args.name}: running {', '.join(resources)} tasks; Ctrl+C stops",
           file=sys.stderr)  # fmt: skip
     try:
+        run_until_stopped(stop, threads, args.drain_file)
+    finally:
+        audit.close()
+    return 0
+
+
+def run_until_stopped(stop: threading.Event, threads: Sequence[threading.Thread],
+                      drain_file: Path | None = None, poll_s: float = 1.0) -> None:  # fmt: skip
+    """Waits for the worker threads. Ctrl+C, SIGTERM (as a service manager or Kubernetes
+    stops it) or ``drain_file`` (``georeg drain``; at once if it is there already) stops
+    them after their running tasks; the drain file then becomes :func:`drained`, telling
+    ``georeg drain`` it is done (and the next start that it was answered)."""
+    term = threading.Event()  # a flag, not an exception: nothing is cut short mid-step
+    restore = None
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        restore = signal.signal(signal.SIGTERM, lambda *_: term.set())
+    try:
         while any(t.is_alive() for t in threads):
+            if term.is_set() or (drain_file is not None and drain_file.exists()):
+                print("stopping after the running tasks", file=sys.stderr)
+                break
             for t in threads:
-                t.join(timeout=1.0)
+                t.join(timeout=poll_s / max(len(threads), 1))
     except KeyboardInterrupt:
         print("stopping after the running tasks", file=sys.stderr)
+    finally:
         stop.set()
         for t in threads:
             t.join()
-    finally:
-        audit.close()
+        if restore is not None:
+            signal.signal(signal.SIGTERM, restore)
+    if drain_file is not None and drain_file.exists():
+        drain_file.replace(drained(drain_file))
+
+
+def drained(drain_file: Path) -> Path:
+    """Where a worker answers ``drain_file``: it renames the request so once drained."""
+    return drain_file.with_name(drain_file.name + ".done")
+
+
+def cmd_drain(args: argparse.Namespace) -> int:
+    """``georeg drain``: asks the worker to finish its running tasks and stop, and waits
+    until it has (0), or ``--timeout`` passes (2: it is still draining). A request the
+    worker has not answered stays: a worker that starts later stops at once."""
+    done = drained(args.file)
+    done.unlink(missing_ok=True)
+    args.file.touch()
+    deadline = time.monotonic() + args.timeout
+    while not done.exists():
+        if time.monotonic() >= deadline:
+            print(f"still draining after {args.timeout:g} s: its tasks are running; wait, "
+                  f"or stop the service (they then go back to the queue)",
+                  file=sys.stderr)  # fmt: skip
+            return 2
+        time.sleep(max(0.0, min(1.0, deadline - time.monotonic())))
+    print("drained: the worker has stopped", file=sys.stderr)
     return 0
 
 
@@ -927,6 +1042,7 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
 
     _admin_password_parser(sub)
     _backup_parsers(sub)
+    _migrate_parsers(sub)
 
     sp = sub.add_parser("worker", help="run missions' tasks from the coordinator's queue")
     _queue_args(sp, dsn_required=False,
@@ -962,7 +1078,17 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
         default=socket.gethostname(),
         help="this worker's name, unique among the queue's workers",
     )
+    sp.add_argument("--drain-file", type=Path, metavar="PATH",
+                    help="when this file appears (georeg drain), finish the running tasks, "
+                         "rename it to <file>.done and stop")  # fmt: skip
     sp.set_defaults(fn=cmd_worker)
+
+    sp = sub.add_parser("drain", help="ask a worker to finish its tasks and stop (before "
+                        "an update or a reboot), and wait until it has")  # fmt: skip
+    sp.add_argument("file", type=Path, help="the worker's --drain-file")
+    sp.add_argument("--timeout", type=float, default=3600.0, metavar="S",
+                    help="give up waiting after this long (default an hour)")  # fmt: skip
+    sp.set_defaults(fn=cmd_drain)
 
     sp = sub.add_parser("audit-verify", help="check the audit log's hash chain")
     sp.add_argument("--dsn", metavar="USER@HOST:PORT/DB",
@@ -1505,7 +1631,17 @@ def _setup_windows_parser(sub: Any) -> None:
     sp.add_argument("--checks", default="",
                     help="warn: install even when the install checks fail (default: "
                          "stop)")  # fmt: skip
+    sp.add_argument("--av-exclusions", default="",
+                    help="1: add the recommended Microsoft Defender exclusions; 0: remove "
+                         "them; nothing: leave Defender as it is")  # fmt: skip
     sp.set_defaults(fn=cmd_setup_windows)
+    av = sub.add_parser("defender-exclusions", help="the Windows MSI's uninstall step: "
+                        "remove the Defender exclusions it added")  # fmt: skip
+    av.add_argument("--remove", action="store_true", required=True,
+                    help="remove them (the only step: setup-windows adds them)")  # fmt: skip
+    av.add_argument("--home", type=Path, required=True, help="the install folder")
+    av.add_argument("--data", type=Path, required=True, help="the data folder (ProgramData)")
+    av.set_defaults(fn=cmd_defender_exclusions)
 
 
 def cmd_setup_windows(args: argparse.Namespace) -> int:
@@ -1524,6 +1660,9 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
     def path(text: str) -> Path | None:
         return Path(text.strip()) if text.strip() else None
 
+    av = args.av_exclusions.strip()  # "none" is no choice here: 0 says remove
+    if av not in ("", "0", "1"):
+        raise ValueError(f"AVEXCLUSIONS is 1 (add) or 0 (remove), got {av!r}")
     options = Options(role=args.role, account=args.account.strip() or DEFAULT_ACCOUNT,
                       port=args.port, pg_port=args.pg_port, roots=listed(args.roots),
                       dsn=one(args.dsn), basemap=not args.no_basemap,
@@ -1534,7 +1673,8 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
                       token_source=path(args.token_source),
                       ca_source=FORGET if args.ca_source.strip().lower() == FORGET
                       else path(args.ca_source),
-                      cache_gb=float(gb) if (gb := one(args.cache_gb)) else None)  # fmt: skip
+                      cache_gb=float(gb) if (gb := one(args.cache_gb)) else None,
+                      defender={"": None, "1": True, "0": False}[av])  # fmt: skip
     checks = one(args.checks).lower() or "stop"
     if checks not in ("stop", "warn"):
         raise ValueError(f"CHECKS is warn (install even when a check fails), got {checks!r}")
@@ -1552,6 +1692,12 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
     # Kept once the data folder is closed (setup), for the administrator to read again.
     (layout.logs / "install-check.txt").write_text(summary(found) + "\n", encoding="utf-8")
     return 0
+
+
+def cmd_defender_exclusions(args: argparse.Namespace) -> int:
+    from georeg.deploy.windows import Layout, defender_or_warn  # noqa: PLC0415
+
+    return 0 if defender_or_warn(Layout(args.home, args.data), None, add=False) else 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:

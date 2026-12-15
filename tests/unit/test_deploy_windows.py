@@ -209,6 +209,12 @@ def test_a_worker_reaches_the_coordinator_through_the_sites_nginx(layout: Layout
     for absent in ("--dsn", "--password-file", "--cache"):
         assert absent not in args
     assert "--root" in args
+    # georeg drain asks it to finish its tasks first (an update, a reboot): the account
+    # may remove the file, and its warnings go to the Event Log too
+    assert f"--drain-file {layout.drain_file}" in args.replace('"', "")
+    assert layout.drain_file.parent.is_dir()
+    assert any(str(layout.drain_file.parent) in c and "/grant:r" in c for c in run.calls)
+    assert 'name="GEOREG_EVENT_LOG" value="georeg"' in xml.read_text()
     assert not layout.password_file.exists()
     # Run again with nothing given: the token and the CA copied before are kept.
     (xml,) = _setup(layout, options, Recorder(), lambda _: None)
@@ -453,3 +459,90 @@ def test_none_clears_a_choice_the_last_install_made() -> None:
 def test_the_msi_removes_the_rule_setup_adds() -> None:
     wxs = Path(__file__).parents[2] / "packaging" / "windows" / "georeg.wxs"
     assert f"name={FIREWALL_RULE}" in wxs.read_text(encoding="utf-8")
+
+
+def test_defender_exclusions_are_this_machines_folders(tmp_path: Path) -> None:
+    from georeg.deploy.windows import defender  # noqa: PLC0415
+
+    layout = Layout(tmp_path / "Program Files" / "geo'reg\u2019s", tmp_path / "data")
+    ran: list[list[str]] = []
+    defender(layout, None, add=True, run=lambda argv: ran.append(list(argv)))
+    defender(layout, None, add=False, run=lambda argv: ran.append(list(argv)))
+    (add, remove) = ran
+    assert add[0].endswith("powershell.exe")
+    assert add[1:4] == ["-NoProfile", "-NonInteractive", "-Command"]
+    assert add[4].startswith("Add-MpPreference -ExclusionPath ")
+    assert remove[4].startswith("Remove-MpPreference -ExclusionPath ")
+    for folder in (layout.pgdata, layout.numba, layout.cache):
+        assert f"'{folder}'" in add[4]
+    assert "geo''reg\u2019\u2019s" in add[4]  # a quote in a path stays in the string
+    assert "-ExclusionProcess '" in add[4]
+    assert "postgres.exe'" in add[4]
+
+
+@pytest.mark.parametrize(("given", "added"), [("", None), ("1 ", True), ("0", False)])
+def test_av_exclusions_are_added_only_when_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, given: str, added: bool | None
+) -> None:
+    from georeg import cli  # noqa: PLC0415
+
+    seen: list[Options] = []
+
+    def fake(layout: Layout, options: Options) -> list[Path]:
+        seen.append(options)
+        layout.logs.mkdir(parents=True)
+        return []
+
+    monkeypatch.setattr("georeg.deploy.windows.setup", fake)
+    argv = ["setup-windows", "--home", "h", "--data", str(tmp_path / "d"), "--no-basemap",
+            "--checks", "warn", "--av-exclusions", given]  # fmt: skip
+    assert cli.main(argv) == 0
+    assert seen[0].defender is added
+
+
+def test_no_defender_is_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import subprocess  # noqa: PLC0415
+
+    from georeg import cli  # noqa: PLC0415
+
+    def fail(layout: Layout, role: str | None, *, add: bool, run: object = None) -> None:
+        raise subprocess.CalledProcessError(1, "powershell.exe")
+
+    monkeypatch.setattr("georeg.deploy.windows.defender", fail)
+    argv = ["defender-exclusions", "--remove", "--home", "h", "--data", str(tmp_path)]
+    assert cli.main(argv) == 1
+    assert "were not removed" in capsys.readouterr().err
+
+
+def test_av_exclusions_is_1_or_0() -> None:
+    from georeg import cli  # noqa: PLC0415
+
+    argv = ["setup-windows", "--home", "h", "--data", "d", "--av-exclusions", "none"]
+    with pytest.raises(ValueError, match="AVEXCLUSIONS is 1"):
+        cli.cmd_setup_windows(build_parser().parse_args(argv))
+
+
+def test_a_worker_excludes_no_database() -> None:
+    from georeg.deploy.windows import defender_exclusions  # noqa: PLC0415
+
+    layout = Layout(Path("h"), Path("d"))
+    folders, processes = defender_exclusions(layout, "worker")
+    assert (folders, processes) == ([layout.numba, layout.cache], [])
+    folders, processes = defender_exclusions(layout, "coordinator")
+    assert layout.cache not in folders
+    assert layout.pgdata in folders
+    assert processes
+
+
+@pytest.mark.parametrize(("choice", "verb"), [(None, None), (True, "Add"), (False, "Remove")])
+def test_setup_adds_the_defender_exclusions_when_asked(
+    layout: Layout, choice: bool | None, verb: str | None
+) -> None:
+    run = Recorder()
+    _setup(layout, Options(defender=choice), run, _refuse)
+    asked = [c[4] for c in run.calls if c[0].endswith("powershell.exe")]
+    assert asked == ([] if verb is None else [asked[0]])
+    if verb:
+        assert asked[0].startswith(f"{verb}-MpPreference")
