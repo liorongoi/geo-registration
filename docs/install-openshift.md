@@ -5,6 +5,37 @@ pipeline: CI builds the images, Git holds the site's values, Argo CD syncs the c
 Everything comes from the air-gapped bundle and the build kit (deploy/airgap/README.md);
 nothing reaches the internet.
 
+## Ask the cluster's administrators first
+
+- **A namespace and its quota.** With the chart's defaults the namespace requests, at
+  most (each pod's requests; the limits are higher for memory):
+
+  | Pods | CPU | Memory | GPU | Storage |
+  |---|---|---|---|---|
+  | 2 coordinators | 2 | 8 GiB | | |
+  | 1 GPU worker (`workers.gpu`) | 4 | 16 GiB | 1 | |
+  | 2 CPU workers (`workers.cpu`) | 16 | 32 GiB | | |
+  | 3 database instances (CloudNativePG) | the operator's default | | | 3 × 50 GiB |
+
+  Add the volume snapshots, and with autoscaling count every pool at its `maxReplicas`.
+- **The operators**, installed by the administrators before the chart:
+  - the NVIDIA GPU Operator and Node Feature Discovery, for the GPU pool (the chart asks
+    for `nvidia.com/gpu`);
+  - CloudNativePG, unless the site gives its own PostgreSQL (`database.external`);
+  - the Custom Metrics Autoscaler, only if workers scale on the queue;
+  - Kueue, only if the cluster already admits work with it (`kueue`).
+
+  cert-manager is not needed: the site gives the certificate as a Secret (below).
+- **The NGINX Ingress controller** (or, with no NGINX, OpenShift's Route: `expose: route`). The chart's
+  Ingress sets what georeg needs on it: no body size limit, long proxy timeouts
+  (`proxyTimeoutSeconds`), no buffering for the uploads and event streams, and a second
+  Ingress on the same host with `backend-protocol: GRPC` for the workers' queue. The
+  controller must allow those annotations. `ingress.controllerNamespace` names the
+  controller's namespace for the network policy, and `trustedProxies` its pods' addresses.
+- **The image list for the mirror registry**: `python tools/airgap.py images
+  --georeg-registry <where CI pushed georeg's images>` prints every image the release
+  runs, georeg's and the third-party ones (deploy/airgap/README.md).
+
 ## Before the first install
 
 1. **Mirror the bundle** into the site's registry: georeg's images (or build them inside
