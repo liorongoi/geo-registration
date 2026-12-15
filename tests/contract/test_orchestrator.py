@@ -414,13 +414,28 @@ def test_a_copy_goes_on_when_the_first_is_lost_or_fails(make: Factory, clock: Cl
 def test_a_copy_that_fails_or_asks_is_dropped(make: Factory, clock: Clock) -> None:
     q, (slow, slower) = _spares(make, clock)
     copy, copy2 = take(q, "b/cpu", CPU), take(q, "b/cpu", CPU)
-    q.fail(copy, "disk full")  # not a try of the task: the first runs on
+    q.renew(slow, 0.25, "matching")
+    q.renew(copy, 0.75, "the copy's word")  # progress counts; the first copy speaks
+    q.fail(copy, "bad bands", retry=False)  # not a try of the task, nor its end
     with pytest.raises(LeaseLostError):
         q.ask(copy2, Ask("bands", "Which bands?"))
+    (img,) = q.jobs()[0].images
+    assert (img.state, img.message) == (ImageState.RUNNING, "matching")
+    assert img.progress == pytest.approx((2 + 0.75) / 4)
     q.complete(slow)
     q.complete(slower)
     (job_status,) = q.jobs()
     assert job_status.images[0].state is ImageState.SUCCEEDED
+
+
+def test_progress_does_not_go_back_when_a_copy_goes_on(make: Factory, clock: Clock) -> None:
+    q, (slow, _) = _spares(make, clock)
+    copy = take(q, "b/cpu", CPU)
+    q.renew(slow, 0.5)
+    q.fail(slow, "out of memory")
+    q.renew(copy, 0.25)
+    (img,) = q.jobs()[0].images
+    assert img.progress == pytest.approx((2 + 0.5) / 4)
 
 
 def test_only_spare_stages_are_run_twice(make: Factory, clock: Clock) -> None:

@@ -31,8 +31,12 @@ worker.
   another machine that has nothing ready to claim. Both copies run; the first to report
   completes the task, and the other learns at its next renewal that the task is no longer
   its own, and stops. A copy that fails or asks a question is dropped without costing the
-  task a try; a first copy that fails or loses its lease hands the task to its copy.
-  These numbers are defaults, not yet measured on the site's machines.
+  task a try, even when it fails for good; a first copy that fails or loses its lease
+  hands the task to its copy. Only the first copy's status message is shown, and the
+  task's progress only goes forward, whichever copy reports it. The numbers (3 times, 30 s,
+  2 finished) are defaults to be confirmed with Lior, not yet measured on the site's
+  machines. An idle worker's claim looks for a straggler only after finding nothing ready:
+  `jobs.pg_claim_idle` times it.
 
 ## Consequences
 

@@ -139,6 +139,43 @@ def pg_claim_complete(ctx: BenchContext) -> Workload:
 
 
 @register(
+    "jobs.pg_claim_idle",
+    "The persistent queue with every task of 10 images of 40 tile batches that may run "
+    "twice taken, 2 an image done (Phase 5): an idle worker's claim, which looks for a "
+    "straggler to copy.",
+    missing=_pg_missing,
+)
+def pg_claim_idle(ctx: BenchContext) -> Workload:
+    from georeg.jobs.postgres import (  # noqa: PLC0415 (only this benchmark needs pg8000)
+        PostgresOrchestrator,
+        connect_from_dsn,
+    )
+
+    connect = connect_from_dsn(os.environ["GEOREG_BENCH_PG"])
+    images, tiles, claims = (2, 8, 50) if ctx.quick else (10, 40, 500)
+    stage = StageSpec("match", Resource.CPU, tiles, spare=True)
+    spec = JobSpec("bench", tuple(ImageSpec(f"i{i}", (stage,)) for i in range(images)))
+    schema = f"georeg_bench_{uuid.uuid4().hex[:12]}"
+    q = PostgresOrchestrator(connect, schema=schema)
+    q.submit(spec)
+    while (lease := q.claim("a/cpu", Resource.CPU)) is not None:  # all held by machine a
+        if lease.index < 2:  # each image's median known, no task late yet
+            q.complete(lease)
+
+    def run() -> object:
+        return sum(q.claim("b/cpu", Resource.CPU) is None for _ in range(claims))
+
+    def close() -> None:
+        conn = connect()
+        conn.run(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        conn.close()
+        q.close()
+
+    return Workload(run, items=claims / 1e3, unit="kclaims", close=close,
+                    params={"images": images, "tiles": tiles})  # fmt: skip
+
+
+@register(
     "jobs.joint_adjust",
     "A joint mission's adjust task: read the block's parts (50 images, 300 control points "
     "each, 200 tie points per overlap) from the work folders and solve it.",

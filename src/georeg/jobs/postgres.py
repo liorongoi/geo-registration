@@ -133,6 +133,9 @@ CREATE INDEX IF NOT EXISTS tasks_by_image ON {s}.tasks (job_id, image_idx, stage
 CREATE INDEX IF NOT EXISTS tasks_ready ON {s}.tasks (job_id, image_idx, ready_seq)
     WHERE state = 'ready';
 CREATE INDEX IF NOT EXISTS tasks_leased ON {s}.tasks (expires_at) WHERE state = 'leased';
+-- The tasks a straggler's copy may be taken from: an idle worker's claim looks here.
+CREATE INDEX IF NOT EXISTS tasks_spares ON {s}.tasks (job_id, image_idx)
+    WHERE state = 'leased' AND spares;
 -- Images queued before the counts were kept get theirs once.
 UPDATE {s}.images i SET total_tasks = c.total, done_tasks = c.done, stage_tasks = c.at,
     stage_kind = COALESCE(c.kind, '')
@@ -221,26 +224,36 @@ _CLAIM_CPU = _CLAIM.format(seen="", takes=_CPU_TAKES)
 #: :min_s), on another machine, in job order: its task, image name, the time it has run and
 #: the median. ``{takes}`` as for a claim.
 _SPARE = (
-    "SELECT tk.id, i.name, :now - tk.started_at, m.median FROM {{s}}.tasks tk "
-    "JOIN {{s}}.jobs j ON j.id = tk.job_id "
-    "JOIN {{s}}.images i ON i.job_id = tk.job_id AND i.idx = tk.image_idx "
-    "CROSS JOIN LATERAL (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY d.took_s) "
-    "AS median FROM {{s}}.tasks d WHERE d.job_id = tk.job_id AND d.image_idx = tk.image_idx "
-    "AND d.stage = tk.stage AND d.state = 'done' HAVING count(*) >= :min_done) m "
-    "WHERE tk.state = 'leased' AND tk.spares AND tk.stage = i.stage AND {takes} "
-    "AND j.state = 'running' AND i.state IN ('waiting', 'running') "
-    "AND split_part(tk.worker, '/', 1) <> :m AND (tk.spare = '' OR tk.spare_until < :now) "
-    "AND :now - tk.started_at > GREATEST(:min_s, :after * m.median) "
-    "ORDER BY j.seq, i.idx, tk.idx LIMIT 1"
+    # The tasks long enough under way first (few, through tasks_spares), then one median
+    # for each of their images' stages: not a median for every leased task.
+    "WITH late AS MATERIALIZED (SELECT tk.id, tk.job_id, tk.image_idx, tk.stage, tk.idx, "
+    "tk.started_at FROM {{s}}.tasks tk WHERE tk.state = 'leased' AND tk.spares AND {takes} "
+    "AND :now - tk.started_at > :min_s AND split_part(tk.worker, '/', 1) <> :m "
+    "AND (tk.spare = '' OR tk.spare_until < :now)), "
+    "med AS (SELECT d.job_id, d.image_idx, d.stage, "
+    "percentile_cont(0.5) WITHIN GROUP (ORDER BY d.took_s) AS median FROM {{s}}.tasks d "
+    "WHERE (d.job_id, d.image_idx, d.stage) IN (SELECT job_id, image_idx, stage FROM late) "
+    "AND d.state = 'done' GROUP BY d.job_id, d.image_idx, d.stage "
+    "HAVING count(*) >= :min_done) "
+    "SELECT late.id, i.name, :now - late.started_at, med.median FROM late "
+    "JOIN med ON med.job_id = late.job_id AND med.image_idx = late.image_idx "
+    "AND med.stage = late.stage "
+    "JOIN {{s}}.jobs j ON j.id = late.job_id "
+    "JOIN {{s}}.images i ON i.job_id = late.job_id AND i.idx = late.image_idx "
+    "WHERE late.stage = i.stage AND j.state = 'running' AND i.state IN ('waiting', 'running') "
+    "AND :now - late.started_at > :after * med.median "
+    "ORDER BY j.seq, i.idx, late.idx LIMIT 1"
 )
 _SPARE_GPU = _SPARE.format(takes=_GPU_TAKES)
 _SPARE_CPU = _SPARE.format(takes=_CPU_TAKES)
 
+#: A renewal: progress only forward, whichever copy reports it (a copy that goes on
+#: after the first is lost starts from the first's progress, not from its own).
 _RENEW = (
     "UPDATE {s}.tasks SET expires_at = :until, "
-    "progress = COALESCE(CAST(:p AS double precision), progress) WHERE id = :id"
+    "progress = GREATEST(progress, COALESCE(CAST(:p AS double precision), 0)) WHERE id = :id"
 )
-#: A second copy's renewal: its own lease, and progress only forward.
+#: A second copy's renewal: its own lease.
 _RENEW_SPARE = (
     "UPDATE {s}.tasks SET spare_until = :until, "
     "progress = GREATEST(progress, COALESCE(CAST(:p AS double precision), 0)) WHERE id = :id"
@@ -582,7 +595,7 @@ class PostgresOrchestrator:
                 id=lease.task_id,
                 **({"now": t.now, "w": lease.worker} if seen else {}),
             )
-            if message:
+            if message and not copy:  # the first copy speaks
                 t.run(
                     "UPDATE {s}.images SET message = :m WHERE job_id = :j AND idx = :i",
                     m=message,
@@ -613,7 +626,7 @@ class PostgresOrchestrator:
 
     def fail(self, lease: Lease, error: str, *, retry: bool = True) -> None:
         with self._holding(lease) as (t, job_id, image, _, copy):
-            if retry and copy:  # the first copy runs on: not a try
+            if copy:  # the first copy runs on: not a try, nor the end
                 name = t.one(
                     "WITH dropped AS (UPDATE {s}.tasks SET spare = '' WHERE id = :id) "
                     "SELECT name FROM {s}.images WHERE job_id = :j AND idx = :i",

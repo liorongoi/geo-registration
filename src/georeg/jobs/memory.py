@@ -318,8 +318,8 @@ class MemoryOrchestrator:
             if progress is not None:
                 if not 0.0 <= progress <= 1.0:
                     raise ValueError(f"progress is 0 to 1, got {progress}")
-                task.progress = max(task.progress, progress) if task.spare else progress
-            if message:
+                task.progress = max(task.progress, progress)  # either copy: only forward
+            if message and not self._is_spare(task, lease):  # the first copy speaks
                 image.message = message
             if lease.worker in self._gpus:
                 self._gpu_seen = self._clock()
@@ -345,7 +345,7 @@ class MemoryOrchestrator:
     def fail(self, lease: Lease, error: str, *, retry: bool = True) -> None:
         with self._lock:
             job, image, task = self._held(lease)
-            if retry and self._is_spare(task, lease):  # the first copy runs on: not a try
+            if self._is_spare(task, lease):  # the first copy runs on: not a try, nor the end
                 task.spare = ""
                 job.events.append(f"{image.spec.name}: the copy on {lease.worker} failed "
                                   f"({error}); the first runs on")  # fmt: skip

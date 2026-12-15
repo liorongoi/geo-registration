@@ -338,6 +338,8 @@ class MissionTasks:
             return
         ctx.check()
         ctx.report(0.1, f"orthorectifying and matching tile batch {lease.index + 1} of {n}")
+        # A straggler's two copies may both write the batch: the same bytes, written whole
+        # (atomic_write), so the later one, even after register has read it, changes nothing.
         match_batch(resolve(img.path), resolve(m.ortho), heights, model, ties, (lease.index, n),
                     params=_params(m, band), device=_device(ctx.resource), route=m.route,
                     matcher=m.matcher)  # fmt: skip
