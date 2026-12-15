@@ -397,7 +397,8 @@ def _backup_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) ->
                     help="PostgreSQL's new data folder (empty or not there yet)")  # fmt: skip
     rs.add_argument("--at", type=_moment, default=None, metavar="TIME",
                     help="the moment to restore to, ISO 8601 with its zone "
-                         "(2026-12-15T09:30+02:00); default: as late as there is")  # fmt: skip
+                         "(2026-12-15T09:30+02:00), within the archive; default: "
+                         "its end")  # fmt: skip
     rs.set_defaults(fn=cmd_restore)
 
 
@@ -435,6 +436,9 @@ def cmd_backup_base(args: argparse.Namespace) -> int:
 def cmd_backup_configure(args: argparse.Namespace) -> int:
     from georeg import backup  # noqa: PLC0415
 
+    if backup.Dsn.parse(args.dsn).host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("run backup configure on the database's own machine (a DSN on "
+                         "127.0.0.1): PostgreSQL runs the archive command there")  # fmt: skip
     args.to.mkdir(parents=True, exist_ok=True)
     conn = _connect(args)()
     try:

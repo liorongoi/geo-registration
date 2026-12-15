@@ -22,7 +22,7 @@ seals saved connections, the AD settings and the local administrator's password 
     archive each WAL segment through `georeg backup wal %p %f --to FOLDER`, and to switch
     segments at least every 5 minutes when quiet (`archive_timeout = 300`). PostgreSQL is
     restarted once after.
-  - `georeg backup wal` writes the segment gzipped, synced and renamed into place, so
+  - `georeg backup wal` writes the segment gzipped, synced, renamed into place and its folder synced, so
     PostgreSQL recycles nothing that is not safely kept. The same segment sent again is
     accepted. A different file under a kept name is refused (two servers archiving into one
     folder).
@@ -37,12 +37,20 @@ seals saved connections, the AD settings and the local administrator's password 
 - **Restore.** `georeg restore --from FOLDER --data NEWFOLDER [--at TIME]` unpacks the
   newest base backup taken before `TIME` into a new data folder and sets PostgreSQL to
   replay the archived WAL up to `TIME` (default: all of it), then to promote. Starting
-  PostgreSQL there does the rest. The kept files are put in `georeg-files` inside the
-  folder, to be copied back.
+  PostgreSQL there does the rest. `TIME` must be within the archive: PostgreSQL refuses a
+  target past its end. A base backup counts from the moment it ended (it is consistent
+  only then). The kept files are put in `georeg-files` inside the folder, to be copied
+  back. The restored server does not archive (`archive_mode = off`) until someone runs
+  `georeg backup configure` on it, so a test restore never adds its timeline to the
+  production archive. Where the backup has no `postgresql.conf` or `pg_hba.conf` (Debian
+  keeps them in `/etc`), minimal ones are written: this machine only, with passwords.
+- **Tablespaces are refused** when a base backup is taken: the backups hold the data
+  folder only, and a site keeps the database there.
 - **The restore check** (`georeg backup check --from FOLDER --dsn USER@...`, run after each
   nightly backup) restores the newest backup into a scratch folder and starts it on a
   private port. The port listens on this machine only and takes the backup's own users and
-  passwords, never trust. The check waits for the replay and reads every table of the
+  passwords, never trust; it reads as the queue's owner, not the replication user. The
+  check waits for the replay and reads every table of the
   queue's schema back. It prints how long each step took: that is the RTO measured on the
   site's own data. The drill test (`tests/contract/test_backup.py`) does this against a
   PostgreSQL of its own. A job submitted after the base backup comes back from the archived
@@ -59,7 +67,9 @@ seals saved connections, the AD settings and the local administrator's password 
 
 ## Consequences
 
-- The archive needs the account PostgreSQL runs as to run georeg and write to the folder.
+- `georeg backup configure` runs on the database's own machine: the archive command
+  names georeg and the folder as that machine sees them, and the account PostgreSQL runs
+  as must be able to run georeg and write to the folder.
 - A base backup's user needs the REPLICATION right, and `pg_hba.conf` a replication line
   for the host it runs on.
 - On OpenShift the database operator's own backups to a volume take this role (PR 10).

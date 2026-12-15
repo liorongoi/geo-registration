@@ -9,4 +9,5 @@ After=network-online.target
 Type=oneshot
 User=georeg
 ExecStart=/opt/georeg/bin/georeg backup base --dsn ${DSN} --password-file /etc/georeg/db-password --to ${BACKUP_FOLDER} --keep-days 14
-ExecStartPost=/opt/georeg/bin/georeg backup check --from ${BACKUP_FOLDER} --dsn ${DSN} --password-file /etc/georeg/db-password
+# The drill reads the queue back as its owner (CHECK_DSN), not as the replication user.
+ExecStartPost=/opt/georeg/bin/georeg backup check --from ${BACKUP_FOLDER} --dsn ${CHECK_DSN} --password-file /etc/georeg/check-password

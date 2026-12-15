@@ -111,7 +111,9 @@ def test_a_restore_replays_the_work_after_the_base_backup(cluster: Cluster, tmp_
     assert (data / "recovery.signal").exists()
     assert (data / "georeg-files" / "secret.key").read_bytes() == b"k"
     assert done.base == base
-    assert "wal-get" in (data / "postgresql.auto.conf").read_text()
+    auto = (data / "postgresql.auto.conf").read_text()
+    assert "wal-get" in auto
+    assert auto.rstrip().endswith("archive_mode = off")  # a restored copy archives nothing
 
     removed = backup.prune(folder, 0)  # the newest base backup and the WAL it needs stay
     assert removed

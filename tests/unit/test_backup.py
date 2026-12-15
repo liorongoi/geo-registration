@@ -4,6 +4,7 @@ drill against PostgreSQL is tests/contract/test_backup.py)."""
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -49,16 +50,19 @@ def test_pruning_keeps_the_newest_and_the_wal_it_needs(tmp_path: Path) -> None:
     day = 86400.0
     old = _base(tmp_path, "20261201T000000Z", 0 * day, "000000010000000000000002")
     kept = _base(tmp_path, "20261214T000000Z", 13 * day, "000000010000000000000009")
-    (tmp_path / "base" / ".20261215T000000Z.partial").mkdir()  # cut short: not a backup
+    partial = tmp_path / "base" / ".20261215T000000Z.partial"
+    partial.mkdir()  # cut short: not a backup, and gone a day on
     wal = tmp_path / "wal"
     wal.mkdir()
     for name in ("000000010000000000000002", "000000010000000000000009",
                  "00000002.history", "000000010000000000000009.00000028.backup"):  # fmt: skip
         (wal / f"{name}.gz").write_bytes(b"")
-    removed = backup.prune(tmp_path, 14, clock=lambda: 20 * day)
+    os.utime(partial, (19 * day, 19 * day))
+    removed = backup.prune(tmp_path, 14, clock=lambda: 21 * day)
     assert old in removed
     assert not old.exists()
     assert kept.exists()  # the newest stays however old
+    assert partial in removed
     assert sorted(p.name for p in wal.iterdir()) == sorted([
         "00000002.history.gz", "000000010000000000000009.00000028.backup.gz",
         "000000010000000000000009.gz"])  # fmt: skip
@@ -108,3 +112,11 @@ def test_the_programs_are_found_or_named(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert backup.pg_bin("pg_ctl") == str(tmp_path / "pg_ctl")
     with pytest.raises(backup.BackupError, match="GEOREG_PG_BIN"):
         backup.pg_bin("no_such_program")
+
+
+def test_the_archive_is_configured_on_the_databases_own_machine(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    argv = ["backup", "configure", "--dsn", "georeg@db-host:5432/georeg", "--to", "/b"]
+    assert cli.main(argv) == 1
+    assert "own machine" in capsys.readouterr().err

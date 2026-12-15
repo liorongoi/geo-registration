@@ -134,9 +134,12 @@ def bases(folder: Path) -> list[BaseBackup]:
 
 def _start_wal(base_tar: Path) -> str:
     """The first WAL segment a base backup needs, from its backup_label."""
-    with tarfile.open(base_tar, "r:gz") as tar:
-        member = tar.extractfile("backup_label")
-        label = member.read().decode("ascii") if member is not None else ""
+    try:
+        with tarfile.open(base_tar, "r:gz") as tar:
+            member = tar.extractfile("backup_label")
+            label = member.read().decode("ascii") if member is not None else ""
+    except (KeyError, tarfile.TarError, OSError):
+        label = ""
     if m := re.search(r"START WAL LOCATION: .*\(file ([0-9A-F]{24})\)", label):
         return m.group(1)
     raise BackupError("the base backup has no backup_label")
@@ -156,8 +159,7 @@ def take_base(
     names = [f.name for f in files]
     if len(set(names)) != len(names):
         raise BackupError("two of the files to keep have the same name")
-    now = clock()
-    stamp = datetime.fromtimestamp(now, UTC).strftime(_STAMP)
+    stamp = datetime.fromtimestamp(clock(), UTC).strftime(_STAMP)
     final = folder / "base" / stamp
     if final.exists():
         raise BackupError(f"{final} exists: one base backup a second")
@@ -168,6 +170,11 @@ def take_base(
         _run([pg_bin("pg_basebackup"), "-h", d.host, "-p", str(d.port), "-U", d.user,
               "-D", str(work), "-Ft", "-z", "-X", "stream", "--checkpoint=fast", "-w"],
              password)  # fmt: skip
+        now = clock()  # consistent from here: a restore to a moment needs it before
+        if extra := sorted(p.name for p in work.glob("*.tar.gz")
+                           if p.name not in ("base.tar.gz", "pg_wal.tar.gz")):  # fmt: skip
+            raise BackupError(f"the database uses tablespaces ({', '.join(extra)}), which "
+                              "these backups do not take: keep it in the data folder")  # fmt: skip
         (work / "files").mkdir()
         for f in files:
             shutil.copy2(f, work / "files" / f.name)
@@ -223,6 +230,12 @@ def archive_wal(path: Path, name: str, folder: Path) -> None:
             os.fsync(raw.fileno())
 
     atomic_write(dest, write)
+    if os.name != "nt":  # the rename, too, on disk before PostgreSQL recycles the segment
+        fd = os.open(dest.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def fetch_wal(name: str, dest: Path, folder: Path) -> bool:
@@ -243,9 +256,13 @@ def prune(folder: Path, keep_days: float = KEEP_DAYS, *,
     found = bases(folder)
     if not found:
         return []
+    removed = []
+    for partial in (folder / "base").glob(".*.partial"):  # cut short over a day ago
+        if partial.stat().st_mtime < clock() - 86400:
+            shutil.rmtree(partial, ignore_errors=True)
+            removed.append(partial)
     cutoff = clock() - keep_days * 86400
     old = [b for b in found[:-1] if b.taken_at < cutoff]
-    removed = []
     for b in old:
         shutil.rmtree(b.folder)
         removed.append(b.folder)
@@ -265,7 +282,9 @@ def _self(*args: str) -> str:
 
 def configure(conn: Any, folder: Path) -> None:
     """Set the server ``conn`` is connected to (as a superuser) to archive its WAL into
-    ``folder`` (``ALTER SYSTEM``); archive_mode takes effect at its next restart."""
+    ``folder`` (``ALTER SYSTEM``); archive_mode takes effect at its next restart. The
+    command names this georeg and ``folder`` as this machine sees them, so run it on the
+    database's own machine, as an account PostgreSQL's can reach both from."""
     command = _self("backup", "wal", '"%p"' if os.name == "nt" else "%p", "%f", "--to",
                     _quoted(str(folder.resolve())))  # fmt: skip
     for name, value in (("archive_mode", "on"), ("archive_command", command),
@@ -317,14 +336,23 @@ def restore(folder: Path, data: Path, at: float | None = None) -> Restored:
         shutil.copytree(base.folder / "files", data / "georeg-files")
     command = _self("backup", "wal-get", "%f", '"%p"' if os.name == "nt" else "%p", "--from",
                     _quoted(str(folder.resolve())))  # fmt: skip
+    # Not into the archive it came from: a restored copy archives once someone sets it
+    # to (georeg backup configure), so that a test restore never mixes in its timeline.
     lines = [f"restore_command = {_conf_text(command)}",
-             "recovery_target_action = 'promote'"]  # fmt: skip
+             "recovery_target_action = 'promote'", "archive_mode = off"]  # fmt: skip
     if at is not None:
         when = datetime.fromtimestamp(at, UTC).strftime("%Y-%m-%d %H:%M:%S+00")
         lines.append(f"recovery_target_time = {_conf_text(when)}")
     with (data / "postgresql.auto.conf").open("a", encoding="utf-8") as f:
         f.write("\n# georeg restore\n" + "\n".join(lines) + "\n")
     (data / "recovery.signal").touch()
+    # Debian keeps these in /etc, out of the backup: a restored folder needs its own.
+    if not (data / "postgresql.conf").exists():
+        (data / "postgresql.conf").write_text("# georeg restore: settings in .auto.conf\n")
+    if not (data / "pg_hba.conf").exists():
+        (data / "pg_hba.conf").write_text("host all all 127.0.0.1/32 scram-sha-256\n")
+    if not (data / "pg_ident.conf").exists():
+        (data / "pg_ident.conf").write_text("")
     return Restored(data, base, at)
 
 
@@ -347,7 +375,8 @@ def check(
     private port (this machine only, with the backup's own users and passwords), its WAL
     replayed, and the queue read back. Returns what it found and how long each step took
     (their sum is the time to restore, the RTO)."""
-    import pg8000.native  # noqa: PLC0415 (the server's commands only)
+    import pg8000.exceptions  # noqa: PLC0415 (the server's commands only)
+    import pg8000.native  # noqa: PLC0415
 
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="georeg-restore-") as tmp:
@@ -360,7 +389,7 @@ def check(
         port = _free_port()
         options = f"-p {port} -c listen_addresses=127.0.0.1 -c archive_mode=off"
         if os.name != "nt":
-            options += f" -k {tmp}"
+            options += f" -k {_quoted(tmp)}"
         log_file = Path(tmp) / "log"
         ctl = pg_bin("pg_ctl")
         try:
@@ -378,9 +407,9 @@ def check(
                 found = _contents(conn, schema)
             finally:
                 conn.close()
-        except BackupError as exc:
+        except (BackupError, pg8000.exceptions.Error) as exc:
             tail = log_file.read_text(errors="replace")[-2000:] if log_file.exists() else ""
-            raise BackupError(f"{exc}\n{tail}") from None
+            raise BackupError(f"the restored database could not be read: {exc}\n{tail}") from None
         finally:
             subprocess.run([ctl, "-D", str(data), "-m", "fast", "-w", "stop"],  # noqa: S603
                            capture_output=True, check=False)  # fmt: skip
