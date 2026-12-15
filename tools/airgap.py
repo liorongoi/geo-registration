@@ -30,6 +30,10 @@ REPO = Path(__file__).resolve().parents[1]
 CHART = REPO / "deploy" / "helm" / "georeg"
 LIST = REPO / "deploy" / "airgap" / "images.toml"
 OBSERVABILITY = REPO / "deploy" / "observability"
+#: The Linux package's set-up, run with a site host's own python3 (stdlib only).
+LINUX_SETUP = REPO / "src" / "georeg" / "deploy" / "linux.py"
+#: The Linux database hosts' files (Patroni, HAProxy) and the backup timer.
+LINUX_FILES = REPO / "deploy" / "linux"
 
 #: A third-party image as the bundle needs it: a registry host, a tag and a digest.
 PINNED = re.compile(r"^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?/[a-z0-9._/-]+:[\w.-]+@sha256:[0-9a-f]{64}$")
@@ -176,6 +180,8 @@ def bundle(out: Path, registry: str, ocp: str, listed: dict[str, Any]) -> list[P
     config = imageset(registry, ocp, listed, Path(chart.name))
     (out / "imageset-config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
     shutil.copytree(OBSERVABILITY, out / "observability")
+    shutil.copytree(LINUX_FILES, out / "linux")
+    shutil.copyfile(LINUX_SETUP, out / "linux" / "georeg-setup-linux.py")
     files = sorted(p for p in out.rglob("*") if p.is_file())
     sums = ""
     for p in files:

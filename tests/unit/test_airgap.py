@@ -114,7 +114,8 @@ def test_a_bundle_holds_the_chart_the_lists_and_their_sums(tmp_path: Path) -> No
     written = airgap.bundle(out, "registry.site.example/georeg", "4.18", airgap.load())
     names = {p.relative_to(out).as_posix() for p in written}
     assert {"images.txt", "imageset-config.yaml", "SHA256SUMS",
-            "observability/grafana/grafana.ini"} <= names  # fmt: skip
+            "observability/grafana/grafana.ini", "linux/georeg-setup-linux.py",
+            "linux/patroni/patroni.yml"} <= names  # fmt: skip
     assert any(n.startswith("georeg-") and n.endswith(".tgz") for n in names)
     config = yaml.safe_load((out / "imageset-config.yaml").read_text())
     assert config["mirror"]["helm"]["local"][0]["path"].startswith("georeg-")

@@ -11,8 +11,8 @@ Does the site run OpenShift, and will its DevOps team host georeg there?
 │         The coordinators, the database and the worker pools all run in the cluster.
 └── no  → Is the coordinator's machine Windows or Linux?
           ├── Windows → the MSI, ROLE=coordinator (PostgreSQL comes with it)
-          └── Linux   → the containers (georeg-coordinator, with a PostgreSQL or
-                        Patroni cluster of the site's own)
+          └── Linux   → the containers: georeg-setup-linux.py, role coordinator
+                        (with a PostgreSQL or Patroni cluster of the site's own)
 ```
 
 There is one coordinator per site, with standbys if you want them (ADR 0013).
@@ -26,14 +26,16 @@ How a worker reaches the queue depends on where the coordinator runs:
 
 - **OpenShift coordinator**: through the site's NGINX (or the chart's Route), with a
   worker token. This is the only way in from outside the cluster.
+- **Linux coordinator**: through the site's NGINX, with a worker token, as for OpenShift
+  (NGINX passes gRPC to the coordinator's port 50051), or through its database.
 - **Windows coordinator**: through its database (`DSN`, with the coordinator's
   `secrets\db.txt`). The MSI's coordinator does not serve workers through NGINX.
 
 | The machine                    | Install                                                    |
 |--------------------------------|------------------------------------------------------------|
-| The coordinator itself         | nothing more: the MSI's coordinator and `georeg serve --workers auto` run workers too |
+| The coordinator itself         | nothing more on Windows (the MSI's coordinator runs workers too); on Linux, role `both` |
 | A Windows machine              | the MSI with `ROLE=worker`, and `COORDINATOR=https://<georeg's host>` (OpenShift) or `DSN=georeg@<coordinator>:55433/postgres` (Windows coordinator) |
-| A Linux machine                | the `georeg-worker` container, with the same choice   |
+| A Linux machine                | `georeg-setup-linux.py`, role `worker`, with `--coordinator https://<georeg's host>` or `--dsn` ([Linux install](install-linux.md)) |
 | OpenShift nodes                | nothing: the chart's GPU and CPU pools (`workers.gpu`, `workers.cpu`) |
 
 A worker that goes through NGINX needs:
@@ -75,7 +77,10 @@ Each failure says what to do. Where they run:
   (standbys), one that does not answer while another does is a warning.
 - **Helm chart**: each worker pod's `check` init container, before the worker starts.
   `oc logs <pod> -c check` shows the findings; `workers.checkAtStart: false` turns it off.
-- **Containers, or by hand**: give `georeg check` the service's own command and arguments:
+- **Linux containers**: `georeg-setup-linux.py` runs them in the service's own image, with
+  its mounts and GPUs, before it changes anything; `--checks warn` installs anyway. The
+  outcome is kept in `/etc/georeg/install-check.txt`.
+- **By hand**: give `georeg check` the service's own command and arguments:
 
   ```
   podman run --rm --entrypoint georeg <registry>/georeg/georeg-worker:<version> \
