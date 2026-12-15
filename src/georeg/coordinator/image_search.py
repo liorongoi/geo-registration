@@ -170,6 +170,7 @@ class Downloads:
         # whole; one left by a stopped coordinator is replaced (start allows one at a time).
         part = out.with_name(f".{out.name}.part")
         t0 = time.perf_counter()
+        error = ""
         try:
             saved, layer = self._held(d.connection)
             conn = saved.source.connection
@@ -183,14 +184,15 @@ class Downloads:
                 part.rename(out)
                 d.state = "done"
         except (ConnectorError, ValueError) as exc:
-            d.state, d.error = "failed", str(exc)
+            error = str(exc)
         except OSError:
-            d.state, d.error = "failed", "the downloads folder cannot be written"
+            error = "the downloads folder cannot be written"
         except Exception:  # pragma: no cover (a bug)
             logging.getLogger(__name__).exception("download %s", d.id)
-            d.state, d.error = "failed", "the download stopped"
-        if d.state != "done":  # never left half full
+            error = "the download stopped"
+        if d.state != "done":  # never left half full; cleared before it shows as failed
             shutil.rmtree(part, ignore_errors=True)
+            d.state, d.error = "failed", error
         self._record(d.owner, "image.download", "ok" if d.state == "done" else "failed",
                      subject={"connection_id": d.connection, "item": d.item},
                      detail={"collection": d.collection, "folder": d.folder, "bytes": d.bytes,

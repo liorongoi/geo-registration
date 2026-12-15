@@ -58,6 +58,11 @@ dev = [
     "types-ldap3>=2.9.13.20261122",
     "types-grpcio>=1.85.0.20261122",
 ]
+# The nightly fuzzing (tools/fuzz.py, fuzz.yml). Atheris has Linux x86-64 wheels only, so
+# it is not in dev: `uv sync --group fuzz` on Linux.
+fuzz = [
+    "atheris>=3.1.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
 
 [build-system]
 requires = ["hatchling>=1.26"]
@@ -110,7 +115,7 @@ warn_unreachable = true
 files = ["src", "tools"]
 
 [[tool.mypy.overrides]]
-module = ["rasterio.*", "threadpoolctl", "romatch", "PIL", "pg8000.*"]  # romatch and PIL: the optional roma extra
+module = ["rasterio.*", "threadpoolctl", "romatch", "PIL", "pg8000.*", "atheris"]  # romatch and PIL: the optional roma extra
 ignore_missing_imports = true
 
 # ---------------------------------------------------------------- pytest

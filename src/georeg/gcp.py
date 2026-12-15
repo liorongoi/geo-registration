@@ -39,7 +39,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, TextIO
 
 import numpy as np
 
@@ -178,8 +178,17 @@ def _choice[E: StrEnum](kind: type[E], row: Mapping[str, str], key: str, where: 
         raise ValueError(f"{where}: {key} must be one of {options}, got {text[:40]!r}") from None
 
 
+#: A map position whose round trip through WGS 84 moves it further than this, in the
+#: CRS's units, is outside the CRS's domain (PROJ gives such points a plausible but wrong
+#: lon, lat, for example a UTM northing of 1e12).
+ROUND_TRIP_TOLERANCE: Final = 0.01
+
+
 def _to_wgs84(x: F64, y: F64, epsg: int) -> tuple[F64, F64]:
+    """WGS 84 lon, lat of map positions in EPSG:``epsg``; NaN for a position outside the
+    CRS's domain. ValueError for a CRS PROJ does not know."""
     import rasterio.warp  # noqa: PLC0415 (PROJ, only when a file gives map coordinates)
+    from rasterio._err import CPLE_BaseError  # noqa: PLC0415
     from rasterio.crs import CRS  # noqa: PLC0415
 
     from georeg.geometry.ortho import WGS84  # noqa: PLC0415
@@ -188,8 +197,30 @@ def _to_wgs84(x: F64, y: F64, epsg: int) -> tuple[F64, F64]:
         crs = CRS.from_epsg(epsg)
     except Exception as exc:  # rasterio raises its own CRSError
         raise ValueError(f"unknown CRS EPSG:{epsg}") from exc
-    lon, lat = rasterio.warp.transform(crs, WGS84, x, y)
-    return np.asarray(lon, np.float64), np.asarray(lat, np.float64)
+
+    def transform(src: object, dst: object, a: F64, b: F64) -> tuple[F64, F64]:
+        """``rasterio.warp.transform``, with NaN where PROJ refuses a point (it refuses
+        the whole call, so then the points go one at a time)."""
+        try:
+            u, v = rasterio.warp.transform(src, dst, a, b)
+        except CPLE_BaseError:
+            pairs = []
+            for ai, bi in zip(a.tolist(), b.tolist(), strict=True):
+                try:
+                    (ui,), (vi,) = rasterio.warp.transform(src, dst, [ai], [bi])
+                except CPLE_BaseError:
+                    ui = vi = math.nan
+                pairs.append((ui, vi))
+            u, v = zip(*pairs, strict=True)
+        return np.asarray(u, np.float64), np.asarray(v, np.float64)
+
+    lon, lat = transform(crs, WGS84, x, y)
+    ok = np.isfinite(lon) & np.isfinite(lat)
+    if ok.any():  # only the points PROJ took make the round trip
+        bx, by = transform(WGS84, crs, lon[ok], lat[ok])
+        with np.errstate(invalid="ignore"):
+            ok[ok] = np.hypot(bx - x[ok], by - y[ok]) <= ROUND_TRIP_TOLERANCE
+    return np.where(ok, lon, np.nan), np.where(ok, lat, np.nan)
 
 
 def _position(row: Mapping[str, str], where: str) -> tuple[float, float, int | None]:
@@ -271,11 +302,16 @@ def _columns(points: list[list[object]]) -> Gcps:
 def read_gcps(path: Path, images: Iterable[str]) -> dict[str, Gcps]:
     """:func:`parse_gcps` of the CSV file ``path`` (UTF-8, a header row first)."""
     with path.open(newline="", encoding="utf-8-sig") as f:
-        reader = csv.DictReader(f)
-        try:
-            return parse_gcps(reader, images)
-        except csv.Error as exc:  # a NUL byte, an overlong field: the file is unusable
-            raise ValueError(f"GCP file, line {reader.line_num}: {exc}") from None
+        return gcps_from_csv(f, images)
+
+
+def gcps_from_csv(f: TextIO, images: Iterable[str]) -> dict[str, Gcps]:
+    """:func:`parse_gcps` of the CSV text in ``f`` (opened with ``newline=""``)."""
+    reader = csv.DictReader(f)
+    try:
+        return parse_gcps(reader, images)
+    except csv.Error as exc:  # a NUL byte, an overlong field: the file is unusable
+        raise ValueError(f"GCP file, line {reader.line_num}: {exc}") from None
 
 
 @dataclass(frozen=True, slots=True)

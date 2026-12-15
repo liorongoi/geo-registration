@@ -195,6 +195,36 @@ jobs:
         run: |
           python3 tools/check_image.py georeg-worker:ci --import torch --import cv2 --import rasterio
           python3 tools/check_image.py georeg-coordinator:ci
+      - name: Install Trivy (pinned binary, checksum verified; ADR 0004)
+        env:
+          TRIVY_VERSION: "0.77.0"
+          TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+        run: |
+          tar="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -sSfLo "$tar" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$tar"
+          echo "$TRIVY_SHA256  $tar" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin" && tar -xzf "$tar" -C "$HOME/.local/bin" trivy
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Today's date (the vulnerability database is fetched once a day)
+        id: day
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-${{ steps.day.outputs.day }}
+          restore-keys: trivy-db-
+      - name: Scan both images (high and critical with a fix available block)
+        run: |
+          status=0
+          for image in georeg-worker:ci georeg-coordinator:ci; do
+            trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+              --exit-code 1 --no-progress "$image" || status=1
+          done
+          exit "$status"
+      - name: Scan the Helm chart's settings, as an NGINX site renders it (high and critical block)
+        run: >
+          trivy config --severity HIGH,CRITICAL --exit-code 1
+          --helm-values deploy/helm/georeg/ci/ingress-values.yaml deploy/helm/georeg
 
   bench-smoke:
     name: Benchmark smoke run

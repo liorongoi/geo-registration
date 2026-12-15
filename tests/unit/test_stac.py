@@ -96,6 +96,37 @@ def test_cross_host_next_link_gets_no_credentials() -> None:
     assert "x-api-key" not in seen[1].headers
 
 
+@pytest.mark.parametrize(
+    ("page", "match"),
+    [  # found by fuzzing (tools/fuzz.py): every shape a page takes is the service's error
+        ({"features": {}}, "must be lists"),
+        ({"features": [], "links": [{"rel": "next"}]}, "no href"),
+        ({"features": [], "links": [{"rel": "next", "href": "?p=2", "method": "POST",
+                                     "body": 3}]}, "not an object"),
+        ({"features": [{"type": "Feature", "id": "a", "links": [3]}]}, "is malformed"),
+        ({"features": [{"type": "Feature", "id": "a", "assets": {"x": {}}}]}, "is malformed"),
+        ({"features": [7]}, "not a STAC item"),
+    ],
+)  # fmt: skip
+def test_malformed_pages_are_stac_errors(page: dict[str, Any], match: str) -> None:
+    with (
+        StacClient(ROOT, client=_pager([page], [])) as c,
+        pytest.raises(StacError, match=match),
+    ):
+        list(c.search(SearchQuery()))
+
+
+def test_next_links_that_never_repeat_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A relative next link grows the URL by a segment each page (found by fuzzing)."""
+    monkeypatch.setattr("georeg.connectors.stac.MAX_PAGES", 5)
+    page = {"features": [], "links": [{"rel": "next", "href": "x//page=3"}]}
+    with (
+        StacClient(ROOT, client=_pager([page] * 10, [])) as c,
+        pytest.raises(StacError, match="past 5 pages"),
+    ):
+        list(c.search(SearchQuery()))
+
+
 def test_detects_paging_loop() -> None:
     page = {"features": [], "links": [{"rel": "next", "href": f"{ROOT}/search?p=1"}]}
     with (

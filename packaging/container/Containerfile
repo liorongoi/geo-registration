@@ -65,8 +65,10 @@ RUN --mount=type=secret,id=ca,required=false \
 
 # ---------------------------------------------------------------- the runtime base
 FROM ${PYTHON_IMAGE} AS runtime
-# GDAL's wheels need expat from the system; nothing else comes from apt.
-RUN apt-get update && apt-get install -y --no-install-recommends libexpat1 \
+# GDAL's wheels need expat from the system; nothing else comes from apt. The upgrade takes
+# the base image's Debian security fixes that came out after it was built (Trivy, ADR 0004).
+RUN apt-get update && apt-get upgrade -y \
+ && apt-get install -y --no-install-recommends libexpat1 \
  && rm -rf /var/lib/apt/lists/*
 # Group 0 owns what a random user must write (OpenShift: any UID, GID 0); nothing is
 # world-writable. HOME and the caches are under /var/lib/georeg.
