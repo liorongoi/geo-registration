@@ -22,22 +22,31 @@ There is one coordinator per site, with standbys if you want them (ADR 0013).
 Each machine that processes images is a **worker**. A machine can be both: a coordinator
 that also processes (one workstation, a small site) runs its workers in the same service.
 
+How a worker reaches the queue depends on where the coordinator runs:
+
+- **OpenShift coordinator**: through the site's NGINX (or the chart's Route), with a
+  worker token. This is the only way in from outside the cluster.
+- **Windows coordinator**: through its database (`DSN`, with the coordinator's
+  `secrets\db.txt`). The MSI's coordinator does not serve workers through NGINX.
+
 | The machine                    | Install                                                    |
 |--------------------------------|------------------------------------------------------------|
 | The coordinator itself         | nothing more: the MSI's coordinator and `georeg serve --workers auto` run workers too |
-| A Windows machine              | the MSI, `ROLE=worker COORDINATOR=https://<georeg's host>` |
-| A Linux machine                | the `georeg-worker` container, `--coordinator https://<georeg's host>` |
+| A Windows machine              | the MSI with `ROLE=worker`, and `COORDINATOR=https://<georeg's host>` (OpenShift) or `DSN=georeg@<coordinator>:55433/postgres` (Windows coordinator) |
+| A Linux machine                | the `georeg-worker` container, with the same choice   |
 | OpenShift nodes                | nothing: the chart's GPU and CPU pools (`workers.gpu`, `workers.cpu`) |
 
-A worker outside the coordinator's machine needs:
+A worker that goes through NGINX needs:
 
 - **the coordinator's address**: the `https://` name users open georeg at, through the
   site's NGINX (which must pass gRPC for that name);
 - **its worker token**: an administrator issues one per machine, named for the machine
   (`POST /admin/worker-tokens`);
-- **the site's CA certificate**, if the machine does not trust it already;
-- **the shares** (`ROOTS`), or, where the machine cannot see them, a cache size
-  (`CACHEGB`): it then fetches its inputs from the coordinator.
+- **the site's CA certificate**, if the machine does not trust it already.
+
+Either way, a worker needs **the shares** (`ROOTS`). A machine that cannot see them
+gives a cache size (`CACHEGB`) instead and fetches its inputs from the coordinator
+(through NGINX only).
 
 ## 3. GPU or CPU?
 
