@@ -158,7 +158,9 @@ jobs:
           enable-cache: true
       - run: uv sync
       - name: Lint and render the chart for an NGINX site and an OpenShift Route site
-        run: uv run pytest -p no:randomly tests/unit/test_helm_chart.py
+        run: uv run pytest tests/unit/test_helm_chart.py
+        env:
+          GEOREG_CHART_TESTS: "1"
       - name: Check the rendered resources against Kubernetes' schemas
         run: |
           mkdir -p rendered

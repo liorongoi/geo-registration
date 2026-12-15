@@ -24,6 +24,9 @@ spec:
             matchLabels:
               kubernetes.io/metadata.name: {{ .Values.ingress.controllerNamespace }}
         {{- end }}
+        {{- with .Values.networkPolicy.extraFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       ports:
         - {port: 8000}
         - {port: 50051}

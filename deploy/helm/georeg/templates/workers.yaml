@@ -4,9 +4,6 @@
 {{- range $pool := list "gpu" "cpu" }}
 {{- $w := index $.Values.workers $pool }}
 {{- if $w.enabled }}
-{{- if and (not $.Values.roots) (not $.Values.workers.cacheGB) }}
-{{- fail "workers.cacheGB is required when there are no roots (the workers fetch inputs into a cache)" }}
-{{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -62,7 +59,7 @@ spec:
                 fieldRef: {fieldPath: metadata.name}
           args:
             - --coordinator
-            - {{ printf "https://%s" (ternary $.Values.route.grpcHost $.Values.host $.Values.route.enabled) | quote }}
+            - {{ $.Values.workers.coordinatorUrl | default (printf "https://%s" (ternary $.Values.route.grpcHost $.Values.host $.Values.route.enabled)) | quote }}
             - --token-file
             - /var/run/georeg/tokens/$(POD_NAME)
             - --name
@@ -73,7 +70,7 @@ spec:
             - --ca-file
             - /var/run/georeg/ca/ca.crt
             {{- end }}
-            {{- if $.Values.roots }}
+            {{- if not $.Values.workers.cacheGB }}
             {{- include "georeg.rootArgs" $ | trim | nindent 12 }}
             {{- else }}
             - --cache
@@ -95,7 +92,7 @@ spec:
             {{- if $.Values.tls.caSecretName }}
             - {name: ca, mountPath: /var/run/georeg/ca, readOnly: true}
             {{- end }}
-            {{- if $.Values.roots }}
+            {{- if not $.Values.workers.cacheGB }}
             {{- include "georeg.rootMounts" $ | trim | nindent 12 }}
             {{- else }}
             - {name: cache, mountPath: /var/cache/georeg}
@@ -112,7 +109,7 @@ spec:
             secretName: {{ . }}
             items: [{key: ca.crt, path: ca.crt}]
         {{- end }}
-        {{- if $.Values.roots }}
+        {{- if not $.Values.workers.cacheGB }}
         {{- include "georeg.rootVolumes" $ | trim | nindent 8 }}
         {{- else }}
         - name: cache

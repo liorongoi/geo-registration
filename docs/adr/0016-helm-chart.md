@@ -28,19 +28,22 @@ are ADR 0015's.
   coordinators through the site's NGINX with a token, as remote workers do, never with a
   database login. A GPU pod asks for `gpus` GPUs and runs a worker on each (ADR 0012).
 - **Storage**: each storage root is an existing claim (an NFS share's PersistentVolume),
-  mounted at `/mnt/NAME` in coordinators and workers alike. OpenShift's restricted policy
-  allows no NFS mount in a pod, so the chart takes claims only. With no roots, workers
-  fetch inputs into a size-limited cache (ADR 0011).
-- **Database**: by default a CloudNativePG `Cluster` of 3 (the plan's default, question 1),
+  mounted at `/mnt/NAME` in the coordinators, and in the workers too unless they fetch:
+  with `workers.cacheGB` set, workers mount no share and fetch inputs through the
+  coordinators into a size-limited cache (ADR 0011). OpenShift's restricted policy allows
+  no NFS mount in a pod, so the chart takes claims only.
+- **Database**: the queue's schema defaults to `georeg_jobs`, as the CLI's does, so an
+  existing database is found as it is. By default a CloudNativePG `Cluster` of 3 (the plan's default, question 1),
   with backups as volume snapshots when the site has a CSI snapshot class (no object
   storage); or an external PostgreSQL such as the Linux Patroni cluster (ADR 0013).
 - **NGINX Ingress**: one host; the web app with WebSockets, 24 h timeouts, no body-size
   limit and no request buffering; the workers' gRPC on the same host under
   `/georeg.WorkerQueue/` with `backend-protocol: GRPC`.
-- **Route fallback**: an edge Route for the web app with the certificate read from its
-  Secret (`externalCertificate`, OpenShift 4.16+, so the private key is never copied into
-  the Route), and a passthrough Route on its own host for gRPC, where the coordinators
-  serve TLS themselves.
+- **Route fallback**, where the site has no NGINX Ingress (exactly one of the two is on):
+  an edge Route for the web app with the certificate read from its Secret
+  (`externalCertificate`, OpenShift 4.16+, so the private key is never copied into the
+  Route), and a passthrough Route on its own host for gRPC, where the coordinators serve
+  TLS themselves with that host's certificate.
 - **Restricted policy**: no user or group ID set (OpenShift gives them), non-root,
   `RuntimeDefault` seccomp, no privilege escalation, all capabilities dropped, a read-only
   root filesystem with home, caches and `/tmp` on emptyDirs, only the volume types the
@@ -54,6 +57,8 @@ are ADR 0015's.
 
 - An administrator issues a worker token for each worker pod's name before scaling up
   (NOTES lists the names); KEDA's scaling (row 10) can only add pods whose tokens exist.
+- Each pod compiles its Numba kernels once at start (the cache is on an emptyDir, since
+  the image's filesystem is read-only); measured on the site's machines at the gate.
 - The chart has not run on a cluster here: install, upgrade, rollback and `helm test` on
   OpenShift Local are among the gate items only Lior's hardware can prove.
 

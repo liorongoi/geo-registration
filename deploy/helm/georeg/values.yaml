@@ -42,13 +42,15 @@ ingress:
   timeoutSeconds: 86400
   annotations: {}
 
-# OpenShift's Route, only where the site has no NGINX Ingress: one edge Route for the web
-# app and the API, and a passthrough Route for the workers' gRPC on its own host, where the
-# coordinator serves TLS itself with tls.secretName.
+# OpenShift's Route, only where the site has no NGINX Ingress (turn ingress.enabled off):
+# one edge Route for the web app and the API, and a passthrough Route for the workers' gRPC
+# on its own host, where the coordinator serves TLS itself.
 route:
   enabled: false
   # Required with the Route: the host remote workers reach the gRPC port by.
   grpcHost: ""
+  # Required with the Route: a kubernetes.io/tls Secret whose certificate names grpcHost.
+  grpcTlsSecretName: ""
 
 signIn:
   # Sign-in is required to listen beyond the pod. One or both:
@@ -78,7 +80,8 @@ coordinator:
   affinity: {}
 
 database:
-  schema: georeg
+  # The queue's schema, as `georeg serve --schema` (the same default).
+  schema: georeg_jobs
   # PostgreSQL inside the cluster, run by the CloudNativePG operator (installed beforehand,
   # from the air-gapped bundle): the plan's default (question 1).
   cloudnativepg:
@@ -104,8 +107,8 @@ database:
     # A Secret whose key password holds the user's password.
     passwordSecret: ""
 
-# Storage roots missions name files under (`--root NAME=FOLDER`), mounted the same in the
-# coordinators and the workers at /mnt/NAME. Each is an existing claim, as an NFS share's
+# Required: the storage roots missions name files under (`--root NAME=FOLDER`), mounted at
+# /mnt/NAME in the coordinators, and in the workers unless they fetch (workers.cacheGB). Each is an existing claim, as an NFS share's
 # PersistentVolume (ReadWriteMany); OpenShift's restricted policy allows no NFS mount in
 # the pod itself.
 #   - {name: inputs, claimName: georeg-inputs}
@@ -116,9 +119,13 @@ workers:
   # A Secret holding one worker token per worker pod, under the pod's name
   # (<release>-worker-gpu-0 ...): an administrator issues each (POST /admin/worker-tokens).
   tokensSecret: ""
-  # With no roots (no shared storage), workers fetch inputs from the coordinator into
-  # a cache this large, per pod (ADR 0011). Required then.
+  # 0: workers mount the roots as the coordinators do. More: workers that cannot mount the
+  # share fetch their inputs from the coordinators into a cache this large, per pod
+  # (ADR 0011).
   cacheGB: 0
+  # Empty: https://<host> (or https://<route.grpcHost>). Give one when the proxy is on
+  # another port, as https://georeg.site.example:8443.
+  coordinatorUrl: ""
   gpu:
     enabled: true
     replicas: 1
@@ -145,3 +152,6 @@ networkPolicy:
   # Only the NGINX controller reaches the coordinators' web port; workers reach it through
   # NGINX too.
   enabled: true
+  # More peers allowed in, as an NGINX controller on the host network:
+  #   - ipBlock: {cidr: 10.0.0.0/24}
+  extraFrom: []

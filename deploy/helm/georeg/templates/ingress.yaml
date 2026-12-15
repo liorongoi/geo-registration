@@ -13,9 +13,9 @@ metadata:
   labels:
     {{- include "georeg.labels" . | nindent 4 }}
   annotations:
-    {{- toYaml (merge (dict
+    {{- toYaml (merge (deepCopy .Values.ingress.annotations) (dict
       "nginx.ingress.kubernetes.io/proxy-request-buffering" "off"
-      "nginx.ingress.kubernetes.io/proxy-buffering" "off") $common .Values.ingress.annotations) | nindent 4 }}
+      "nginx.ingress.kubernetes.io/proxy-buffering" "off") $common) | nindent 4 }}
 spec:
   ingressClassName: {{ .Values.ingress.className }}
   tls:
@@ -40,9 +40,8 @@ metadata:
   labels:
     {{- include "georeg.labels" . | nindent 4 }}
   annotations:
-    {{- toYaml (merge (dict
-      "nginx.ingress.kubernetes.io/backend-protocol" "GRPC"
-      ) $common .Values.ingress.annotations) | nindent 4 }}
+    {{- toYaml (merge (deepCopy .Values.ingress.annotations) (dict
+      "nginx.ingress.kubernetes.io/backend-protocol" "GRPC") $common) | nindent 4 }}
 spec:
   ingressClassName: {{ .Values.ingress.className }}
   tls:

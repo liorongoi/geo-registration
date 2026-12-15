@@ -5,6 +5,7 @@ Rendered with ``helm template`` (skipped where Helm is not installed; CI's chart
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -17,7 +18,10 @@ import yaml
 CHART = Path(__file__).parents[2] / "deploy" / "helm" / "georeg"
 HELM = shutil.which("helm")
 
-pytestmark = pytest.mark.skipif(HELM is None, reason="helm is not installed")
+# CI's chart job sets GEOREG_CHART_TESTS=1, so there a missing Helm fails rather than skips.
+pytestmark = pytest.mark.skipif(
+    HELM is None and not os.environ.get("GEOREG_CHART_TESTS"), reason="helm is not installed"
+)
 
 #: The volume types OpenShift's restricted-v2 policy lets a pod use.
 RESTRICTED_VOLUMES = {"configMap", "downwardAPI", "emptyDir", "ephemeral",
@@ -131,11 +135,16 @@ def test_an_openshift_site_without_nginx_uses_routes_and_the_coordinators_own_tl
     assert grpc["spec"]["tls"] == {"termination": "passthrough"}
     serve = args(docs, "Deployment", "georeg-coordinator")
     assert serve[serve.index("--worker-tls-cert") + 1] == "/var/run/georeg/tls/tls.crt"
+    tls = next(v for v in kind(docs, "Deployment", "georeg-coordinator")["spec"]["template"][
+        "spec"]["volumes"] if v["name"] == "tls")  # fmt: skip
+    assert tls["secret"]["secretName"] == "georeg-workers-tls"  # the gRPC host's own
+    assert "inputs=/mnt/inputs" in serve  # the coordinators serve the files the workers fetch
     assert serve[serve.index("--dsn") + 1] == "georeg@pg.site.example:5432/georeg"
     assert not [d for d in docs if d["kind"] == "Cluster"]
     cpu = args(docs, "StatefulSet", "georeg-worker-cpu")
     assert cpu[cpu.index("--coordinator") + 1] == "https://georeg-workers.apps.site.example"
     assert cpu[cpu.index("--cache-gb") + 1] == "200"
+    assert "--root" not in cpu
     assert not [d for d in docs if d["kind"] == "StatefulSet" and "gpu" in d["metadata"]["name"]]
 
 
@@ -151,7 +160,10 @@ def test_an_openshift_site_without_nginx_uses_routes_and_the_coordinators_own_tl
         ),
         ("ingress-values.yaml", ["secretKeySecret="], "secretKeySecret is required"),
         ("ingress-values.yaml", ["workers.tokensSecret="], "workers.tokensSecret is required"),
-        ("route-values.yaml", ["workers.cacheGB=0"], "workers.cacheGB is required"),
+        ("route-values.yaml", ["roots=null"], "roots is required"),
+        ("route-values.yaml", ["route.grpcTlsSecretName="], "route.grpcTlsSecretName"),
+        ("route-values.yaml", ["ingress.enabled=true"], "turn on one of"),
+        ("ingress-values.yaml", ["trustedProxies[0]=proxy.site.example"], "not an address"),
         ("route-values.yaml", ["database.external.host="], "database.external.host"),
         ("route-values.yaml", ["route.grpcHost="], "route.grpcHost is required"),
     ],
@@ -168,3 +180,18 @@ def test_the_chart_lints_strictly() -> None:
         command = [HELM, "lint", str(CHART), "--strict", "-f", str(CHART / "ci" / site)]
         done = subprocess.run(command, capture_output=True, text=True, check=False)  # noqa: S603
         assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_a_sites_own_annotations_win_and_a_proxy_on_another_port_is_reached() -> None:
+    docs = render(
+        "ingress-values.yaml",
+        "ingress.annotations.nginx\\.ingress\\.kubernetes\\.io/proxy-body-size=10g",
+        "workers.coordinatorUrl=https://georeg.site.example:8443",
+    )
+    for name in ("georeg-web", "georeg-grpc"):
+        notes = kind(docs, "Ingress", name)["metadata"]["annotations"]
+        assert notes["nginx.ingress.kubernetes.io/proxy-body-size"] == "10g"
+    cpu = args(docs, "StatefulSet", "georeg-worker-cpu")
+    assert cpu[cpu.index("--coordinator") + 1] == "https://georeg.site.example:8443"
+    serve = args(docs, "Deployment", "georeg-coordinator")
+    assert serve[serve.index("--schema") + 1] == "georeg_jobs"  # the CLI's own default

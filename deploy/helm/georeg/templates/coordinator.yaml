@@ -4,6 +4,17 @@
 {{- if not .Values.trustedProxies }}
 {{- fail "trustedProxies is required: the addresses the proxy in front connects from" }}
 {{- end }}
+{{- range .Values.trustedProxies }}
+{{- if not (regexMatch "^[0-9A-Fa-f.:]+(/[0-9]{1,3})?$" (toString .)) }}
+{{- fail (printf "trustedProxies: %q is not an address or network (10.128.0.0/14)" (toString .)) }}
+{{- end }}
+{{- end }}
+{{- if eq .Values.ingress.enabled .Values.route.enabled }}
+{{- fail "turn on one of ingress.enabled (NGINX) and route.enabled (OpenShift Route)" }}
+{{- end }}
+{{- if not .Values.roots }}
+{{- fail "roots is required: the storage roots missions name files under" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -137,7 +148,7 @@ spec:
         {{- if .Values.route.enabled }}
         - name: tls
           secret:
-            secretName: {{ required "tls.secretName is required" .Values.tls.secretName }}
+            secretName: {{ required "route.grpcTlsSecretName is required with the Route" .Values.route.grpcTlsSecretName }}
             defaultMode: 0444
         {{- end }}
         {{- include "georeg.rootVolumes" . | trim | nindent 8 }}
