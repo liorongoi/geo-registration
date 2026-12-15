@@ -34,7 +34,6 @@ import sqlite3
 import threading
 import time
 import uuid
-import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -43,7 +42,8 @@ from typing import Final, Protocol
 
 from georeg.jobs.orchestrator import JobError
 from georeg.jobs.storage import ROOT_NAME, StorageError, StorageRoots, normalize, split
-from georeg.jobs.transfer import FileInfo, under
+from georeg.jobs.transfer import MAX_VRT_DEPTH, FileInfo, under, vrt_sources
+from georeg.qa.report import atomic_write
 
 log = logging.getLogger(__name__)
 
@@ -54,8 +54,6 @@ NAMED_COMPANION: Final = 64 * 1024 * 1024
 SMALL_COMPANION: Final = 1024 * 1024
 #: The most of those other files fetched with one input.
 MAX_COMPANIONS: Final = 64
-#: How deep VRTs naming VRTs are followed.
-MAX_VRT_DEPTH: Final = 4
 
 
 class FileSource(Protocol):
@@ -79,16 +77,14 @@ def _fetch_to(source: FileSource, job_id: str, info: FileInfo, dest: Path) -> No
     """Fetch ``info``'s file to ``dest`` whole (through a temporary file beside it), with
     the coordinator's time."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    part = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:8]}.part")
-    try:
+
+    def fetch(part: Path) -> None:
         source.fetch(job_id, info.path, part)
         if (got := part.stat().st_size) != info.size:
             raise OSError(f"{info.path} changed while fetched ({got} of {info.size} bytes)")
         os.utime(part, ns=(info.mtime_ns, info.mtime_ns))
-        os.replace(part, dest)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            part.unlink()
+
+    atomic_write(dest, fetch)
 
 
 class FileCache:
@@ -104,6 +100,10 @@ class FileCache:
         self.base.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(folder / "index.sqlite3", check_same_thread=False,
                                    isolation_level=None)  # fmt: skip
+        # A use noted on every cache hit: no wait for the disk (the index is checked
+        # against the files on start).
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=OFF")
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, "
             "mtime_ns INTEGER NOT NULL, used REAL NOT NULL)"
@@ -144,7 +144,10 @@ class FileCache:
     def size(self) -> int:
         """The bytes the cache holds."""
         with self._lock:
-            return int(self._db.execute("SELECT COALESCE(SUM(size), 0) FROM files").fetchone()[0])
+            return self._total()
+
+    def _total(self) -> int:
+        return int(self._db.execute("SELECT COALESCE(SUM(size), 0) FROM files").fetchone()[0])
 
     def get(self, info: FileInfo, fetch: Callable[[Path], None]) -> Path:
         """The cached copy of ``info``'s file, fetched with ``fetch`` (to a path it is given)
@@ -181,19 +184,17 @@ class FileCache:
     def _make_room(self, size: int) -> None:
         """Evict the least recently used files not in use until ``size`` more bytes fit."""
         with self._lock:
-            total = int(self._db.execute("SELECT COALESCE(SUM(size), 0) FROM files").fetchone()[0])
-            if total + size <= self.limit:
-                return
-            rows = self._db.execute("SELECT path, size FROM files ORDER BY used").fetchall()
-            for stored, n in rows:
+            total = self._total()
+            for stored, n in self._db.execute("SELECT path, size FROM files ORDER BY used"):
                 if total + size <= self.limit:
                     return
-                if stored in self._pins:
-                    continue
-                with contextlib.suppress(FileNotFoundError):
-                    self.path(stored).unlink()
-                self._db.execute("DELETE FROM files WHERE path = ?", (stored,))
-                total -= n
+                if stored not in self._pins:
+                    with contextlib.suppress(FileNotFoundError):
+                        self.path(stored).unlink()
+                    self._db.execute("DELETE FROM files WHERE path = ?", (stored,))
+                    total -= n
+            if total + size <= self.limit:
+                return
         log.warning("the file cache holds %d MiB in use by running tasks, past its limit of "
                     "%d MiB", (total + size) >> 20, self.limit >> 20)  # fmt: skip
 
@@ -252,6 +253,8 @@ class FetchedRoots(StorageRoots):
         if under(stored, task.folder):
             rel = stored[len(task.folder) + 1 :]
             return task.private.joinpath(*rel.split("/")) if rel else task.private
+        if under(task.folder, stored):  # a folder above the job's: nothing there is sent back
+            raise StorageError(f"{stored} holds other jobs' folders: resolve {task.folder}")
         self._input(task, stored, companions=True)
         return self.cache.path(stored)
 
@@ -283,15 +286,17 @@ class FetchedRoots(StorageRoots):
                     except (OSError, JobError) as exc:  # not the file asked for: it runs on
                         log.warning("%s, beside %s, not fetched: %s", s.path, stored, exc)
         if stored.lower().endswith(".vrt") and depth < MAX_VRT_DEPTH:
-            for ref in _vrt_sources(self.cache.path(stored), stored):
+            for ref in vrt_sources(self.cache.path(stored), stored):
                 self._input(task, ref, companions=False, depth=depth + 1)
 
     def exists(self, stored: str) -> bool:
         stored = normalize(stored)
         task = self._task()
-        if task is not None and under(stored, task.folder) and self.resolve(stored).exists():
+        if task is None:
+            raise StorageError(f"{stored}: files are known here only while a task runs")
+        if under(stored, task.folder) and self.resolve(stored).exists():
             return True  # this task's, perhaps not yet sent
-        return task is not None and self.source.stat(task.job_id, stored) is not None
+        return self.source.stat(task.job_id, stored) is not None
 
     def send(self, path: Path) -> None:
         """Send the task's file ``path`` back now (other machines see it), not after."""
@@ -359,34 +364,6 @@ def _companions(stored: str, siblings: Sequence[FileInfo]) -> list[FileInfo]:
         elif s.size <= SMALL_COMPANION and len(other) < MAX_COMPANIONS:
             other.append(s)
     return named + other
-
-
-def _vrt_sources(vrt: Path, stored: str) -> list[str]:
-    """The files a VRT names relative to itself, as stored paths (one that leaves its
-    root, or names an absolute path, is left out: GDAL then says it is missing)."""
-    try:
-        tree = ET.parse(vrt)  # noqa: S314 (a site's own VRT, from its own share)
-    except (ET.ParseError, OSError):
-        return []
-    root, rel = split(stored)
-    parent = rel.rpartition("/")[0]
-    out = []
-    for el in tree.iter("SourceFilename"):
-        if el.get("relativeToVRT") != "1" or not el.text:
-            continue
-        joined = f"{parent}/{el.text.strip()}" if parent else el.text.strip()
-        parts: list[str] = []
-        for part in joined.replace("\\", "/").split("/"):
-            if part == "..":
-                if not parts:
-                    break
-                parts.pop()
-            elif part not in ("", "."):
-                parts.append(part)
-        else:
-            with contextlib.suppress(StorageError):
-                out.append(normalize(f"{root}:{'/'.join(parts)}"))
-    return out
 
 
 __all__ = ["FetchedRoots", "FileCache", "FileSource"]

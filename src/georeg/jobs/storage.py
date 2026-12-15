@@ -61,6 +61,18 @@ def split(stored: str) -> tuple[str, str]:
     return root, "/".join(_parts(rel))
 
 
+def parent(stored: str) -> tuple[str, str]:
+    """``stored``'s root and the folder that holds it under the root (empty at the top)."""
+    root, rel = split(stored)
+    return root, rel.rpartition("/")[0]
+
+
+def join(root: str, folder: str, name: str) -> str:
+    """The stored path of ``name`` in ``folder`` of ``root`` (``folder`` empty at the top),
+    checked."""
+    return normalize(f"{root}:{folder}/{name}" if folder else f"{root}:{name}")
+
+
 def normalize(stored: str) -> str:
     """The one stored form of ``stored`` (forward slashes), checked."""
     root, rel = split(stored)

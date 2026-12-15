@@ -248,20 +248,21 @@ class MissionTasks:
         self._lock = threading.Lock()
 
     def handlers(self) -> dict[str, Handler]:
-        return {kind: _input_errors_final(self._in_job(h))
+        return {kind: _input_errors_final(self._in_job(h, reads=kind != MATCH))
                 for kind, h in ((MATCH, self.match), (REGISTER, self.register),
                                 (ADJUST, self.adjust), (EXPORT, self.export))}  # fmt: skip
 
-    def _in_job(self, handler: Handler) -> Handler:
+    def _in_job(self, handler: Handler, *, reads: bool = True) -> Handler:
         """``handler``, run in its job's folder as the roots give it (on a machine with no
-        shared storage, a copy of the files of the job the task reads, sent back after)."""
+        shared storage, a copy of the files of the job the task reads, sent back after; a
+        tile batch reads none, it only writes its tie points)."""
 
         @functools.wraps(handler)
         def run(ctx: TaskContext) -> None:
             lease = ctx.lease
             m = self.mission(lease.job_id)
             with self.roots.task(lease.job_id, f"{m.output}/{lease.job_id}",
-                                 _reads(m, lease.image)):  # fmt: skip
+                                 _reads(m, lease.image) if reads else ()):  # fmt: skip
                 handler(ctx)
 
         return run

@@ -299,6 +299,8 @@ def test_an_input_comes_with_its_companions_and_a_vrt_with_its_sources(
         assert fetched.store(scene) == "inputs:big/scene.ntf"
         out = fetched.resolve(f"outputs:runs/{job_id}/eo/x.txt")
         assert fetched.store(out) == f"outputs:runs/{job_id}/eo/x.txt"
+        with pytest.raises(StorageError, match="other jobs' folders"):
+            fetched.resolve("outputs:runs")
     assert fetched.names == ("inputs",)
     with pytest.raises(StorageError):
         fetched.folder("Bad")
@@ -381,6 +383,7 @@ def test_a_file_sent_at_once_is_seen_by_another_task_and_not_sent_again(
             one.send(qa)
             assert two.exists(f"{job}/eo/eo_qa.json")
     assert uploads == [f"{job}/eo/eo_qa.json"]  # once
-    assert not one.exists(f"{job}/eo/eo_qa.json")  # outside a task: nothing is known
+    with pytest.raises(StorageError, match="only while a task runs"):
+        one.exists(f"{job}/eo/eo_qa.json")
     with pytest.raises(StorageError, match="no file of a running task"):
         one.send(qa)

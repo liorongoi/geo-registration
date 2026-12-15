@@ -24,9 +24,9 @@ What the token allows, checked on every call:
   API and its users;
 * **its job's files only**, for a worker with no shared storage (:mod:`georeg.jobs.cache`):
   it writes, removes and lists only inside its job's folder, ``<mission output>/<job id>/``,
-  and reads there or the mission's inputs: the files it names, the files beside them, and
-  under a VRT's folder what the VRT may name. Never another job's outputs, and never where a
-  link leads out of its root. The coordinator serves files only when it has storage roots.
+  and reads there or the mission's inputs: the files it names, the files a VRT of them
+  names, and the files beside those. Never another job's outputs, and never where a link
+  leads out of its root. The coordinator serves files only when it has storage roots.
 
 A worker's audit entries (task failures, questions asked, data read in restricted mode)
 are sent to the coordinator's log through the same service, as ``worker/<resource>``.
@@ -36,13 +36,13 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import json
 import logging
 import os
 import re
 import ssl
 import threading
-from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent import futures
 from dataclasses import dataclass
@@ -74,7 +74,7 @@ from georeg.jobs.orchestrator import (
     Orchestrator,
     UnknownJobError,
 )
-from georeg.jobs.storage import StorageRoots, normalize, split
+from georeg.jobs.storage import StorageRoots, normalize, parent
 from georeg.jobs.transfer import FileInfo, under
 
 log = logging.getLogger(__name__)
@@ -96,8 +96,8 @@ _KIND: Final = "georeg-error"
 #: The header of a file's upload (its lease and stored path, JSON): binary metadata, as a
 #: stored path may hold any letter.
 _FILE: Final = "georeg-file-bin"
-#: How many jobs' folders the service remembers (read from their payloads).
-_JOB_FOLDERS: Final = 256
+#: How many jobs' areas the service remembers (read from their payloads).
+_JOB_AREAS: Final = 256
 _ACTOR = re.compile(r"worker/(gpu|cpu)")
 
 
@@ -189,8 +189,7 @@ class WorkerService:
         self.queue, self._check, self.audit = queue, check, audit
         self.nodes = nodes or MemoryNodeStore()
         self.roots = roots
-        self._areas: OrderedDict[str, _JobArea] = OrderedDict()
-        self._lock = threading.Lock()
+        self._area = functools.lru_cache(maxsize=_JOB_AREAS)(self._load_area)
 
     # Each method takes the request's JSON object and the caller's machine.
 
@@ -281,26 +280,22 @@ class WorkerService:
 
     # ------------------------------------------------------------------------- files
 
-    def _area(self, job_id: str) -> _JobArea:
-        """What a mission job's tasks may read and write (read from its payload once)."""
-        with self._lock:
-            if (found := self._areas.get(job_id)) is not None:
-                self._areas.move_to_end(job_id)
-                return found
+    def _load_area(self, job_id: str) -> _JobArea:
+        """What a mission job's tasks may read and write, from its payload (kept for the
+        most recent jobs: ``self._area``)."""
         from georeg.jobs.mission import Mission  # noqa: PLC0415 (pydantic, on first use)
 
+        assert self.roots is not None  # noqa: S101 (checked by _file)
         try:
             m = Mission.model_validate_json(self.queue.payload(job_id))
         except ValueError:
             raise _RefusedError(
                 grpc.StatusCode.FAILED_PRECONDITION, "denied", f"job {job_id} has no files"
             ) from None
-        found = _JobArea.of(f"{normalize(m.output)}/{job_id}", m.inputs())
-        with self._lock:
-            self._areas[job_id] = found
-            while len(self._areas) > _JOB_FOLDERS:
-                self._areas.popitem(last=False)
-        return found
+        inputs = [normalize(i) for i in m.inputs()]
+        named = [src for i in inputs if i.lower().endswith(".vrt")
+                 for src in transfer.vrt_closure(self.roots, i)]  # fmt: skip
+        return _JobArea.of(f"{normalize(m.output)}/{job_id}", [*inputs, *named])
 
     def _file(
         self, machine: str, r: Mapping[str, Any], *, write: bool = False
@@ -343,13 +338,13 @@ class WorkerService:
         return None
 
     def _read(self, request: Any, context: Context) -> Iterator[bytes]:
-        """A file's bytes from ``offset``, in chunks."""
+        """A file's bytes, in chunks."""
         machine = self._machine(context)
         with self._errors(context, "read"):
             if not isinstance(request, dict):
                 raise _MalformedError("a request is a JSON object")
             roots, stored, _ = self._file(machine, request)
-            yield from transfer.read(roots, stored, int(request.get("offset", 0)))
+            yield from transfer.read(roots, stored)
 
     def _write(self, chunks: Iterator[bytes], context: Context) -> object:
         """A file written whole from the chunks sent; its facts as written."""
@@ -448,34 +443,23 @@ def _not_theirs(machine: str, worker: str) -> _RefusedError:
 @dataclass(frozen=True)
 class _JobArea:
     """What a mission job's tasks may touch: its own ``folder``; and read its input
-    ``files``, the files in their ``folders`` (a sidecar, metadata, a licence), and, under a
-    VRT's folder at any depth (``trees``), the files the VRT may name relative to itself."""
+    ``files`` (with the files its VRTs name) and the files in their ``folders`` (a sidecar,
+    metadata, a licence)."""
 
     folder: str
     files: frozenset[str]
-    folders: frozenset[str]
-    trees: tuple[str, ...]
+    folders: frozenset[tuple[str, str]]
 
     @classmethod
     def of(cls, folder: str, inputs: Iterable[str]) -> _JobArea:
-        files = frozenset(normalize(i) for i in inputs)
-        trees = tuple(sorted({_parent(f) for f in files if f.lower().endswith(".vrt")}))
-        return cls(folder, files, frozenset(_parent(f) for f in files), trees)
+        files = frozenset(inputs)
+        return cls(folder, files, frozenset(parent(f) for f in files))
 
     def readable(self, stored: str) -> bool:
-        return (under(stored, self.folder) or stored in self.files
-                or _parent(stored) in self.folders
-                or any(stored.startswith(t) for t in self.trees))  # fmt: skip
+        return under(stored, self.folder) or stored in self.files or parent(stored) in self.folders
 
     def writable(self, stored: str) -> bool:
         return under(stored, self.folder) and stored != self.folder
-
-
-def _parent(stored: str) -> str:
-    """``stored``'s folder, as a prefix of the paths in it (``root:a/`` or ``root:``)."""
-    root, rel = split(stored)
-    parent = rel.rpartition("/")[0]
-    return f"{root}:{parent}/" if parent else f"{root}:"
 
 
 def _owns(machine: str, worker: str) -> bool:
@@ -692,7 +676,7 @@ class RemoteQueue:
     def fetch(self, job_id: str, path: str, dest: Path) -> None:
         """Write the file ``path`` to ``dest`` (no time limit: a file may be large; a
         coordinator gone is found by the connection's keepalive)."""
-        request = {"lease": self._for_job(job_id), "path": path, "offset": 0}
+        request = {"lease": self._for_job(job_id), "path": path}
         try:
             with dest.open("wb") as f:
                 for chunk in self._read(request, metadata=self._auth):

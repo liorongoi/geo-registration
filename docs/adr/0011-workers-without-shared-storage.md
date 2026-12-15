@@ -18,7 +18,7 @@ token (Phase 5 PR 1).
   temporary file and renamed). Every call carries a lease of a task the machine holds now.
 - **What a job may touch.** A worker writes, removes and lists only inside its job's
   folder, `<mission output>/<job id>/`, and reads there or the mission's inputs: the files
-  the mission names, the files in their folders, and under a VRT's folder at any depth.
+  the mission names and those its VRTs name (to a depth of 4), and the files beside them.
   Another job's outputs are refused. Stored paths are checked as everywhere (none leaves
   its root), and where a link leads too, as the MCP reads are. A coordinator started
   without `--root` serves no files.
@@ -34,8 +34,8 @@ token (Phase 5 PR 1).
   relative to itself. A companion that cannot be fetched is logged and left out.
 - **The job's folder.** Each task runs in a folder of its own that stands for the job's
   folder. Before the handler runs, the files of the job it reads are fetched into it (the
-  handler names them: its own work folder, or every image's in a joint mission; its output
-  folder; the QA JSON of its image's other areas). After it succeeds, the files it wrote or
+  handler names them: its own work folder, or every image's in a joint mission, and its
+  output folder; a tile batch reads none). After it succeeds, the files it wrote or
   changed are uploaded and those it removed are removed at the coordinator. A failed task
   sends nothing back, as a failed task's files on the share would be retried over. Tasks on
   one machine never see each other's half-written files. A file other machines must see at

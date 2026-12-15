@@ -11,18 +11,27 @@ from __future__ import annotations
 
 import contextlib
 import os
-import tempfile
+import posixpath
+import re
+import stat as stat_mode
+import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
+from georeg.coordinator.browse import inside
+from georeg.jobs.storage import StorageError, StorageRoots, join, normalize, parent, split
+from georeg.qa.report import atomic_write
 
 #: The bytes of one message of a file's transfer.
 CHUNK: Final = 1024 * 1024
 #: The most files a listing returns: a job folder holds a few per image.
 MAX_LISTED: Final = 100_000
+#: How deep VRTs naming VRTs are followed.
+MAX_VRT_DEPTH: Final = 4
+#: A file being written through :func:`georeg.qa.report.atomic_write`: not listed.
+_WRITING: Final = re.compile(r".*\.[0-9a-f]{12}\.tmp")
 
 
 @dataclass(frozen=True)
@@ -54,11 +63,10 @@ def under(stored: str, folder: str) -> bool:
 
 def _contained(roots: StorageRoots, stored: str, path: Path) -> bool:
     """Whether ``path`` (``stored``'s, or a folder of it) stays in its root where its links
-    lead, as the MCP reads check (:mod:`georeg.coordinator.mcp_jobs`)."""
+    lead (:func:`georeg.coordinator.browse.inside`)."""
     try:
-        base = roots.folder(split(stored)[0]).resolve()
-        return path.resolve(strict=True).is_relative_to(base)
-    except (OSError, RuntimeError):  # missing, or a link loop
+        return inside(path, roots.folder(split(stored)[0]).resolve())
+    except OSError:
         return False
 
 
@@ -68,7 +76,7 @@ def _info(roots: StorageRoots, stored: str, path: Path) -> FileInfo | None:
         st = path.stat()
     except OSError:
         return None
-    if not path.is_file() or not _contained(roots, stored, path):
+    if not stat_mode.S_ISREG(st.st_mode) or not _contained(roots, stored, path):
         return None
     return FileInfo(stored, st.st_size, st.st_mtime_ns)
 
@@ -92,6 +100,8 @@ def listing(roots: StorageRoots, folder: str) -> list[FileInfo]:
         rel = Path(dirpath).relative_to(base).as_posix()
         prefix = folder if rel == "." else f"{folder}/{rel}"
         for name in sorted(filenames):
+            if _WRITING.fullmatch(name):
+                continue  # half written: whole once renamed
             try:
                 stored = normalize(f"{prefix}/{name}")
             except StorageError:
@@ -105,14 +115,13 @@ def listing(roots: StorageRoots, folder: str) -> list[FileInfo]:
 
 def siblings(roots: StorageRoots, stored: str) -> list[FileInfo]:
     """The files beside ``stored``, in its folder only."""
-    root, rel = split(stored)
-    parent = rel.rpartition("/")[0]
-    base = roots.resolve(f"{root}:{parent}") if parent else roots.folder(root)
+    root, folder = parent(stored)
+    base = roots.resolve(f"{root}:{folder}") if folder else roots.folder(root)
     out = []
     with contextlib.suppress(OSError):
         for p in sorted(base.iterdir())[:MAX_LISTED]:
             try:
-                name = normalize(f"{root}:{parent + '/' if parent else ''}{p.name}")
+                name = join(root, folder, p.name)
             except StorageError:
                 continue
             if (info := _info(roots, name, p)) is not None:
@@ -120,16 +129,13 @@ def siblings(roots: StorageRoots, stored: str) -> list[FileInfo]:
     return out
 
 
-def read(roots: StorageRoots, stored: str, offset: int = 0) -> Iterator[bytes]:
-    """The bytes of the file ``stored`` from ``offset``, in chunks of :data:`CHUNK`."""
+def read(roots: StorageRoots, stored: str) -> Iterator[bytes]:
+    """The bytes of the file ``stored``, in chunks of :data:`CHUNK`."""
     stored = normalize(stored)
     path = roots.resolve(stored)
-    if offset < 0:
-        raise ValueError("a read starts at byte 0 or later")
     if _info(roots, stored, path) is None:
         raise FileNotFoundError(f"no file {stored}")
     with path.open("rb") as f:
-        f.seek(offset)
         while chunk := f.read(CHUNK):
             yield chunk
 
@@ -143,16 +149,13 @@ def write(roots: StorageRoots, stored: str, chunks: Iterable[bytes]) -> FileInfo
     path.parent.mkdir(parents=True, exist_ok=True)
     if not _contained(roots, stored, path.parent):
         raise StorageError(f"{stored}: its folder leads outside its root")
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".part")
-    try:
-        with os.fdopen(fd, "wb") as f:
+
+    def write_chunks(tmp: Path) -> None:
+        with tmp.open("wb") as f:
             for chunk in chunks:
                 f.write(chunk)
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+
+    atomic_write(path, write_chunks)
     info = _info(roots, stored, path)
     if info is None:  # pragma: no cover - removed in between by someone else
         raise FileNotFoundError(stored)
@@ -178,3 +181,41 @@ def remove(roots: StorageRoots, stored: str, keep: str) -> None:
         except OSError:
             break  # not empty, or gone
         parent = parent.parent
+
+
+def vrt_sources(vrt: Path, stored: str) -> list[str]:
+    """The files the VRT ``stored`` (read from ``vrt``) names relative to itself, as stored
+    paths (one that leaves its root, or an absolute path, is left out: GDAL then says it is
+    missing)."""
+    try:
+        tree = ET.parse(vrt)  # noqa: S314 (a site's own VRT, from its own share)
+    except (ET.ParseError, OSError):
+        return []
+    root, folder = parent(stored)
+    out = []
+    for el in tree.iter("SourceFilename"):
+        if el.get("relativeToVRT") != "1" or not el.text:
+            continue
+        rel = posixpath.normpath(posixpath.join(folder, el.text.strip().replace("\\", "/")))
+        if rel.startswith(("../", "/")) or rel in ("..", "."):
+            continue
+        with contextlib.suppress(StorageError):
+            out.append(normalize(f"{root}:{rel}"))
+    return out
+
+
+def vrt_closure(roots: StorageRoots, stored: str) -> list[str]:
+    """Every file the VRT ``stored`` names, and those its VRTs name, to
+    :data:`MAX_VRT_DEPTH`."""
+    out: list[str] = []
+    level = [stored]
+    for _ in range(MAX_VRT_DEPTH):
+        nxt = []
+        for v in level:
+            for src in vrt_sources(roots.resolve(v), v):
+                if src not in out:
+                    out.append(src)
+                    if src.lower().endswith(".vrt"):
+                        nxt.append(src)
+        level = nxt
+    return out
