@@ -1631,7 +1631,17 @@ def _setup_windows_parser(sub: Any) -> None:
     sp.add_argument("--checks", default="",
                     help="warn: install even when the install checks fail (default: "
                          "stop)")  # fmt: skip
+    sp.add_argument("--av-exclusions", default="",
+                    help="1: add the recommended Microsoft Defender exclusions; 0: remove "
+                         "them; nothing: leave Defender as it is")  # fmt: skip
     sp.set_defaults(fn=cmd_setup_windows)
+    av = sub.add_parser("defender-exclusions", help="the Windows MSI's uninstall step: "
+                        "remove the Defender exclusions it added")  # fmt: skip
+    av.add_argument("--remove", action="store_true", required=True,
+                    help="remove them (the only step: setup-windows adds them)")  # fmt: skip
+    av.add_argument("--home", type=Path, required=True, help="the install folder")
+    av.add_argument("--data", type=Path, required=True, help="the data folder (ProgramData)")
+    av.set_defaults(fn=cmd_defender_exclusions)
 
 
 def cmd_setup_windows(args: argparse.Namespace) -> int:
@@ -1650,6 +1660,9 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
     def path(text: str) -> Path | None:
         return Path(text.strip()) if text.strip() else None
 
+    av = args.av_exclusions.strip()  # "none" is no choice here: 0 says remove
+    if av not in ("", "0", "1"):
+        raise ValueError(f"AVEXCLUSIONS is 1 (add) or 0 (remove), got {av!r}")
     options = Options(role=args.role, account=args.account.strip() or DEFAULT_ACCOUNT,
                       port=args.port, pg_port=args.pg_port, roots=listed(args.roots),
                       dsn=one(args.dsn), basemap=not args.no_basemap,
@@ -1660,7 +1673,8 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
                       token_source=path(args.token_source),
                       ca_source=FORGET if args.ca_source.strip().lower() == FORGET
                       else path(args.ca_source),
-                      cache_gb=float(gb) if (gb := one(args.cache_gb)) else None)  # fmt: skip
+                      cache_gb=float(gb) if (gb := one(args.cache_gb)) else None,
+                      defender={"": None, "1": True, "0": False}[av])  # fmt: skip
     checks = one(args.checks).lower() or "stop"
     if checks not in ("stop", "warn"):
         raise ValueError(f"CHECKS is warn (install even when a check fails), got {checks!r}")
@@ -1678,6 +1692,12 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
     # Kept once the data folder is closed (setup), for the administrator to read again.
     (layout.logs / "install-check.txt").write_text(summary(found) + "\n", encoding="utf-8")
     return 0
+
+
+def cmd_defender_exclusions(args: argparse.Namespace) -> int:
+    from georeg.deploy.windows import Layout, defender_or_warn  # noqa: PLC0415
+
+    return 0 if defender_or_warn(Layout(args.home, args.data), None, add=False) else 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
