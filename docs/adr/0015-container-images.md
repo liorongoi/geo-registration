@@ -49,4 +49,7 @@ in CI on every PR. Sites are air-gapped: an image must download nothing when it 
 
 - Is a separate, smaller CPU-only worker image (PyTorch CPU wheels, a second lock) worth
   its upkeep for the CPU node pool?
-- The registry and tag naming a site uses for the mirrored images.
+
+Settled: each site's deploy pipeline sets the registry and tag (Lior, 15 Dec): the
+chart's `image.registry` is required, `image.tag` defaults to the chart's appVersion
+(`deploy/argocd/README.md`).

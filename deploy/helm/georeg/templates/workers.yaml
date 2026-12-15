@@ -1,6 +1,14 @@
 {{- /* One StatefulSet per pool: a worker's pod name is its machine name, which its token
      names (ADR 0016). Workers reach the coordinators through the site's NGINX, as remote
      workers do, with a token and no database login. */ -}}
+{{- if .Values.kueue.enabled }}
+{{- if not .Values.kueue.queueName }}
+{{- fail "kueue.queueName is required with Kueue: the LocalQueue in this namespace that admits the worker pools" }}
+{{- end }}
+{{- if .Values.autoscaling.enabled }}
+{{- fail "Kueue and autoscaling together: Kueue does not support scaling a StatefulSet it admits (ADR 0018); turn one off" }}
+{{- end }}
+{{- end }}
 {{- range $pool := list "gpu" "cpu" }}
 {{- $w := index $.Values.workers $pool }}
 {{- if $w.enabled }}
@@ -28,6 +36,9 @@ metadata:
     {{- include "georeg.labels" $ | nindent 4 }}
     app.kubernetes.io/component: worker
     georeg.io/pool: {{ $pool }}
+    {{- if $.Values.kueue.enabled }}
+    kueue.x-k8s.io/queue-name: {{ $.Values.kueue.queueName | quote }}
+    {{- end }}
 spec:
   serviceName: {{ $.Release.Name }}-worker-{{ $pool }}
   {{- if not $.Values.autoscaling.enabled }}

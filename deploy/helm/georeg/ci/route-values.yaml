@@ -1,5 +1,6 @@
 # An OpenShift site with no NGINX Ingress, an external database, and workers that cannot
 # mount the share (they fetch through the coordinators), scaled by KEDA on the queue.
+image: {registry: registry.site.example:5000/georeg}
 host: georeg.apps.site.example
 tls: {secretName: georeg-tls}
 expose: route

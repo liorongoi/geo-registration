@@ -1,6 +1,6 @@
 # 18. OpenShift: workers scaled on the queue, and Windows workers through NGINX
 
-Date: 2026-12-15 · Status: proposed (Kueue's part waits on Lior)
+Date: 2026-12-15 · Status: accepted (Kueue optional, Lior, 15 Dec)
 
 ## Context
 
@@ -66,7 +66,11 @@ random names, so a pod could no longer hold a token of its own.
   - This is how a Windows VM joins an OpenShift site, whose NGINX or Route serves the
     workers' gRPC (ADR 0016). `DSN` stays for sites where the coordinator's database is
     reachable.
-- **Job order stays in georeg until Lior decides.** No Kueue objects are added yet.
+- **Job order stays in georeg; Kueue is optional** (Lior, 15 Dec). Where the cluster
+  already runs Kueue, `kueue.enabled` with `kueue.queueName` labels the worker
+  StatefulSets for that LocalQueue, so Kueue admits each pool within the cluster's quota.
+  Kueue cannot scale a StatefulSet it admits, so the chart refuses Kueue with
+  autoscaling. Elsewhere georeg's own scheduler admits the jobs, as before.
 
 ## Consequences
 
@@ -90,10 +94,6 @@ random names, so a pod could no longer hold a token of its own.
 
 ## Open questions for Lior
 
-- How Kueue fits: (a) georeg keeps the order, KEDA scales StatefulSets, and there is no
-  Kueue (built here); (b) worker Deployments under Kueue's GPU quota with one token per
-  pool, which needs a coordinator change; (c) one Kueue Job per georeg job, which needs a
-  new orchestrator.
 - Where `gpu-preferred` tasks count. The chart decides from whether it has a GPU pool,
   but the scheduler decides at run time: such a task goes to a CPU worker while no GPU
   worker is on line. Two cases go wrong. If the GPU pool's pods cannot be placed (no free

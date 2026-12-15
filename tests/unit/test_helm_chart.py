@@ -213,6 +213,32 @@ def test_an_empty_list_of_scrapers_is_refused(tmp_path: Path) -> None:
     assert "metrics.allow is required" in done.stderr
 
 
+def test_the_registry_is_the_sites_own_and_required() -> None:
+    done = _render("ingress-values.yaml", "image.registry=")
+    assert done.returncode != 0
+    assert "image.registry is required" in done.stderr
+    docs = render("route-values.yaml", "image.registry=mirror.example/team/georeg/")
+    assert {c["image"].rsplit(":", 1)[0] for p in pods(docs) for c in p["containers"]} == {
+        "mirror.example/team/georeg/georeg-coordinator",
+        "mirror.example/team/georeg/georeg-worker",
+    }
+
+
+def test_kueue_admits_the_worker_pools_where_the_site_runs_it() -> None:
+    docs = render("ingress-values.yaml", "kueue.enabled=true", "kueue.queueName=georeg-gpu")
+    sets = [d for d in docs if d["kind"] == "StatefulSet"]
+    assert sets
+    assert {d["metadata"]["labels"]["kueue.x-k8s.io/queue-name"] for d in sets} == {"georeg-gpu"}
+    plain = render("ingress-values.yaml")
+    assert not any("kueue.x-k8s.io/queue-name" in d["metadata"]["labels"]
+                   for d in plain if d["kind"] == "StatefulSet")  # fmt: skip
+    done = _render("ingress-values.yaml", "kueue.enabled=true")
+    assert "kueue.queueName is required" in done.stderr
+    done = _render("route-values.yaml", "kueue.enabled=true", "kueue.queueName=q")
+    assert done.returncode != 0
+    assert "Kueue and autoscaling together" in done.stderr
+
+
 def test_the_chart_lints_strictly() -> None:
     assert HELM is not None
     for site in SITES:
