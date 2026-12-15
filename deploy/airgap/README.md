@@ -58,9 +58,9 @@ uv run python tools/airgap.py buildkit buildkit/
 |----------------------|----------------------------------------------------------------|
 | `georeg.bundle`      | the source at this commit (`git clone georeg.bundle`, or push it to the site's GitLab) |
 | `wheels/`            | every locked Python package, and the build tools, for the images' base (CPython 3.12, x86-64) |
-| `requirements.txt`   | the locked packages with their hashes, as uv.lock gives them |
 | `npm-cache/`         | the web app's packages, as package-lock.json gives them |
 | `data/`              | the matcher weights, as weights.toml gives them |
+| `offline.env`        | what the build sources to use the kit and no index |
 | `base-images.txt`    | the base images to mirror into the site's registry (the skopeo loop above) |
 | `SHA256SUMS`         | `sha256sum -c SHA256SUMS` checks the kit arrived whole |
 
