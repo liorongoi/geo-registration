@@ -316,6 +316,7 @@ def _migrate_parsers(sub: Any) -> None:
     (:mod:`georeg.migrate`, NFR-OPS-011)."""
     mp = sub.add_parser("migrate", help="move a site to another setup: export its database, "
                         "import it there, verify")  # fmt: skip
+    mp.set_defaults(fn=cmd_migrate)
     msub = mp.add_subparsers(dest="step", required=True)
 
     def database(sp: argparse.ArgumentParser) -> None:
@@ -335,20 +336,17 @@ def _migrate_parsers(sub: Any) -> None:
     ex.add_argument("--to", type=Path, required=True, help="a new folder for the export")
     ex.add_argument("--secret-key-file", type=Path, metavar="PATH",
                     help="the coordinator's map-service key, carried with the export")  # fmt: skip
-    ex.set_defaults(fn=cmd_migrate)
     im = msub.add_parser("import", help="an export into the new setup's database, verified")
     database(im)
     im.add_argument("--from", dest="source", type=Path, required=True)
     renames(im)
     im.add_argument("--replace", action="store_true",
                     help="replace a site already there (its jobs and audit log go)")  # fmt: skip
-    im.set_defaults(fn=cmd_migrate)
     ve = msub.add_parser("verify", help="the database against an export, and the audit "
                          "log's chain")  # fmt: skip
     database(ve)
     ve.add_argument("--from", dest="source", type=Path, required=True)
     renames(ve)
-    ve.set_defaults(fn=cmd_migrate)
 
 
 def cmd_migrate(args: argparse.Namespace) -> int:
@@ -363,16 +361,16 @@ def cmd_migrate(args: argparse.Namespace) -> int:
             manifest = migrate.export(connect, args.schema, args.to,
                                       key_file=args.secret_key_file)  # fmt: skip
             done: dict[str, Any] = {"exported": str(args.to), **manifest}
+        elif args.step == "import":
+            done = migrate.import_(connect, args.schema, args.source,
+                                   rename=migrate.parse_renames(args.rename_root),
+                                   replace=args.replace)  # fmt: skip
+            if (args.source / migrate.KEY_FILE).exists():
+                done["key"] = (f"copy {args.source / migrate.KEY_FILE} to the new "
+                               "coordinator's --secret-key-file before it starts")  # fmt: skip
         else:
-            rename = migrate.parse_renames(args.rename_root)
-            if args.step == "import":
-                done = migrate.import_(connect, args.schema, args.source, rename=rename,
-                                       replace=args.replace)  # fmt: skip
-                if (args.source / migrate.KEY_FILE).exists():
-                    done["key"] = (f"copy {args.source / migrate.KEY_FILE} to the new "
-                                   "coordinator's --secret-key-file before it starts")  # fmt: skip
-            else:
-                done = migrate.verify(connect, args.schema, args.source, rename=rename)
+            done = migrate.verify(connect, args.schema, args.source,
+                                  rename=migrate.parse_renames(args.rename_root))  # fmt: skip
     except (migrate.MigrateError, OSError, pg8000.exceptions.Error) as exc:
         print(f"migrate {args.step}: {exc}", file=sys.stderr)
         return 2

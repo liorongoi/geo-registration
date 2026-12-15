@@ -32,7 +32,6 @@ import re
 import shutil
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
@@ -84,18 +83,11 @@ class MigrateError(ValueError):
     """A migration that cannot be done, or a copy that does not match; says why."""
 
 
-@dataclass(frozen=True, slots=True)
-class Table:
-    name: str
-    rows: int
-    sha256: str
-
-
 def export(connect: Connect, schema: str, to: Path, *, key_file: Path | None = None,
            now: Callable[[], float] = time.time) -> dict[str, Any]:  # fmt: skip
     """Writes the schema's tables to the new folder ``to`` and returns the manifest.
     Refuses while a worker holds a task: drain the workers first."""
-    from georeg.jobs.postgres import quoted_schema  # noqa: PLC0415
+    from georeg.jobs.postgres import close_quietly, quoted_schema  # noqa: PLC0415
 
     s = quoted_schema(schema)
     if key_file is not None and not key_file.is_file():
@@ -125,7 +117,7 @@ def export(connect: Connect, schema: str, to: Path, *, key_file: Path | None = N
             shutil.rmtree(to, ignore_errors=True)  # a part export is no export
         raise
     finally:
-        conn.close()
+        close_quietly(conn)
     return manifest
 
 
@@ -133,7 +125,7 @@ def _export_tables(conn: pg8000.native.Connection, schema: str, s: str, tables: 
                    to: Path, *, key_file: Path | None,
                    now: Callable[[], float]) -> dict[str, Any]:  # fmt: skip
     """Writes each table, the key and the manifest into ``to`` (in the snapshot)."""
-    found: list[Table] = []
+    found: dict[str, dict[str, Any]] = {}
     roots: set[str] = set()
     for name in tables:
         digest, n = hashlib.sha256(), 0
@@ -142,8 +134,8 @@ def _export_tables(conn: pg8000.native.Connection, schema: str, s: str, tables: 
                 f.write(line + "\n")
                 digest.update(line.encode() + b"\n")
                 n += 1
-                roots |= _roots(_paths_of(name, json.loads(line)))
-        found.append(Table(name, n, digest.hexdigest()))
+                roots |= _roots(name, line)
+        found[name] = {"rows": n, "sha256": digest.hexdigest()}
     sequences = dict(conn.run("SELECT sequencename, last_value FROM pg_sequences WHERE "
                               "schemaname = :s ORDER BY 1", s=schema))  # fmt: skip
     conn.run("COMMIT")
@@ -155,7 +147,7 @@ def _export_tables(conn: pg8000.native.Connection, schema: str, s: str, tables: 
         "format": FORMAT,
         "schema": schema,
         "exported_at": now(),
-        "tables": {t.name: {"rows": t.rows, "sha256": t.sha256} for t in found},
+        "tables": found,
         "roots": sorted(roots),
         # where each counter stood (a job's place in the queue, the serial columns)
         "sequences": sequences,
@@ -176,7 +168,7 @@ def import_(
 ) -> dict[str, Any]:
     """Loads an export into ``schema`` (its tables made first), all in one transaction, then
     verifies it. Refuses a schema that holds jobs or audit entries unless ``replace``."""
-    from georeg.jobs.postgres import quoted_schema  # noqa: PLC0415
+    from georeg.jobs.postgres import close_quietly, quoted_schema  # noqa: PLC0415
 
     manifest = read_manifest(source)
     renames = _check_renames(rename or {}, manifest["roots"])
@@ -210,7 +202,7 @@ def import_(
             conn.run("ROLLBACK")
         raise
     finally:
-        conn.close()
+        close_quietly(conn)
     return _checked(connect, schema, manifest, renames)
 
 
@@ -219,7 +211,7 @@ def verify(connect: Connect, schema: str, source: Path, *,
     """Reads the schema's tables back against the export (with ``rename`` applied to it)
     and checks the audit log's hash chain; raises :class:`MigrateError` at a difference.
     Returns what was checked."""
-    from georeg.jobs.postgres import quoted_schema  # noqa: PLC0415
+    from georeg.jobs.postgres import close_quietly, quoted_schema  # noqa: PLC0415
 
     manifest = read_manifest(source)
     renames = _check_renames(rename or {}, manifest["roots"])
@@ -228,7 +220,7 @@ def verify(connect: Connect, schema: str, source: Path, *,
     try:
         differ = _differ(conn, s, manifest, source, renames)
     finally:
-        conn.close()
+        close_quietly(conn)
     if differ:
         raise MigrateError(f"these tables do not match the export: {'; '.join(differ)}")
     return _checked(connect, schema, manifest, renames)
@@ -241,10 +233,9 @@ def _differ(conn: pg8000.native.Connection, s: str, manifest: Mapping[str, Any],
     written anew) in the exported columns (a later georeg's new ones hold defaults)."""
     differ = []
     for name in manifest["tables"]:
-        want_rows = _canonical(_read(source, name, renames))
-        keys = set(json.loads(want_rows[0])) if want_rows else None
-        want = _digest(want_rows)
-        got = _digest(_canonical(_rows(conn, s, name, in_transaction=in_transaction), keys))
+        keys: set[str] = set()
+        want = _bag(_read(source, name, renames), keys)
+        got = _bag(_rows(conn, s, name, in_transaction=in_transaction, ordered=False), keys)
         if want != got:
             differ.append(f"{name} ({got[1]} rows here, {want[1]} exported)")
     return differ
@@ -328,22 +319,23 @@ def _columns(conn: pg8000.native.Connection, schema: str, table: str) -> list[st
 
 
 def _rows(conn: pg8000.native.Connection, s: str, table: str, *,
-          in_transaction: bool = False) -> Iterator[str]:  # fmt: skip
-    """The table's rows as PostgreSQL writes them in JSON, in one order (each row's
-    JSON text), a batch at a time (a cursor: in a transaction, its own if none)."""
+          in_transaction: bool = False, ordered: bool = True) -> Iterator[str]:  # fmt: skip
+    """The table's rows as PostgreSQL writes them in JSON (each row's JSON text, in one
+    order when ``ordered``), a batch at a time (a cursor: in a transaction, its own if
+    none)."""
     cursor = f"georeg_migrate_{table}"
-    began = not in_transaction
-    if began:
+    if not in_transaction:
         conn.run("START TRANSACTION READ ONLY")
     try:
+        order = " ORDER BY 1" if ordered else ""
         conn.run(f"DECLARE {cursor} NO SCROLL CURSOR FOR SELECT row_to_json(t)::text AS r "  # noqa: S608
-                 f"FROM {s}.{_ident(table)} t ORDER BY 1")  # fmt: skip
+                 f"FROM {s}.{_ident(table)} t{order}")  # fmt: skip
         while batch := conn.run(f"FETCH {BATCH} FROM {cursor}"):
             for (line,) in batch:
                 yield line
         conn.run(f"CLOSE {cursor}")
     finally:
-        if began:
+        if not in_transaction:
             conn.run("COMMIT")
 
 
@@ -352,20 +344,26 @@ def _read(source: Path, table: str, renames: Mapping[str, str]) -> Iterator[str]
     path = source / f"{table}.jsonl.gz"
     if not path.is_file():
         raise MigrateError(f"{source} has no {path.name}")
-    keep = not renames or table.startswith(_AS_THEY_ARE)
+    prose = _prose(table)
     with gzip.open(path, "rt", encoding="utf-8") as f:
         for line in f:
             row = line.rstrip("\n")
-            yield row if keep else _rename_row(row, renames, _PROSE.get(table, frozenset()))
+            yield row if not renames or prose is None else _rename_row(row, renames, prose)
 
 
-def _canonical(lines: Iterable[str], keys: set[str] | None = None) -> list[str]:
-    """Rows as JSON with their keys sorted (only ``keys`` when given), in sorted order:
-    equal rows, equal lists."""
-    rows = (json.loads(line) for line in lines)
-    if keys is not None:
-        rows = ({k: v for k, v in row.items() if k in keys} for row in rows)
-    return sorted(json.dumps(row, sort_keys=True) for row in rows)
+def _bag(lines: Iterable[str], keys: set[str]) -> tuple[int, int]:
+    """The rows as a bag (their order aside), streamed: the sum of each row's digest (its
+    JSON, keys sorted, in ``keys`` only: an empty set is filled from the first row) and
+    their count. Equal bags of rows, equal sums."""
+    total, n = 0, 0
+    for line in lines:
+        row = json.loads(line)
+        if not keys:
+            keys.update(row)
+        text = json.dumps({k: v for k, v in row.items() if k in keys}, sort_keys=True)
+        total = (total + int.from_bytes(hashlib.sha256(text.encode()).digest())) % (1 << 256)
+        n += 1
+    return total, n
 
 
 def _digest(lines: Iterable[str]) -> tuple[str, int]:
@@ -380,16 +378,18 @@ def _load(conn: pg8000.native.Connection, s: str, table: str, columns: list[str]
           lines: Iterable[str]) -> None:  # fmt: skip
     """Inserts the rows, the columns the export holds (the others take their defaults)."""
     batch: list[str] = []
+    sql = ""
 
     def flush() -> None:
+        nonlocal sql
         if not batch:
             return
-        rows = "[" + ",".join(batch) + "]"
-        given = [c for c in columns if c in json.loads(batch[0])]
-        cols = ", ".join(_ident(c) for c in given)
-        t = f"{s}.{_ident(table)}"
-        sql = f"INSERT INTO {t} ({cols}) SELECT {cols} FROM json_populate_recordset(NULL::{t}, :rows::json)"  # noqa: S608,E501 (names from the catalogue)
-        conn.run(sql, rows=rows)
+        if not sql:  # the exported columns, from the first row
+            given = [c for c in columns if c in json.loads(batch[0])]
+            cols = ", ".join(_ident(c) for c in given)
+            t = f"{s}.{_ident(table)}"
+            sql = f"INSERT INTO {t} ({cols}) SELECT {cols} FROM json_populate_recordset(NULL::{t}, :rows::json)"  # noqa: S608,E501 (names from the catalogue)
+        conn.run(sql, rows="[" + ",".join(batch) + "]")
         batch.clear()
 
     for line in lines:
@@ -440,32 +440,24 @@ def _stored(text: str) -> tuple[str, str] | None:
     return None if rel[:1].isspace() or _DATA_URI.match(text) else (root, rel)
 
 
-def _roots(value: Any) -> set[str]:
-    """The storage roots the stored paths in ``value`` name (JSON in text values too)."""
-    return {found[0] for text in _strings(value) if (found := _stored(text))}
+def _prose(table: str) -> frozenset[str] | None:
+    """The table's columns of words, not paths; None for a table copied as it is."""
+    return None if table.startswith(_AS_THEY_ARE) else _PROSE.get(table, frozenset())
 
 
-def _paths_of(table: str, row: dict[str, Any]) -> dict[str, Any]:
-    """The row without its prose columns (the audit log's: none, it is never renamed)."""
-    if table.startswith(_AS_THEY_ARE):
-        return {}
-    prose = _PROSE.get(table, frozenset())
-    return {k: v for k, v in row.items() if k not in prose}
+def _roots(table: str, line: str) -> set[str]:
+    """The storage roots the stored paths in a row of ``table`` name."""
+    found: set[str] = set()
 
+    def note(root: str, rel: str) -> str:
+        found.add(root)
+        return f"{root}:{rel}"
 
-def _strings(value: Any) -> Iterator[str]:
-    if isinstance(value, str):
-        yield value
-        if value[:1] in "{[":
-            with contextlib.suppress(ValueError):
-                yield from _strings(json.loads(value))
-    elif isinstance(value, dict):
-        for k, v in value.items():
-            if k not in _PROSE_KEYS:
-                yield from _strings(v)
-    elif isinstance(value, list):
-        for v in value:
-            yield from _strings(v)
+    if (prose := _prose(table)) is not None:
+        for k, v in json.loads(line).items():
+            if k not in prose:
+                _map_paths(v, note)
+    return found
 
 
 def _check_renames(renames: Mapping[str, str], used: Iterable[str]) -> dict[str, str]:
@@ -488,34 +480,42 @@ def _rename_row(line: str, renames: Mapping[str, str],
                 prose: frozenset[str] = frozenset()) -> str:  # fmt: skip
     """The row (PostgreSQL's JSON) with each stored path on a renamed root renamed, in
     its values and in the JSON text its text values hold (not in its ``prose`` columns)."""
+    if not any(f"{old}:" in line for old in renames):  # nothing to rename (JSON keeps it)
+        return line
     row = json.loads(line)
-    new = {k: v if k in prose else _rename(v, renames) for k, v in row.items()}
+
+    def rename(root: str, rel: str) -> str:
+        return f"{renames.get(root, root)}:{rel}"
+
+    new = {k: v if k in prose else _map_paths(v, rename) for k, v in row.items()}
     return line if new == row else json.dumps(new, ensure_ascii=False, separators=(",", ":"))
 
 
-def _rename(value: Any, renames: Mapping[str, str]) -> Any:
-    if isinstance(value, str):
-        return _rename_text(value, renames)
+def _map_paths(value: Any, fn: Callable[[str, str], str]) -> Any:
+    """``value`` with ``fn(root, relative)`` in place of each stored path, in JSON values
+    and in the JSON text a text value holds (not under keys of words, _PROSE_KEYS)."""
     if isinstance(value, dict):
-        return {k: v if k in _PROSE_KEYS else _rename(v, renames) for k, v in value.items()}
+        return {k: v if k in _PROSE_KEYS else _map_paths(v, fn) for k, v in value.items()}
     if isinstance(value, list):
-        return [_rename(v, renames) for v in value]
-    return value
-
-
-def _rename_text(value: str, renames: Mapping[str, str]) -> str:
-    """A stored path on a renamed root, renamed; JSON text, its stored paths renamed."""
+        return [_map_paths(v, fn) for v in value]
+    if not isinstance(value, str):
+        return value
     if found := _stored(value):
-        root, rel = found
-        return f"{renames[root]}:{rel}" if root in renames else value
-    if value[:1] not in "{[":
+        return fn(*found)
+    if (inner := _json_in(value)) is None:
         return value
-    try:
-        inner = json.loads(value)
-    except ValueError:
-        return value
-    changed = _rename(inner, renames)
+    changed = _map_paths(inner, fn)
     return value if changed == inner else json.dumps(changed, ensure_ascii=False)
+
+
+def _json_in(text: str) -> Any:
+    """The JSON object or array ``text`` holds; None when it holds none."""
+    if text[:1] not in "{[":
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
 
 
 __all__ = ["MigrateError", "export", "import_", "make_tables", "parse_renames",

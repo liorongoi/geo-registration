@@ -26,13 +26,13 @@ def test_stored_paths_are_renamed_where_they_are() -> None:
     renames = {"inputs": "imagery"}
     payload = json.dumps({"images": ["inputs:a/1.tif", "outputs:b"], "note": "inputs: prose"})
     row = json.dumps({"id": "j1", "payload": payload, "path": "inputs:x.tif", "n": 3})
-    renamed = json.loads(migrate._rename_row(row, renames))
+    renamed = json.loads(migrate._rename_row(row, renames, frozenset()))
     assert renamed["path"] == "imagery:x.tif"
     assert json.loads(renamed["payload"]) == {
         "images": ["imagery:a/1.tif", "outputs:b"], "note": "inputs: prose"}  # fmt: skip
     unchanged = json.dumps({"id": "j2", "payload": "not json {", "path": "outputs:y"})
-    assert migrate._rename_row(unchanged, renames) == unchanged
-    assert migrate._roots(json.loads(row)) == {"inputs", "outputs"}
+    assert migrate._rename_row(unchanged, renames, frozenset()) == unchanged
+    assert migrate._roots("jobs", row) == {"inputs", "outputs"}
 
 
 def _export(folder: Path, rows: list[str], fmt: int = migrate.FORMAT) -> Path:
