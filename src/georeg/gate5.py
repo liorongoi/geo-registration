@@ -27,7 +27,7 @@ from typing import Any, Final
 
 import numpy as np
 
-from georeg.gate import MAX_FAILED_POLLS, Api, http
+from georeg.gate import Api, apart_px, http, retrying
 from georeg.geometry.rpc import RpcModel
 from georeg.jobs.model import JOB_ACTIVE
 from georeg.parsers.rpc_write import parse_rpb
@@ -47,29 +47,18 @@ def order(api: Api, mission: dict[str, Any], jobs: int = ORDER_JOBS, *, poll_s: 
     """Submit ``mission`` ``jobs`` times, one after another, and follow them all to their
     end: when each was first seen started (out of the queue) and ended, by seconds from
     the first submission. The gate passes when every job is done and none started or
-    ended before a job submitted earlier, give or take one poll and the longest sweep of
-    the jobs' states (two jobs' changes are seen that far apart at most)."""
+    ended before a job submitted earlier, give or take one poll (each poll reads every
+    job's state at once, so two jobs' changes are seen a poll apart at most)."""
     t0 = clock()
     ids = [api("/missions", mission)["job_id"] for _ in range(jobs)]
+    get = retrying(api, poll_s, sleep)
     started: dict[str, float] = {}
     ended: dict[str, float] = {}
     states: dict[str, str] = {}
     most_running = 0
-    failed = 0
-    sweep_s = 0.0
-    while len(ended) < len(ids):
-        before = clock()
-        try:
-            seen = {job_id: api(f"/jobs/{job_id}")["state"] for job_id in ids
-                    if job_id not in ended}  # fmt: skip
-        except OSError:  # the coordinator unreachable for a moment
-            failed += 1
-            if failed > MAX_FAILED_POLLS:
-                raise
-            sleep(poll_s)
-            continue
-        failed = 0
-        sweep_s = max(sweep_s, clock() - before)
+    while True:
+        listed = {j["job_id"]: j["state"] for j in get("/jobs")}  # one snapshot of all
+        seen = {job_id: listed[job_id] for job_id in ids if job_id not in ended}
         now = round(clock() - t0, 1)
         for job_id, state in seen.items():
             states[job_id] = state
@@ -78,13 +67,13 @@ def order(api: Api, mission: dict[str, Any], jobs: int = ORDER_JOBS, *, poll_s: 
             if state not in JOB_ACTIVE:
                 ended[job_id] = now
         most_running = max(most_running, sum(s == "running" for s in seen.values()))
-        if len(ended) < len(ids):
-            if now > timeout_s:
-                raise TimeoutError(f"{len(ids) - len(ended)} jobs still running after {now:.0f} s")
-            sleep(poll_s)
-    slack_s = poll_s + sweep_s
-    late_start = _out_of_order(ids, started, slack_s)
-    late_end = _out_of_order(ids, ended, slack_s)
+        if len(ended) == len(ids):
+            break
+        if now > timeout_s:
+            raise TimeoutError(f"{len(ids) - len(ended)} jobs still running after {now:.0f} s")
+        sleep(poll_s)
+    late_start = _out_of_order(ids, started, poll_s)
+    late_end = _out_of_order(ids, ended, poll_s)
     return {
         "passed": all(states[j] == "done" for j in ids) and not late_start and not late_end,
         "jobs": [
@@ -95,7 +84,7 @@ def order(api: Api, mission: dict[str, Any], jobs: int = ORDER_JOBS, *, poll_s: 
         "most_running": most_running,
         "started_before_an_earlier_job": late_start,
         "ended_before_an_earlier_job": late_end,
-        "seconds": max(ended.values(), default=0.0),
+        "seconds": max(ended.values()),
     }
 
 
@@ -122,8 +111,7 @@ def compare(first: Path, second: Path, tolerance_px: float = SAME_PX) -> dict[st
     over a grid of each image, between where their corrected RPCs put the same ground
     point. The gate passes when every image of each run is in the other, and every
     distance is within ``tolerance_px`` (a distance that is not a number fails it)."""
-    ones = {p.parent.name: p for p in first.glob("*/*.RPB") if p.stem == p.parent.name}
-    others = {p.parent.name: p for p in second.glob("*/*.RPB") if p.stem == p.parent.name}
+    ones, others = _rpbs(first), _rpbs(second)
     apart = {name: round(_largest_px(parse_rpb(ones[name].read_text()),
                                      parse_rpb(others[name].read_text())), 4)
              for name in sorted(ones.keys() & others.keys())}  # fmt: skip
@@ -140,20 +128,20 @@ def compare(first: Path, second: Path, tolerance_px: float = SAME_PX) -> dict[st
     }
 
 
+def _rpbs(job: Path) -> dict[str, Path]:
+    """A job folder's corrected RPCs (``<image>/<image>.RPB``), by image."""
+    return {p.parent.name: p for p in job.glob("*/*.RPB") if p.stem == p.parent.name}
+
+
+def _span(off: float, scale: float) -> np.ndarray:
+    return np.linspace(off - 0.98 * scale, off + 0.98 * scale, 21)
+
+
 def _largest_px(one: RpcModel, other: RpcModel) -> float:
     """The largest distance in pixels, over a 21 x 21 grid of ``one``'s image at its
     height offset, between where ``one`` and ``other`` put the same ground point."""
-    lines = np.linspace(
-        one.line_off - 0.98 * one.line_scale, one.line_off + 0.98 * one.line_scale, 21
-    )
-    samps = np.linspace(
-        one.samp_off - 0.98 * one.samp_scale, one.samp_off + 0.98 * one.samp_scale, 21
-    )
-    line, samp = (a.ravel() for a in np.meshgrid(lines, samps, indexing="ij"))
-    height = np.full(line.size, one.height_off)
-    ground = one.image_to_ground(line, samp, height)
-    cl, cs = other.ground_to_image(ground.lon, ground.lat, height)
-    return float(np.max(np.hypot(cl - line, cs - samp)))
+    lines, samps = _span(one.line_off, one.line_scale), _span(one.samp_off, one.samp_scale)
+    return float(np.max(apart_px(one, other, lines, samps, one.height_off)))
 
 
 # ----------------------------------------------------------------------------- failover
@@ -175,20 +163,21 @@ def any_of(urls: Sequence[str], connect: Callable[[str], Api] = http) -> Api:
     all coordinators serve every request, so a stopped one (unreachable, or a server
     error) is passed over. A refusal (4xx) is the API's answer and is not retried."""
     apis = [connect(u) for u in urls]
-    current = [0]
+    current = 0
 
     def call(*args: Any) -> Any:
-        tries = [(current[0] + step) % len(apis) for step in range(len(apis))]
-        for i in tries[:-1]:
+        nonlocal current
+        error = OSError("no coordinator given")
+        for step in range(len(apis)):
+            i = (current + step) % len(apis)
             try:
                 result = apis[i](*args)
-            except OSError:
+            except OSError as exc:
+                error = exc
                 continue
-            current[0] = i
+            current = i
             return result
-        result = apis[tries[-1]](*args)  # the last one's error, if it fails too
-        current[0] = tries[-1]
-        return result
+        raise error
 
     return call
 
@@ -232,12 +221,13 @@ def failover(urls: Sequence[str], mission: dict[str, Any], stop: Callable[[], No
 
     thread = threading.Thread(target=drill, name="gate-failover", daemon=True)
     thread.start()
+    api = any_of(urls, connect)
     try:
-        job = follow(any_of(urls, connect), mission)
+        job = follow(api, mission)
     finally:
         finished.set()
     thread.join()
-    after = {j["job_id"] for j in any_of(urls, connect)("/jobs")}
+    after = {j["job_id"] for j in api("/jobs")}
     lost = sorted(known - after)
     return job | {
         "failover": {
@@ -270,7 +260,8 @@ def scale(reports: Sequence[dict[str, Any]]) -> dict[str, Any]:
         raise ValueError("give the reports of runs with different numbers of workers")
     if any("workers" not in r for r in reports):
         raise ValueError("a report has no workers: make it with this version's gate run")
-    if any(sum(r["workers"].values()) < 1 for r in reports):
+    counted = sorted(((sum(r["workers"].values()), r) for r in reports), key=lambda nr: nr[0])
+    if counted[0][0] < 1:
         raise ValueError("a report counts no worker on line")
     if len({r["images"] for r in reports}) > 1:
         raise ValueError("the runs are of missions of different sizes")
@@ -280,12 +271,9 @@ def scale(reports: Sequence[dict[str, Any]]) -> dict[str, Any]:
         raise ValueError(
             "the runs have different kinds of worker (gpu, cpu): compare runs of the same kinds"
         )
-    runs = sorted(reports, key=lambda r: sum(r["workers"].values()))
-    base = runs[0]
-    base_n = sum(base["workers"].values())
+    base_n, base = counted[0]
     rows = []
-    for r in runs:
-        n = sum(r["workers"].values())
+    for n, r in counted:
         speedup = base["seconds"] / r["seconds"]
         rows.append({"workers": r["workers"], "seconds": r["seconds"],
                      "images_per_hour": round(3600 * r["images"] / r["seconds"], 1),

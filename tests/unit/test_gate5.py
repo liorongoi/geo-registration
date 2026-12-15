@@ -34,7 +34,10 @@ class Site:
             job_id = sorted(self.steps)[len(self.submitted)]
             self.submitted.append(job_id)
             return {"job_id": job_id}
-        job_id = path.rsplit("/", 1)[1]
+        assert path == "/jobs"
+        return [self._step(job_id) for job_id in self.submitted]
+
+    def _step(self, job_id: str) -> dict[str, str]:
         n = self.polls[job_id] = self.polls.get(job_id, -1) + 1
         states = self.steps[job_id]
         return {"job_id": job_id, "state": states[min(n, len(states) - 1)]}

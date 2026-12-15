@@ -33,6 +33,7 @@ import os
 import socket
 import sys
 import threading
+from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -1222,26 +1223,39 @@ def cmd_gate_failover(args: argparse.Namespace) -> int:
     import shlex  # noqa: PLC0415
     import subprocess  # noqa: PLC0415
 
-    from georeg.gate import EARLY_SLACK_S, check, follow  # noqa: PLC0415
+    from georeg.gate import follow  # noqa: PLC0415
     from georeg.gate5 import failover  # noqa: PLC0415
-    from georeg.jobs.mission import Mission  # noqa: PLC0415
 
     folder: Path = args.folder
     body = json.loads((folder / "mission.json").read_text())
-    m = Mission.model_validate(body)
-    output = folder / "outputs/gate"
 
     def stop() -> None:  # the site's own command, run as given (no shell)
         subprocess.run(shlex.split(args.stop), check=True)  # noqa: S603
 
-    def run(api: Any, mission: dict[str, Any]) -> dict[str, Any]:
-        return follow(api, mission, poll_s=args.poll, output=output if m.joint else None)
+    def job(output: Path | None) -> dict[str, Any]:
+        def run(api: Any, mission: dict[str, Any]) -> dict[str, Any]:
+            return follow(api, mission, poll_s=args.poll, output=output)
 
-    job = failover(args.url, body, stop, after_s=args.after, follow=run, poll_s=args.poll)
-    report = check(job, output, folder / "truth", m.target_ce90_m, joint=m.joint,
-                   slack_s=EARLY_SLACK_S + args.poll) | {"failover": job["failover"]}  # fmt: skip
-    report["passed"] = report["passed"] and job["failover"]["passed"]
+        return failover(args.url, body, stop, after_s=args.after, follow=run, poll_s=args.poll)
+
+    report = _gate_check(job, body, folder / "outputs/gate", folder / "truth", args.poll)
+    report["passed"] = report["passed"] and report["failover"]["passed"]
     return _report(report)
+
+
+def _gate_check(job: Any, body: dict[str, Any], output: Path, truth: Path | None,
+                poll_s: float) -> dict[str, Any]:  # fmt: skip
+    """``job(output folder to watch, for a joint mission)``'s report, checked as the gate
+    checks a run (an early export is seen at the next poll); what the job reports beside
+    its status (``failover``) is kept."""
+    from georeg.gate import EARLY_SLACK_S, check  # noqa: PLC0415
+    from georeg.jobs.mission import Mission  # noqa: PLC0415
+
+    m = Mission.model_validate(body)
+    done = job(output if m.joint else None)
+    report = check(done, output, truth, m.target_ce90_m, joint=m.joint,
+                   slack_s=EARLY_SLACK_S + poll_s)  # fmt: skip
+    return report | {k: done[k] for k in ("failover",) if k in done}
 
 
 def cmd_gate_scale(args: argparse.Namespace) -> int:
@@ -1272,8 +1286,7 @@ def cmd_gate_make(args: argparse.Namespace) -> int:
 
 
 def cmd_gate_run(args: argparse.Namespace) -> int:
-    from georeg.gate import EARLY_SLACK_S, check, follow, http, summary  # noqa: PLC0415
-    from georeg.jobs.mission import Mission  # noqa: PLC0415
+    from georeg.gate import follow, http, summary  # noqa: PLC0415
 
     folder: Path | None = args.folder
     if folder is not None:
@@ -1285,16 +1298,13 @@ def cmd_gate_run(args: argparse.Namespace) -> int:
             raise ValueError("give a folder 'gate make' wrote, or --mission and --output")
         mission, output, truth = args.mission, args.output, None
     body = json.loads(mission.read_text())
-    m = Mission.model_validate(body)
     api = http(args.url)
     workers = _workers_on_line(api)
-    job = follow(api, body, poll_s=args.poll, output=output if m.joint else None)
-    slack = EARLY_SLACK_S + args.poll  # an early export is seen at the next poll
-    report = check(job, output, truth, m.target_ce90_m, joint=m.joint, slack_s=slack)
+    report = _gate_check(lambda out: follow(api, body, poll_s=args.poll, output=out),
+                         body, output, truth, args.poll)  # fmt: skip
     after = _workers_on_line(api)  # workers that joined while it ran count too
     if workers is not None and after is not None:  # for 'gate scale'
-        report["workers"] = {k: max(workers.get(k, 0), after.get(k, 0))
-                             for k in sorted(workers.keys() | after.keys())}  # fmt: skip
+        report["workers"] = dict(sorted((Counter(workers) | Counter(after)).items()))
     text = json.dumps(report, indent=1)
     if args.summary is not None:  # appended: a CI summary page gathers several steps
         with args.summary.open("a", encoding="utf-8") as f:
