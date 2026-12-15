@@ -107,10 +107,10 @@ def test_a_restore_replays_the_work_after_the_base_backup(cluster: Cluster, tmp_
     assert found["total_s"] < 3600  # the RTO, for a database this size
 
     data = tmp_path / "restored"
-    done = backup.restore(folder, data)
+    used = backup.restore(folder, data)
     assert (data / "recovery.signal").exists()
     assert (data / "georeg-files" / "secret.key").read_bytes() == b"k"
-    assert done.base == base
+    assert used == base
     auto = (data / "postgresql.auto.conf").read_text()
     assert "wal-get" in auto
     assert auto.rstrip().endswith("archive_mode = off")  # a restored copy archives nothing

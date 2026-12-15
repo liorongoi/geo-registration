@@ -475,9 +475,9 @@ def cmd_backup_check(args: argparse.Namespace) -> int:
 def cmd_restore(args: argparse.Namespace) -> int:
     from georeg import backup  # noqa: PLC0415
 
-    done = backup.restore(args.source, args.data, args.at)
-    kept = f"; the kept files are in {done.data / 'georeg-files'}" if done.base.files else ""
-    print(f"restored base backup {done.base.folder.name} into {done.data}; start PostgreSQL "
+    base = backup.restore(args.source, args.data, args.at)
+    kept = f"; the kept files are in {args.data / 'georeg-files'}" if base.files else ""
+    print(f"restored base backup {base.folder.name} into {args.data}; start PostgreSQL "
           f"there and it replays the archived WAL{kept}")  # fmt: skip
     return 0
 

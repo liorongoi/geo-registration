@@ -23,7 +23,6 @@ port, waits for the WAL replay and reads the queue back: the restore drill, time
 from __future__ import annotations
 
 import gzip
-import hashlib
 import json
 import logging
 import os
@@ -38,6 +37,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Final
 
@@ -89,12 +89,9 @@ class Dsn:
 
     @classmethod
     def parse(cls, dsn: str) -> Dsn:
-        user, _, rest = dsn.partition("@")
-        hostport, _, database = rest.partition("/")
-        host, _, port = hostport.rpartition(":")
-        if not (user and host and database and port.isdigit()):
-            raise ValueError(f"expected user@host:port/database, got {dsn!r}")
-        return cls(user, host, int(port), database)
+        from georeg.jobs.postgres import parse_dsn  # noqa: PLC0415 (loads pg8000)
+
+        return cls(*parse_dsn(dsn))
 
 
 def _run(argv: Sequence[str], password: str | None = None) -> None:
@@ -134,14 +131,17 @@ def bases(folder: Path) -> list[BaseBackup]:
 
 def _start_wal(base_tar: Path) -> str:
     """The first WAL segment a base backup needs, from its backup_label."""
+    label = ""
     try:
         with tarfile.open(base_tar, "r:gz") as tar:
-            member = tar.extractfile("backup_label")
-            label = member.read().decode("ascii") if member is not None else ""
-    except (KeyError, tarfile.TarError, OSError):
-        label = ""
-    if m := re.search(r"START WAL LOCATION: .*\(file ([0-9A-F]{24})\)", label):
-        return m.group(1)
+            for m in tar:  # pg_basebackup writes the label first: no need to read on
+                if m.name == "backup_label" and (f := tar.extractfile(m)) is not None:
+                    label = f.read().decode("ascii")
+                    break
+    except (tarfile.TarError, OSError):
+        pass
+    if found := re.search(r"START WAL LOCATION: .*\(file ([0-9A-F]{24})\)", label):
+        return found.group(1)
     raise BackupError("the base backup has no backup_label")
 
 
@@ -180,7 +180,8 @@ def take_base(
             shutil.copy2(f, work / "files" / f.name)
         start = _start_wal(work / "base.tar.gz")
         done = {"taken_at": now, "start_wal": start, "files": names, "database": d.database}
-        atomic_write(work / _DONE, lambda p: p.write_text(json.dumps(done), encoding="utf-8"))
+        atomic_write(work / _DONE, lambda p: p.write_text(json.dumps(done), encoding="utf-8"),
+                     durable=True)  # fmt: skip
         work.rename(final)
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
@@ -197,13 +198,6 @@ def _wal_name(name: str) -> str:
     return name
 
 
-def _digest(chunks: Iterator[bytes]) -> bytes:
-    h = hashlib.sha256()
-    for c in chunks:
-        h.update(c)
-    return h.digest()
-
-
 def _chunks(f: Any) -> Iterator[bytes]:
     while c := f.read(2**20):
         yield c
@@ -218,24 +212,15 @@ def archive_wal(path: Path, name: str, folder: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
         with path.open("rb") as new, gzip.open(dest, "rb") as old:
-            if _digest(_chunks(new)) == _digest(_chunks(old)):
+            if all(a == b for a, b in zip_longest(_chunks(new), _chunks(old))):
                 return
         raise BackupError(f"{dest} holds a different {name}: is another server archiving here?")
 
     def write(tmp: Path) -> None:
-        with path.open("rb") as src, tmp.open("wb") as raw:
-            with gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=1, mtime=0) as gz:
-                shutil.copyfileobj(src, gz, 2**20)
-            raw.flush()
-            os.fsync(raw.fileno())
+        with path.open("rb") as src, gzip.open(tmp, "wb", compresslevel=1) as gz:
+            shutil.copyfileobj(src, gz, 2**20)
 
-    atomic_write(dest, write)
-    if os.name != "nt":  # the rename, too, on disk before PostgreSQL recycles the segment
-        fd = os.open(dest.parent, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+    atomic_write(dest, write, durable=True)  # on disk before PostgreSQL recycles the segment
 
 
 def fetch_wal(name: str, dest: Path, folder: Path) -> bool:
@@ -244,8 +229,12 @@ def fetch_wal(name: str, dest: Path, folder: Path) -> bool:
     src = folder / "wal" / f"{_wal_name(name)}.gz"
     if not src.is_file():
         return False
-    with gzip.open(src, "rb") as gz:
-        atomic_write(dest, lambda p: p.write_bytes(gz.read()))
+
+    def write(tmp: Path) -> None:
+        with gzip.open(src, "rb") as gz, tmp.open("wb") as out:
+            shutil.copyfileobj(gz, out, 2**20)
+
+    atomic_write(dest, write)
     return True
 
 
@@ -256,12 +245,12 @@ def prune(folder: Path, keep_days: float = KEEP_DAYS, *,
     found = bases(folder)
     if not found:
         return []
-    removed = []
+    now, removed = clock(), []
     for partial in (folder / "base").glob(".*.partial"):  # cut short over a day ago
-        if partial.stat().st_mtime < clock() - 86400:
+        if partial.stat().st_mtime < now - 86400:
             shutil.rmtree(partial, ignore_errors=True)
             removed.append(partial)
-    cutoff = clock() - keep_days * 86400
+    cutoff = now - keep_days * 86400
     old = [b for b in found[:-1] if b.taken_at < cutoff]
     for b in old:
         shutil.rmtree(b.folder)
@@ -289,15 +278,21 @@ def configure(conn: Any, folder: Path) -> None:
                     _quoted(str(folder.resolve())))  # fmt: skip
     for name, value in (("archive_mode", "on"), ("archive_command", command),
                         ("archive_timeout", str(ARCHIVE_TIMEOUT_S))):  # fmt: skip
-        conn.run(f"ALTER SYSTEM SET {name} = {_conf_text(value)}")
+        conn.run(f"ALTER SYSTEM SET {name} = {_sql_text(value)}")
     conn.run("SELECT pg_reload_conf()")
 
 
 # ------------------------------------------------------------------ restoring
 
 
-def _conf_text(value: str) -> str:
+def _sql_text(value: str) -> str:
+    """``value`` as an SQL string literal (standard_conforming_strings: no escapes)."""
     return "'" + value.replace("'", "''") + "'"
+
+
+def _conf_text(value: str) -> str:
+    """``value`` as a string in a PostgreSQL configuration file, where \\ escapes."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
 
 
 def _quoted(arg: str) -> str:
@@ -307,17 +302,14 @@ def _quoted(arg: str) -> str:
     return "'" + arg.replace("'", "'\\''") + "'"
 
 
-@dataclass(frozen=True, slots=True)
-class Restored:
-    data: Path
-    base: BaseBackup
-    target: float | None
+_LOCAL_HBA: Final = "host all all 127.0.0.1/32 scram-sha-256\n"  # this machine, passwords
 
 
-def restore(folder: Path, data: Path, at: float | None = None) -> Restored:
+def restore(folder: Path, data: Path, at: float | None = None) -> BaseBackup:
     """Put the newest base backup taken before ``at`` (None: the newest) into ``data``, an
     empty or new folder, set to replay the archived WAL up to ``at`` (None: all of it) when
-    PostgreSQL starts there. The kept files are in ``data/georeg-files`` to put back."""
+    PostgreSQL starts there; the base backup used. The kept files are in
+    ``data/georeg-files`` to put back."""
     found = [b for b in bases(folder) if at is None or b.taken_at <= at]
     if not found:
         raise BackupError(f"no finished base backup in {folder}"
@@ -350,10 +342,10 @@ def restore(folder: Path, data: Path, at: float | None = None) -> Restored:
     if not (data / "postgresql.conf").exists():
         (data / "postgresql.conf").write_text("# georeg restore: settings in .auto.conf\n")
     if not (data / "pg_hba.conf").exists():
-        (data / "pg_hba.conf").write_text("host all all 127.0.0.1/32 scram-sha-256\n")
+        (data / "pg_hba.conf").write_text(_LOCAL_HBA)
     if not (data / "pg_ident.conf").exists():
         (data / "pg_ident.conf").write_text("")
-    return Restored(data, base, at)
+    return base
 
 
 def _free_port() -> int:
@@ -381,11 +373,10 @@ def check(
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="georeg-restore-") as tmp:
         data = Path(tmp) / "data"
-        restored = restore(folder, data)
+        base = restore(folder, data)
         took_restore = time.monotonic() - started
         # Only this machine, with passwords: the drill holds the site's data.
-        (data / "pg_hba.conf").write_text("host all all 127.0.0.1/32 scram-sha-256\n",
-                                          encoding="ascii")  # fmt: skip
+        (data / "pg_hba.conf").write_text(_LOCAL_HBA, encoding="ascii")
         port = _free_port()
         options = f"-p {port} -c listen_addresses=127.0.0.1 -c archive_mode=off"
         if os.name != "nt":
@@ -413,8 +404,8 @@ def check(
         finally:
             subprocess.run([ctl, "-D", str(data), "-m", "fast", "-w", "stop"],  # noqa: S603
                            capture_output=True, check=False)  # fmt: skip
-    return {"base_backup": restored.base.folder.name,
-            "taken_at": datetime.fromtimestamp(restored.base.taken_at, UTC).isoformat(),
+    return {"base_backup": base.folder.name,
+            "taken_at": datetime.fromtimestamp(base.taken_at, UTC).isoformat(),
             "restore_s": round(took_restore, 1),
             "total_s": round(time.monotonic() - started, 1), **found}  # fmt: skip
 
@@ -448,6 +439,6 @@ def _contents(conn: Any, schema: str) -> dict[str, Any]:
     return {"schema": schema, "rows": rows}
 
 
-__all__ = ["ARCHIVE_TIMEOUT_S", "KEEP_DAYS", "BackupError", "BaseBackup", "Restored",
+__all__ = ["ARCHIVE_TIMEOUT_S", "KEEP_DAYS", "BackupError", "BaseBackup",
            "archive_wal", "bases", "check", "configure", "fetch_wal", "pg_bin", "prune", "restore",
            "take_base"]  # fmt: skip
