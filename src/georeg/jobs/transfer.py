@@ -52,12 +52,23 @@ def under(stored: str, folder: str) -> bool:
     return stored == folder or stored.startswith(folder.rstrip("/") + "/")
 
 
-def _info(stored: str, path: Path) -> FileInfo | None:
+def _contained(roots: StorageRoots, stored: str, path: Path) -> bool:
+    """Whether ``path`` (``stored``'s, or a folder of it) stays in its root where its links
+    lead, as the MCP reads check (:mod:`georeg.coordinator.mcp_jobs`)."""
+    try:
+        base = roots.folder(split(stored)[0]).resolve()
+        return path.resolve(strict=True).is_relative_to(base)
+    except (OSError, RuntimeError):  # missing, or a link loop
+        return False
+
+
+def _info(roots: StorageRoots, stored: str, path: Path) -> FileInfo | None:
+    """``stored``'s facts, if it is a file that stays in its root."""
     try:
         st = path.stat()
     except OSError:
         return None
-    if not path.is_file():
+    if not path.is_file() or not _contained(roots, stored, path):
         return None
     return FileInfo(stored, st.st_size, st.st_mtime_ns)
 
@@ -66,7 +77,7 @@ def stat(roots: StorageRoots, stored: str) -> FileInfo | None:
     """The facts of the file ``stored`` names; None if there is no file there (a folder
     is none)."""
     stored = normalize(stored)
-    return _info(stored, roots.resolve(stored))
+    return _info(roots, stored, roots.resolve(stored))
 
 
 def listing(roots: StorageRoots, folder: str) -> list[FileInfo]:
@@ -75,7 +86,7 @@ def listing(roots: StorageRoots, folder: str) -> list[FileInfo]:
     base = roots.resolve(folder)
     out: list[FileInfo] = []
     if not base.is_dir():
-        return [] if (info := _info(folder, base)) is None else [info]
+        return [] if (info := _info(roots, folder, base)) is None else [info]
     for dirpath, dirnames, filenames in os.walk(base):
         dirnames.sort()
         rel = Path(dirpath).relative_to(base).as_posix()
@@ -85,7 +96,7 @@ def listing(roots: StorageRoots, folder: str) -> list[FileInfo]:
                 stored = normalize(f"{prefix}/{name}")
             except StorageError:
                 continue  # a name no stored path may hold (":", a trailing dot)
-            if (info := _info(stored, Path(dirpath) / name)) is not None:
+            if (info := _info(roots, stored, Path(dirpath) / name)) is not None:
                 out.append(info)
                 if len(out) > MAX_LISTED:
                     raise ValueError(f"{folder} holds more than {MAX_LISTED} files")
@@ -104,16 +115,19 @@ def siblings(roots: StorageRoots, stored: str) -> list[FileInfo]:
                 name = normalize(f"{root}:{parent + '/' if parent else ''}{p.name}")
             except StorageError:
                 continue
-            if (info := _info(name, p)) is not None:
+            if (info := _info(roots, name, p)) is not None:
                 out.append(info)
     return out
 
 
 def read(roots: StorageRoots, stored: str, offset: int = 0) -> Iterator[bytes]:
     """The bytes of the file ``stored`` from ``offset``, in chunks of :data:`CHUNK`."""
-    path = roots.resolve(normalize(stored))
+    stored = normalize(stored)
+    path = roots.resolve(stored)
     if offset < 0:
         raise ValueError("a read starts at byte 0 or later")
+    if _info(roots, stored, path) is None:
+        raise FileNotFoundError(f"no file {stored}")
     with path.open("rb") as f:
         f.seek(offset)
         while chunk := f.read(CHUNK):
@@ -127,6 +141,8 @@ def write(roots: StorageRoots, stored: str, chunks: Iterable[bytes]) -> FileInfo
     stored = normalize(stored)
     path = roots.resolve(stored)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if not _contained(roots, stored, path.parent):
+        raise StorageError(f"{stored}: its folder leads outside its root")
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".part")
     try:
         with os.fdopen(fd, "wb") as f:
@@ -137,7 +153,7 @@ def write(roots: StorageRoots, stored: str, chunks: Iterable[bytes]) -> FileInfo
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
-    info = _info(stored, path)
+    info = _info(roots, stored, path)
     if info is None:  # pragma: no cover - removed in between by someone else
         raise FileNotFoundError(stored)
     return info
@@ -150,6 +166,8 @@ def remove(roots: StorageRoots, stored: str, keep: str) -> None:
     if not under(stored, keep) or stored == keep:
         raise StorageError(f"{stored} is not inside {keep}")
     path = roots.resolve(stored)
+    if not _contained(roots, stored, path.parent):
+        raise StorageError(f"{stored}: its folder leads outside its root")
     with contextlib.suppress(FileNotFoundError):
         path.unlink()
     top = roots.resolve(keep)

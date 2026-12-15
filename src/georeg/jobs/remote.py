@@ -23,9 +23,10 @@ What the token allows, checked on every call:
 * **no user actions**: submitting, pausing, stopping, deleting and answering stay with the
   API and its users;
 * **its job's files only**, for a worker with no shared storage (:mod:`georeg.jobs.cache`):
-  it writes and removes only inside its job's folder, ``<mission output>/<job id>/``, and
-  reads there or outside the mission's output folder (the inputs), never another job's
-  outputs. The coordinator serves files only when it has storage roots.
+  it writes, removes and lists only inside its job's folder, ``<mission output>/<job id>/``,
+  and reads there or the mission's inputs: the files it names, the files beside them, and
+  under a VRT's folder what the VRT may name. Never another job's outputs, and never where a
+  link leads out of its root. The coordinator serves files only when it has storage roots.
 
 A worker's audit entries (task failures, questions asked, data read in restricted mode)
 are sent to the coordinator's log through the same service, as ``worker/<resource>``.
@@ -42,8 +43,9 @@ import re
 import ssl
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent import futures
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, NoReturn
 from urllib.parse import urlsplit
@@ -72,7 +74,7 @@ from georeg.jobs.orchestrator import (
     Orchestrator,
     UnknownJobError,
 )
-from georeg.jobs.storage import StorageRoots, normalize
+from georeg.jobs.storage import StorageRoots, normalize, split
 from georeg.jobs.transfer import FileInfo, under
 
 log = logging.getLogger(__name__)
@@ -187,7 +189,7 @@ class WorkerService:
         self.queue, self._check, self.audit = queue, check, audit
         self.nodes = nodes or MemoryNodeStore()
         self.roots = roots
-        self._folders: OrderedDict[str, tuple[str, str]] = OrderedDict()
+        self._areas: OrderedDict[str, _JobArea] = OrderedDict()
         self._lock = threading.Lock()
 
     # Each method takes the request's JSON object and the caller's machine.
@@ -279,44 +281,45 @@ class WorkerService:
 
     # ------------------------------------------------------------------------- files
 
-    def _job_folders(self, job_id: str) -> tuple[str, str]:
-        """A mission job's output folder and its own folder in it (stored paths)."""
+    def _area(self, job_id: str) -> _JobArea:
+        """What a mission job's tasks may read and write (read from its payload once)."""
         with self._lock:
-            if (found := self._folders.get(job_id)) is not None:
-                self._folders.move_to_end(job_id)
+            if (found := self._areas.get(job_id)) is not None:
+                self._areas.move_to_end(job_id)
                 return found
         from georeg.jobs.mission import Mission  # noqa: PLC0415 (pydantic, on first use)
 
         try:
-            output = normalize(Mission.model_validate_json(self.queue.payload(job_id)).output)
+            m = Mission.model_validate_json(self.queue.payload(job_id))
         except ValueError:
             raise _RefusedError(
                 grpc.StatusCode.FAILED_PRECONDITION, "denied", f"job {job_id} has no files"
             ) from None
-        found = (output, f"{output}/{job_id}")
+        found = _JobArea.of(f"{normalize(m.output)}/{job_id}", m.inputs())
         with self._lock:
-            self._folders[job_id] = found
-            while len(self._folders) > _JOB_FOLDERS:
-                self._folders.popitem(last=False)
+            self._areas[job_id] = found
+            while len(self._areas) > _JOB_FOLDERS:
+                self._areas.popitem(last=False)
         return found
 
     def _file(
         self, machine: str, r: Mapping[str, Any], *, write: bool = False
-    ) -> tuple[StorageRoots, str, str]:
-        """The roots, the stored path asked for and the job's folder, if ``machine``'s
-        worker holds a task of the job and the job may read (or ``write``) the path."""
+    ) -> tuple[StorageRoots, str, _JobArea]:
+        """The roots, the stored path asked for and what the job may touch, if
+        ``machine``'s worker holds a task of the job and the job may read (or ``write``)
+        the path."""
         if self.roots is None:
             raise _RefusedError(
                 grpc.StatusCode.FAILED_PRECONDITION, "denied", "this coordinator serves no files"
             )
         job_id = self._held(machine, r["lease"]).job_id
-        output, folder = self._job_folders(job_id)
+        area = self._area(job_id)
         stored = normalize(str(r["path"]))
-        if not _may(stored, output, folder, write=write):
+        if not (area.writable(stored) if write else area.readable(stored)):
             raise _RefusedError(grpc.StatusCode.PERMISSION_DENIED, "denied",
                                 f"{stored} is not job {job_id}'s to "
                                 f"{'write' if write else 'read'}")  # fmt: skip
-        return self.roots, stored, folder
+        return self.roots, stored, area
 
     def stat(self, machine: str, r: Mapping[str, Any]) -> object:
         roots, stored, _ = self._file(machine, r)
@@ -324,18 +327,19 @@ class WorkerService:
         return None if info is None else info.to_json()
 
     def list_files(self, machine: str, r: Mapping[str, Any]) -> object:
-        roots, stored, _ = self._file(machine, r)
+        roots, stored, area = self._file(machine, r)
+        if not under(stored, area.folder):
+            raise _RefusedError(grpc.StatusCode.PERMISSION_DENIED, "denied",
+                                f"{stored}: a task lists its job's folder only")  # fmt: skip
         return [i.to_json() for i in transfer.listing(roots, stored)]
 
     def siblings(self, machine: str, r: Mapping[str, Any]) -> object:
-        roots, stored, folder = self._file(machine, r)
-        output = self._job_folders(self._held(machine, r["lease"]).job_id)[0]
-        return [i.to_json() for i in transfer.siblings(roots, stored)
-                if _may(i.path, output, folder)]  # fmt: skip
+        roots, stored, area = self._file(machine, r)
+        return [i.to_json() for i in transfer.siblings(roots, stored) if area.readable(i.path)]
 
     def remove(self, machine: str, r: Mapping[str, Any]) -> object:
-        roots, stored, folder = self._file(machine, r, write=True)
-        transfer.remove(roots, stored, keep=folder)
+        roots, stored, area = self._file(machine, r, write=True)
+        transfer.remove(roots, stored, keep=area.folder)
         return None
 
     def _read(self, request: Any, context: Context) -> Iterator[bytes]:
@@ -441,13 +445,37 @@ def _not_theirs(machine: str, worker: str) -> _RefusedError:
                          f"worker {worker!r} is not machine {machine!r}'s")  # fmt: skip
 
 
-def _may(stored: str, output: str, folder: str, *, write: bool = False) -> bool:
-    """Whether a job whose own folder is ``folder``, in the mission's ``output`` folder,
-    may write ``stored`` (a file inside its folder) or read it (there, or anything outside
-    the output folder)."""
-    if write:
-        return under(stored, folder) and stored != folder
-    return under(stored, folder) or not under(stored, output)
+@dataclass(frozen=True)
+class _JobArea:
+    """What a mission job's tasks may touch: its own ``folder``; and read its input
+    ``files``, the files in their ``folders`` (a sidecar, metadata, a licence), and, under a
+    VRT's folder at any depth (``trees``), the files the VRT may name relative to itself."""
+
+    folder: str
+    files: frozenset[str]
+    folders: frozenset[str]
+    trees: tuple[str, ...]
+
+    @classmethod
+    def of(cls, folder: str, inputs: Iterable[str]) -> _JobArea:
+        files = frozenset(normalize(i) for i in inputs)
+        trees = tuple(sorted({_parent(f) for f in files if f.lower().endswith(".vrt")}))
+        return cls(folder, files, frozenset(_parent(f) for f in files), trees)
+
+    def readable(self, stored: str) -> bool:
+        return (under(stored, self.folder) or stored in self.files
+                or _parent(stored) in self.folders
+                or any(stored.startswith(t) for t in self.trees))  # fmt: skip
+
+    def writable(self, stored: str) -> bool:
+        return under(stored, self.folder) and stored != self.folder
+
+
+def _parent(stored: str) -> str:
+    """``stored``'s folder, as a prefix of the paths in it (``root:a/`` or ``root:``)."""
+    root, rel = split(stored)
+    parent = rel.rpartition("/")[0]
+    return f"{root}:{parent}/" if parent else f"{root}:"
 
 
 def _owns(machine: str, worker: str) -> bool:

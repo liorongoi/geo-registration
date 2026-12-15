@@ -8,9 +8,12 @@ a :class:`~georeg.jobs.storage.StorageRoots` whose files come from the coordinat
   the machine's :class:`FileCache`, kept while the coordinator's file is unchanged (same
   size and time), and evicted least recently used first once the cache passes its size
   limit; a file a running task uses is never evicted. With a file come its companions in
-  its folder, as a shared folder would show them: those named after it (``eo.RPB``,
-  ``eo_rpc_org.txt``, ``eo.tif.aux.xml``) and the small ones (metadata, licence files), and
-  with a VRT, the files it names relative to itself;
+  its folder, as a shared folder would show them, each on a best-effort basis: every small
+  one named after it (``eo.RPB``, ``eo_rpc_org.txt``, ``eo.tif.aux.xml``), then other small
+  ones (metadata, a licence file); and with a VRT, the files it names relative to itself.
+  (An input replaced at the coordinator while a task reads it is fetched again for the next
+  task, as a file replaced on a share mid-task would be read: a mission's inputs are
+  expected to stay as they are while it runs.)
 * **the job's folder** (``<mission output>/<job id>/``): each task works in a folder of its
   own, filled before it runs with the files of the job it reads (named by the handler), and
   emptied after it: the files it wrote or changed are sent back, and those it removed are
@@ -38,14 +41,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Protocol
 
+from georeg.jobs.orchestrator import JobError
 from georeg.jobs.storage import ROOT_NAME, StorageError, StorageRoots, normalize, split
 from georeg.jobs.transfer import FileInfo, under
 
 log = logging.getLogger(__name__)
 
-#: A file in an input's folder this small comes with it (metadata, a licence, a sidecar).
+#: A file named after an input and this small comes with it (a sidecar RPC, GDAL's .aux.xml,
+#: metadata); a larger one is another image.
+NAMED_COMPANION: Final = 64 * 1024 * 1024
+#: Another file in an input's folder this small comes with it (metadata, a licence).
 SMALL_COMPANION: Final = 1024 * 1024
-#: The most companions fetched with one file.
+#: The most of those other files fetched with one input.
 MAX_COMPANIONS: Final = 64
 #: How deep VRTs naming VRTs are followed.
 MAX_VRT_DEPTH: Final = 4
@@ -198,6 +205,7 @@ class _Task:
     private: Path  # the task's own copy of it
     seen: set[str] = field(default_factory=set)
     pinned: list[str] = field(default_factory=list)
+    sent: dict[Path, tuple[int, int]] = field(default_factory=dict)
 
 
 def _files_under(folder: Path) -> dict[Path, tuple[int, int]]:
@@ -267,20 +275,32 @@ class FetchedRoots(StorageRoots):
             return  # a folder, or nothing: the handler finds out
         self._get(task, info)
         if companions:
-            stem = stored.rpartition("/")[2].partition(".")[0].lower()
-            n = 0
-            for s in self.source.siblings(task.job_id, stored):
-                name = s.path.rpartition("/")[2].lower()
-                named = name.startswith(stem) and name[len(stem) : len(stem) + 1] in (".", "_")
-                if s.path not in task.seen and (named or s.size <= SMALL_COMPANION):
+            for s in _companions(stored, self.source.siblings(task.job_id, stored)):
+                if s.path not in task.seen:
                     task.seen.add(s.path)
-                    self._get(task, s)
-                    n += 1
-                    if n >= MAX_COMPANIONS:
-                        break
+                    try:
+                        self._get(task, s)
+                    except (OSError, JobError) as exc:  # not the file asked for: it runs on
+                        log.warning("%s, beside %s, not fetched: %s", s.path, stored, exc)
         if stored.lower().endswith(".vrt") and depth < MAX_VRT_DEPTH:
             for ref in _vrt_sources(self.cache.path(stored), stored):
                 self._input(task, ref, companions=False, depth=depth + 1)
+
+    def exists(self, stored: str) -> bool:
+        stored = normalize(stored)
+        task = self._task()
+        if task is not None and under(stored, task.folder) and self.resolve(stored).exists():
+            return True  # this task's, perhaps not yet sent
+        return task is not None and self.source.stat(task.job_id, stored) is not None
+
+    def send(self, path: Path) -> None:
+        """Send the task's file ``path`` back now (other machines see it), not after."""
+        task = self._task()
+        if task is None:
+            raise StorageError(f"{path} is no file of a running task")
+        st = path.stat()
+        self.source.upload(task.job_id, self.store(path), path)
+        task.sent[path] = (st.st_size, st.st_mtime_ns)
 
     def _get(self, task: _Task, info: FileInfo) -> None:
         self.cache.get(info, lambda dest: _fetch_to(self.source, task.job_id, info, dest))
@@ -314,10 +334,31 @@ class FetchedRoots(StorageRoots):
         removed there."""
         after = _files_under(task.private)
         for p, st in sorted(after.items()):
-            if before.get(p) != st:
+            if st not in (before.get(p), task.sent.get(p)):
                 self.source.upload(task.job_id, self.store(p), p)
         for p in sorted(before.keys() - after.keys()):
             self.source.remove(task.job_id, self.store(p))
+
+
+def _companions(stored: str, siblings: Sequence[FileInfo]) -> list[FileInfo]:
+    """Of the files beside ``stored``: every small one named after it (its name, or its
+    name without its last extension, then ``.`` or ``_``), then up to
+    :data:`MAX_COMPANIONS` other small ones."""
+    name = stored.rpartition("/")[2].lower()
+    stems = {name, name.rpartition(".")[0] or name}
+    named: list[FileInfo] = []
+    other: list[FileInfo] = []
+    for s in siblings:
+        n = s.path.rpartition("/")[2].lower()
+        if s.path == stored:
+            continue
+        if s.size <= NAMED_COMPANION and any(
+            n.startswith(stem) and n[len(stem) : len(stem) + 1] in (".", "_") for stem in stems
+        ):
+            named.append(s)
+        elif s.size <= SMALL_COMPANION and len(other) < MAX_COMPANIONS:
+            other.append(s)
+    return named + other
 
 
 def _vrt_sources(vrt: Path, stored: str) -> list[str]:

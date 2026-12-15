@@ -8,13 +8,14 @@ import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tests.unit.test_mission import EO_ONLY, _submit, _test_layout, roots, share
 
 from georeg.audit import MemoryAuditLog, NullAuditLog
 from georeg.jobs import JobSpec, JobState, MemoryOrchestrator, Resource, Worker
-from georeg.jobs.cache import FetchedRoots, FileCache
+from georeg.jobs.cache import FetchedRoots, FileCache, _companions
 from georeg.jobs.model import ImageSpec, StageSpec
 from georeg.jobs.orchestrator import LeaseLostError
 from georeg.jobs.registration import MissionTasks
@@ -133,9 +134,12 @@ def _run_local(q: MemoryOrchestrator, roots: StorageRoots, job_id: str) -> None:
 # ----------------------------------------------------------------------- the service
 
 
-def _hold(c: _Coordinator, roots: StorageRoots, machine: str = "a") -> tuple[RemoteQueue, str]:
-    """A mission job whose only task machine ``machine``'s worker holds."""
-    job_id = _submit(c.queue, roots, images=EO_ONLY)
+def _hold(
+    c: _Coordinator, roots: StorageRoots, machine: str = "a", **kw: Any
+) -> tuple[RemoteQueue, str]:
+    """A mission job (``kw`` as the mission's) of which machine ``machine``'s worker holds
+    a task."""
+    job_id = _submit(c.queue, roots, **({"images": EO_ONLY} | kw))
     remote = c.client(machine)
     assert remote.claim(f"{machine}/cpu", CPU) is not None
     return remote, job_id
@@ -164,14 +168,23 @@ def test_a_worker_reads_inputs_and_its_jobs_files_only(
     assert not roots.resolve(f"{mine}/.work").exists()
     assert roots.resolve(mine).is_dir()
     # Never another job's outputs, nor a write outside its folder.
+    (roots.folder("inputs") / "elsewhere").mkdir()
+    (roots.folder("inputs") / "elsewhere" / "x.txt").write_text("not the mission's")
     for call in (lambda: remote.stat(job_id, f"{theirs}/secret.txt"),
-                 lambda: remote.listing(job_id, "outputs:runs"),
+                 lambda: remote.stat(job_id, "inputs:elsewhere/x.txt"),
                  lambda: remote.fetch(job_id, f"{theirs}/secret.txt", tmp_path / "x"),
                  lambda: remote.upload(job_id, "inputs:eo.tif", tmp_path / "r.json"),
                  lambda: remote.upload(job_id, mine, tmp_path / "r.json"),
                  lambda: remote.remove(job_id, f"{theirs}/secret.txt")):  # fmt: skip
         with pytest.raises(RemoteError, match="not job"):
             call()
+    with pytest.raises(RemoteError, match="job's folder only"):
+        remote.listing(job_id, "inputs:eo.tif")
+    # Where a link leads out of its root, nothing is served.
+    (roots.folder("inputs") / "link.txt").symlink_to(roots.resolve(f"{theirs}/secret.txt"))
+    assert remote.stat(job_id, "inputs:link.txt") is None
+    with pytest.raises(FileNotFoundError):
+        remote.fetch(job_id, "inputs:link.txt", tmp_path / "x")
     assert roots.resolve(f"{theirs}/secret.txt").read_text() == "theirs"
     assert roots.resolve("inputs:eo.tif").read_bytes() == (tmp_path / "eo.tif").read_bytes()
     # The siblings of a file in the output folder leave out other jobs'.
@@ -270,7 +283,9 @@ def test_an_input_comes_with_its_companions_and_a_vrt_with_its_sources(
         '<SourceFilename relativeToVRT="1">../../etc/passwd</SourceFilename></SimpleSource>'
         "</VRTRasterBand></VRTDataset>"
     )
-    remote, job_id = _hold(coordinator, roots)
+    remote, job_id = _hold(coordinator, roots, dem=["inputs:dem.vrt"],
+                           images=[{"path": "inputs:eo.tif"},
+                                   {"path": "inputs:big/scene.ntf", "name": "scene"}])  # fmt: skip
     fetched = FetchedRoots(remote, FileCache(tmp_path / "cache", 1 << 30))
     assert fetched.resolve("inputs:dem.vrt") == tmp_path / "cache" / "files" / "inputs" / "dem.vrt"
     with fetched.task(job_id, f"outputs:runs/{job_id}"):
@@ -321,3 +336,51 @@ def test_a_task_sends_back_what_it_changed_only_when_it_succeeds(
     assert roots.resolve(f"{job}/.work/eo/b.txt").read_text() == "b2"
     assert roots.resolve(f"{job}/eo/new.txt").read_text() == "n"
     assert roots.resolve(f"{job}/eo/kept.txt").read_text() == "k"
+
+
+def test_the_files_named_after_an_input_come_first_and_other_images_stay() -> None:
+    def f(name: str, size: int = 1000) -> FileInfo:
+        return FileInfo(f"inputs:s/{name}", size, 1)
+
+    siblings = [f(f"s{i:03}.RPB") for i in range(1, 101)] + [
+        f("s100.tif", 5 << 30), f("s100_ms.tif", 20 << 30), f("s100.tif.aux.xml"),
+        f("s100_rpc_org.txt"), f("IMG.PHR.R1C1.tif", 5 << 30), f("IMG.PHR.R1C1.RPB"),
+        f("IMG.PHR.R1C2.tif", 5 << 30), f("IMG.PHR.R1C2.RPB"),
+    ]  # fmt: skip
+    got = [s.path.rpartition("/")[2] for s in _companions("inputs:s/s100.tif", siblings)]
+    assert got[:3] == ["s100.RPB", "s100.tif.aux.xml", "s100_rpc_org.txt"]  # its own first
+    assert "s100_ms.tif" not in got  # named after it, but another image
+    assert len(got) == 3 + 64  # then 64 small others
+    dotted = [s.path.rpartition("/")[2] for s in _companions("inputs:s/IMG.PHR.R1C1.tif", siblings)]
+    assert dotted[:1] == ["IMG.PHR.R1C1.RPB"]
+    assert "IMG.PHR.R1C2.tif" not in dotted
+
+
+def test_a_file_sent_at_once_is_seen_by_another_task_and_not_sent_again(
+    coordinator: _Coordinator, roots: StorageRoots, tmp_path: Path
+) -> None:
+    remote, job_id = _hold(coordinator, roots)
+    job = f"outputs:runs/{job_id}"
+    uploads: list[str] = []
+    real = remote.upload
+
+    def upload(j: str, path: str, src: Path) -> FileInfo:
+        uploads.append(path)
+        return real(j, path, src)
+
+    remote.upload = upload  # type: ignore[method-assign]
+    one = FetchedRoots(remote, FileCache(tmp_path / "one", 1 << 30))
+    two = FetchedRoots(remote, FileCache(tmp_path / "two", 1 << 30))
+    with one.task(job_id, job, ["eo"]):
+        qa = one.resolve(f"{job}/eo/eo_qa.json")
+        qa.parent.mkdir(parents=True)
+        qa.write_text("{}")
+        assert one.exists(f"{job}/eo/eo_qa.json")  # its own, not yet sent
+        with two.task(job_id, job):
+            assert not two.exists(f"{job}/eo/eo_qa.json")
+            one.send(qa)
+            assert two.exists(f"{job}/eo/eo_qa.json")
+    assert uploads == [f"{job}/eo/eo_qa.json"]  # once
+    assert not one.exists(f"{job}/eo/eo_qa.json")  # outside a task: nothing is known
+    with pytest.raises(StorageError, match="no file of a running task"):
+        one.send(qa)

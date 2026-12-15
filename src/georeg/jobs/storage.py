@@ -120,6 +120,14 @@ class StorageRoots:
         folders (:class:`georeg.jobs.cache.FetchedRoots` fetches and sends them back)."""
         return contextlib.nullcontext()
 
+    def exists(self, stored: str) -> bool:
+        """Whether the file or folder ``stored`` is there, as every machine sees it."""
+        return self.resolve(stored).exists()
+
+    def send(self, path: Path) -> None:
+        """Make the file ``path``, written in a task's job folder, seen by every machine
+        now: it already is, on a share."""
+
     def store(self, path: str | Path) -> str:
         """The stored form of ``path``, under the root that holds it most closely."""
         p = Path(path)

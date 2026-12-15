@@ -35,7 +35,7 @@ import sys
 import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any
 
 from rasterio.errors import RasterioError
 
@@ -355,13 +355,21 @@ def _serve_workers(
     return server
 
 
-#: A worker's file cache, in GiB, when --cache-gb is not given.
-DEFAULT_CACHE_GB: Final = 100.0
+def _check_cache(args: argparse.Namespace) -> None:
+    """``--cache`` only for a machine that reaches the coordinator and sees no share, and
+    with its size."""
+    if args.cache is None:
+        return
+    if args.coordinator is None or args.root:
+        raise ValueError("--cache is for a machine that cannot see the share: give "
+                         "--coordinator, and no --root")  # fmt: skip
+    if args.cache_gb is None:
+        raise ValueError("--cache needs --cache-gb: the most this machine keeps")
 
 
 def _cache_gb(text: str) -> float:
     gb = float(text)
-    if not 0 < gb < 1e6:
+    if not 2**-10 <= gb < 1e6:  # 1 MiB at least
         raise argparse.ArgumentTypeError(f"give a size in GB above 0, got {text!r}")
     return gb
 
@@ -506,9 +514,7 @@ def _local_resources() -> list[Resource]:
 
 def cmd_worker(args: argparse.Namespace) -> int:
     roots = StorageRoots.parse(args.root)
-    if args.cache is not None and (args.coordinator is None or args.root):
-        raise ValueError("--cache is for a machine that cannot see the share: give "
-                         "--coordinator, and no --root")  # fmt: skip
+    _check_cache(args)
     resources = args.resource or _local_resources()
     queue: WorkerQueue
     audit: AuditLog
@@ -527,8 +533,8 @@ def cmd_worker(args: argparse.Namespace) -> int:
         if args.cache is not None:  # no share here: the coordinator's files (Phase 5)
             from georeg.jobs.cache import FetchedRoots, FileCache  # noqa: PLC0415
 
-            cache = FileCache(args.cache.resolve(), int(args.cache_gb * 2**30))
-            roots = FetchedRoots(remote, cache)
+            roots = FetchedRoots(remote, FileCache(args.cache.resolve(),
+                                                   int(args.cache_gb * 2**30)))  # fmt: skip
     else:
         if args.dsn is None:
             raise ValueError("give --coordinator (another machine's queue) or --dsn")
@@ -741,9 +747,9 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
                     help="with --coordinator and no --root (a machine that cannot see the "
                          "share): fetch the files from the coordinator, keeping inputs in "
                          "this folder")  # fmt: skip
-    sp.add_argument("--cache-gb", type=_cache_gb, default=DEFAULT_CACHE_GB, metavar="GB",
-                    help=f"with --cache: the most the cache holds, least recently used "
-                         f"files going first (default {DEFAULT_CACHE_GB})")  # fmt: skip
+    sp.add_argument("--cache-gb", type=_cache_gb, metavar="GB",
+                    help="with --cache: the most the cache holds, least recently used "
+                         "files going first")  # fmt: skip
     sp.add_argument(
         "--resource",
         type=_resources,

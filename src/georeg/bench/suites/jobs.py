@@ -372,7 +372,7 @@ def remote_fetch(ctx: BenchContext) -> Workload:
     (tmp / "inputs").mkdir()
     (tmp / "inputs" / "eo.tif").write_bytes(os.urandom(mb << 20))
     roots = StorageRoots({"inputs": tmp / "inputs", "outputs": tmp / "outputs"})
-    q = MemoryOrchestrator()
+    q = MemoryOrchestrator(lease_s=1e9)  # held through every round
     mission = Mission.model_validate({"owner": "bench", "images": [{"path": "inputs:eo.tif"}],
                                       "ortho": "inputs:eo.tif", "dem": ["inputs:eo.tif"],
                                       "output": "outputs:runs", "vendor_ce90_m": 10})  # fmt: skip

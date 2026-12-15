@@ -395,6 +395,7 @@ def test_the_command_line_serves_workers_and_runs_one_remotely(
      (["worker", "--dsn", "u@h:1/d", "--cache", "c"], "--cache is for"),
      (["worker", "--coordinator", "https://c", "--root", "a=/a", "--cache", "c"],
       "--cache is for"),
+     (["worker", "--coordinator", "https://c", "--cache", "c"], "--cache-gb"),
      (["serve", "--worker-port", "0", "--worker-tls-cert", "c.pem"], "go together")],
 )  # fmt: skip
 def test_command_line_refusals(
