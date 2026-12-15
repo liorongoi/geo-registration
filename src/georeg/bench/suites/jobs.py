@@ -8,9 +8,14 @@ from __future__ import annotations
 
 import os
 import uuid
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from georeg.bench.registry import BenchContext, Workload, register
 from georeg.jobs import ImageSpec, JobSpec, MemoryOrchestrator, Resource, StageSpec
+
+if TYPE_CHECKING:
+    from georeg.jobs.postgres import PostgresOrchestrator
 
 
 def full_load(jobs: int, images: int, tiles: int) -> list[JobSpec]:
@@ -98,24 +103,36 @@ def _pg_missing() -> str | None:
     return None if os.environ.get("GEOREG_BENCH_PG") else "set GEOREG_BENCH_PG (user@host:port/db)"
 
 
+def _pg_queue(**kwargs: Any) -> tuple[PostgresOrchestrator, Callable[[], None]]:
+    """A queue in a schema of its own on GEOREG_BENCH_PG, and how to drop it."""
+    from georeg.jobs.postgres import (  # noqa: PLC0415 (only these benchmarks need pg8000)
+        PostgresOrchestrator,
+        connect_from_dsn,
+    )
+
+    connect = connect_from_dsn(os.environ["GEOREG_BENCH_PG"])
+    schema = f"georeg_bench_{uuid.uuid4().hex[:12]}"
+    q = PostgresOrchestrator(connect, schema=schema, **kwargs)
+
+    def close() -> None:
+        conn = connect()
+        conn.run(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        conn.close()
+        q.close()
+
+    return q, close
+
+
 @register(
     "jobs.pg_claim_complete",
     "The persistent queue: submit one 10-image job, then claim and complete every task.",
     missing=_pg_missing,
 )
 def pg_claim_complete(ctx: BenchContext) -> Workload:
-    from georeg.jobs.postgres import (  # noqa: PLC0415 (only this benchmark needs pg8000)
-        PostgresOrchestrator,
-        connect_from_dsn,
-    )
-
-    connect = connect_from_dsn(os.environ["GEOREG_BENCH_PG"])
-
     images, tiles = (2, 8) if ctx.quick else (10, 40)
     [spec] = full_load(1, images, tiles)
     tasks = images * (tiles + 2)
-    schema = f"georeg_bench_{uuid.uuid4().hex[:12]}"
-    q = PostgresOrchestrator(connect, schema=schema)
+    q, close = _pg_queue()
 
     def run() -> object:
         job_id = q.submit(spec)
@@ -128,12 +145,6 @@ def pg_claim_complete(ctx: BenchContext) -> Workload:
         q.delete(job_id)
         return done
 
-    def close() -> None:
-        conn = connect()
-        conn.run(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        conn.close()
-        q.close()
-
     return Workload(run, items=tasks / 1e3, unit="ktasks", close=close,
                     params={"images": images, "tiles": tiles})  # fmt: skip
 
@@ -141,35 +152,28 @@ def pg_claim_complete(ctx: BenchContext) -> Workload:
 @register(
     "jobs.pg_claim_idle",
     "The persistent queue with every task of 10 images of 40 tile batches that may run "
-    "twice taken, 2 an image done (Phase 5): an idle worker's claim, which looks for a "
-    "straggler to copy.",
+    "twice taken, 2 an image done in 100 s, the rest running 200 s (Phase 5): an idle "
+    "worker's claim, which weighs each for a copy and finds none due.",
     missing=_pg_missing,
 )
 def pg_claim_idle(ctx: BenchContext) -> Workload:
-    from georeg.jobs.postgres import (  # noqa: PLC0415 (only this benchmark needs pg8000)
-        PostgresOrchestrator,
-        connect_from_dsn,
-    )
-
-    connect = connect_from_dsn(os.environ["GEOREG_BENCH_PG"])
     images, tiles, claims = (2, 8, 50) if ctx.quick else (10, 40, 500)
     stage = StageSpec("match", Resource.CPU, tiles, spare=True)
     spec = JobSpec("bench", tuple(ImageSpec(f"i{i}", (stage,)) for i in range(images)))
-    schema = f"georeg_bench_{uuid.uuid4().hex[:12]}"
-    q = PostgresOrchestrator(connect, schema=schema)
+    now = [0.0]
+    q, close = _pg_queue(clock=lambda: now[0], lease_s=1e6)
     q.submit(spec)
-    while (lease := q.claim("a/cpu", Resource.CPU)) is not None:  # all held by machine a
-        if lease.index < 2:  # each image's median known, no task late yet
+    held = []
+    while (lease := q.claim("a/cpu", Resource.CPU)) is not None:  # all on machine a
+        held.append(lease)
+    now[0] = 100.0
+    for lease in held:
+        if lease.index < 2:  # each image's median: 100 s
             q.complete(lease)
+    now[0] = 200.0  # the rest past SPARE_MIN_S, not yet SPARE_AFTER times the median
 
     def run() -> object:
         return sum(q.claim("b/cpu", Resource.CPU) is None for _ in range(claims))
-
-    def close() -> None:
-        conn = connect()
-        conn.run(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        conn.close()
-        q.close()
 
     return Workload(run, items=claims / 1e3, unit="kclaims", close=close,
                     params={"images": images, "tiles": tiles})  # fmt: skip

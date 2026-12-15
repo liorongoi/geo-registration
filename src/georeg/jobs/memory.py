@@ -260,7 +260,8 @@ class MemoryOrchestrator:
                     or len(image.took) < SPARE_MIN_DONE
                 ):
                     continue  # fmt: skip
-                due = max(SPARE_AFTER * statistics.median(image.took), self.spare_min_s)
+                median = statistics.median(image.took)
+                due = max(SPARE_AFTER * median, self.spare_min_s)
                 for task in image.stages[image.stage]:
                     if (task.state is TaskState.LEASED and now - task.started > due
                             and machine_of(task.worker) != node
@@ -270,7 +271,7 @@ class MemoryOrchestrator:
                         job.events.append(
                             f"{image.spec.name}: {stage.kind} task {task.index + 1} also run "
                             f"on {worker} (running {now - task.started:.0f} s, the stage's "
-                            f"median {statistics.median(image.took):.0f} s)"
+                            f"median {median:.0f} s)"
                         )
                         return self._lease(job, image, task, spare=True)
         return None
@@ -301,9 +302,7 @@ class MemoryOrchestrator:
                 raise LeaseLostError(f"task {lease.task_id}: the lease of {lease.worker} ran out")
             return job, image, task
         if task.expires_at < self._clock():
-            why = f"the lease of {lease.worker} ran out"
-            if not self._promote(job, image, task, why):
-                self._requeue(job, image, task, why)
+            self._requeue(job, image, task, f"the lease of {lease.worker} ran out")
             raise LeaseLostError(f"task {lease.task_id}: the lease of {lease.worker} ran out")
         return job, image, task
 
@@ -445,9 +444,7 @@ class MemoryOrchestrator:
             # this sweep included) or a later try replaced.
             if (task.state is TaskState.LEASED and task.attempts == attempt
                     and task.expires_at == until):  # fmt: skip
-                why = f"the lease of {task.worker} ran out"
-                if not self._promote(job, image, task, why):
-                    self._requeue(job, image, task, why)
+                self._requeue(job, image, task, f"the lease of {task.worker} ran out")
                 out.append(task.id)
         return out
 
@@ -455,8 +452,7 @@ class MemoryOrchestrator:
         """Whether a live copy of ``task`` takes its place, its first copy ended by ``why``."""
         if not task.spare or task.spare_until < self._clock():
             return False
-        if image.node == machine_of(task.worker):
-            image.node = None
+        _forget_node(image, task.worker)
         job.events.append(f"{image.spec.name}: {image.spec.stages[task.stage].kind} task "
                           f"{task.index + 1} goes on on {task.spare} ({why})")  # fmt: skip
         task.worker, task.started, task.spare = task.spare, task.spare_started, ""
@@ -464,6 +460,10 @@ class MemoryOrchestrator:
         return True
 
     def _requeue(self, job: _Job, image: _Image, task: _Task, why: str) -> None:
+        """Hand the task to its live copy, or queue it again, or fail its image on its
+        last try."""
+        if self._promote(job, image, task, why):
+            return
         kind = image.spec.stages[task.stage].kind
         name = f"{image.spec.name}: {kind} task {task.index + 1}"
         if task.attempts >= self.max_attempts:
@@ -471,8 +471,7 @@ class MemoryOrchestrator:
             self._end_image(job, image, ImageState.FAILED,
                             f"{kind} failed after {task.attempts} tries: {why}")  # fmt: skip
             return
-        if image.node == machine_of(task.worker):  # it may be gone: the image is anyone's
-            image.node = None
+        _forget_node(image, task.worker)
         task.state, task.worker, task.progress, task.spare = TaskState.READY, "", 0.0, ""
         image.ready.append(task)
         job.events.append(f"{name} queued again ({why})")
@@ -672,3 +671,10 @@ def _image_status(image: _Image) -> ImageStatus:
         message = f"{spec.kind}: {spec.tasks - image.left} of {spec.tasks} done"
     progress = 1.0 if image.state is ImageState.SUCCEEDED else (done + running) / total
     return ImageStatus(image.spec.name, image.state, stage, done, total, progress, message)
+
+
+def _forget_node(image: _Image, worker: str) -> None:
+    """A task of ``worker``'s left it (its machine may be gone): if the image kept to that
+    machine, it is anyone's again."""
+    if image.node == machine_of(worker):
+        image.node = None

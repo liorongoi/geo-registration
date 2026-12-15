@@ -360,11 +360,11 @@ def test_a_lost_or_rerun_machines_images_are_anyones_again(q: Orchestrator, cloc
     assert take(q, "d/cpu", CPU).image == "y"
 
 
-def _spares(make: Factory, clock: Clock) -> tuple[Orchestrator, list[Lease]]:
+def _spares(make: Factory, clock: Clock, *, spare: bool = True) -> tuple[Orchestrator, list[Lease]]:
     """A queue with one image of 4 tile batches that may run twice, all taken by machine a,
     two finished in 1 and 2 s (median 1.5 s); 5 s on, the other two are due a copy."""
     q = make(lease_s=LEASE_S, clock=clock, spare_min_s=0.0)
-    q.submit(JobSpec("ana", (ImageSpec("x", (StageSpec("match", CPU, 4, spare=True),)),)))
+    q.submit(JobSpec("ana", (ImageSpec("x", (StageSpec("match", CPU, 4, spare=spare),)),)))
     leases = [take(q, "a/cpu", CPU) for _ in range(4)]
     for lease in leases[:2]:
         clock.now += 1
@@ -439,13 +439,7 @@ def test_progress_does_not_go_back_when_a_copy_goes_on(make: Factory, clock: Clo
 
 
 def test_only_spare_stages_are_run_twice(make: Factory, clock: Clock) -> None:
-    q = make(lease_s=LEASE_S, clock=clock, spare_min_s=0.0)
-    q.submit(job(image("x", ("match", CPU, 4))))
-    leases = [take(q, "a/cpu", CPU) for _ in range(4)]
-    for lease in leases[:2]:
-        clock.now += 1
-        q.complete(lease)
-    clock.now += 3
+    q, _ = _spares(make, clock, spare=False)
     assert q.claim("b/cpu", CPU) is None
 
 

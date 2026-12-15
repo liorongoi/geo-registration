@@ -780,7 +780,7 @@ class PostgresOrchestrator:
         )
         for task_id, worker in rows:
             why = f"the lease of {worker} ran out"
-            if self._promote(t, task_id, why) or self._requeue(t, task_id, why):
+            if self._requeue(t, task_id, why):
                 out.append(task_id)
         return out
 
@@ -808,17 +808,21 @@ class PostgresOrchestrator:
         return True
 
     def _requeue(self, t: _Txn, task_id: str, why: str) -> bool:
-        """Queue a leased task again, or fail its image on its last try; False if it is no
-        longer leased (a sibling's failure earlier in the same sweep cancelled it)."""
-        ((job_id, image, name, kind, idx, attempts, state, worker),) = t.run(
+        """Hand a leased task to its live copy, or queue it again, or fail its image on its
+        last try; False if it is no longer leased (a sibling's failure earlier in the same
+        sweep cancelled it)."""
+        ((job_id, image, name, kind, idx, attempts, state, worker, copy),) = t.run(
             "SELECT tk.job_id, tk.image_idx, i.name, tk.kind, tk.idx, tk.attempts, tk.state, "
-            "tk.worker "
+            "tk.worker, tk.spare <> '' AND tk.spare_until >= :now "
             "FROM {s}.tasks tk JOIN {s}.images i ON i.job_id = tk.job_id "
             "AND i.idx = tk.image_idx WHERE tk.id = :id",
             id=task_id,
+            now=t.now,
         )
         if state != TaskState.LEASED.value:
             return False
+        if copy:
+            return self._promote(t, task_id, why)
         if attempts >= self.max_attempts:
             t.run("UPDATE {s}.tasks SET state = 'failed' WHERE id = :id", id=task_id)
             self._end_image(
