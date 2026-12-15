@@ -2,7 +2,7 @@
 
 Everything here runs on the site, with no internet and no object storage: Prometheus and
 Loki keep their data on local disk, Grafana reads both. The images and these files ship in
-the air-gapped bundle.
+the air-gapped bundle (`deploy/airgap`); start Alloy with `--disable-reporting`.
 
 | File | What it is |
 |---|---|
@@ -11,6 +11,7 @@ the air-gapped bundle.
 | `loki/loki.yml` | Loki as one binary, its chunks and index on local disk, 31 days kept |
 | `alloy/linux.alloy` | Grafana Alloy on Linux: the georeg services' journal into Loki |
 | `alloy/windows.alloy` | Grafana Alloy on Windows: the georeg services' log files and the Windows Event Log into Loki |
+| `grafana/grafana.ini` | Grafana with no update checks, usage reports or news (air-gapped) |
 | `grafana/provisioning/` | Grafana's data sources (Prometheus, Loki) and the dashboards folder |
 | `grafana/dashboards/georeg.json` | The overview: the queue, the wait, each machine's GPU, RAM, disk and speed, and the logs |
 

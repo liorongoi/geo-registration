@@ -1,0 +1,65 @@
+# 19. The air-gapped bundle
+
+Date: 2026-12-15 · Status: proposed
+
+## Context
+
+The Phase 5 plan (row 11) asks for the images and the chart packed for a mirror registry,
+with the image list, and a bundle check in CI (NFR-OPS-010). Lior, 14 Dec: every
+component runs with no internet and no S3. Every image, chart, dashboard and model
+weight ships in the bundle, and CI checks that no default setting points at S3 or the
+internet.
+
+OpenShift's own tool for this is oc-mirror (v2). It reads an `ImageSetConfiguration` and
+mirrors to disk on a connected machine, then from disk into the site's registry. It
+writes the `ImageDigestMirrorSet` and catalog sources that send the cluster's pulls to
+that registry. Operators bring the images they run with them, as their bundles' related
+images.
+
+## Decision
+
+- **One list, pinned.** `deploy/airgap/images.toml` names the third-party images, each a
+  `registry/name:tag@sha256:` reference:
+  - Prometheus v3.17.0, Loki 3.7.11, Alloy v1.23.0 and Grafana 13.4.0, the latest
+    releases on 15 Dec, digests read from their registries.
+  - The OpenShift operators the chart relies on, each with the Red Hat catalog it comes
+    from: the Custom Metrics Autoscaler (KEDA, ADR 0018) from `redhat-operator-index`,
+    and CloudNativePG (ADR 0016) from `certified-operator-index`. The PostgreSQL images
+    come with CloudNativePG, as its related images.
+- **`tools/airgap.py`**:
+  - `images` prints the full list, georeg's own images from the registry CI pushed them
+    to included.
+  - `imageset` writes oc-mirror's configuration: the operators from the catalogs of the
+    cluster's version (`--ocp 4.18`), every image, and the packaged chart.
+  - `bundle OUT` writes the packaged chart, `images.txt`, `imageset-config.yaml`, the
+    observability files and `SHA256SUMS`. The images themselves are mirrored with
+    oc-mirror, or with `skopeo copy` where there is no OpenShift. The tool does not pull
+    them: it stays a small, offline step whose output can be reviewed before anything is
+    downloaded.
+- **The check in CI** (`airgap` job, `tools/airgap.py check`) fails in these cases:
+  - a listed image is not pinned, or is listed twice;
+  - an operator lacks its catalog;
+  - the chart, rendered for each CI site with every optional part on, runs an image the
+    bundle does not carry;
+  - a shipped file names a host outside the site (only `*.site.example` examples,
+    `*.svc.cluster.local`, localhost and placeholders pass) or any object storage.
+- **Grafana off the internet.** `observability/grafana/grafana.ini` turns off Grafana's
+  update checks, usage reports, news feed and external snapshots. The README starts
+  Alloy with `--disable-reporting`. Loki's reporting was already off (ADR 0017).
+
+## Consequences
+
+- A new image anywhere in the chart fails CI until it is in the list with its digest.
+- Updating a third-party image is one line in `images.toml`, with its new digest.
+- georeg's own images are listed by the chart's `appVersion`, from the registry given to
+  `--georeg-registry`. CI builds them (ADR 0015) but pushes them nowhere yet.
+- oc-mirror has not run here. Mirroring into OpenShift Local is a gate item for Lior's
+  hardware.
+
+## Open questions for Lior
+
+- Where CI should push georeg's images for the bundle to take them from (the registry's
+  name, already open from ADR 0015).
+- Which OpenShift version the site runs, which names the catalogs (`--ocp`).
+- The catalogs: the site confirms with `oc get packagemanifests -n openshift-marketplace`
+  that CloudNativePG comes from `certified-operators`.

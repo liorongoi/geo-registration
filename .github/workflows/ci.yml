@@ -176,6 +176,25 @@ jobs:
             -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
             -skip Route /rendered
 
+  airgap:
+    name: Air-gapped bundle (pinned images, nothing outside the site)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync
+      - run: uv run python tools/airgap.py check
+      - name: Build a bundle and check its sums
+        run: |
+          uv run python tools/airgap.py bundle bundle --georeg-registry registry.site.example/georeg --ocp 4.18
+          cd bundle && sha256sum -c SHA256SUMS
+
   images:
     name: Container images (random non-root user)
     # NFR-OPS-010: both images build and run as OpenShift's restricted policy runs them.

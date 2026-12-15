@@ -1,0 +1,36 @@
+# What an air-gapped site runs beside georeg's own images (ADR 0019), pinned by digest so
+# the bundle carries exactly what was checked. tools/airgap.py reads this file: `images`
+# lists everything to mirror, `imageset` writes oc-mirror's configuration, `check` (CI)
+# holds every entry to a digest and the chart to images listed here.
+
+# Metrics, logs and dashboards (ADR 0017), for sites that run them as containers.
+# OpenShift sites use the cluster's own monitoring and need none of these but Loki,
+# Alloy and Grafana where the site keeps its logs apart from the cluster's.
+[[image]]
+name = "prometheus"
+ref = "docker.io/prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c"
+
+[[image]]
+name = "loki"
+ref = "docker.io/grafana/loki:3.7.11@sha256:4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e"
+
+[[image]]
+name = "alloy"
+ref = "docker.io/grafana/alloy:v1.23.0@sha256:b209f37fad4426ba7ce4bc9911a5b4db3d369502543558845c7d3699fd48fb74"
+
+[[image]]
+name = "grafana"
+ref = "docker.io/grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2"
+
+# OpenShift operators the chart relies on, mirrored from the site's catalogs with the
+# images they run (oc-mirror follows each bundle's related images). The catalogs are
+# Red Hat's index images for the cluster's version (`imageset --ocp 4.18`).
+[[operator]]
+package = "openshift-custom-metrics-autoscaler-operator"
+catalog = "redhat-operator-index"
+for = "KEDA: workers scaled on the queue (ADR 0018)"
+
+[[operator]]
+package = "cloudnative-pg"
+catalog = "certified-operator-index"
+for = "PostgreSQL in the cluster (ADR 0016), and its PostgreSQL images"
