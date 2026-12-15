@@ -324,8 +324,12 @@ def check_argv(layout: Layout, options: Options) -> list[str]:
     :func:`setup` copies anything in: the token, the CA and the AD settings read from where
     they were given, or else from the last install's copies."""
 
+    # A kept copy counts only in a data folder an install closed: before that, any user
+    # could have planted one (setup checks the folder's owners after the checks).
+    closed = (layout.data / ".closed").exists()
+
     def given_or_kept(given: Path | None, kept: Path, flag: str) -> list[str]:
-        path = given or (kept if kept.exists() else None)
+        path = given or (kept if closed and kept.exists() else None)
         return [] if path is None else [flag, str(path)]
 
     if options.role == "coordinator":

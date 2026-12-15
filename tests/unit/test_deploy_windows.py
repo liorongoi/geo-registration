@@ -394,8 +394,10 @@ def test_the_checks_read_what_the_install_will_copy_in(layout: Layout) -> None:
         "worker", "--coordinator", "https://g.example.test", "--token-file", "t.txt",
         "--ca-file", "ca.pem"]  # fmt: skip
     layout.ca_file.parent.mkdir(parents=True)
-    layout.ca_file.write_text("the last install's")
-    again = replace(worker, token_source=None, ca_source=None)  # an upgrade keeps them
+    layout.ca_file.write_text("planted before any install")
+    again = replace(worker, token_source=None, ca_source=None)
+    assert "--ca-file" not in check_argv(layout, again)  # the folder was never closed
+    (layout.data / ".closed").touch()  # an upgrade keeps the last install's
     assert check_argv(layout, again)[4:] == [str(layout.worker_token), "--ca-file",
                                              str(layout.ca_file)]  # fmt: skip
     assert "--ca-file" not in check_argv(layout, replace(again, ca_source=FORGET))
