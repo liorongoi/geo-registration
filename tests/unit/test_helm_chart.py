@@ -54,10 +54,23 @@ def pods(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return specs + [d["spec"] for d in docs if d["kind"] == "Pod"]
 
 
+def pod(docs: list[dict[str, Any]], k: str, name: str) -> dict[str, Any]:
+    spec: dict[str, Any] = kind(docs, k, name)["spec"]["template"]["spec"]
+    return spec
+
+
+def container(docs: list[dict[str, Any]], k: str, name: str) -> dict[str, Any]:
+    first: dict[str, Any] = pod(docs, k, name)["containers"][0]
+    return first
+
+
 def args(docs: list[dict[str, Any]], k: str, name: str) -> list[str]:
-    return [
-        str(a) for a in kind(docs, k, name)["spec"]["template"]["spec"]["containers"][0]["args"]
-    ]
+    return [str(a) for a in container(docs, k, name)["args"]]
+
+
+def flag(argv: list[str], name: str) -> str:
+    """The value after ``name`` in ``argv``."""
+    return argv[argv.index(name) + 1]
 
 
 SITES = ["ingress-values.yaml", "route-values.yaml"]
@@ -106,23 +119,20 @@ def test_an_nginx_site_sends_users_and_workers_through_its_ingress() -> None:
     assert not [d for d in docs if d["kind"] == "Route"]
 
     serve = args(docs, "Deployment", "georeg-coordinator")
-    assert serve[serve.index("--trusted-proxy") + 1] == "10.128.0.0/14"
-    assert serve[serve.index("--public-host") + 1] == "georeg.site.example"
-    assert serve[serve.index("--dsn") + 1] == "georeg@georeg-db-rw:5432/georeg"
+    assert flag(serve, "--trusted-proxy") == "10.128.0.0/14"
+    assert flag(serve, "--public-host") == "georeg.site.example"
+    assert flag(serve, "--dsn") == "georeg@georeg-db-rw:5432/georeg"
     assert "--worker-tls-cert" not in serve  # NGINX ends TLS
     assert {"--root", "inputs=/mnt/inputs", "height=/mnt/height"} <= set(serve)
 
     gpu = args(docs, "StatefulSet", "georeg-worker-gpu")
-    assert gpu[gpu.index("--coordinator") + 1] == "https://georeg.site.example"
-    assert gpu[gpu.index("--token-file") + 1] == "/var/run/georeg/tokens/$(POD_NAME)"
-    assert gpu[gpu.index("--resource") + 1] == "gpu"
+    assert flag(gpu, "--coordinator") == "https://georeg.site.example"
+    assert flag(gpu, "--token-file") == "/var/run/georeg/tokens/$(POD_NAME)"
+    assert flag(gpu, "--resource") == "gpu"
     assert "--dsn" not in gpu  # a worker has no database login
-    limits = kind(docs, "StatefulSet", "georeg-worker-gpu")["spec"]["template"]["spec"][
-        "containers"][0]["resources"]["limits"]  # fmt: skip
-    assert limits["nvidia.com/gpu"] == 2
-    image = kind(docs, "StatefulSet", "georeg-worker-gpu")["spec"]["template"]["spec"][
-        "containers"][0]["image"]  # fmt: skip
-    assert image == "registry.site.example:5000/georeg/georeg-worker:0.0.1"
+    worker = container(docs, "StatefulSet", "georeg-worker-gpu")
+    assert worker["resources"]["limits"]["nvidia.com/gpu"] == 2
+    assert worker["image"] == "registry.site.example:5000/georeg/georeg-worker:0.0.1"
 
 
 def test_an_openshift_site_without_nginx_uses_routes_and_the_coordinators_own_tls() -> None:
@@ -134,16 +144,16 @@ def test_an_openshift_site_without_nginx_uses_routes_and_the_coordinators_own_tl
     assert "key" not in web["spec"]["tls"]  # the private key stays in its Secret
     assert grpc["spec"]["tls"] == {"termination": "passthrough"}
     serve = args(docs, "Deployment", "georeg-coordinator")
-    assert serve[serve.index("--worker-tls-cert") + 1] == "/var/run/georeg/tls/tls.crt"
-    tls = next(v for v in kind(docs, "Deployment", "georeg-coordinator")["spec"]["template"][
-        "spec"]["volumes"] if v["name"] == "tls")  # fmt: skip
+    assert flag(serve, "--worker-tls-cert") == "/var/run/georeg/tls/tls.crt"
+    volumes = pod(docs, "Deployment", "georeg-coordinator")["volumes"]
+    tls = next(v for v in volumes if v["name"] == "tls")
     assert tls["secret"]["secretName"] == "georeg-workers-tls"  # the gRPC host's own
     assert "inputs=/mnt/inputs" in serve  # the coordinators serve the files the workers fetch
-    assert serve[serve.index("--dsn") + 1] == "georeg@pg.site.example:5432/georeg"
+    assert flag(serve, "--dsn") == "georeg@pg.site.example:5432/georeg"
     assert not [d for d in docs if d["kind"] == "Cluster"]
     cpu = args(docs, "StatefulSet", "georeg-worker-cpu")
-    assert cpu[cpu.index("--coordinator") + 1] == "https://georeg-workers.apps.site.example"
-    assert cpu[cpu.index("--cache-gb") + 1] == "200"
+    assert flag(cpu, "--coordinator") == "https://georeg-workers.apps.site.example"
+    assert flag(cpu, "--cache-gb") == "200"
     assert "--root" not in cpu
     assert not [d for d in docs if d["kind"] == "StatefulSet" and "gpu" in d["metadata"]["name"]]
 
@@ -162,7 +172,7 @@ def test_an_openshift_site_without_nginx_uses_routes_and_the_coordinators_own_tl
         ("ingress-values.yaml", ["workers.tokensSecret="], "workers.tokensSecret is required"),
         ("route-values.yaml", ["roots=null"], "roots is required"),
         ("route-values.yaml", ["route.grpcTlsSecretName="], "route.grpcTlsSecretName"),
-        ("route-values.yaml", ["ingress.enabled=true"], "turn on one of"),
+        ("route-values.yaml", ["expose=both"], "expose is ingress"),
         ("ingress-values.yaml", ["trustedProxies[0]=proxy.site.example"], "not an address"),
         ("route-values.yaml", ["database.external.host="], "database.external.host"),
         ("route-values.yaml", ["route.grpcHost="], "route.grpcHost is required"),
@@ -192,6 +202,6 @@ def test_a_sites_own_annotations_win_and_a_proxy_on_another_port_is_reached() ->
         notes = kind(docs, "Ingress", name)["metadata"]["annotations"]
         assert notes["nginx.ingress.kubernetes.io/proxy-body-size"] == "10g"
     cpu = args(docs, "StatefulSet", "georeg-worker-cpu")
-    assert cpu[cpu.index("--coordinator") + 1] == "https://georeg.site.example:8443"
+    assert flag(cpu, "--coordinator") == "https://georeg.site.example:8443"
     serve = args(docs, "Deployment", "georeg-coordinator")
-    assert serve[serve.index("--schema") + 1] == "georeg_jobs"  # the CLI's own default
+    assert flag(serve, "--schema") == "georeg_jobs"  # the CLI's own default

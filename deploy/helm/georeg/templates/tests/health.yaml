@@ -11,13 +11,7 @@ metadata:
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
   restartPolicy: Never
-  automountServiceAccountToken: false
-  securityContext:
-    {{- include "georeg.podSecurity" . | nindent 4 }}
-  {{- with .Values.image.pullSecrets }}
-  imagePullSecrets:
-    {{- toYaml . | nindent 4 }}
-  {{- end }}
+  {{- include "georeg.podCommon" . | nindent 2 }}
   containers:
     - name: health
       image: {{ include "georeg.image" (list $ "coordinator") }}

@@ -26,7 +26,8 @@ are ADR 0015's.
 - **Workers**: one StatefulSet per pool (GPU, CPU). A pod's name is its machine name, which
   its worker token names, so each pod reads its own token from one Secret. Workers reach the
   coordinators through the site's NGINX with a token, as remote workers do, never with a
-  database login. A GPU pod asks for `gpus` GPUs and runs a worker on each (ADR 0012).
+  database login. A GPU pod asks for the GPUs its `nvidia.com/gpu` limit names and runs a
+  worker on each (ADR 0012).
 - **Storage**: each storage root is an existing claim (an NFS share's PersistentVolume),
   mounted at `/mnt/NAME` in the coordinators, and in the workers too unless they fetch:
   with `workers.cacheGB` set, workers mount no share and fetch inputs through the
@@ -39,7 +40,7 @@ are ADR 0015's.
 - **NGINX Ingress**: one host; the web app with WebSockets, 24 h timeouts, no body-size
   limit and no request buffering; the workers' gRPC on the same host under
   `/georeg.WorkerQueue/` with `backend-protocol: GRPC`.
-- **Route fallback**, where the site has no NGINX Ingress (exactly one of the two is on):
+- **Route fallback** (`expose: route`), where the site has no NGINX Ingress:
   an edge Route for the web app with the certificate read from its Secret
   (`externalCertificate`, OpenShift 4.16+, so the private key is never copied into the
   Route), and a passthrough Route on its own host for gRPC, where the coordinators serve
@@ -65,4 +66,10 @@ are ADR 0015's.
 ## Open questions for Lior
 
 - Should worker pods get their tokens some other way (one token per pool, or mutual TLS,
-  plan question 3), so scaling needs no token issued per pod name?
+  plan question 3), so scaling needs no token issued per pod name? Today every worker pod
+  mounts the whole token Secret, so a worker taken over through a hostile input could act
+  as another worker machine (it could already claim tasks as itself).
+- The coordinators' health probes start Python in the pod, because the API refuses every
+  address but its own and the proxy's, `/health` included. Letting `/health` through from
+  any address (it says only `ok` and the role) would allow plain HTTP probes: a change to
+  the app, so left for Lior.

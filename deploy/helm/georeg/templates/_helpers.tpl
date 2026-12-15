@@ -52,11 +52,40 @@ georeg@{{ include "georeg.dbHost" . }}:5432/georeg
 {{- end -}}
 {{- end }}
 
-{{/* Restricted-policy settings: no user ID (OpenShift gives one), nothing extra. */}}
-{{- define "georeg.podSecurity" -}}
-runAsNonRoot: true
-seccompProfile:
-  type: RuntimeDefault
+{{/* What every georeg pod's spec starts with: the restricted policy's settings (no user
+     ID: OpenShift gives one) and no API token. */}}
+{{- define "georeg.podCommon" -}}
+securityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+automountServiceAccountToken: false
+{{- with .Values.image.pullSecrets }}
+imagePullSecrets:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end }}
+
+{{/* Where a pod may run: (a coordinator's or a pool's settings). */}}
+{{- define "georeg.placement" -}}
+{{- with .nodeSelector }}
+nodeSelector:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with .tolerations }}
+tolerations:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with .affinity }}
+affinity:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end }}
+
+{{/* The address workers reach the coordinators by, through the proxy. */}}
+{{- define "georeg.coordinatorUrl" -}}
+{{- $host := ternary .Values.route.grpcHost .Values.host (eq .Values.expose "route") -}}
+{{ .Values.workers.coordinatorUrl | default (printf "https://%s" $host) }}
 {{- end }}
 
 {{- define "georeg.containerSecurity" -}}

@@ -11,12 +11,14 @@ metadata:
   name: {{ $.Release.Name }}-worker-{{ $pool }}
   labels:
     {{- include "georeg.labels" $ | nindent 4 }}
-    app.kubernetes.io/component: worker-{{ $pool }}
+    app.kubernetes.io/component: worker
+    georeg.io/pool: {{ $pool }}
 spec:
   clusterIP: None
   selector:
     {{- include "georeg.selector" $ | nindent 4 }}
-    app.kubernetes.io/component: worker-{{ $pool }}
+    app.kubernetes.io/component: worker
+    georeg.io/pool: {{ $pool }}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -24,7 +26,8 @@ metadata:
   name: {{ $.Release.Name }}-worker-{{ $pool }}
   labels:
     {{- include "georeg.labels" $ | nindent 4 }}
-    app.kubernetes.io/component: worker-{{ $pool }}
+    app.kubernetes.io/component: worker
+    georeg.io/pool: {{ $pool }}
 spec:
   serviceName: {{ $.Release.Name }}-worker-{{ $pool }}
   replicas: {{ $w.replicas }}
@@ -33,20 +36,16 @@ spec:
   selector:
     matchLabels:
       {{- include "georeg.selector" $ | nindent 6 }}
-      app.kubernetes.io/component: worker-{{ $pool }}
+      app.kubernetes.io/component: worker
+      georeg.io/pool: {{ $pool }}
   template:
     metadata:
       labels:
         {{- include "georeg.labels" $ | nindent 8 }}
-        app.kubernetes.io/component: worker-{{ $pool }}
+        app.kubernetes.io/component: worker
+        georeg.io/pool: {{ $pool }}
     spec:
-      securityContext:
-        {{- include "georeg.podSecurity" $ | nindent 8 }}
-      {{- with $.Values.image.pullSecrets }}
-      imagePullSecrets:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      automountServiceAccountToken: false
+      {{- include "georeg.podCommon" $ | nindent 6 }}
       # A worker hands back its tasks' leases when stopped; a long tile batch is let finish.
       terminationGracePeriodSeconds: 120
       containers:
@@ -59,7 +58,7 @@ spec:
                 fieldRef: {fieldPath: metadata.name}
           args:
             - --coordinator
-            - {{ $.Values.workers.coordinatorUrl | default (printf "https://%s" (ternary $.Values.route.grpcHost $.Values.host $.Values.route.enabled)) | quote }}
+            - {{ include "georeg.coordinatorUrl" $ | quote }}
             - --token-file
             - /var/run/georeg/tokens/$(POD_NAME)
             - --name
@@ -81,11 +80,7 @@ spec:
           securityContext:
             {{- include "georeg.containerSecurity" $ | nindent 12 }}
           resources:
-            {{- $res := deepCopy $w.resources }}
-            {{- if eq $pool "gpu" }}
-            {{- $_ := set $res "limits" (merge (dict "nvidia.com/gpu" $w.gpus) ($res.limits | default dict)) }}
-            {{- end }}
-            {{- toYaml $res | nindent 12 }}
+            {{- toYaml $w.resources | nindent 12 }}
           volumeMounts:
             {{- include "georeg.scratchMounts" $ | nindent 12 }}
             - {name: tokens, mountPath: /var/run/georeg/tokens, readOnly: true}
@@ -116,17 +111,6 @@ spec:
           emptyDir:
             sizeLimit: {{ printf "%dGi" (int (ceil (mulf $.Values.workers.cacheGB 1.1))) }}
         {{- end }}
-      {{- with $w.nodeSelector }}
-      nodeSelector:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with $w.tolerations }}
-      tolerations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with $w.affinity }}
-      affinity:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+      {{- include "georeg.placement" $w | nindent 6 }}
 {{- end }}
 {{- end }}

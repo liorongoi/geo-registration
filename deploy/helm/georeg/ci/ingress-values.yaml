@@ -13,4 +13,6 @@ roots:
   - {name: height, claimName: georeg-height, readOnly: true}
 workers:
   tokensSecret: georeg-worker-tokens
-  gpu: {replicas: 2, gpus: 2}
+  gpu:
+    replicas: 2
+    resources: {limits: {memory: 64Gi, nvidia.com/gpu: 2}}

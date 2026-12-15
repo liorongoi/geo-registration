@@ -2,8 +2,8 @@
 # mount the share (they fetch through the coordinators).
 host: georeg.apps.site.example
 tls: {secretName: georeg-tls}
-ingress: {enabled: false}
-route: {enabled: true, grpcHost: georeg-workers.apps.site.example, grpcTlsSecretName: georeg-workers-tls}
+expose: route
+route: {grpcHost: georeg-workers.apps.site.example, grpcTlsSecretName: georeg-workers-tls}
 trustedProxies: [10.0.0.0/16]
 signIn: {adminPasswordSecret: georeg-admin}
 secretKeySecret: georeg-secret-key

@@ -1,8 +1,8 @@
-{{- if .Values.ingress.enabled }}
+{{- if eq .Values.expose "ingress" }}
 {{- $common := dict
   "nginx.ingress.kubernetes.io/proxy-body-size" (toString .Values.ingress.maxBodySize)
-  "nginx.ingress.kubernetes.io/proxy-read-timeout" (toString .Values.ingress.timeoutSeconds)
-  "nginx.ingress.kubernetes.io/proxy-send-timeout" (toString .Values.ingress.timeoutSeconds)
+  "nginx.ingress.kubernetes.io/proxy-read-timeout" (toString .Values.proxyTimeoutSeconds)
+  "nginx.ingress.kubernetes.io/proxy-send-timeout" (toString .Values.proxyTimeoutSeconds)
   "nginx.ingress.kubernetes.io/ssl-redirect" "true" }}
 {{- /* The web app, the API and its WebSocket and event streams (NGINX upgrades WebSockets
      by itself); uploads streamed, not buffered on the controller's disk. */}}
@@ -45,8 +45,8 @@ metadata:
 spec:
   ingressClassName: {{ .Values.ingress.className }}
   tls:
-    - hosts: [{{ .Values.host | quote }}]
-      secretName: {{ .Values.tls.secretName }}
+    - hosts: [{{ required "host is required" .Values.host | quote }}]
+      secretName: {{ required "tls.secretName is required" .Values.tls.secretName }}
   rules:
     - host: {{ .Values.host | quote }}
       http:

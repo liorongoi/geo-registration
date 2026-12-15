@@ -31,22 +31,25 @@ tls:
 # keeps other pods out as well.
 trustedProxies: []
 
+# How users and remote workers reach georeg: ingress (the site's NGINX Ingress) or route
+# (OpenShift's Route, only where the site has no NGINX Ingress).
+expose: ingress
+
+# How long a quiet connection is kept: jobs stream progress over WebSockets and
+# server-sent events for hours.
+proxyTimeoutSeconds: 86400
+
 ingress:
-  enabled: true
   className: nginx
   # The namespace the NGINX controller runs in, for the network policy.
   controllerNamespace: ingress-nginx
   # Uploads (mission images and GCP files) can be large; 0 means no limit.
   maxBodySize: "0"
-  # Long jobs stream progress over WebSockets and server-sent events for hours.
-  timeoutSeconds: 86400
   annotations: {}
 
-# OpenShift's Route, only where the site has no NGINX Ingress (turn ingress.enabled off):
-# one edge Route for the web app and the API, and a passthrough Route for the workers' gRPC
-# on its own host, where the coordinator serves TLS itself.
+# With expose: route, one edge Route for the web app and the API, and a passthrough Route
+# for the workers' gRPC on its own host, where the coordinator serves TLS itself.
 route:
-  enabled: false
   # Required with the Route: the host remote workers reach the gRPC port by.
   grpcHost: ""
   # Required with the Route: a kubernetes.io/tls Secret whose certificate names grpcHost.
@@ -129,11 +132,10 @@ workers:
   gpu:
     enabled: true
     replicas: 1
-    # GPUs per pod: each gets one worker per GPU (ADR 0012).
-    gpus: 1
+    # nvidia.com/gpu: the GPUs per pod; each gets a worker of its own (ADR 0012).
     resources:
       requests: {cpu: "4", memory: 16Gi}
-      limits: {memory: 32Gi}
+      limits: {memory: 32Gi, nvidia.com/gpu: 1}
     nodeSelector: {}
     tolerations:
       - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}

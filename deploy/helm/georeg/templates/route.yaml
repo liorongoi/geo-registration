@@ -1,4 +1,4 @@
-{{- if .Values.route.enabled }}
+{{- if eq .Values.expose "route" }}
 {{- /* OpenShift's Route, where there is no NGINX Ingress: the web app at the edge with the
      site's certificate, and the workers' gRPC passed through to the coordinator, which
      serves TLS itself (a Route's edge does not carry gRPC). */}}
@@ -9,7 +9,7 @@ metadata:
   labels:
     {{- include "georeg.labels" . | nindent 4 }}
   annotations:
-    haproxy.router.openshift.io/timeout: {{ printf "%ds" (int .Values.ingress.timeoutSeconds) | quote }}
+    haproxy.router.openshift.io/timeout: {{ printf "%ds" (int .Values.proxyTimeoutSeconds) | quote }}
 spec:
   host: {{ required "host is required" .Values.host | quote }}
   to:
@@ -32,7 +32,7 @@ metadata:
   labels:
     {{- include "georeg.labels" . | nindent 4 }}
   annotations:
-    haproxy.router.openshift.io/timeout: {{ printf "%ds" (int .Values.ingress.timeoutSeconds) | quote }}
+    haproxy.router.openshift.io/timeout: {{ printf "%ds" (int .Values.proxyTimeoutSeconds) | quote }}
 spec:
   host: {{ required "route.grpcHost is required with the Route" .Values.route.grpcHost | quote }}
   to:

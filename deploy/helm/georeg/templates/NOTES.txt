@@ -1,7 +1,7 @@
 georeg {{ .Chart.AppVersion }} is installed in {{ .Release.Namespace }}.
 
   Web app:  https://{{ .Values.host }}
-  Workers:  {{ if .Values.route.enabled }}https://{{ .Values.route.grpcHost }}{{ else }}https://{{ .Values.host }}{{ end }} (gRPC)
+  Workers:  {{ include "georeg.coordinatorUrl" . }} (gRPC)
 
 Check it through the proxy:  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
 
