@@ -325,20 +325,30 @@ def rss_mb() -> int | None:
     try:
         with open("/proc/self/statm", encoding="ascii") as f:
             pages = int(f.read().split()[1])
-    except (OSError, ValueError, IndexError):
+        return pages * os.sysconf("SC_PAGE_SIZE") // _MB
+    except (OSError, ValueError, IndexError, AttributeError):
         return None
-    return pages * os.sysconf("SC_PAGE_SIZE") // _MB
+
+
+def trim() -> None:
+    """Give the C allocator's free memory back to the system (glibc), so that the resident
+    size counts memory in use, not memory kept after a task; nothing elsewhere."""
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
 
 
 def device_used_mb(index: int) -> tuple[int, int] | None:
     """CUDA device ``index``'s memory and the memory in use there, in MiB, not counting
     blocks this process's allocator keeps cached but free (they are reused before any new
-    memory is taken); None before this process uses CUDA, so that asking starts nothing."""
+    memory is taken); None before this process uses that GPU, so that asking creates no
+    CUDA context there."""
     torch = sys.modules.get("torch")
     if torch is None:
         return None
     try:
         if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
+            return None
+        if torch.cuda.memory_reserved(index) == 0:  # not used here yet
             return None
         free, total = torch.cuda.mem_get_info(index)
         cached = torch.cuda.memory_reserved(index) - torch.cuda.memory_allocated(index)
@@ -369,12 +379,13 @@ class Headroom:
         ram: Callable[[], tuple[int | None, int | None]] = ram_mb,
         rss: Callable[[], int | None] = rss_mb,
         gpu: Callable[[int], tuple[int, int] | None] = device_used_mb,
+        trim: Callable[[], None] = trim,
     ) -> None:
         if not (0 < ram_free < 1 and 0 < gpu_used < 1):
             raise ValueError("the RAM and GPU shares are between 0 and 1")
         self._busy, self._budget, self._device = busy, budget_mb, device
         self._ram_free, self._gpu_used = ram_free, gpu_used
-        self._ram, self._rss, self._gpu = ram, rss, gpu
+        self._ram, self._rss, self._gpu, self._trim = ram, rss, gpu, trim
 
     def __call__(self) -> str:
         if not self._busy():
@@ -382,14 +393,24 @@ class Headroom:
         total, available = self._ram()
         if total and available is not None and available < self._ram_free * total:
             return f"the machine has {available} MiB of {total} MiB RAM available"
-        if self._budget and (used := self._rss()) is not None \
-                and used > (1 - self._ram_free) * self._budget:  # fmt: skip
+        if self._budget and (used := self._over_budget()) is not None:
             return f"this worker uses {used} MiB of its {self._budget} MiB budget"
         if self._device is not None and (g := self._gpu(self._device)) is not None:
             total, used = g
             if used > self._gpu_used * total:
                 return f"GPU {self._device} has {used} MiB of {total} MiB in use"
         return ""
+
+    def _over_budget(self) -> int | None:
+        """The process's resident size if over its share of the budget, after the C
+        allocator gave back what it kept from earlier tasks; None if under."""
+        limit = (1 - self._ram_free) * (self._budget or 0)
+        used = self._rss()
+        if used is None or used <= limit:
+            return None
+        self._trim()
+        used = self._rss()
+        return None if used is None or used <= limit else used
 
 
 def disk_free_mb(roots: StorageRoots) -> dict[str, int]:

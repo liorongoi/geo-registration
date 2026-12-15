@@ -32,7 +32,7 @@ def headroom(*, busy: bool = True, ram: tuple[int | None, int | None] = (1000, 5
              rss: int | None = 100, gpu: tuple[int, int] | None = (1000, 100),
              budget_mb: int | None = 1000, device: int | None = 0) -> Headroom:  # fmt: skip
     return Headroom(lambda: busy, budget_mb=budget_mb, device=device, ram=lambda: ram,
-                    rss=lambda: rss, gpu=lambda i: gpu)  # fmt: skip
+                    rss=lambda: rss, gpu=lambda i: gpu, trim=lambda: None)  # fmt: skip
 
 
 def test_a_worker_with_room_goes_ahead() -> None:
@@ -58,6 +58,52 @@ def test_a_worker_near_its_memory_holds_back(kwargs: dict[str, object], reason: 
 )  # fmt: skip
 def test_what_cannot_be_told_or_freed_does_not_hold_a_worker(kwargs: dict[str, object]) -> None:
     assert headroom(**kwargs)() == ""  # type: ignore[arg-type]
+
+
+def test_memory_kept_after_a_task_is_given_back_before_a_worker_is_held() -> None:
+    sizes = iter([950, 400])  # over the budget's share until the allocator gives back
+    trimmed: list[bool] = []
+    room = Headroom(lambda: True, budget_mb=1000, ram=lambda: (1000, 500),
+                    rss=lambda: next(sizes), trim=lambda: trimmed.append(True))  # fmt: skip
+    assert room() == ""
+    assert trimmed == [True]
+
+
+def test_idle_workers_short_of_memory_take_one_task_between_them() -> None:
+    q = MemoryOrchestrator()
+    q.submit(JobSpec("lior", tuple(ImageSpec(f"i{i}", (StageSpec("k", CPU),)) for i in range(4))))
+    workers: list[Worker] = []
+    gate = threading.Lock()
+    started, release = threading.Barrier(2), threading.Event()
+
+    def work(ctx: TaskContext) -> None:
+        started.wait(5)
+        release.wait(5)
+
+    def busy() -> bool:
+        return any(w.busy for w in workers)
+
+    room = Headroom(busy, ram=lambda: (1000, 1), rss=lambda: None)  # 0.1% free
+    workers += [Worker(q, f"m/cpu{i}", CPU, {"k": work}, hold=room, gate=gate)
+                for i in range(2)]  # fmt: skip
+    first = threading.Thread(target=workers[0].run_once)
+    first.start()
+    started.wait(5)  # the first runs its task
+    assert not workers[1].run_once()  # held: the first is busy and memory is short
+    release.set()
+    first.join()
+    assert workers[1].run_once()  # nothing runs now: it goes ahead
+
+
+def test_a_check_that_fails_holds_nothing_back(caplog: pytest.LogCaptureFixture) -> None:
+    q = MemoryOrchestrator()
+    q.submit(JobSpec("lior", (ImageSpec("a", (StageSpec("k", CPU),)),)))
+
+    def broken() -> str:
+        raise OSError("no /proc")
+
+    assert Worker(q, "m/cpu", CPU, {"k": lambda ctx: None}, hold=broken).run_once()
+    assert "its memory cannot be checked" in caplog.text
 
 
 @pytest.mark.parametrize(("ram_free", "gpu_used"), [(0, 0.5), (1, 0.5), (0.1, 0), (0.1, 1)])
@@ -136,6 +182,20 @@ def test_a_machine_runs_a_gpu_worker_per_gpu(
     monkeypatch.setattr(device_module, "cuda_count", lambda: gpus)
     assert cli._slots([GPU, CPU]) == slots
     assert cli._slots([CPU]) == [(CPU, "cpu", None, None)]
+
+
+@pytest.mark.parametrize(
+    ("chosen", "slots"),
+    [("cuda:2", [(GPU, "gpu", None, 2)]), ("cuda", [(GPU, "gpu", None, 0)]),
+     ("cpu", [(GPU, "gpu", None, None)]), ("auto", None)],
+)  # fmt: skip
+def test_georeg_device_names_the_one_gpu_to_use(
+    monkeypatch: pytest.MonkeyPatch, chosen: str, slots: list[object] | None
+) -> None:
+    monkeypatch.setattr(device_module, "cuda_count", lambda: 3)
+    monkeypatch.setenv("GEOREG_DEVICE", chosen)
+    got = cli._slots([GPU])
+    assert got == slots if slots is not None else [s[1] for s in got] == ["gpu0", "gpu1", "gpu2"]
 
 
 def test_the_workers_of_a_machine_with_two_gpus(monkeypatch: pytest.MonkeyPatch) -> None:

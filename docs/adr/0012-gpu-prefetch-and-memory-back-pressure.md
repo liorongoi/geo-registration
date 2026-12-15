@@ -26,7 +26,10 @@ one-thread executor. A machine ran one GPU worker whatever its GPU count, on the
 - **One worker per GPU.** A machine with several CUDA GPUs runs one GPU worker per GPU,
   named `<machine>/gpu0`, `<machine>/gpu1`, ..., each pinned to its GPU (`cuda:N`, passed to
   every task it runs). A machine with one GPU keeps `<machine>/gpu`. `CUDA_VISIBLE_DEVICES`
-  decides which GPUs count. The audit log names them `worker/gpu0`, and so on.
+  decides which GPUs count; `GEOREG_DEVICE=cuda:N` still keeps the machine to that one
+  GPU. The audit log names them `worker/gpu0`, and so on, so coordinators are upgraded
+  before the workers of machines with several GPUs (an older coordinator refuses those
+  names in the log).
 - **No shared node prefetch pool.** Each GPU worker has its own producer thread rather than
   one pool for the machine. The preparation kernels (Numba, OpenCV, PyTorch on the CPU)
   already use every core the worker may use, so a pool of several threads would only
@@ -34,10 +37,13 @@ one-thread executor. A machine ran one GPU worker whatever its GPU count, on the
   waiting tiles bounded per GPU. This departs from the plan's wording, not its aim.
 - **Back-pressure.** Before each claim a worker checks its machine (`Headroom`): it holds
   back while the machine has less than 10% of its RAM available, while the worker process
-  uses more than 90% of its RAM budget (`GEOREG_MEMORY_MB` or the cgroup), or while its GPU
+  uses more than 90% of its RAM budget (`GEOREG_MEMORY_MB` or the cgroup; measured after
+  the C allocator gives back what it kept from earlier tasks), or while its GPU
   has more than 90% of its memory in use (not counting memory PyTorch keeps cached but
   free, which it reuses first). A held worker claims nothing and tries again at its next
-  poll; the hold's start and end are logged once. A worker is never held while no task runs
+  poll; the hold's start and end are logged once. A machine's workers check one at a time,
+  each counting the others that are claiming or running, so idle workers short of memory
+  start one task between them, not one each. A worker is never held while no task runs
   in its process: then nothing it could wait for would free memory (the memory is another
   program's, or kept by the allocator), and it would wait for ever. The check reads
   `/proc/meminfo` and the process's resident size each time: 23 µs (`jobs.headroom`).
@@ -48,7 +54,10 @@ one-thread executor. A machine ran one GPU worker whatever its GPU count, on the
 
 - A machine with 4 GPUs takes 4 tile batches at once and keeps all 4 GPUs busy.
 - The machine's report still shows the first GPU's memory; a later change can
-  show each GPU.
+  show each GPU. A hold's reason is in the worker's log.
+- A machine whose process stays near its budget between tasks (a cached model, say) runs
+  one task at a time until memory frees: that is the point, but a budget set too low shows
+  as a slow machine, and the log says why.
 - On Windows and macOS the process's resident size is not read, so only the machine's RAM
   and the GPU are checked there (Windows enforces the budget with a Job Object instead).
 - An Apple GPU (MPS) worker is not held by GPU memory: PyTorch's MPS figures are the

@@ -102,7 +102,9 @@ class Worker:
     """Runs tasks of ``resource`` from ``orchestrator`` with ``handlers`` (task kind →
     handler). ``name`` must be unique among the workers of a queue. ``device`` pins a GPU
     worker to one GPU of several (``cuda:1``); ``hold`` gives a reason not to take a task
-    now (its machine is short of memory: :class:`~georeg.jobs.nodes.Headroom`), or ""."""
+    now (its machine is short of memory: :class:`~georeg.jobs.nodes.Headroom`), or "";
+    the workers of a machine share ``gate``, so that they check, and count each other as
+    busy, one at a time: idle workers do not all pass a check together."""
 
     def __init__(
         self,
@@ -116,6 +118,7 @@ class Worker:
         speeds: Speeds | None = None,
         device: str | None = None,
         hold: Callable[[], str] | None = None,
+        gate: threading.Lock | None = None,
     ) -> None:
         if not name:
             raise ValueError("a worker needs a name")
@@ -131,6 +134,8 @@ class Worker:
         self.speeds = speeds or Speeds()
         self.device = device
         self._hold = hold
+        self._gate = gate or threading.Lock()
+        self._busy = False
         self._held = ""  # the reason last logged, so that a long hold is logged once
         self._started = 0.0  # when the running task started (monotonic)
         self.actor = worker_actor(name)
@@ -181,13 +186,21 @@ class Worker:
 
     @property
     def busy(self) -> bool:
-        """Whether a task is running here."""
-        return self._ctx is not None
+        """Whether this worker is claiming or running a task."""
+        return self._busy
 
     def run_once(self) -> bool:
         """Claim and run one task; False when none was ready, or the worker holds back."""
-        if self._holds_back():
-            return False
+        with self._gate:  # the machine's workers check their room one at a time
+            if self._holds_back():
+                return False
+            self._busy = True  # before the claim: the next worker's check counts this one
+        try:
+            return self._claim_and_run()
+        finally:
+            self._busy = False
+
+    def _claim_and_run(self) -> bool:
         lease = self.orchestrator.claim(self.name, self.resource)
         if lease is None:
             return False
@@ -239,7 +252,11 @@ class Worker:
 
     def _holds_back(self) -> bool:
         """Whether to take no task now; a hold's start and end are logged once each."""
-        held = self._hold() if self._hold is not None else ""
+        try:
+            held = self._hold() if self._hold is not None else ""
+        except Exception:  # a check that cannot be made holds nothing back
+            log.warning("worker %s: its memory cannot be checked", self.name, exc_info=True)
+            held = ""
         if held != self._held:
             if held:
                 log.info("worker %s holds back new tasks: %s", self.name, held)

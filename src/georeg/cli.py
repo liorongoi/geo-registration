@@ -242,6 +242,7 @@ def _start_workers(
     speeds = Speeds()  # the machine's, shared by its workers
     budget = budget_mb()
     workers: list[Worker] = []
+    gate = threading.Lock()
 
     def busy() -> bool:
         return any(w.busy for w in workers)
@@ -249,7 +250,7 @@ def _start_workers(
     for r, label, device, index in _slots(resources):
         hold = Headroom(busy, budget_mb=budget, device=index)
         workers.append(Worker(orchestrator, f"{name}/{label}", r, handlers, audit=audit,
-                              speeds=speeds, device=device, hold=hold))  # fmt: skip
+                              speeds=speeds, device=device, hold=hold, gate=gate))  # fmt: skip
     threads = []
     for w in workers:
         threads.append(threading.Thread(target=w.run, args=(stop,), name=w.name, daemon=True))
@@ -260,16 +261,24 @@ def _start_workers(
 
 def _slots(resources: Sequence[Resource]) -> list[tuple[Resource, str, str | None, int | None]]:
     """Each worker to start: its resource, the last part of its name, the device it is
-    pinned to and its CUDA index. A GPU worker per CUDA GPU when there are several."""
-    from georeg.compute.device import cuda_count  # noqa: PLC0415 (loads torch)
+    pinned to and its CUDA index. A GPU worker per CUDA GPU when there are several, unless
+    ``GEOREG_DEVICE`` names one."""
+    from georeg.compute.device import ENV_VAR, cuda_count  # noqa: PLC0415 (loads torch)
 
     gpus = cuda_count() if Resource.GPU in resources else 0
+    chosen = os.environ.get(ENV_VAR, "auto").strip().lower()
+    if gpus and chosen not in ("", "auto"):  # GEOREG_DEVICE names the one GPU to use
+        kind, _, index = chosen.partition(":")
+        gpus = 1 if kind == "cuda" else 0
+        first = int(index) if index.isdigit() else 0
+    else:
+        first = 0
     slots: list[tuple[Resource, str, str | None, int | None]] = []
     for r in resources:
         if r is Resource.GPU and gpus > 1:
             slots += [(r, f"gpu{i}", f"cuda:{i}", i) for i in range(gpus)]
         else:
-            slots.append((r, str(r), None, 0 if r is Resource.GPU and gpus else None))
+            slots.append((r, str(r), None, first if r is Resource.GPU and gpus else None))
     return slots
 
 
