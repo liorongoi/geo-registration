@@ -258,7 +258,8 @@ def test_the_cache_keeps_current_files_and_evicts_the_least_recently_used(
     cache.close()
     # Reopened: what is indexed and on disk stays; a stray part file goes.
     (tmp_path / "c" / "files" / "inputs" / ".x.part").write_bytes(b"?")
-    os.utime(c, ns=(5, 5))  # changed behind the cache's back: forgotten
+    os.utime(c, ns=(5 * 10**9, 5 * 10**9))  # changed behind its back (in whole seconds, as
+    # every disk keeps them): forgotten
     again = FileCache(tmp_path / "c", limit_bytes=10)
     assert sorted(p.name for p in (tmp_path / "c" / "files" / "inputs").iterdir()) == ["b", "d"]
     assert again.size == 8
