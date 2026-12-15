@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import os
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -37,6 +38,11 @@ def in_task(job_id: str, image: str, kind: str) -> Iterator[None]:
         _TASK.reset(token)
 
 
+def current_task() -> dict[str, str] | None:
+    """The job, image and task kind the current thread runs, as :func:`in_task` set them."""
+    return _TASK.get()
+
+
 class JsonFormatter(logging.Formatter):
     """One JSON object a line: ``time`` (UTC, ISO 8601), ``level``, ``logger``,
     ``message``, the task's ``job_id``, ``image`` and ``task`` when one runs, and the
@@ -56,9 +62,11 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(line, ensure_ascii=False)
 
 
-def configure(fmt: str, level: int = logging.INFO) -> None:
+def configure(fmt: str, level: int = logging.INFO, event_source: str | None = None) -> None:
     """Log the process's lines in ``fmt`` (one of :data:`FORMATS`): ``text`` leaves
-    Python's defaults as they are; ``json`` sends every line to stderr as JSON."""
+    Python's defaults as they are; ``json`` sends every line to stderr as JSON. On
+    Windows, ``event_source`` (``GEOREG_EVENT_LOG`` by default, as the MSI's services set
+    it) also sends warnings and errors to the Event Log (:mod:`georeg.eventlog`)."""
     if fmt not in FORMATS:
         raise ValueError(f"the log format is one of {', '.join(FORMATS)}, not {fmt!r}")
     if fmt == "json":
@@ -67,6 +75,11 @@ def configure(fmt: str, level: int = logging.INFO) -> None:
         root = logging.getLogger()
         root.handlers[:] = [handler]
         root.setLevel(level)
+    source = os.environ.get("GEOREG_EVENT_LOG") if event_source is None else event_source
+    if source and sys.platform == "win32":  # pragma: no cover (the MSI job runs it)
+        from georeg.eventlog import EventLogHandler  # noqa: PLC0415
+
+        logging.getLogger().addHandler(EventLogHandler(source))
 
 
-__all__ = ["FORMATS", "JsonFormatter", "configure", "in_task"]
+__all__ = ["FORMATS", "JsonFormatter", "configure", "current_task", "in_task"]

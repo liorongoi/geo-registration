@@ -30,9 +30,11 @@ import ipaddress
 import json
 import math
 import os
+import signal
 import socket
 import sys
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -729,20 +731,59 @@ def cmd_worker(args: argparse.Namespace) -> int:
 
         queue, audit = _queue(args), _pg_store(args, PostgresAuditLog, "audit log")
         send = _pg_store(args, PostgresNodeStore, "worker machines").report
+    if args.drain_file is not None:
+        args.drain_file.unlink(missing_ok=True)  # a drain asked before this start is done
     stop, threads = _start_workers(queue, roots, resources, args.name, audit, send=send)
     print(f"worker {args.name}: running {', '.join(resources)} tasks; Ctrl+C stops",
           file=sys.stderr)  # fmt: skip
     try:
+        run_until_stopped(stop, threads, args.drain_file)
+    finally:
+        audit.close()
+    return 0
+
+
+def run_until_stopped(stop: threading.Event, threads: Sequence[threading.Thread],
+                      drain_file: Path | None = None, poll_s: float = 1.0) -> None:  # fmt: skip
+    """Waits for the worker threads. Ctrl+C, SIGTERM (as a service manager or Kubernetes
+    stops it) or ``drain_file`` appearing (``georeg drain``) stops them after their running
+    tasks; the drain file is then removed, telling ``georeg drain`` it is done."""
+    term = threading.Event()  # a flag, not an exception: nothing is cut short mid-step
+    restore = None
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        restore = signal.signal(signal.SIGTERM, lambda *_: term.set())
+    try:
         while any(t.is_alive() for t in threads):
+            if term.is_set() or (drain_file is not None and drain_file.exists()):
+                print("stopping after the running tasks", file=sys.stderr)
+                break
             for t in threads:
-                t.join(timeout=1.0)
+                t.join(timeout=poll_s / max(len(threads), 1))
     except KeyboardInterrupt:
         print("stopping after the running tasks", file=sys.stderr)
+    finally:
         stop.set()
         for t in threads:
             t.join()
-    finally:
-        audit.close()
+        if restore is not None:
+            signal.signal(signal.SIGTERM, restore)
+    if drain_file is not None:
+        drain_file.unlink(missing_ok=True)
+
+
+def cmd_drain(args: argparse.Namespace) -> int:
+    """``georeg drain``: asks the worker to finish its running tasks and stop, and waits
+    until it has (0), or ``--timeout`` passes (2: it is still draining)."""
+    args.file.touch()
+    deadline = time.monotonic() + args.timeout
+    while args.file.exists():
+        if time.monotonic() >= deadline:
+            print(f"still draining after {args.timeout:g} s: its tasks are running; wait, "
+                  f"or stop the service (they then go back to the queue)",
+                  file=sys.stderr)  # fmt: skip
+            return 2
+        time.sleep(min(1.0, args.timeout))
+    print("drained: the worker has stopped", file=sys.stderr)
     return 0
 
 
@@ -962,7 +1003,17 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
         default=socket.gethostname(),
         help="this worker's name, unique among the queue's workers",
     )
+    sp.add_argument("--drain-file", type=Path, metavar="PATH",
+                    help="when this file appears (georeg drain), finish the running tasks, "
+                         "remove it and stop")  # fmt: skip
     sp.set_defaults(fn=cmd_worker)
+
+    sp = sub.add_parser("drain", help="ask a worker to finish its tasks and stop (before "
+                        "an update or a reboot), and wait until it has")  # fmt: skip
+    sp.add_argument("file", type=Path, help="the worker's --drain-file")
+    sp.add_argument("--timeout", type=float, default=3600.0, metavar="S",
+                    help="give up waiting after this long (default an hour)")  # fmt: skip
+    sp.set_defaults(fn=cmd_drain)
 
     sp = sub.add_parser("audit-verify", help="check the audit log's hash chain")
     sp.add_argument("--dsn", metavar="USER@HOST:PORT/DB",
