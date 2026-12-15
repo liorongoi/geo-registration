@@ -32,7 +32,6 @@ import math
 import os
 import signal
 import socket
-import subprocess
 import sys
 import threading
 import time
@@ -1570,6 +1569,8 @@ def _setup_windows_parser(sub: Any) -> None:
     sp.set_defaults(fn=cmd_setup_windows)
     av = sub.add_parser("defender-exclusions", help="the Windows MSI's uninstall step: "
                         "remove the Defender exclusions it added")  # fmt: skip
+    av.add_argument("--remove", action="store_true", required=True,
+                    help="remove them (the only step: setup-windows adds them)")  # fmt: skip
     av.add_argument("--home", type=Path, required=True, help="the install folder")
     av.add_argument("--data", type=Path, required=True, help="the data folder (ProgramData)")
     av.set_defaults(fn=cmd_defender_exclusions)
@@ -1591,6 +1592,9 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
     def path(text: str) -> Path | None:
         return Path(text.strip()) if text.strip() else None
 
+    av = args.av_exclusions.strip()  # "none" is no choice here: 0 says remove
+    if av not in ("", "0", "1"):
+        raise ValueError(f"AVEXCLUSIONS is 1 (add) or 0 (remove), got {av!r}")
     options = Options(role=args.role, account=args.account.strip() or DEFAULT_ACCOUNT,
                       port=args.port, pg_port=args.pg_port, roots=listed(args.roots),
                       dsn=one(args.dsn), basemap=not args.no_basemap,
@@ -1601,13 +1605,11 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
                       token_source=path(args.token_source),
                       ca_source=FORGET if args.ca_source.strip().lower() == FORGET
                       else path(args.ca_source),
-                      cache_gb=float(gb) if (gb := one(args.cache_gb)) else None)  # fmt: skip
+                      cache_gb=float(gb) if (gb := one(args.cache_gb)) else None,
+                      defender={"": None, "1": True, "0": False}[av])  # fmt: skip
     checks = one(args.checks).lower() or "stop"
     if checks not in ("stop", "warn"):
         raise ValueError(f"CHECKS is warn (install even when a check fails), got {checks!r}")
-    av = args.av_exclusions.strip()  # "none" is no choice here: 0 says remove
-    if av not in ("", "0", "1"):
-        raise ValueError(f"AVEXCLUSIONS is 1 (add) or 0 (remove), got {av!r}")
     layout = Layout(args.home, args.data)
 
     # The install checks, before anything changes: a failed one leaves the machine as it was.
@@ -1619,32 +1621,15 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
                          "again, or install with CHECKS=warn")  # fmt: skip
     for written in setup(layout, options):
         print(f"wrote {written}")
-    if av:
-        _defender(layout, options.role, add=av == "1")
     # Kept once the data folder is closed (setup), for the administrator to read again.
     (layout.logs / "install-check.txt").write_text(summary(found) + "\n", encoding="utf-8")
     return 0
 
 
-def _defender(layout: Any, role: str | None, *, add: bool) -> bool:
-    """The Defender exclusions added or removed; a failure (no Defender, or the site's
-    policy forbids it) is a warning: the site's antivirus is the site's to manage."""
-    from georeg.deploy.windows import defender  # noqa: PLC0415
-
-    try:
-        defender(layout, role, add=add)
-    except (OSError, subprocess.CalledProcessError) as exc:
-        print(f"warning: the Defender exclusions were not {'added' if add else 'removed'} "
-              f"({exc}); see the Windows operations guide", file=sys.stderr)  # fmt: skip
-        return False
-    print(f"Defender exclusions {'added' if add else 'removed'}")
-    return True
-
-
 def cmd_defender_exclusions(args: argparse.Namespace) -> int:
-    from georeg.deploy.windows import Layout  # noqa: PLC0415
+    from georeg.deploy.windows import Layout, defender_or_warn  # noqa: PLC0415
 
-    return 0 if _defender(Layout(args.home, args.data), None, add=False) else 1
+    return 0 if defender_or_warn(Layout(args.home, args.data), None, add=False) else 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:

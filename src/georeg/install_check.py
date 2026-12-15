@@ -210,7 +210,7 @@ def pci_nvidia_gpus(devices: Path) -> int:
     return count
 
 
-def _powershell() -> str:  # pragma: no cover (Windows only)
+def powershell() -> str:
     """Windows PowerShell's full path (an installer's PATH is not to be trusted)."""
     root = os.environ.get("SYSTEMROOT", r"C:\Windows")
     return str(Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
@@ -222,7 +222,7 @@ def _windows_adapters() -> str:  # pragma: no cover (Windows only)
     try:
         done = subprocess.run(  # noqa: S603 (a fixed command)
             [
-                _powershell(),
+                powershell(),
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",

@@ -60,6 +60,7 @@
   newer MSI) keeps them; an AD account's SERVICEPASSWORD must be given again, because
   the services are registered again.
 -->
+<?define DefenderRemove = "&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli defender-exclusions --remove --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot;" ?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package Name="georeg" Manufacturer="georeg" Version="$(Version)" Scope="perMachine"
@@ -224,11 +225,11 @@
          Defender exclusions it added go too. Only 1 is kept for an upgrade, so 0 does
          not remove, at each upgrade, exclusions an administrator added since. -->
     <SetProperty Id="GeoregDefenderRemove" Sequence="execute" Before="GeoregDefenderRemove"
-                 Value="&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli defender-exclusions --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot;" />
+                 Value="$(var.DefenderRemove)" />
     <CustomAction Id="GeoregDefenderRemove" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
                   Execute="deferred" Impersonate="no" Return="ignore" />
     <SetProperty Id="GeoregDefenderRollback" Sequence="execute" Before="GeoregDefenderRollback"
-                 Value="&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli defender-exclusions --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot;" />
+                 Value="$(var.DefenderRemove)" />
     <CustomAction Id="GeoregDefenderRollback" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
                   Execute="rollback" Impersonate="no" Return="ignore" />
     <InstallExecuteSequence>

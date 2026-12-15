@@ -486,18 +486,18 @@ def test_av_exclusions_are_added_only_when_asked(
 ) -> None:
     from georeg import cli  # noqa: PLC0415
 
+    seen: list[Options] = []
+
     def fake(layout: Layout, options: Options) -> list[Path]:
+        seen.append(options)
         layout.logs.mkdir(parents=True)
         return []
 
-    calls: list[bool] = []
     monkeypatch.setattr("georeg.deploy.windows.setup", fake)
-    monkeypatch.setattr("georeg.deploy.windows.defender",
-                        lambda layout, role, *, add, run=None: calls.append(add))  # fmt: skip
     argv = ["setup-windows", "--home", "h", "--data", str(tmp_path / "d"), "--no-basemap",
             "--checks", "warn", "--av-exclusions", given]  # fmt: skip
     assert cli.main(argv) == 0
-    assert calls == ([] if added is None else [added])
+    assert seen[0].defender is added
 
 
 def test_no_defender_is_a_warning(
@@ -511,7 +511,8 @@ def test_no_defender_is_a_warning(
         raise subprocess.CalledProcessError(1, "powershell.exe")
 
     monkeypatch.setattr("georeg.deploy.windows.defender", fail)
-    assert cli.main(["defender-exclusions", "--home", "h", "--data", str(tmp_path)]) == 1
+    argv = ["defender-exclusions", "--remove", "--home", "h", "--data", str(tmp_path)]
+    assert cli.main(argv) == 1
     assert "were not removed" in capsys.readouterr().err
 
 
@@ -533,3 +534,15 @@ def test_a_worker_excludes_no_database() -> None:
     assert layout.cache not in folders
     assert layout.pgdata in folders
     assert processes
+
+
+@pytest.mark.parametrize(("choice", "verb"), [(None, None), (True, "Add"), (False, "Remove")])
+def test_setup_adds_the_defender_exclusions_when_asked(
+    layout: Layout, choice: bool | None, verb: str | None
+) -> None:
+    run = Recorder()
+    _setup(layout, Options(defender=choice), run, _refuse)
+    asked = [c[4] for c in run.calls if c[0].endswith("powershell.exe")]
+    assert asked == ([] if verb is None else [asked[0]])
+    if verb:
+        assert asked[0].startswith(f"{verb}-MpPreference")
