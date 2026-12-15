@@ -46,7 +46,8 @@ from urllib.parse import urlsplit
 
 # Stdlib only, and nothing from georeg: the host has python3 and Podman, not georeg. The
 # rules below repeat the services' own (georeg.jobs.storage.ROOT_NAME, the coordinator's
-# address, a worker token's form); tests/unit/test_deploy_linux.py holds them equal.
+# address, a database's form, a secret file's first line, the PCI GPU count);
+# tests/unit/test_deploy_linux.py holds them equal.
 
 #: A storage root's name (georeg.jobs.storage.ROOT_NAME).
 ROOT_NAME: Final = re.compile(r"[a-z][a-z0-9_-]{0,31}")
@@ -88,6 +89,11 @@ class Layout:
     @property
     def secrets(self) -> Path:
         return self.etc / "secrets"
+
+    @property
+    def old_secrets(self) -> Path:
+        """The secrets being replaced, while the new ones are moved in."""
+        return self.etc / ".secrets-old"
 
     @property
     def check_report(self) -> Path:
@@ -245,8 +251,22 @@ class Service:
         """``serve`` or ``worker``: the image's entry point (Containerfile)."""
         return "serve" if self.name == COORDINATOR else "worker"
 
+    def settings(self) -> list[tuple[str, str, str]]:
+        """Its container's settings, each as a Quadlet key, the ``podman run`` flag that
+        says the same, and a value: the unit and its install check share them."""
+        found = [("Network", "--network", "host"),
+                 ("ReadOnly", "--read-only", ""),  # /tmp a tmpfs, the state its own volume
+                 ("NoNewPrivileges", "--security-opt", "no-new-privileges"),
+                 ("DropCapability", "--cap-drop", "all"),
+                 ("Volume", "--volume", f"{self.name}-state:/var/lib/georeg")]  # fmt: skip
+        found += [("Environment", "--env", e) for e in self.environment]
+        found += [("Volume", "--volume", v) for v in self.volumes]
+        found += [("AddDevice", "--device", d) for d in self.devices]
+        return found
+
     def unit(self) -> str:
         """Its Quadlet ``.container`` unit."""
+        quadlet = {"ReadOnly": "true", "NoNewPrivileges": "true"}  # flags with no value
         lines = [
             "# Written by georeg-setup-linux; run it again to change this machine's set-up.",
             "[Unit]",
@@ -257,19 +277,10 @@ class Service:
             "[Container]",
             f"Image={self.image}",
             f"ContainerName={self.name}",
-            "Network=host",
-            "ReadOnly=true",  # with /tmp a tmpfs, and its state a volume of its own
-            f"Volume={self.name}-state:/var/lib/georeg",
-            "NoNewPrivileges=true",
-            "DropCapability=all",
+            *(f"{key}={quadlet.get(key, value)}" for key, _, value in self.settings()),
             # Ctrl+C's signal: a worker finishes its running task, then stops (SIGTERM
             # would end it at once, and the task would wait for its lease to run out).
             "PodmanArgs=--stop-signal=SIGINT --stop-timeout=120",
-        ]
-        lines += [f"Environment={e}" for e in self.environment]
-        lines += [f"Volume={v}" for v in self.volumes]
-        lines += [f"AddDevice={d}" for d in self.devices]
-        lines += [
             f"Exec={' '.join(_escape(a) for a in self.args)}",
             "",
             "[Service]",
@@ -283,17 +294,11 @@ class Service:
         return "\n".join(lines)
 
     def check_argv(self, podman: str = "podman") -> list[str]:
-        """``podman run`` of ``georeg check`` in the service's image, with its mounts,
-        devices and arguments."""
-        argv = [podman, "run", "--rm", "--network", "host", "--read-only",
-                "--security-opt", "no-new-privileges", "--cap-drop", "all",
-                "--volume", f"{self.name}-state:/var/lib/georeg"]  # fmt: skip
-        for e in self.environment:
-            argv += ["--env", e]
-        for v in self.volumes:
-            argv += ["--volume", v]
-        for d in self.devices:
-            argv += ["--device", d]
+        """``podman run`` of ``georeg check`` in the service's image, with its settings
+        and arguments."""
+        argv = [podman, "run", "--rm"]
+        for _, flag, value in self.settings():
+            argv += [flag, value] if value else [flag]
         return [*argv, "--entrypoint", "georeg", self.image, "check", self.command, *self.args]
 
 
@@ -302,22 +307,23 @@ def _escape(arg: str) -> str:
     return arg.replace("%", "%%").replace("$", "$$")
 
 
-def services(options: Options, secrets_dir: Path, layout: Layout, gpu: bool) -> list[Service]:
-    """The services this machine runs, reading secrets from ``secrets_dir`` (the staging
-    folder for the checks, the real one for the units)."""
-    volumes = (f"{secrets_dir}:{IN_SECRETS}:ro,Z",
-               *(f"{folder}:{IN_SHARES / name}" for name, folder in options.roots))  # fmt: skip
+def service(options: Options, secrets_dir: Path, layout: Layout, gpu: bool) -> Service:
+    """The service this machine runs (``both`` is a coordinator with its workers in it),
+    reading secrets from ``secrets_dir``: the staging folder for the checks, the real one
+    for the unit."""
+    volumes = [f"{secrets_dir}:{IN_SECRETS}:ro,Z",
+               *(f"{folder}:{IN_SHARES / name}" for name, folder in options.roots)]  # fmt: skip
     roots: list[str] = []
     for name, _ in options.roots:
         roots += ["--root", f"{name}={IN_SHARES / name}"]
-    devices = (GPU_DEVICE,) if gpu else ()
     if options.role == "worker":
-        args, more = _worker_args(options, secrets_dir, layout)
-        return [Service(WORKER, options.image(WORKER), (*args, *roots), (*volumes, *more),
-                        devices)]  # fmt: skip
-    args = _coordinator_args(options, secrets_dir)
-    return [Service(COORDINATOR, options.image(COORDINATOR), (*args, *roots), volumes,
-                    devices)]  # fmt: skip
+        name, args = WORKER, _worker_args(options, secrets_dir)
+    else:
+        name, args = COORDINATOR, _coordinator_args(options, secrets_dir)
+    if options.cache_gb is not None:
+        volumes.append(f"{layout.cache}:{IN_CACHE}:Z")
+    return Service(name, options.image(name), (*args, *roots), tuple(volumes),
+                   (GPU_DEVICE,) if gpu else ())  # fmt: skip
 
 
 def _coordinator_args(options: Options, secrets_dir: Path) -> list[str]:
@@ -339,12 +345,9 @@ def _coordinator_args(options: Options, secrets_dir: Path) -> list[str]:
     return args
 
 
-def _worker_args(
-    options: Options, secrets_dir: Path, layout: Layout
-) -> tuple[list[str], list[str]]:
-    """``georeg worker``'s arguments, and the volumes they need besides the secrets and
-    the shares."""
-    args, volumes = ["--name", options.name], []
+def _worker_args(options: Options, secrets_dir: Path) -> list[str]:
+    """``georeg worker``'s arguments."""
+    args = ["--name", options.name]
     if options.dsn:
         args += ["--dsn", options.dsn, "--password-file", str(IN_SECRETS / DB_PASSWORD)]
     else:
@@ -354,11 +357,10 @@ def _worker_args(
         if (secrets_dir / SITE_CA).exists():
             args += ["--ca-file", str(IN_SECRETS / SITE_CA)]
     if options.cache_gb is not None:
-        volumes.append(f"{layout.cache}:{IN_CACHE}:Z")
         args += ["--cache", str(IN_CACHE), "--cache-gb", str(options.cache_gb)]
     if options.gpu == "cpu":
         args += ["--resource", "cpu"]
-    return args, volumes
+    return args
 
 
 # ------------------------------------------------------------------ the host's checks
@@ -399,7 +401,7 @@ def stage_secrets(options: Options, layout: Layout) -> Path:
     """A new folder beside the secrets: the ones kept from before, with those given
     copied over them (each checked), and the coordinator's key made if there is none."""
     layout.etc.mkdir(parents=True, exist_ok=True, mode=0o755)
-    old = layout.etc / ".secrets-old"
+    old = layout.old_secrets
     if old.is_dir() and not layout.secrets.exists():  # a run stopped while swapping them
         old.rename(layout.secrets)
     for left in layout.etc.glob(".secrets-*"):  # a run stopped before it cleaned up
@@ -419,14 +421,12 @@ def _stage(options: Options, layout: Layout, staging: Path) -> None:
             if kept.is_file() and not kept.is_symlink():
                 shutil.copyfile(kept, staging / kept.name)
     if options.password_source is not None:
-        password = _first_line(options.password_source, "password")
-        (staging / DB_PASSWORD).write_text(password + "\n", encoding="utf-8")
+        _copy_first_line(options.password_source, staging / DB_PASSWORD, "password")
     if options.role != "worker":
         _coordinator_secrets(options, staging)
     elif options.coordinators:
         assert options.token_source is not None  # noqa: S101 (Options checked it)
-        token = _first_line(options.token_source, "worker token")
-        (staging / WORKER_TOKEN).write_text(token + "\n", encoding="utf-8")
+        _copy_first_line(options.token_source, staging / WORKER_TOKEN, "worker token")
         if options.ca_source is not None:
             (staging / SITE_CA).write_bytes(_pem(options.ca_source))
     for path in staging.iterdir():
@@ -466,13 +466,21 @@ def _coordinator_secrets(options: Options, staging: Path) -> None:
                          "administrator's password first (--set-admin-password)")  # fmt: skip
 
 
-def _first_line(path: Path, what: str) -> str:
-    """The secret on ``path``'s first line (georeg.textfile.first_line: UTF-8, with or
-    without a byte-order mark, as the services read it)."""
-    lines = path.read_text(encoding="utf-8-sig").splitlines()
-    if not lines or not lines[0].strip():
-        raise ValueError(f"{path} holds no {what} on its first line")
-    return lines[0].strip()
+def first_line(path: Path) -> str:
+    """``path``'s first line, stripped ("" if none): UTF-8 with or without a byte-order
+    mark, or UTF-16 (georeg.textfile.first_line, as the services read their secrets)."""
+    raw = path.read_bytes()
+    utf16 = raw[:2] in (b"\xff\xfe", b"\xfe\xff")
+    lines = (raw.decode("utf-16") if utf16 else raw.decode("utf-8-sig")).splitlines()
+    return lines[0].strip() if lines else ""
+
+
+def _copy_first_line(source: Path, to: Path, what: str) -> None:
+    """The secret on ``source``'s first line, written to ``to`` as plain UTF-8."""
+    secret = first_line(source)
+    if not secret:
+        raise ValueError(f"{source} holds no {what} on its first line")
+    to.write_text(secret + "\n", encoding="utf-8")
 
 
 def _pem(path: Path) -> bytes:
@@ -490,7 +498,7 @@ def _chown(path: Path) -> None:
 
 def put_in_place(staging: Path, layout: Layout) -> None:
     """The staged secrets become the secrets, the old ones removed."""
-    old = layout.etc / ".secrets-old"
+    old = layout.old_secrets
     _remove(old)
     if layout.secrets.exists():
         layout.secrets.rename(old)
@@ -524,40 +532,34 @@ def setup(options: Options, layout: Layout, *, checks: str = "stop", run: Run = 
         if options.cache_gb is not None:  # the checks mount it too
             layout.cache.mkdir(parents=True, exist_ok=True)
             _chown(layout.cache)
-        failed = []
-        for service in services(options, staging, layout, gpu):
-            out(f"checking {service.name} in {service.image} ...")
-            if run(service.check_argv()) != 0:
-                failed.append(service.name)
+        checked = service(options, staging, layout, gpu)
+        out(f"checking {checked.name} in {checked.image} ...")
+        failed = run(checked.check_argv()) != 0
         if failed and checks == "stop":
-            raise ValueError(f"the install checks failed for {', '.join(failed)} (above): "
-                             "fix what they name and run this again, or give --checks warn "
-                             "to install anyway; nothing was changed")  # fmt: skip
+            raise ValueError(f"the install checks failed for {checked.name} (above): fix "
+                             "what they name and run this again, or give --checks warn to "
+                             "install anyway; nothing was changed")  # fmt: skip
     except BaseException:
         _remove(staging)
         raise
     put_in_place(staging, layout)
+    mine = service(options, layout.secrets, layout, gpu)
+    other = WORKER if mine.name == COORDINATOR else COORDINATOR
+    stale = layout.units / f"{other}.container"
+    if stale.exists():  # a role given up
+        run(["systemctl", "stop", f"{other}.service"])
+        stale.unlink()
     layout.units.mkdir(parents=True, exist_ok=True)
-    written = []
-    mine = services(options, layout.secrets, layout, gpu)
-    for service in mine:
-        unit = layout.units / f"{service.name}.container"
-        tmp = unit.with_name(f".{unit.name}.tmp")
-        tmp.write_text(service.unit(), encoding="utf-8")
-        tmp.replace(unit)
-        written.append(unit)
-    for other in {COORDINATOR, WORKER} - {s.name for s in mine}:  # a role given up
-        stale = layout.units / f"{other}.container"
-        if stale.exists():
-            run(["systemctl", "stop", f"{other}.service"])
-            stale.unlink()
+    unit = layout.units / f"{mine.name}.container"
+    tmp = unit.with_name(f".{unit.name}.tmp")
+    tmp.write_text(mine.unit(), encoding="utf-8")
+    tmp.replace(unit)
     note = "with failed checks (--checks warn)" if failed else "checks passed"
-    layout.check_report.write_text(f"{', '.join(s.name for s in mine)}: {note}\n", "utf-8")
-    for argv in (["systemctl", "daemon-reload"],
-                 *(["systemctl", "restart", f"{s.name}.service"] for s in mine)):  # fmt: skip
+    layout.check_report.write_text(f"{mine.name}: {note}\n", "utf-8")
+    for argv in (["systemctl", "daemon-reload"], ["systemctl", "restart", f"{mine.name}.service"]):
         if run(argv) != 0:
             raise RuntimeError(f"{' '.join(argv)} failed: see journalctl -xe")
-    return written
+    return [unit]
 
 
 def _admin_password(options: Options, staging: Path, run: Run) -> None:
@@ -631,7 +633,7 @@ def interview(ask: Ask, have: argparse.Namespace, kept: Sequence[str] = ()) -> a
             a.set_admin_password = not ad
     if not a.root:
         a.root = many("The shares, as name=/folder (the same names the coordinator uses)")
-    if a.role != "coordinator" and a.role and a.gpu is None:
+    if a.role != "coordinator" and a.gpu is None:
         a.gpu = question("GPU tasks: auto (what this machine has), gpu or cpu", "auto",
                          GPU_CHOICES)  # fmt: skip
     if a.role == "worker" and a.coordinator and not a.root and a.cache_gb is None:
@@ -642,13 +644,21 @@ def interview(ask: Ask, have: argparse.Namespace, kept: Sequence[str] = ()) -> a
 # ------------------------------------------------------------------ the command
 
 
+DESCRIPTION: Final = (
+    "Set up georeg's containers on this Linux machine as systemd services (Podman "
+    "Quadlet). Asks for what the flags leave out; docs/decision-guide.md says which role "
+    "a machine takes."
+)
+
+
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        prog="georeg-setup-linux",
-        description="Set up georeg's containers on this Linux machine as systemd services "
-        "(Podman Quadlet). Asks for what the flags leave out; docs/decision-guide.md says "
-        "which role a machine takes.",
-    )
+    p = argparse.ArgumentParser(prog="georeg-setup-linux", description=DESCRIPTION)
+    add_arguments(p)
+    return p
+
+
+def add_arguments(p: argparse.ArgumentParser) -> None:
+    """The set-up's flags (here, and in ``georeg setup-linux``)."""
     p.add_argument("--role", choices=ROLES)
     p.add_argument("--image-registry", metavar="HOST[:PORT]/PATH",
                    help="where the site's mirror holds georeg's images")  # fmt: skip
@@ -662,8 +672,8 @@ def parser() -> argparse.ArgumentParser:
                    help="coordinator: set the local administrator's password first")  # fmt: skip
     p.add_argument("--public-host", action="append", default=[], metavar="NAME")
     p.add_argument("--trusted-proxy", action="append", default=[], metavar="ADDRESS")
-    p.add_argument("--port", type=int, default=8000, help="coordinator: the web app's port")
-    p.add_argument("--worker-port", type=int, default=50051,
+    p.add_argument("--port", type=int, default=Options.port, help="coordinator: the web app's port")
+    p.add_argument("--worker-port", type=int, default=Options.worker_port,
                    help="coordinator: the port NGINX passes workers' gRPC to")  # fmt: skip
     p.add_argument("--coordinator", action="append", default=[], metavar="URL",
                    help="worker: the coordinator's https address; repeat for standbys")  # fmt: skip
@@ -676,7 +686,6 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--checks", choices=("stop", "warn"), default="stop",
                    help="warn: install even when an install check fails")  # fmt: skip
     p.add_argument("--yes", action="store_true", help="ask nothing: every answer is a flag")
-    return p
 
 
 def options_from(a: argparse.Namespace) -> Options:
@@ -698,7 +707,11 @@ def options_from(a: argparse.Namespace) -> Options:
 
 
 def main(argv: Sequence[str] | None = None, ask: Ask = input) -> int:
-    a = parser().parse_args(argv)
+    return run_setup(parser().parse_args(argv), ask)
+
+
+def run_setup(a: argparse.Namespace, ask: Ask = input) -> int:
+    """The set-up, from its parsed flags; 2 when it stops."""
     try:
         layout = Layout()
         if not a.yes:

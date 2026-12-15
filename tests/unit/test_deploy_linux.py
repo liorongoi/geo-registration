@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from georeg import cli
+from georeg import cli, install_check, textfile
 from georeg.deploy import linux
 from georeg.deploy.linux import Layout, Options
 from georeg.jobs import postgres, remote, storage
@@ -94,6 +94,18 @@ def test_the_rules_are_the_services_own() -> None:
         else:
             with pytest.raises(ValueError, match="https://host"):
                 linux.coordinator_url(url)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"pw\r\nmore", "\ufeffpw\n".encode(), "pw\n".encode("utf-16"), b"", b"\n", b"  pw  "],
+)
+def test_a_secret_files_first_line_is_read_as_the_services_read_it(
+    tmp_path: Path, raw: bytes
+) -> None:
+    path = tmp_path / "secret.txt"
+    path.write_bytes(raw)
+    assert linux.first_line(path) == textfile.first_line(path)
 
 
 def test_the_script_needs_nothing_but_the_standard_library() -> None:
@@ -296,7 +308,12 @@ def test_the_gpu(given: Path, tmp_path: Path) -> None:
         (devices / name).mkdir(parents=True)
         (devices / name / "vendor").write_text(vendor + "\n")
         (devices / name / "class").write_text(cls + "\n")
-    assert linux.pci_nvidia_gpus(devices) == 1
+    (devices / "0000-04-00.0").mkdir()
+    (devices / "0000-04-00.0" / "vendor").write_text("0x10de\n")
+    (devices / "0000-04-00.0" / "class").write_text("0x030200\n")  # a 3D controller
+    (devices / "0000-05-00.0").mkdir()  # unreadable: no files
+    assert linux.pci_nvidia_gpus(devices) == 2
+    assert install_check.pci_nvidia_gpus(devices) == 2
     assert linux.pci_nvidia_gpus(tmp_path / "none") == 0
 
 
@@ -468,7 +485,7 @@ def test_main(
 
 
 def test_georeg_setup_linux_is_the_same_command(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[list[str]] = []
-    monkeypatch.setattr(linux, "main", lambda argv: seen.append(list(argv)) or 0)
-    assert cli.main(["setup-linux", "--role", "worker"]) == 0
-    assert seen == [["--role", "worker"]]
+    seen: list[str] = []
+    monkeypatch.setattr(linux, "run_setup", lambda a: seen.append(a.role) or 0)
+    assert cli.main(["--log-format", "json", "setup-linux", "--role", "worker"]) == 0
+    assert seen == ["worker"]

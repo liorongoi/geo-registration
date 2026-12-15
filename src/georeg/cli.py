@@ -1333,12 +1333,15 @@ def cmd_gate_run(args: argparse.Namespace) -> int:
 
 
 def _setup_linux_parser(sub: Any) -> None:
-    """``georeg setup-linux``: the Linux package's set-up (:mod:`georeg.deploy.linux`), the
-    same as the bundle's ``georeg-setup-linux.py``; :func:`main` hands it its arguments
-    (argparse's REMAINDER drops a first one that starts with ``--``)."""
-    sub.add_parser("setup-linux", add_help=False,
-                   help="set up georeg's containers on this Linux machine (Podman Quadlet "
-                        "services); georeg setup-linux --help for its questions")  # fmt: skip
+    """``georeg setup-linux``: the Linux package's set-up (:mod:`georeg.deploy.linux`, the
+    bundle's stdlib-only ``georeg-setup-linux.py``), with the same flags."""
+    from georeg.deploy import linux  # noqa: PLC0415
+
+    sp = sub.add_parser("setup-linux", description=linux.DESCRIPTION,
+                        help="set up georeg's containers on this Linux machine (Podman "
+                             "Quadlet services)")  # fmt: skip
+    linux.add_arguments(sp)
+    sp.set_defaults(fn=linux.run_setup)
 
 
 def _soak_parsers(sub: Any) -> None:
@@ -1552,12 +1555,7 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    given = list(sys.argv[1:] if argv is None else argv)
-    if given[:1] == ["setup-linux"]:
-        from georeg.deploy import linux  # noqa: PLC0415
-
-        return linux.main(given[1:])
-    args = build_parser().parse_args(given)
+    args = build_parser().parse_args(argv)
     try:
         logs.configure(args.log_format)  # GEOREG_LOG_FORMAT is not checked by argparse
         return int(args.fn(args))
