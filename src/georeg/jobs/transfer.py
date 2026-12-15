@@ -14,7 +14,6 @@ import os
 import posixpath
 import re
 import stat as stat_mode
-import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -187,9 +186,11 @@ def vrt_sources(vrt: Path, stored: str) -> list[str]:
     """The files the VRT ``stored`` (read from ``vrt``) names relative to itself, as stored
     paths (one that leaves its root, or an absolute path, is left out: GDAL then says it is
     missing)."""
+    from georeg.connectors.http import ConnectorError, parse_xml  # noqa: PLC0415
+
     try:
-        tree = ET.parse(vrt)  # noqa: S314 (a site's own VRT, from its own share)
-    except (ET.ParseError, OSError):
+        tree = parse_xml(vrt.read_bytes(), str(vrt))  # no entities: nothing fetched
+    except (ConnectorError, OSError):
         return []
     root, folder = parent(stored)
     out = []
