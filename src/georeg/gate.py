@@ -215,7 +215,8 @@ def _write_image(
 # ----------------------------------------------------------------------------- run
 
 
-#: A call of the coordinator's API: ``api(path)`` GETs, ``api(path, body)`` POSTs JSON.
+#: A call of the coordinator's API: ``api(path)`` GETs, ``api(path, body)`` POSTs JSON,
+#: ``api(path, method="DELETE")`` deletes.
 Api = Callable[..., Any]
 
 
@@ -227,10 +228,11 @@ def http(url: str) -> Api:
         raise ValueError(f"{url}: give the coordinator's http:// or https:// address")
     base = url.rstrip("/")
 
-    def call(path: str, body: dict[str, Any] | None = None) -> Any:
+    def call(path: str, body: dict[str, Any] | None = None, *, method: str | None = None) -> Any:
         data = None if body is None else json.dumps(body).encode()
         headers = {"content-type": "application/json"}
-        req = urllib.request.Request(base + path, data, headers)  # noqa: S310 (scheme checked)
+        req = urllib.request.Request(base + path, data, headers,  # noqa: S310 (scheme checked)
+                                     method=method)  # fmt: skip
         try:
             with urllib.request.urlopen(req, timeout=60) as r:  # noqa: S310
                 return json.loads(r.read() or b"null")
