@@ -76,6 +76,8 @@ _PROSE: Final = {
 #: JSON keys of words, not paths, wherever they are.
 _PROSE_KEYS: Final = frozenset({"message", "reason", "error", "note", "text", "comment"})
 #: A data: URI ("data:image/png;base64,...") is no path on a root named data.
+#: A table's or sequence's name as the stores make them.
+_SQL_NAME: Final = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 _DATA_URI: Final = re.compile(r"data:[\w.+-]+/[\w.+-]+[;,]")
 
 
@@ -193,7 +195,7 @@ def import_(
         for name, value in manifest["sequences"].items():
             if value is not None:  # None: never used
                 conn.run("SELECT setval(:q, :v)", q=f"{s}.{_ident(name)}", v=value)
-        if differ := _differ(conn, s, manifest, source, renames, in_transaction=True):
+        if differ := _differ(conn, schema, manifest, source, renames, in_transaction=True):
             raise MigrateError(f"these tables do not match the export, so nothing was kept: "
                                f"{'; '.join(differ)}")  # fmt: skip
         conn.run("COMMIT")
@@ -211,14 +213,13 @@ def verify(connect: Connect, schema: str, source: Path, *,
     """Reads the schema's tables back against the export (with ``rename`` applied to it)
     and checks the audit log's hash chain; raises :class:`MigrateError` at a difference.
     Returns what was checked."""
-    from georeg.jobs.postgres import close_quietly, quoted_schema  # noqa: PLC0415
+    from georeg.jobs.postgres import close_quietly  # noqa: PLC0415
 
     manifest = read_manifest(source)
     renames = _check_renames(rename or {}, manifest["roots"])
-    s = quoted_schema(schema)
     conn = connect()
     try:
-        differ = _differ(conn, s, manifest, source, renames)
+        differ = _differ(conn, schema, manifest, source, renames)
     finally:
         close_quietly(conn)
     if differ:
@@ -226,11 +227,16 @@ def verify(connect: Connect, schema: str, source: Path, *,
     return _checked(connect, schema, manifest, renames)
 
 
-def _differ(conn: pg8000.native.Connection, s: str, manifest: Mapping[str, Any],
+def _differ(conn: pg8000.native.Connection, schema: str, manifest: Mapping[str, Any],
             source: Path, renames: Mapping[str, str], *,
             in_transaction: bool = False) -> list[str]:  # fmt: skip
     """The tables whose rows differ from the export's, compared as JSON (renamed rows are
     written anew) in the exported columns (a later georeg's new ones hold defaults)."""
+    from georeg.jobs.postgres import quoted_schema  # noqa: PLC0415
+
+    s = quoted_schema(schema)
+    if missing := sorted(set(manifest["tables"]) - set(_tables(conn, schema))):
+        return [f"{name} (no such table here)" for name in missing]
     differ = []
     for name in manifest["tables"]:
         keys: set[str] = set()
@@ -271,6 +277,10 @@ def read_manifest(source: Path) -> dict[str, Any]:
     if manifest.get("format") != FORMAT:
         raise MigrateError(f"{source}: an export of format {manifest.get('format')}, not "
                            f"{FORMAT}: use the georeg version that made it")  # fmt: skip
+    # names that reach SQL and file names: a folder on a share may have been changed
+    if bad := [n for n in (*manifest["tables"], *manifest["sequences"])
+               if not _SQL_NAME.fullmatch(n)]:  # fmt: skip
+        raise MigrateError(f"{source}: not a table or sequence name: {bad[0]!r}")
     for name, table in manifest["tables"].items():
         if _digest(_read(source, name, {})) != (table["sha256"], table["rows"]):
             raise MigrateError(f"{source}: {name}'s rows are not what was exported (cut "
@@ -323,7 +333,7 @@ def _rows(conn: pg8000.native.Connection, s: str, table: str, *,
     """The table's rows as PostgreSQL writes them in JSON (each row's JSON text, in one
     order when ``ordered``), a batch at a time (a cursor: in a transaction, its own if
     none)."""
-    cursor = f"georeg_migrate_{table}"
+    cursor = "georeg_migrate_rows"  # one at a time
     if not in_transaction:
         conn.run("START TRANSACTION READ ONLY")
     try:

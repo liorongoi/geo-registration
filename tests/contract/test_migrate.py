@@ -6,6 +6,7 @@ imported into another, and back (the drill both ways, NFR-OPS-011)."""
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -231,3 +232,25 @@ def test_a_changed_audit_entry_fails_the_verify(
     conn.close()
     with pytest.raises(MigrateError):
         migrate.verify(connect, f"{prefix}_new", tmp_path / "out")
+
+
+def test_a_changed_manifest_reaches_no_sql(pg_schema: tuple[Connect, str], tmp_path: Path) -> None:
+    """An export on a share may be changed: a table name in its manifest is a name, and
+    one this database does not have is a difference, not a query."""
+    connect, prefix = pg_schema
+    _site(connect, f"{prefix}_old")
+    out = tmp_path / "out"
+    migrate.export(connect, f"{prefix}_old", out)
+    manifest = json.loads((out / migrate.MANIFEST).read_text())
+    evil = "x; DROP SCHEMA public CASCADE; --"
+    manifest["tables"][evil] = {"rows": 0, "sha256": hashlib.sha256().hexdigest()}
+    (out / migrate.MANIFEST).write_text(json.dumps(manifest))
+    (out / f"{evil}.jsonl.gz").write_bytes(gzip.compress(b""))
+    with pytest.raises(MigrateError, match="not a table or sequence name"):
+        migrate.verify(connect, f"{prefix}_old", out)
+    del manifest["tables"][evil]
+    manifest["tables"]["nosuch"] = {"rows": 0, "sha256": hashlib.sha256().hexdigest()}
+    (out / migrate.MANIFEST).write_text(json.dumps(manifest))
+    (out / "nosuch.jsonl.gz").write_bytes(gzip.compress(b""))
+    with pytest.raises(MigrateError, match=r"nosuch \(no such table here"):
+        migrate.verify(connect, f"{prefix}_old", out)
