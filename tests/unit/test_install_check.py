@@ -281,12 +281,13 @@ def test_a_gpu_with_no_driver_is_caught(want: install_check.Want, seen: Gpu, ok:
 
 
 def test_nvidia_gpus_are_counted_from_the_pci_devices(tmp_path: Path) -> None:
+    # Named as sysfs names them, less the colons (which Windows' folders cannot hold).
     for name, vendor, cls in (
-        ("0000:01:00.0", "0x10de", "0x030200"),  # an NVIDIA 3D controller
-        ("0000:02:00.0", "0x10de", "0x030000"),  # an NVIDIA display
-        ("0000:02:00.1", "0x10de", "0x040300"),  # its audio
-        ("0000:03:00.0", "0x1af4", "0x030000"),
-    ):  # a virtual display
+        ("0000-01-00.0", "0x10de", "0x030200"),  # an NVIDIA 3D controller
+        ("0000-02-00.0", "0x10de", "0x030000"),  # an NVIDIA display
+        ("0000-02-00.1", "0x10de", "0x040300"),  # its audio
+        ("0000-03-00.0", "0x1af4", "0x030000"),  # a virtual display
+    ):
         dev = tmp_path / name
         dev.mkdir()
         (dev / "vendor").write_text(vendor + "\n")
