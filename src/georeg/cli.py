@@ -979,6 +979,7 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
     _setup_windows_parser(sub)
     _check_parser(sub)
     _gate_parsers(sub)
+    _soak_parsers(sub)
     _reference_parsers(sub)
     _height_parsers(sub)
     return p
@@ -1328,6 +1329,98 @@ def cmd_gate_run(args: argparse.Namespace) -> int:
     else:
         print(text)
     return 0 if report["passed"] else 2
+
+
+def _soak_parsers(sub: Any) -> None:
+    """``georeg soak`` and ``georeg load``, the Phase 6 load and soak tests (see
+    :mod:`georeg.soak`). Both only report."""
+    sk = sub.add_parser("soak", help="keep jobs coming, and report how the site holds up")
+    sk.add_argument("mission", type=Path,
+                    help="a mission's JSON: its orthophoto, output and the rest; the images "
+                         "come from --source")  # fmt: skip
+    sk.add_argument("--source", action="append", required=True, metavar="ROOT:FOLDER",
+                    help="a job's images: every image in this folder of the share; one job "
+                         "per --source, round after round (as inputs:site-a)")  # fmt: skip
+    sk.add_argument("--concurrent", type=int, default=2, help="jobs in flight at once")
+    sk.add_argument(
+        "--rounds",
+        type=int,
+        help="stop after this many rounds of every --source (default: at Ctrl-C)",
+    )
+    sk.add_argument("--delete-done", action="store_true",
+                    help="delete each job whose images all ended done (a job with a failed "
+                         "image is kept, to look at)")  # fmt: skip
+    sk.add_argument("--output", type=Path, metavar="FOLDER",
+                    help="with --delete-done: the mission's output folder as this machine "
+                         "sees it; a deleted job's folder in it goes too, so a long soak does "
+                         "not fill the share")  # fmt: skip
+    sk.add_argument("--pid", type=int,
+                    help="the coordinator's process, to follow its memory (Linux, run on "
+                         "the coordinator's machine)")  # fmt: skip
+    sk.add_argument(
+        "--sample",
+        type=float,
+        default=60.0,
+        metavar="S",
+        help="seconds between samples of the API, the queue and the machines",
+    )
+    sk.add_argument("--poll", type=float, default=5.0, metavar="S")
+    sk.add_argument("--url", default="http://127.0.0.1:8000", help="the coordinator's API")
+    sk.add_argument("--report", type=Path, help="write the report (JSON) here, and print "
+                    "only its totals")  # fmt: skip
+    sk.add_argument(
+        "--samples", type=Path, help="append each sample here as it is taken (JSON lines)"
+    )
+    sk.set_defaults(fn=cmd_soak)
+    ld = sub.add_parser("load", help="many callers reading the API at once")
+    ld.add_argument("--clients", type=int, default=8)
+    ld.add_argument("--requests", type=int, help="stop after this many calls")
+    ld.add_argument("--seconds", type=float, help="stop after this long (default: Ctrl-C)")
+    ld.add_argument(
+        "--path",
+        action="append",
+        metavar="PATH",
+        help="what to read (default: the web app's most frequent calls)",
+    )
+    ld.add_argument("--url", default="http://127.0.0.1:8000", help="the coordinator's API")
+    ld.set_defaults(fn=cmd_load)
+
+
+def cmd_soak(args: argparse.Namespace) -> int:
+    from georeg.gate import http  # noqa: PLC0415
+    from georeg.gate5 import from_folder  # noqa: PLC0415
+    from georeg.soak import Soak, summary  # noqa: PLC0415
+
+    api = http(args.url)
+    mission = json.loads(args.mission.read_text())
+    missions = [from_folder(api, mission, source) for source in args.source]
+
+    def keep(sample: dict[str, Any]) -> None:
+        if args.samples is not None:
+            with args.samples.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(sample) + "\n")
+
+    report = Soak(api, missions, concurrent=args.concurrent, rounds=args.rounds,
+                  sample_s=args.sample, poll_s=args.poll, delete_done=args.delete_done,
+                  output=args.output, pid=args.pid, on_sample=keep).run()  # fmt: skip
+    report["sources"] = args.source
+    text = json.dumps(report, indent=1)
+    if args.report is not None:
+        args.report.write_text(text)
+        print(summary(report))
+    else:
+        print(text)
+    return 0
+
+
+def cmd_load(args: argparse.Namespace) -> int:
+    from georeg.gate import http  # noqa: PLC0415
+    from georeg.soak import LOAD_PATHS, load  # noqa: PLC0415
+
+    report = load(http(args.url), clients=args.clients, requests=args.requests,
+                  seconds=args.seconds, paths=args.path or LOAD_PATHS)  # fmt: skip
+    print(json.dumps(report, indent=1))
+    return 0
 
 
 def _check_parser(sub: Any) -> None:
