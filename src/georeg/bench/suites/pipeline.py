@@ -94,9 +94,8 @@ def _register_scene(  # noqa: PLR0915 (the scene, then the run)
         params = dataclasses.replace(params, scope=RpcScope.AOI_FOCUS, block_px=64,
                                      block_spacing_px=200)  # fmt: skip
         aoi = Aoi.box(35.2070, 31.7670, 35.2130, 31.7730)
+    if kept_ties or batches > 1:
         ties = Path(tempfile.mkdtemp(prefix="georeg-bench-ties-"))
-    if batches > 1:
-        ties = Path(tempfile.mkdtemp(prefix="georeg-bench-batches-"))
 
     def run() -> object:
         if batches > 1:

@@ -385,12 +385,13 @@ def test_images_are_matched_in_tile_batches_when_the_coordinator_asks() -> None:
         split = Mission.model_validate(_mission(match_batches=4) | kw)
         assert split.match_batches_of() == 1
         assert MATCH not in [s.kind for s in split.job_spec().images[0].stages]
+        assert "match_batches" not in split.job_spec().payload
     with_auto = _mission(match_batches=4, gcps={"path": "inputs:g.csv"})
     assert Mission.model_validate(with_auto).match_batches_of() == 4
     # Within the job's task limit.
     many = [{"path": f"inputs:{i}.tif"} for i in range(MAX_IMAGES)]
     big = Mission.model_validate(_mission(images=many, adjustment="image", match_batches=256))
-    assert big.match_batches_of() == 7
+    assert big.match_batches_of() == 8  # with register and export: 10 tasks an image
     assert sum(s.tasks for i in big.job_spec().images for s in i.stages) <= MAX_TASKS
     with pytest.raises(ValidationError, match="less than or equal"):
         Mission.model_validate(_mission(match_batches=257))

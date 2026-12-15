@@ -200,6 +200,15 @@ class TiePoints:
         return TiePoints(*(np.concatenate([getattr(self, f.name), getattr(other, f.name)])
                            for f in fields(self)))  # fmt: skip
 
+    @classmethod
+    def joined(cls, parts: Sequence[TiePoints]) -> TiePoints:
+        """``parts`` in order. Empty parts are left out (their float64 zeros would widen
+        the scores' type); one part left is returned as it is, with no copy."""
+        kept = [p for p in parts if p.count]
+        if len(kept) <= 1:
+            return kept[0] if kept else cls.empty()
+        return cls(*(np.concatenate([getattr(p, f.name) for p in kept]) for f in fields(cls)))
+
 
 @dataclass(frozen=True, slots=True)
 class RegisterResult:
@@ -688,7 +697,6 @@ def register(
     gcps: Gcps | None = None,
     gcp_only: bool = False,
     ties: Path | None = None,
-    ortho_name: str | None = None,
 ) -> RegisterResult:
     """Register ``image`` (with RPC ``model``) against the orthophoto ``ortho``.
 
@@ -705,8 +713,7 @@ def register(
     ``ties``: a folder that keeps the image's tie points per matcher, so another area of
     the same image (scope aoi-focus matches the whole image for each) reads them instead
     of matching again, and where :func:`match_batch` keeps an image's tile batches. Keep
-    one per image, orthophoto, heights and parameters. ``ortho_name``: the orthophoto's
-    name in the kept tie points' key, if not its path (see :func:`match_batch`).
+    one per image, orthophoto, heights and parameters.
     Paths may be strings, for GDAL virtual paths such as ``/vsimem/`` (a ``Path`` would
     turn their slashes into backslashes on Windows).
     """
@@ -720,8 +727,7 @@ def register(
     run = functools.partial(_register_with, image=image, ortho=ortho, heights=heights,
                             model=model, vendor_ce90_m=vendor_ce90_m, eros_c=eros_c,
                             params=params, dev=dev, aoi=aoi, le90=le90, gcps=gcps,
-                            gcp_only=gcp_only, ties=ties,
-                            ortho_name=ortho_name)  # fmt: skip
+                            gcp_only=gcp_only, ties=ties)  # fmt: skip
     job = choose_route(dev, route, matcher)
     result = run(job)
     if gcp_only:  # no matching: another matcher would fit the same points
@@ -926,7 +932,6 @@ def _register_with(
     gcps: Gcps | None = None,
     gcp_only: bool = False,
     ties: Path | None = None,
-    ortho_name: str | None = None,
 ) -> RegisterResult:
     """:func:`register` with one matcher route."""
     scope = params.scope
@@ -947,7 +952,7 @@ def _register_with(
             if ties is None or scope is RpcScope.AOI:
                 tp = collect()
             else:
-                key = _ties_key(ortho, model, heights, params, ortho_name)
+                key = _ties_key(ortho, model, heights, params)
                 tp = _kept_ties(ties, job, key, collect)
         tp = _in_aoi(tp, ar, scope)
         regular = run.regular_blocks()
@@ -983,20 +988,13 @@ def _register_with(
 _TIES_FORMAT: Final = 1
 
 
-def _ties_key(
-    ortho: str | Path,
-    model: RpcModel,
-    heights: HeightService,
-    p: RegisterParams,
-    ortho_name: str | None = None,
-) -> str:
+def _ties_key(ortho: str | Path, model: RpcModel, heights: HeightService, p: RegisterParams) -> str:
     """What kept tie points were matched from, for a caller that reuses a folder by
-    mistake: the orthophoto file (``ortho_name``, else its path; size, time), the RPC, the
-    heights' grid and the parameters. (The job layer keeps one folder per image of a job,
-    and names the orthophoto by its stored path: machines mount the share at different
-    paths.)"""
+    mistake: the orthophoto file (name, size, time: not its folder, since machines mount
+    a share at different paths), the RPC, the heights' grid and the parameters. (The job
+    layer keeps one folder per image of a job.)"""
     g = heights.grid
-    name = str(ortho) if ortho_name is None else ortho_name
+    name = os.path.basename(str(ortho))
     h = hashlib.sha256(repr((_TIES_FORMAT, name, model, p, g.values.shape, g.transform)).encode())
     with contextlib.suppress(OSError):  # a GDAL virtual path has no stat
         st = os.stat(ortho)
@@ -1014,9 +1012,6 @@ def _kept_ties(
     if (tp := _read_ties(path, key)) is not None:
         return tp
     if (tp := _joined_batches(folder, job, key)) is None:
-        if any(folder.glob(f"{path.stem}.*of*.npz")):  # a split that cannot be used
-            _log.warning("%s: the tile batches kept are incomplete or from other inputs; "
-                         "matching every tile again", path.name)  # fmt: skip
         tp = collect()
     _write_ties(path, key, tp)
     return tp
@@ -1047,19 +1042,21 @@ def _write_ties(path: Path, key: str, tp: TiePoints) -> None:
 def _joined_batches(folder: Path, job: JobRoute, key: str) -> TiePoints | None:
     """Every tile batch's tie points for this route and ``key``, joined in tile order: the
     tie points one run over every tile finds (:func:`match_batch`). None unless every
-    batch of one split is kept."""
+    batch of one split is kept (and then says so, if any batch is)."""
     stem = _ties_path(folder, job).stem
     counts = {int(m.group(1)) for f in folder.glob(f"{stem}.*of*.npz")
               if (m := re.fullmatch(r".*of([0-9]{1,4})", f.stem))}  # fmt: skip
     for n in sorted(counts):
-        parts = [_read_ties(_ties_path(folder, job, (i, n)), key) for i in range(n)]
-        if all(p is not None for p in parts):
-            # An empty batch is left out: its float64 zeros would widen the scores' type.
-            kept = [p for p in parts if p is not None and p.count]
-            if not kept:
-                return TiePoints.empty()
-            return TiePoints(*(np.concatenate([getattr(p, f.name) for p in kept])
-                               for f in fields(TiePoints)))  # fmt: skip
+        parts: list[TiePoints] = []
+        for i in range(n):  # stops at the first batch missing
+            if (tp := _read_ties(_ties_path(folder, job, (i, n)), key)) is None:
+                break
+            parts.append(tp)
+        else:
+            return TiePoints.joined(parts)
+    if counts:
+        _log.warning("%s: the tile batches kept are incomplete or from other inputs; "
+                     "matching every tile again", stem)  # fmt: skip
     return None
 
 
@@ -1075,14 +1072,12 @@ def match_batch(  # noqa: PLR0917 (the pipeline's inputs)
     device: ComputeDevice | None = None,
     route: str | None = None,
     matcher: str | None = None,
-    ortho_name: str | None = None,
 ) -> int:
     """Match tile batch ``batch``, ``(i, n)``, of ``image`` against ``ortho`` on the route
     :func:`register` takes first, and keep its tie points in ``folder``; returns how many.
     Once every batch of ``n`` is kept, :func:`register` given ``ties=folder`` joins them
     instead of matching: the same tie points, so the same fit, as one run over every tile
-    (Phase 5: one image's tiles on several workers); give both the same ``ortho_name``
-    where the workers see ``ortho`` at different paths. Not for the AOI scopes."""
+    (Phase 5: one image's tiles on several workers). Not for the AOI scopes."""
     if params.scope is not RpcScope.IMAGE:
         raise ValueError("tile batches are for whole images: an AOI is matched in one task")
     job = choose_route(device or select_device(), route, matcher)
@@ -1091,7 +1086,7 @@ def match_batch(  # noqa: PLR0917 (the pipeline's inputs)
                                                              params.band))  # fmt: skip
         grid = footprint_grid(src, model, ref, model.height_off)
         tp = collect_tie_points(src, model, heights, ref, grid, job, params, batch)
-    key = _ties_key(ortho, model, heights, params, ortho_name)
+    key = _ties_key(ortho, model, heights, params)
     _write_ties(_ties_path(folder, job, batch), key, tp)
     return tp.count
 

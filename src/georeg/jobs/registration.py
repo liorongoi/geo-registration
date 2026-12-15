@@ -294,14 +294,15 @@ class MissionTasks:
         return self._folders(m, job_id, image)[1] / "ties"
 
     def _prepare(
-        self, ctx: TaskContext, image: Path, m: Mission, rpc: Path | None
+        self, m: Mission, img: MissionImage, given: str | None
     ) -> tuple[RpcModel, Band, HeightService]:
-        """The image's RPC, band and heights; asks which bands when they are not known
-        (FR-ASK-001), or the user's answer cannot be used."""
+        """The image's RPC, band (``given`` by the user, if asked) and heights; asks which
+        bands when they are not known (FR-ASK-001), or the answer cannot be used."""
         resolve = self.roots.resolve
+        image = resolve(img.path)
+        rpc = resolve(img.rpc) if img.rpc else None
         geoid = resolve(m.geoid) if m.geoid else None
         dem = [resolve(d) for d in m.dem]
-        given = ctx.answer(BANDS)
         try:
             told = None if given is None else parse_band(given)
         except ValueError:  # an answer the image cannot use: asked again
@@ -322,16 +323,13 @@ class MissionTasks:
         m = self.mission(lease.job_id)
         img = m.image(lease.image)
         ties = self._ties(m, lease.job_id, lease.image)
-        if ties is None or m.ortho is None:  # the job's stages say otherwise: never queued
+        if (n := m.match_batches_of()) == 1 or ties is None or m.ortho is None:  # not queued
             raise PermanentTaskError("the mission's images are not matched in tile batches")
-        n = m.match_batches_of()
         ctx.report(0.0, f"reading the image, its RPC and the heights (tile batch "
                    f"{lease.index + 1} of {n})")  # fmt: skip
         resolve = self.roots.resolve
-        image = resolve(img.path)
         try:
-            rpc = resolve(img.rpc) if img.rpc else None
-            model, band, heights = self._prepare(ctx, image, m, rpc)
+            model, band, heights = self._prepare(m, img, ctx.answer(BANDS))
         except NeedsAnswerError:  # register asks, once: then matches every tile itself
             why = "left to the register task, which asks for the bands"
             self.orchestrator.log(
@@ -340,9 +338,9 @@ class MissionTasks:
             return
         ctx.check()
         ctx.report(0.1, f"orthorectifying and matching tile batch {lease.index + 1} of {n}")
-        match_batch(image, resolve(m.ortho), heights, model, ties, (lease.index, n),
+        match_batch(resolve(img.path), resolve(m.ortho), heights, model, ties, (lease.index, n),
                     params=_params(m, band), device=_device(ctx.resource), route=m.route,
-                    matcher=m.matcher, ortho_name=m.ortho)  # fmt: skip
+                    matcher=m.matcher)  # fmt: skip
 
     # -------------------------------------------------------------------------- register
 
@@ -359,7 +357,7 @@ class MissionTasks:
         image = resolve(img.path)
         ctx.report(0.0, "reading the image, its RPC and the heights")
         given = ctx.answer(BANDS)
-        model, band, heights = self._prepare(ctx, image, m, resolve(img.rpc) if img.rpc else None)
+        model, band, heights = self._prepare(m, img, given)
         ctx.check()
         target = m.target_ce90_m
         params = _params(m, band)
@@ -385,8 +383,7 @@ class MissionTasks:
                               vendor_ce90_m=m.vendor_ce90(img), eros_c=img.eros_c,
                               params=params, route=m.route, matcher=m.matcher, device=dev,
                               gcps=gcps, gcp_only=only and control, aoi=aoi,
-                              ties=self._ties(m, lease.job_id, img.name),
-                              ortho_name=m.ortho)  # fmt: skip
+                              ties=self._ties(m, lease.job_id, img.name))  # fmt: skip
         ctx.check()
         if given:  # the report says what the user chose (FR-ASK-005)
             note = f"bands {given}, as answered by the user"

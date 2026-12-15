@@ -398,8 +398,18 @@ class Mission(MissionModel):
         many as asked, within the job's task limit."""
         if not self.tiled:
             return 1
-        per_image = MAX_TASKS // len(self._by_name) - 3  # register, adjust, export
+        per_image = MAX_TASKS // len(self._by_name) - len(self._stages(Resource.CPU))
         return max(1, min(self.match_batches, per_image))
+
+    def _stages(self, where: Resource) -> tuple[StageSpec, ...]:
+        """The image's stages after matching, registering on ``where``."""
+        if self.joint:
+            # Export, which clears the image's work folder, waits too: every image's adjust
+            # task reads every image's part of the block.
+            return (StageSpec(REGISTER, where),
+                    StageSpec(ADJUST, Resource.CPU, whole_job=True),
+                    StageSpec(EXPORT, Resource.CPU, whole_job=True))  # fmt: skip
+        return StageSpec(REGISTER, where), StageSpec(EXPORT, Resource.CPU)
 
     def job_spec(self) -> JobSpec:
         """The queue's job for this mission, carrying the mission as its payload."""
@@ -408,19 +418,12 @@ class Mission(MissionModel):
         if self.ortho is None and self.ortho_connection is not None:  # nor fetched it
             raise ValueError("the mission's orthophoto is not fetched yet")
         where = _WHERE.get(self.route, Resource.GPU_PREFERRED)
-        stages: tuple[StageSpec, ...]
-        if self.joint:
-            # Export, which clears the image's work folder, waits too: every image's adjust
-            # task reads every image's part of the block.
-            stages = (StageSpec(REGISTER, where),
-                      StageSpec(ADJUST, Resource.CPU, whole_job=True),
-                      StageSpec(EXPORT, Resource.CPU, whole_job=True))  # fmt: skip
-        else:
-            stages = (StageSpec(REGISTER, where), StageSpec(EXPORT, Resource.CPU))
+        stages = self._stages(where)
         if (n := self.match_batches_of()) > 1:
             stages = (StageSpec(MATCH, where, tasks=n), *stages)
         images = tuple(ImageSpec(u.name, stages) for u in self.units())
         # Every field, defaults included: a worker of a later version reads the same mission.
-        # But match_batches only when set: a worker of the version before reads the rest.
-        unset = {"match_batches"} if self.match_batches == 1 else None
+        # But match_batches only when the images are split: a worker of the version before
+        # reads the rest, and unsplit the field changes nothing.
+        unset = {"match_batches"} if n == 1 else None
         return JobSpec(self.owner, images, self.model_dump_json(exclude=unset))
