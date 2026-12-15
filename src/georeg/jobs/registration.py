@@ -159,10 +159,11 @@ def bands_question(count: int, unusable: str | None = None) -> Ask:
     return Ask(BANDS, text, options, suggestion, json.dumps({"bands": count}), free=True)
 
 
-def _device(resource: Resource) -> ComputeDevice | None:
-    """The device a worker of ``resource`` runs on: the CPU for a CPU worker (it may have
-    taken a GPU-preferred task while no GPU was on line), else the machine's best."""
-    return select_device("cpu") if resource is Resource.CPU else None
+def _device(ctx: TaskContext) -> ComputeDevice:
+    """The device a task runs on: the CPU for a CPU worker (it may have taken a
+    GPU-preferred task while no GPU was on line), a GPU worker's own GPU on a machine with
+    several, else the machine's best."""
+    return select_device("cpu" if ctx.resource is Resource.CPU else ctx.device)
 
 
 def _input_errors_final(handler: Handler) -> Handler:
@@ -177,6 +178,15 @@ def _input_errors_final(handler: Handler) -> Handler:
             raise PermanentTaskError(f"{type(exc).__name__}: {exc}") from exc
 
     return run
+
+
+def _reads(m: Mission, unit: str) -> list[str]:
+    """What a task of ``unit`` reads in its job's folder: its work folder and its image's
+    (the tile batches' tie points), or in a joint mission every image's (the block); and its
+    output folder (an earlier try's, the provisional export)."""
+    image = m.unit(unit).image.name
+    work = [_WORK] if m.joint else list(dict.fromkeys((f"{_WORK}/{unit}", f"{_WORK}/{image}")))
+    return [*work, unit]
 
 
 def _params(m: Mission, band: Band | None = None) -> RegisterParams:
@@ -239,10 +249,24 @@ class MissionTasks:
         self._lock = threading.Lock()
 
     def handlers(self) -> dict[str, Handler]:
-        return {MATCH: _input_errors_final(self.match),
-                REGISTER: _input_errors_final(self.register),
-                ADJUST: _input_errors_final(self.adjust),
-                EXPORT: _input_errors_final(self.export)}  # fmt: skip
+        return {kind: _input_errors_final(self._in_job(h, reads=kind != MATCH))
+                for kind, h in ((MATCH, self.match), (REGISTER, self.register),
+                                (ADJUST, self.adjust), (EXPORT, self.export))}  # fmt: skip
+
+    def _in_job(self, handler: Handler, *, reads: bool = True) -> Handler:
+        """``handler``, run in its job's folder as the roots give it (on a machine with no
+        shared storage, a copy of the files of the job the task reads, sent back after; a
+        tile batch reads none, it only writes its tie points)."""
+
+        @functools.wraps(handler)
+        def run(ctx: TaskContext) -> None:
+            lease = ctx.lease
+            m = self.mission(lease.job_id)
+            with self.roots.task(lease.job_id, f"{m.output}/{lease.job_id}",
+                                 _reads(m, lease.image) if reads else ()):  # fmt: skip
+                handler(ctx)
+
+        return run
 
     # ----------------------------------------------------------------------- the mission
 
@@ -281,7 +305,7 @@ class MissionTasks:
 
     def _folders(self, m: Mission, job_id: str, image: str) -> tuple[Path, Path]:
         """The image's output folder and work folder."""
-        job = self.roots.resolve(m.output) / job_id
+        job = self.roots.resolve(f"{m.output}/{job_id}")
         return job / image, job / _WORK / image
 
     def _ties(self, m: Mission, job_id: str, image: str) -> Path | None:
@@ -341,7 +365,7 @@ class MissionTasks:
         # A straggler's two copies may both write the batch: the same bytes, written whole
         # (atomic_write), so the later one, even after register has read it, changes nothing.
         match_batch(resolve(img.path), resolve(m.ortho), heights, model, ties, (lease.index, n),
-                    params=_params(m, band), device=_device(ctx.resource), route=m.route,
+                    params=_params(m, band), device=_device(ctx), route=m.route,
                     matcher=m.matcher)  # fmt: skip
 
     # -------------------------------------------------------------------------- register
@@ -363,10 +387,10 @@ class MissionTasks:
         ctx.check()
         target = m.target_ce90_m
         params = _params(m, band)
-        dev = _device(ctx.resource)
+        dev = _device(ctx)
         job = None  # the route the tie points with other images are matched on
         if m.ortho is None:  # graded in the adjustment, by its agreement with the others
-            job = choose_route(dev or select_device(), m.route, m.matcher)
+            job = choose_route(dev, m.route, m.matcher)
             le90 = scene_dem_le90_m(heights.grid.steep_share(params.steep_grade), params)
             result = relative(image, model, None, dem_le90_m=le90,
                               vendor_ce90_m=m.vendor_ce90(img), eros_c=img.eros_c,
@@ -463,8 +487,7 @@ class MissionTasks:
             partners += [p for p in _matched_by(m.images, img)
                          if left_to(self._folders(m, job_id, p.name)[1], img.name)]  # fmt: skip
         if route is None:
-            route = choose_route(_device(ctx.resource) or select_device(), result.route,
-                                 result.matcher)  # fmt: skip
+            route = choose_route(_device(ctx), result.route, result.matcher)
         with open_image(resolve(img.path)) as src:
             me = PairImage(src, model, result.band)
             for n, other in enumerate(partners):
@@ -559,7 +582,7 @@ class MissionTasks:
                                  joint.image_fit(img.name), me.control,
                                  vendor_ce90_m=m.vendor_ce90(img), held=me.held,
                                  shift_only=me.shift_only, eros_c=img.eros_c,
-                                 params=params, device=_device(ctx.resource),
+                                 params=params, device=_device(ctx),
                                  route=own["route"], matcher=own["route_matcher"],
                                  gcps=self.gcps(m, lease.job_id).get(img.name))  # fmt: skip
         except ValueError as exc:
@@ -683,6 +706,7 @@ class MissionTasks:
             out["audit"] = {"head": head}
         ctx.check()
         atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
+        self.roots.send(qa)  # before the last-area check: of two at once, one sees both
         made_pdf = self._write_report(ctx, qa, img, unit.area)
         self.audit.record(worker_actor(lease.worker), "image.exported",
                           subject={"job_id": lease.job_id, "image": lease.image},
@@ -692,8 +716,9 @@ class MissionTasks:
         shutil.rmtree(folder / PROVISIONAL, ignore_errors=True)  # superseded
         shutil.rmtree(work, ignore_errors=True)
         ties = self._ties(m, lease.job_id, img.name)
+        job = f"{m.output}/{lease.job_id}"
         if ties is not None and all(  # the image's last area is out
-            (folder.parent / u.name / f"{u.name}_qa.json").exists()
+            self.roots.exists(f"{job}/{u.name}/{u.name}_qa.json")
             for u in m.units() if u.image.name == img.name
         ):  # fmt: skip
             shutil.rmtree(ties.parent, ignore_errors=True)

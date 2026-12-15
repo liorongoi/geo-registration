@@ -7,8 +7,10 @@ workers at once, so the queue must stay far below the time a task takes.
 from __future__ import annotations
 
 import os
+import shutil
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from georeg.bench.registry import BenchContext, Workload, register
@@ -257,6 +259,23 @@ def gcp_read(ctx: BenchContext) -> Workload:
 
 
 @register(
+    "jobs.headroom",
+    "A busy worker's check, before each claim, that its machine has RAM and GPU memory to "
+    "spare: /proc/meminfo and the process's resident size read each time.",
+)
+def headroom(ctx: BenchContext) -> Workload:
+    from georeg.jobs.nodes import Headroom  # noqa: PLC0415
+
+    checks = 100 if ctx.quick else 1000
+    check = Headroom(lambda: True, budget_mb=2**40, device=0)
+
+    def run() -> object:
+        return [check() for _ in range(checks)]
+
+    return Workload(run, items=checks / 1e3, unit="kchecks", params={"checks": checks})
+
+
+@register(
     "jobs.export_provisional",
     "A joint mission's provisional exports, at the end of each register task: 50 images' "
     "corrected RPC files (.RPB) and QA JSON written from their own fits.",
@@ -348,3 +367,52 @@ def remote_claim_complete(ctx: BenchContext) -> Workload:
 
     return Workload(run, items=tasks / 1e3, unit="ktasks", close=close,
                     params={"images": images, "tiles": tiles})  # fmt: skip
+
+
+@register(
+    "jobs.remote_fetch",
+    "A machine with no shared storage (Phase 5): fetch a 64 MB input from the coordinator "
+    "over gRPC into its file cache, then resolve it 100 times from the cache (each a "
+    "check that the coordinator's file is unchanged).",
+)
+def remote_fetch(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+
+    from georeg.audit import NullAuditLog  # noqa: PLC0415
+    from georeg.jobs.cache import FetchedRoots, FileCache  # noqa: PLC0415
+    from georeg.jobs.mission import Mission  # noqa: PLC0415
+    from georeg.jobs.remote import RemoteQueue, WorkerService, serve_workers  # noqa: PLC0415
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+
+    mb, hits = (4, 10) if ctx.quick else (64, 100)
+    tmp = Path(tempfile.mkdtemp(prefix="georeg-bench-"))
+    (tmp / "inputs").mkdir()
+    (tmp / "inputs" / "eo.tif").write_bytes(os.urandom(mb << 20))
+    roots = StorageRoots({"inputs": tmp / "inputs", "outputs": tmp / "outputs"})
+    q = MemoryOrchestrator(lease_s=1e9)  # held through every round
+    mission = Mission.model_validate({"owner": "bench", "images": [{"path": "inputs:eo.tif"}],
+                                      "ortho": "inputs:eo.tif", "dem": ["inputs:eo.tif"],
+                                      "output": "outputs:runs", "vendor_ce90_m": 10})  # fmt: skip
+    job_id = q.submit(mission.job_spec())
+    service = WorkerService(q, lambda t: t, NullAuditLog(), roots=roots)
+    server, port = serve_workers(service, "127.0.0.1:0", threads=4)
+    remote = RemoteQueue(f"http://127.0.0.1:{port}", "bench")
+    remote.claim("bench/gpu", Resource.GPU)
+    remote.claim("bench/cpu", Resource.CPU)  # one of the two takes the image's task
+
+    def run() -> object:
+        shutil.rmtree(tmp / "cache", ignore_errors=True)
+        cache = FileCache(tmp / "cache", 1 << 34)
+        fetched = FetchedRoots(remote, cache)
+        for _ in range(hits):
+            with fetched.task(job_id, f"outputs:runs/{job_id}"):
+                fetched.resolve("inputs:eo.tif")
+        cache.close()
+        return mb
+
+    def close() -> None:
+        remote.close()
+        server.stop(None)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    return Workload(run, items=mb, unit="MB", close=close, params={"mb": mb, "hits": hits})

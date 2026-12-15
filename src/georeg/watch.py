@@ -588,7 +588,10 @@ class WatchService:
         return taken
 
     def _watching(self, folder: WatchFolder) -> bool:
-        """Whether ``folder`` is still watched as it was when its scan began."""
+        """Whether ``folder`` is still watched as it was when its scan began, and by this
+        coordinator (a poller stopped, as when it no longer leads, takes nothing more)."""
+        if self._stop.is_set():
+            return False
         now = self.store.folder(folder.id)
         return now is not None and now.state == "watching" and now.spec == folder.spec
 
@@ -598,6 +601,8 @@ class WatchService:
             digest = sha256_of(path)
         except OSError as exc:
             _log.warning("watch %s: cannot read %s: %s", folder.id, stored, exc)
+            return None
+        if not self._watching(folder):  # stopped while hashing: the next leader takes it
             return None
         first = self.store.taken(digest)
         product = Product(uuid.uuid4().hex, folder.id, stored, size, mtime, digest, "ready",
@@ -667,10 +672,12 @@ class WatchService:
     def start(self, every_s: float = 5.0) -> None:
         if self._thread is not None:
             return
-        self._stop.clear()
+        # A fresh flag each start: a loop from an earlier start still in its round ends
+        # after it, rather than running on beside this one.
+        self._stop = stop = threading.Event()
 
         def loop() -> None:
-            while not self._stop.wait(every_s):
+            while not stop.wait(every_s):
                 try:
                     self.tick()
                 except Exception:

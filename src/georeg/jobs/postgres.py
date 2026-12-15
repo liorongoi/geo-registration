@@ -1086,19 +1086,26 @@ def read_password(path: Path) -> str:
     return text[0].strip()
 
 
-def connect_from_dsn(
-    dsn: str, password: str | None = None
-) -> Callable[[], pg8000.native.Connection]:
-    """A ``connect`` for :class:`PostgresOrchestrator` from ``user@host:port/database``.
-    The password, if the server asks for one, is passed apart (the CLI reads ``PGPASSWORD``)
-    so it never sits in a command line or a log."""
+def parse_dsn(dsn: str) -> tuple[str, str, int, str]:
+    """``user@host:port/database``'s user, host, port and database."""
     user, sep, rest = dsn.partition("@")
     hostport, sep2, database = rest.partition("/")
     host, sep3, port = hostport.rpartition(":")
     if not (sep and sep2 and sep3 and user and host and database and port.isdigit()):
         raise ValueError(f"expected user@host:port/database, got {dsn!r}")
+    return user, host, int(port), database
+
+
+def connect_from_dsn(
+    dsn: str, password: str | None = None, *, timeout: float | None = None
+) -> Callable[[], pg8000.native.Connection]:
+    """A ``connect`` for :class:`PostgresOrchestrator` from ``user@host:port/database``.
+    The password, if the server asks for one, is passed apart (the CLI reads ``PGPASSWORD``)
+    so it never sits in a command line or a log. ``timeout``: the most a call waits on the
+    server, in seconds (None: no limit)."""
+    user, host, port, database = parse_dsn(dsn)
     return lambda: pg8000.native.Connection(
-        user, host=host, port=int(port), database=database, password=password
+        user, host=host, port=port, database=database, password=password, timeout=timeout
     )
 
 

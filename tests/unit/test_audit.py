@@ -118,6 +118,8 @@ def test_this_machines_names_are_taken_out(monkeypatch: pytest.MonkeyPatch) -> N
     finally:
         audit._host_names.cache_clear()
     assert worker_actor("gpu-node-07/gpu") == "worker/gpu"
+    assert worker_actor("gpu-node-07/gpu3") == "worker/gpu"  # one of the machine's GPUs
+    assert worker_actor("w1") == "worker/w1"
 
 
 @given(st.tuples(*[st.integers(0, 255)] * 4), st.text(max_size=20), st.text(max_size=20))

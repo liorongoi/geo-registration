@@ -59,6 +59,11 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}")
 #: The longest text a worker's state carries (a long image path keeps its end).
 MAX_TEXT: Final = 300
 _MB: Final = 2**20
+#: A worker holds back new claims while less than this share of its machine's RAM (or of
+#: its own budget) is free, or more than this share of its GPU's memory is in use (see
+#: :class:`Headroom`). Defaults to confirm with Lior, not measured on the site's machines.
+RAM_FREE: Final = 0.10
+GPU_USED: Final = 0.90
 
 
 def _number(v: object) -> bool:
@@ -314,6 +319,115 @@ def gpu_mb() -> tuple[str, int | None, int | None]:
     return "", None, None
 
 
+def rss_mb() -> int | None:
+    """This process's resident memory, in MiB (None: cannot tell, as on Windows and
+    macOS, where the budget is enforced or not set)."""
+    try:
+        with open("/proc/self/statm", encoding="ascii") as f:
+            pages = int(f.read().split()[1])
+        return pages * os.sysconf("SC_PAGE_SIZE") // _MB
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+
+
+def trim() -> None:
+    """Give the C allocator's free memory back to the system (glibc), so that the resident
+    size counts memory in use, not memory kept after a task; nothing elsewhere."""
+    if (libc := _libc()) is not None:
+        libc.malloc_trim(0)
+
+
+@functools.cache
+def _libc() -> Any:
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        return libc if hasattr(libc, "malloc_trim") else None
+    except OSError:
+        return None
+
+
+def device_used_mb(index: int) -> tuple[int, int] | None:
+    """CUDA device ``index``'s memory and the memory in use there, in MiB, not counting
+    blocks this process's allocator keeps cached but free (they are reused before any new
+    memory is taken); None before this process uses that GPU, so that asking creates no
+    CUDA context there."""
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return None
+    try:
+        if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
+            return None
+        reserved = torch.cuda.memory_reserved(index)
+        if reserved == 0:  # not used here yet
+            return None
+        free, total = torch.cuda.mem_get_info(index)
+        cached = reserved - torch.cuda.memory_allocated(index)
+    except Exception:  # a broken driver must not stop the worker
+        log.warning("GPU memory cannot be read", exc_info=True)
+        return None
+    return total // _MB, max(total - free - cached, 0) // _MB
+
+
+class Headroom:
+    """Whether a worker may take another task now (NFR-EFF-002, NFR-EFF-006; plan, Phase
+    5): not while its machine has less than ``ram_free`` of its RAM available, this
+    process more than ``1 - ram_free`` of its memory budget in use, or its GPU more than
+    ``gpu_used`` of its memory in use; and never held while ``busy`` says nothing in this
+    process is running, since then holding back frees nothing (the memory is someone
+    else's, or kept by the allocator) and the worker would wait for ever.
+
+    Calling it gives the reason to hold back, or "" to go ahead."""
+
+    def __init__(
+        self,
+        busy: Callable[[], bool],
+        *,
+        budget_mb: int | None = None,
+        device: int | None = None,
+        ram_free: float = RAM_FREE,
+        gpu_used: float = GPU_USED,
+        ram: Callable[[], tuple[int | None, int | None]] = ram_mb,
+        rss: Callable[[], int | None] = rss_mb,
+        gpu: Callable[[int], tuple[int, int] | None] = device_used_mb,
+        trim: Callable[[], None] = trim,
+    ) -> None:
+        if not (0 < ram_free < 1 and 0 < gpu_used < 1):
+            raise ValueError("the RAM and GPU shares are between 0 and 1")
+        self._busy, self._budget, self._device = busy, budget_mb, device
+        self._ram_free, self._gpu_used = ram_free, gpu_used
+        self._ram, self._rss, self._gpu, self._trim = ram, rss, gpu, trim
+        self._trimmed = False
+
+    def __call__(self) -> str:
+        if not self._busy():
+            return ""
+        total, available = self._ram()
+        if total and available is not None and available < self._ram_free * total:
+            return f"the machine has {available} MiB of {total} MiB RAM available"
+        if self._budget and (used := self._over_budget(self._budget)) is not None:
+            return f"this worker uses {used} MiB of its {self._budget} MiB budget"
+        if self._device is not None and (g := self._gpu(self._device)) is not None:
+            total, used = g
+            if used > self._gpu_used * total:
+                return f"GPU {self._device} has {used} MiB of {total} MiB in use"
+        return ""
+
+    def _over_budget(self, budget: int) -> int | None:
+        """The process's resident size if over its share of ``budget``; None if under.
+        The first time over, the C allocator gives back what it kept from earlier tasks
+        before the size counts (once a hold: trimming walks the whole heap)."""
+        limit = (1 - self._ram_free) * budget
+        used = self._rss()
+        if used is None or used <= limit:
+            self._trimmed = False
+            return None
+        if not self._trimmed:
+            self._trimmed = True
+            self._trim()
+            used = self._rss()
+        return None if used is None or used <= limit else used
+
+
 def disk_free_mb(roots: StorageRoots) -> dict[str, int]:
     """Free space on each storage root, in MiB; a root that cannot be read is left out."""
     free = {}
@@ -352,6 +466,11 @@ def _fixed() -> tuple[str, int, int | None]:
     return cpu_model()[:200], limits.threads, budget
 
 
+def budget_mb() -> int | None:
+    """The workers' RAM budget in MiB (``GEOREG_MEMORY_MB`` or the cgroup); None for none."""
+    return _fixed()[2]
+
+
 class Reporter:
     """Sends this machine's report every ``every_s`` seconds, from a daemon thread, until
     ``stop`` is set. A report that cannot be sent is logged and the next one tried."""
@@ -388,6 +507,7 @@ class Reporter:
         return t
 
 
-__all__ = ["MACHINE", "MAX_TEXT", "OFFLINE_S", "REPORT_S", "MemoryNodeStore", "Node",
-           "NodeReport", "NodeStore", "PostgresNodeStore", "Reporter", "Speeds", "WorkerState",
-           "disk_free_mb", "gather", "gpu_mb", "ram_mb"]  # fmt: skip
+__all__ = ["GPU_USED", "MACHINE", "MAX_TEXT", "OFFLINE_S", "RAM_FREE", "REPORT_S", "Headroom",
+           "MemoryNodeStore", "Node", "NodeReport", "NodeStore", "PostgresNodeStore", "Reporter",
+           "Speeds", "WorkerState", "budget_mb", "device_used_mb", "disk_free_mb", "gather",
+           "gpu_mb", "ram_mb", "rss_mb"]  # fmt: skip
