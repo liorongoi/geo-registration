@@ -161,11 +161,15 @@ class Node:
     report: NodeReport
     seen_at: float
 
+    def online(self, now: float) -> bool:
+        """Whether the machine reported lately (within :data:`OFFLINE_S`)."""
+        return now - self.seen_at < OFFLINE_S
+
     def view(self, now: float) -> dict[str, Any]:
         """What the admin API shows."""
         age = max(now - self.seen_at, 0.0)
         return {**self.report.to_json(), "seen_at": self.seen_at, "seen_s_ago": round(age, 1),
-                "online": age < OFFLINE_S}  # fmt: skip
+                "online": self.online(now)}  # fmt: skip
 
 
 class NodeStore(Protocol):

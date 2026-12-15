@@ -48,6 +48,12 @@ def address_of(text: str) -> Address | None:
     return address
 
 
+def local_or_in(client: str, nets: Networks) -> bool:
+    """Whether ``client`` (an address) is this machine's own or in one of ``nets``."""
+    address = address_of(client)
+    return address is not None and (address.is_loopback or any(address in n for n in nets))
+
+
 def resolve(host: str) -> list[str]:
     """Every address ``host`` resolves to."""
     return sorted({str(info[4][0]) for info in socket.getaddrinfo(host, None)})

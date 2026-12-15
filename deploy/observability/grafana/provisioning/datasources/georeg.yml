@@ -1,0 +1,14 @@
+# Grafana's data sources for georeg (ADR 0017).
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: georeg-prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus.site.example:9090
+    isDefault: true
+  - name: Loki
+    uid: georeg-loki
+    type: loki
+    access: proxy
+    url: http://loki.site.example:3100

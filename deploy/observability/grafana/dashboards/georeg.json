@@ -1,0 +1,402 @@
+{
+  "uid": "georeg-overview",
+  "title": "georeg overview",
+  "tags": [
+    "georeg"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Jobs running",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "georeg-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 6,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "georeg-prometheus"
+          },
+          "expr": "max(georeg_jobs{state=\"running\"}) or vector(0)"
+        }
+      ],
+      "id": 1
+    },
+    {
+      "type": "stat",
+      "title": "Jobs queued",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "georeg-prometheus"
+      },
+      "gridPos": {
+        "x": 6,
+        "y": 0,
+        "w": 6,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "georeg-prometheus"
+          },
+          "expr": "max(georeg_jobs{state=\"queued\"}) or vector(0)"
+        }
+      ],
+      "id": 2
+    },
+    {
+      "type": "stat",
+      "title": "Oldest queued job has waited",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "georeg-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 6,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "georeg-prometheus"
+          },
+          "expr": "max(georeg_queue_wait_seconds)"
+        }
+      ],
+      "id": 3
+    },
+    {
+      "type": "stat",
+      "title": "Machines on line",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "georeg-prometheus"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 0,
+        "w": 6,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "georeg-prometheus"
+          },
+          "expr": "sum(max by (machine) (georeg_node_up))"
+        }
+      ],
+      "id": 4
+    },
+    {
+      "type": "timeseries",
+      "title": "Tasks ready and running, by resource",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "georeg-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "georeg-prometheus"
+          },
+          "expr": "max by (state, resource) (georeg_tasks)",
+          "legendFormat": "{{state}} {{resource}}"
+        }
+      ],
+      "id": 5
+    },
+    {
+      "type": "timeseries",
+      "title": "Workers busy and idle",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "georeg-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 4,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "georeg-prometheus"
+          },
+          "expr": "sum by (resource, state) (max by (machine, resource, state) (georeg_node_workers))",
+          "legendFormat": "{{resource}} {{state}}"
+        }
+      ],
+      "id": 6
+    },
+    {
+      "type": "timeseries",
+      "title": "Seconds per task, by machine and kind",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "georeg-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 12,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "georeg-prometheus"
+          },
+          "expr": "max by (machine, kind) (georeg_task_seconds)",
+          "legendFormat": "{{machine}} {{kind}}"
+        }
+      ],
+      "id": 7
+    },
+    {
+      "type": "timeseries",
+      "title": "Tile batches per second (matching)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "georeg-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 12,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "georeg-prometheus"
+          },
+          "expr": "1 / max by (machine) (georeg_task_seconds{kind=\"match\"})",
+          "legendFormat": "{{machine}}"
+        }
+      ],
+      "id": 8
+    },
+    {
+      "type": "timeseries",
+      "title": "GPU memory in use",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "georeg-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 20,
+        "w": 8,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "georeg-prometheus"
+          },
+          "expr": "max by (machine) (georeg_node_gpu_used_bytes) / max by (machine) (georeg_node_gpu_total_bytes)",
+          "legendFormat": "{{machine}}"
+        }
+      ],
+      "id": 9
+    },
+    {
+      "type": "timeseries",
+      "title": "RAM available",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "georeg-prometheus"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 20,
+        "w": 8,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "georeg-prometheus"
+          },
+          "expr": "max by (machine) (georeg_node_ram_available_bytes)",
+          "legendFormat": "{{machine}}"
+        }
+      ],
+      "id": 10
+    },
+    {
+      "type": "timeseries",
+      "title": "Free disk by storage root",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "georeg-prometheus"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 20,
+        "w": 8,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "georeg-prometheus"
+          },
+          "expr": "max by (machine, root) (georeg_node_disk_free_bytes)",
+          "legendFormat": "{{machine}} {{root}}"
+        }
+      ],
+      "id": 11
+    },
+    {
+      "type": "logs",
+      "title": "Warnings and errors",
+      "datasource": {
+        "type": "loki",
+        "uid": "georeg-loki"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 28,
+        "w": 24,
+        "h": 10
+      },
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "sortOrder": "Descending"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "georeg-loki"
+          },
+          "expr": "{source=\"georeg\"} | json | level=~\"warning|error|critical\""
+        }
+      ],
+      "id": 12
+    }
+  ],
+  "templating": {
+    "list": []
+  },
+  "annotations": {
+    "list": []
+  }
+}

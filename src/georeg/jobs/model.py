@@ -323,3 +323,19 @@ class JobStatus:
         """0 to 1, weighted by task count."""
         total = sum(i.tasks_total for i in self.images)
         return sum(i.progress * i.tasks_total for i in self.images) / total
+
+
+@dataclass(frozen=True, slots=True)
+class QueueStats:
+    """What the queue holds now, for the metrics and the autoscaler (plan, Phase 5).
+
+    ``jobs``: how many jobs not yet ended are in each :class:`JobState` (its value).
+    ``tasks``: how many tasks of the admitted (running) jobs are ready or leased, by
+    (:class:`TaskState` value, :class:`Resource` value): the work workers can take now.
+    ``wait_s``: how long the longest-waiting queued job has waited, by the queue's own
+    clock (0 when none waits).
+    """
+
+    jobs: dict[str, int]
+    tasks: dict[tuple[str, str], int]
+    wait_s: float

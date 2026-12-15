@@ -30,6 +30,14 @@ spec:
       ports:
         - {port: http}
         - {port: grpc}
+    {{- if .Values.metrics.enabled }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml .Values.metrics.namespaceSelector | nindent 14 }}
+      ports:
+        - {port: metrics}
+    {{- end }}
 ---
 # Workers serve nothing.
 apiVersion: networking.k8s.io/v1

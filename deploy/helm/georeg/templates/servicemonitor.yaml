@@ -1,0 +1,19 @@
+{{- if and .Values.metrics.enabled .Values.metrics.serviceMonitor (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/ServiceMonitor") }}
+{{- /* The coordinators' metrics for the Prometheus operator: OpenShift's user-workload
+     monitoring scrapes them (ADR 0017). */}}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ .Release.Name }}-coordinator
+  labels:
+    {{- include "georeg.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "georeg.selector" . | nindent 6 }}
+      app.kubernetes.io/component: coordinator
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+{{- end }}

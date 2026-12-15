@@ -8,6 +8,8 @@ After=network-online.target
 [Service]
 Type=oneshot
 User=georeg
+# One JSON object a line, for Alloy (ADR 0017).
+Environment=GEOREG_LOG_FORMAT=json
 ExecStart=/opt/georeg/bin/georeg backup base --dsn ${DSN} --password-file /etc/georeg/db-password --to ${BACKUP_FOLDER} --keep-days 14
 # The drill reads the queue back as its owner (CHECK_DSN), not as the replication user.
 ExecStartPost=/opt/georeg/bin/georeg backup check --from ${BACKUP_FOLDER} --dsn ${CHECK_DSN} --password-file /etc/georeg/check-password

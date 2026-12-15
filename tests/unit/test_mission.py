@@ -1390,6 +1390,7 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
         downloads: object = None,
         worker_tokens: object = None,
         nodes: object = None,
+        json_logs: bool = False,
         match_batches: object = 1,
         lead: object = None,
     ) -> None:

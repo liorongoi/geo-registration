@@ -312,7 +312,7 @@ def _walk(folder: Path) -> list[Path]:
 
 def service_xml(layout: Layout, service: str, argv: Sequence[str], depends: str | None) -> str:
     """The WinSW configuration of one service: ``python -m georeg.cli`` with ``argv``,
-    restarted after a failure, its output kept in rolled log files. The account is not
+    restarted after a failure, its output kept in rolled log files of JSON lines. The account is not
     here: the MSI sets it on the service."""
     title = service.replace("-", " ")
     args = subprocess.list2cmdline(["-I", "-m", "georeg.cli", *argv])
@@ -327,6 +327,8 @@ def service_xml(layout: Layout, service: str, argv: Sequence[str], depends: str 
         f"  <workingdirectory>{escape(str(layout.data))}</workingdirectory>\n"
         f'  <env name="GEOREG_WEIGHTS" value="{escape(str(layout.home / "weights"))}"/>\n'
         f'  <env name="NUMBA_CACHE_DIR" value="{escape(str(layout.numba))}"/>\n'
+        # One JSON object a line, naming each task's job and image, for Alloy (ADR 0017).
+        '  <env name="GEOREG_LOG_FORMAT" value="json"/>\n'
         f"{dep}"
         "  <stoptimeout>60 sec</stoptimeout>\n"
         '  <onfailure action="restart" delay="10 sec"/>\n'

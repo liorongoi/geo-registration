@@ -1,0 +1,40 @@
+// Grafana Alloy on a georeg Windows host (ADR 0017): the georeg services' log files and
+// the Windows Event Log's Application channel into Loki. The services run georeg with
+// --log-format json and write their lines under C:\ProgramData\georeg\logs.
+
+local.file_match "georeg" {
+  path_targets = [{ "__path__" = "C:/ProgramData/georeg/logs/*.log" }]
+}
+
+loki.source.file "georeg" {
+  targets    = local.file_match.georeg.targets
+  forward_to = [loki.process.georeg.receiver]
+}
+
+loki.source.windowsevent "application" {
+  eventlog_name = "Application"
+  labels        = { host = constants.hostname, source = "eventlog" }
+  forward_to    = [loki.write.site.receiver]
+}
+
+loki.process "georeg" {
+  stage.static_labels {
+    values = { source = "georeg", host = constants.hostname }
+  }
+  stage.json {
+    expressions = { level = "level", job_id = "job_id", task = "task" }
+  }
+  stage.labels {
+    values = { level = "", task = "" }
+  }
+  stage.structured_metadata {
+    values = { job_id = "" }
+  }
+  forward_to = [loki.write.site.receiver]
+}
+
+loki.write "site" {
+  endpoint {
+    url = "http://loki.site.example:3100/loki/api/v1/push"
+  }
+}

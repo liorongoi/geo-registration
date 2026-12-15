@@ -152,6 +152,30 @@ def pg_claim_complete(ctx: BenchContext) -> Workload:
 
 
 @register(
+    "jobs.pg_queue_stats",
+    "The persistent queue's counts for a metrics scrape (Phase 5): 20 jobs of 10 images of "
+    "40 tile batches, a quarter of the tasks done and some leased.",
+    missing=_pg_missing,
+)
+def pg_queue_stats(ctx: BenchContext) -> Workload:
+    jobs, images, tiles, scrapes = (2, 2, 8, 20) if ctx.quick else (20, 10, 40, 200)
+    q, close = _pg_queue(lease_s=1e6)
+    for spec in full_load(jobs, images, tiles):
+        q.submit(spec)
+    for n in range(jobs * images * (tiles + 2) // 4):  # a quarter done, every 4th left leased
+        resource = Resource.CPU if n % 2 else Resource.GPU
+        lease = q.claim(f"m{n % 8}/{resource.value}", resource)
+        if lease is not None and n % 4:
+            q.complete(lease)
+
+    def run() -> object:
+        return [q.queue_stats() for _ in range(scrapes)]
+
+    return Workload(run, items=scrapes / 1e3, unit="kscrapes", close=close,
+                    params={"jobs": jobs, "images": images, "tiles": tiles})  # fmt: skip
+
+
+@register(
     "jobs.pg_claim_idle",
     "The persistent queue with every task of 10 images of 40 tile batches that may run "
     "twice taken, 2 an image done in 100 s, the rest running 200 s (Phase 5): an idle "

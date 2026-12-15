@@ -166,6 +166,7 @@ jobs:
           mkdir -p rendered
           for site in deploy/helm/georeg/ci/*.yaml; do
             helm template georeg deploy/helm/georeg -n georeg --kube-version 1.30.0 -f "$site" \
+              --api-versions monitoring.coreos.com/v1/ServiceMonitor \
               > "rendered/$(basename "$site")"
           done
           docker run --rm -v "$PWD/rendered:/rendered:ro" ghcr.io/yannh/kubeconform:v0.8.0 \

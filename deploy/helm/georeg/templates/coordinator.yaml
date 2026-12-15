@@ -4,9 +4,14 @@
 {{- if not .Values.trustedProxies }}
 {{- fail "trustedProxies is required: the addresses the proxy in front connects from" }}
 {{- end }}
-{{- range .Values.trustedProxies }}
+{{- if and .Values.metrics.enabled (not .Values.metrics.allow) }}
+{{- fail "metrics.allow is required with the metrics: the networks Prometheus scrapes from" }}
+{{- end }}
+{{- range $name, $nets := dict "trustedProxies" .Values.trustedProxies "metrics.allow" .Values.metrics.allow }}
+{{- range $nets }}
 {{- if not (regexMatch "^[0-9A-Fa-f.:]+(/[0-9]{1,3})?$" (toString .)) }}
-{{- fail (printf "trustedProxies: %q is not an address or network (10.128.0.0/14)" (toString .)) }}
+{{- fail (printf "%s: %q is not an address or network (10.128.0.0/14)" $name (toString .)) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- if not (has .Values.expose (list "ingress" "route")) }}
@@ -74,6 +79,14 @@ spec:
             - --worker-tls-key
             - /var/run/georeg/tls/tls.key
             {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - --metrics-port
+            - "9464"
+            {{- range .Values.metrics.allow }}
+            - --metrics-allow
+            - {{ . | quote }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.coordinator.noBasemap }}
             - --no-basemap
             {{- end }}
@@ -81,9 +94,12 @@ spec:
             {{- range .Values.coordinator.extraArgs }}
             - {{ . | quote }}
             {{- end }}
+          env:
+            - {name: GEOREG_LOG_FORMAT, value: json}
           ports:
             - {name: http, containerPort: 8000}
             - {name: grpc, containerPort: 50051}
+            - {name: metrics, containerPort: 9464}
           startupProbe:
             {{- include "georeg.healthProbe" . | nindent 12 }}
             periodSeconds: 5
@@ -162,3 +178,4 @@ spec:
   ports:
     - {name: http, port: 8000, targetPort: http}
     - {name: grpc, port: 50051, targetPort: grpc}
+    - {name: metrics, port: 9464, targetPort: metrics}

@@ -150,6 +150,21 @@ workers:
     tolerations: []
     affinity: {}
 
+# Prometheus metrics from the coordinators (ADR 0017), on their own port.
+metrics:
+  enabled: true
+  # Required with the metrics: the addresses or networks Prometheus scrapes from (on
+  # OpenShift, the user-workload monitoring pods' network).
+  allow: []
+  # A ServiceMonitor for the Prometheus operator (OpenShift's user-workload monitoring),
+  # where the cluster has the operator's resources.
+  serviceMonitor: true
+  # The namespace label of the Prometheus pods, for the network policy (OpenShift's
+  # monitoring by default; the namespace's name elsewhere, as
+  # kubernetes.io/metadata.name: monitoring).
+  namespaceSelector:
+    network.openshift.io/policy-group: monitoring
+
 networkPolicy:
   # Only the NGINX controller reaches the coordinators' web port; workers reach it through
   # NGINX too.

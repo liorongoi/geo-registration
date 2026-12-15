@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any
 
 from rasterio.errors import RasterioError
 
+from georeg import logs
 from georeg.aoi import Aoi, RpcScope
 from georeg.audit import AuditLog
 from georeg.connectors.http import ConnectorError
@@ -599,7 +600,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
     for stored in (args.reference_cache, args.downloads):
         if stored is not None:
             roots.resolve(stored)  # StorageError names a root that is not there
-    for network in (*args.mcp_allow, *args.mcc_allow):
+    for network in (*args.mcp_allow, *args.mcc_allow, *args.metrics_allow):
         ipaddress.ip_network(network, strict=False)  # ValueError names it
     restricted = _restricted(args)
     orchestrator: Orchestrator
@@ -648,10 +649,16 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
             else MemoryAuditLog()
         )
     worker_tokens = WorkerTokens(worker_store)
-    rpc = stop = None
+    rpc = stop = metrics = None
     try:
         if args.worker_port is not None:
             rpc = _serve_workers(args, orchestrator, worker_tokens, audit, nodes)
+        if args.metrics_port is not None:
+            from georeg.coordinator.metrics import scraper, serve_metrics  # noqa: PLC0415
+
+            metrics = serve_metrics(scraper(orchestrator.queue_stats, nodes.nodes), args.host,
+                                    args.metrics_port, args.metrics_allow)  # fmt: skip
+            print(f"metrics: port {metrics.server_address[1]}, /metrics", file=sys.stderr)
         if args.workers is not None:  # the engine loads into this process
             resources = args.workers or _local_resources()
             stop, _ = _start_workers(orchestrator, roots, resources, socket.gethostname(), audit,
@@ -665,8 +672,12 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
               downloads=None if args.downloads is None else DownloadsFolder(
                   args.downloads, int(args.download_max_gb * 2**30)),
               worker_tokens=worker_tokens, nodes=nodes,
-              match_batches=args.match_batches, lead=_lead(args))  # fmt: skip
+              match_batches=args.match_batches, lead=_lead(args),
+              json_logs=args.log_format == "json")  # fmt: skip
     finally:
+        if metrics is not None:
+            metrics.shutdown()
+            metrics.server_close()
         if rpc is not None:
             rpc.stop(grace=5.0)
         if stop is not None:
@@ -757,6 +768,11 @@ def cmd_audit_verify(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement per option)
     p = argparse.ArgumentParser(prog="georeg", description=__doc__.split("\n")[0])
+    p.add_argument("--log-format", choices=logs.FORMATS,
+                   default=os.environ.get("GEOREG_LOG_FORMAT", "text"),
+                   help="log lines as text, or as one JSON object a line naming each task's "
+                        "job and image, for a log collector (default: GEOREG_LOG_FORMAT, or "
+                        "text)")  # fmt: skip
     sub = p.add_subparsers(dest="cmd", required=True)
     sp = sub.add_parser("register", help="register one image and write a JSON report")
     sp.add_argument("image", type=Path, help="raw image with an RPC (embedded or sidecar)")
@@ -858,6 +874,12 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
         metavar="DIR",
         help="with --height: where `georeg height index` keeps the indexes",
     )
+    sp.add_argument("--metrics-port", type=int, metavar="PORT",
+                    help="serve Prometheus metrics (the queue and the worker machines) at "
+                         "/metrics on this port, on --host; off by default")  # fmt: skip
+    sp.add_argument("--metrics-allow", action="append", default=[], metavar="NETWORK",
+                    help="with --metrics-port: a network (10.0.0.0/8) Prometheus may scrape "
+                         "from; this machine always may. Repeatable")  # fmt: skip
     sp.add_argument("--mcp-allow", action="append", default=[], metavar="NETWORK",
                     help="a network (10.20.0.0/16) agents may reach /mcp from; this machine "
                          "always may. Repeatable")  # fmt: skip
@@ -1236,6 +1258,7 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        logs.configure(args.log_format)  # GEOREG_LOG_FORMAT is not checked by argparse
         return int(args.fn(args))
     except (RpcFormatError, RasterioError, ValueError, OSError, ConnectorError) as exc:
         print(f"error: {exc}", file=sys.stderr)

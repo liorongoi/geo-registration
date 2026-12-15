@@ -48,6 +48,7 @@ from georeg.jobs.model import (
     Lease,
     Question,
     QuestionState,
+    QueueStats,
     Resource,
     TaskState,
     check_worker_resource,
@@ -1044,6 +1045,25 @@ class PostgresOrchestrator:
             if rows[0][2] in _ACTIVE:
                 position = int(t.one(_POSITION, seq=rows[0][4]))
             return _statuses(t, rows, {job_id: position}, job_id)[0]
+
+    def queue_stats(self) -> QueueStats:
+        with self._txn(write=False) as t:
+            # The jobs not yet ended, by their partial index (jobs_active).
+            jobs = t.run("SELECT state, count(*), min(submitted_at) FILTER "
+                         "(WHERE state = 'queued') FROM {s}.jobs WHERE state IN "
+                         "('queued', 'running', 'paused') GROUP BY state")  # fmt: skip
+            # The admitted jobs' tasks, one query for each partial index (tasks_ready,
+            # tasks_leased): a scrape reads only the tasks in play, never the done ones.
+            tasks = [(state, resource, n) for state in (TaskState.READY, TaskState.LEASED)
+                     for resource, n in t.run(
+                         "SELECT tk.resource, count(*) FROM {s}.tasks tk JOIN {s}.jobs j "
+                         "ON j.id = tk.job_id WHERE tk.state = :st AND j.state = 'running' "
+                         "GROUP BY tk.resource", st=state.value)]  # fmt: skip
+        oldest = [float(at) for _, _, at in jobs if at is not None]
+        wait = self._wall() - oldest[0] if oldest else 0.0
+        return QueueStats({state: int(n) for state, n, _ in jobs},
+                          {(state.value, resource): int(n) for state, resource, n in tasks},
+                          max(wait, 0.0))  # fmt: skip
 
     def jobs(self) -> list[JobStatus]:
         with self._txn(write=False) as t:
