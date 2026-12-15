@@ -6,11 +6,19 @@ scope: georeg
 name: ${NODE_NAME}                     # this host's name, unique in the cluster
 
 restapi:
-  listen: 0.0.0.0:8008
+  listen: ${NODE_ADDRESS}:8008
   connect_address: ${NODE_ADDRESS}:8008  # HAProxy asks here which host is the primary
+  certfile: /etc/georeg/tls/patroni.pem  # the site's certificate for this host
+  keyfile: /etc/georeg/tls/patroni.key
+  authentication:                      # for the calls that change the cluster; set
+    username: georeg-admin              # PATRONI_RESTAPI_PASSWORD in the environment
 
 etcd3:
   hosts: ${ETCD_HOSTS}                 # host1:2379,host2:2379,host3:2379 (an odd number)
+  protocol: https
+  cacert: /etc/georeg/tls/site-ca.pem
+  cert: /etc/georeg/tls/etcd-client.pem
+  key: /etc/georeg/tls/etcd-client.key
 
 bootstrap:
   dcs:

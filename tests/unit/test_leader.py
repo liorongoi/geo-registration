@@ -85,3 +85,32 @@ def test_a_worker_goes_on_to_the_next_coordinator_it_can_reach() -> None:
         server.stop(None)
     with pytest.raises(ValueError, match="at least one"):
         RemoteQueue([], "t")
+
+
+def test_a_worker_whose_coordinator_goes_silent_moves_on_next_time() -> None:
+    import grpc  # noqa: PLC0415
+
+    from georeg.jobs import remote as remote_module  # noqa: PLC0415
+
+    class Silent(grpc.RpcError):
+        def code(self) -> grpc.StatusCode:
+            return grpc.StatusCode.DEADLINE_EXCEEDED
+
+        def details(self) -> str:
+            return "deadline"
+
+        def trailing_metadata(self) -> tuple[()]:
+            return ()
+
+    queue = RemoteQueue(["http://127.0.0.1:1", "http://127.0.0.1:2"], "t")
+    calls: list[str] = []
+
+    def silent(e: remote_module._Endpoint) -> None:
+        calls.append(e.url)
+        raise Silent
+
+    with pytest.raises(ConnectionError):
+        queue._on_any(silent)
+    assert calls == ["http://127.0.0.1:1"]  # not sent again: it may have been carried out
+    assert queue._at == 1  # but the next call goes to the other coordinator
+    queue.close()

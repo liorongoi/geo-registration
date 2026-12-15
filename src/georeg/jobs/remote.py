@@ -570,9 +570,11 @@ class RemoteQueue:
 
     ``url`` may name several coordinators of one site (a standby, Phase 5): a call that
     cannot reach one goes to the next, and the worker stays there. Their queue is the same
-    database, so a task's lease holds whichever one renews it. Only a coordinator that
-    cannot be reached is passed over: a call that may have been carried out (it ran out
-    of time) is not sent again.
+    database, so a task's lease holds whichever one renews it. A call that ran out of time
+    is not sent again (it may have been carried out), but the next call goes to the next
+    coordinator. A coordinator that goes between taking a call and answering it makes the
+    worker send it again on the next: a second claim leaves the first task to its lease's
+    end, and a second report or write of the same thing changes nothing.
 
     The client remembers the tasks it holds, so that a handler's reads of its job (the
     payload, answers, status) and its log lines are sent with the lease that allows them."""
@@ -600,6 +602,8 @@ class RemoteQueue:
                 got = call(endpoint)
             except grpc.RpcError as exc:
                 last = k == len(self._endpoints) - 1
+                if exc.code() is grpc.StatusCode.DEADLINE_EXCEEDED:  # silent: move on next time
+                    self._at = (at + k + 1) % len(self._endpoints)
                 if last or exc.code() is not grpc.StatusCode.UNAVAILABLE:
                     raise _error(exc) from None
                 log.warning("coordinator %s cannot be reached; trying %s", endpoint.url,

@@ -9,10 +9,12 @@ deliveries to MCP targets. The coordinator that holds a PostgreSQL session lock
 
 The leader's lock lasts while its database session does. A leader that stops or crashes
 closes its session at once; one cut off from the database loses it once the server's
-keepalives give up (:data:`KEEPALIVE`, about 11 s), and steps down itself sooner, when a
-check of its own cannot reach the database in :data:`TIMEOUT_S`. So no two lead at once,
-and the work they do is also guarded item by item by its own store's locks, so an overlap
-of a second would repeat nothing.
+keepalives give up (:data:`KEEPALIVE`, about 11 s), and stops its loops sooner, when a
+check of its own cannot reach the database in :data:`TIMEOUT_S`. A round of work already
+under way when it steps down stops at its next item: a watch scan at its next file, and a
+delivery is claimed in its store before it is sent, so two senders never send one. A new
+leader's first scan of a folder takes nothing (a file must look the same in two scans),
+which leaves the old leader's last file the time it needs.
 
 Nothing about a job is held by a coordinator: a task's lease is in the database, renewed
 through whichever coordinator a worker reaches (:class:`~georeg.jobs.remote.RemoteQueue`
@@ -44,7 +46,7 @@ KEEPALIVE: Final = {"tcp_keepalives_idle": 5, "tcp_keepalives_interval": 2,
 
 _TRY = "SELECT pg_try_advisory_lock(:c, hashtext(:k))"
 _HELD = ("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted "
-         "AND pid = pg_backend_pid() AND classid = :c "
+         "AND pid = pg_backend_pid() AND classid = :c AND objsubid = 2 "
          "AND objid = CAST(hashtext(:k) AS oid)")  # fmt: skip
 
 
@@ -78,6 +80,7 @@ class Leadership:
         self._leading = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()  # one step or release at a time
 
     @property
     def leading(self) -> bool:
@@ -85,6 +88,10 @@ class Leadership:
 
     def step(self) -> bool:
         """One try for the lock, or one check that it is still held; whether this leads."""
+        with self._lock:
+            return self._step()
+
+    def _step(self) -> bool:
         try:
             if self._conn is None:
                 self._conn = self._connect()
@@ -138,9 +145,10 @@ class Leadership:
         """Stop trying, and let another coordinator lead."""
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=30)
+            self._thread.join()  # each call it makes has its own time limit
             self._thread = None
-        self._release()
+        with self._lock:
+            self._release()
 
 
 class AlwaysLeads:

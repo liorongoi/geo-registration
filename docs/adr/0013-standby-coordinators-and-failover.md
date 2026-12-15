@@ -27,12 +27,19 @@ scans and the deliveries to MCP targets.
   session of its own, with the server's TCP keepalives set to give up on a silent leader
   after about 11 s. The leader checks that it still holds the lock every second, with a
   5 s limit on each call, so a leader cut off from the database steps down before the
-  server lets the lock go. A leader that stops or crashes closes its session, and a
-  standby leads within a second or two (the drill: well under 5 s).
+  server lets the lock go. A round already under way stops at its next item: a
+  watch scan at its next file, and a delivery is claimed in its store before it is sent,
+  so two senders never send one. A new leader's first scan of a folder takes nothing (a
+  file must look the same in two scans), which gives the old leader's last file time. A leader that stops or
+  crashes closes its session, and a standby leads within a second or two (the drill: well
+  under 5 s).
 - **Workers know every coordinator.** `georeg worker --coordinator URL` is repeatable. A
   call that finds its coordinator unreachable goes to the next, and the worker stays
-  there. A call that may have been carried out (it ran out of time) is not repeated, so a
-  claim is never made twice. Behind one NGINX address with several coordinators upstream,
+  there. A call that ran out of time (a coordinator gone silent) is not repeated, since it
+  may have been carried out, but the worker's next call goes to the next coordinator. A
+  coordinator that goes between taking a call and answering makes the worker repeat it on
+  the next: a second claim leaves the first task until its lease runs out (then it is
+  queued again), and a repeated report or file write changes nothing. Behind one NGINX address with several coordinators upstream,
   one `--coordinator` is enough.
 - **Nothing about a job is lost.** Queued jobs are rows; a running task's lease is renewed
   through the standby, and the task completes there. The drill test
