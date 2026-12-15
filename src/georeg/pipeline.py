@@ -24,7 +24,7 @@ import math
 import os
 import warnings
 import zipfile
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -278,10 +278,12 @@ def write_crop(
     rpc: RpcModel,
     *,
     nodata: float | None = None,
+    tags: Mapping[str, str] | None = None,
 ) -> None:
     """Write the ``crop`` (row0, col0, rows, cols) of ``image`` as a GeoTIFF carrying
     ``rpc``, the crop's own RPC (pixel (0, 0) at the crop's corner). ``nodata`` is the
-    image's no-data value when its file does not declare it."""
+    image's no-data value when its file does not declare it; ``tags`` go in the file's
+    metadata."""
     from rasterio.rpc import RPC  # noqa: PLC0415 (only this writer needs it)
 
     from georeg.parsers.rpc import rpc_to_gdal_metadata  # noqa: PLC0415 (parsers import us)
@@ -295,6 +297,8 @@ def write_crop(
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", NotGeoreferencedWarning)
             with rasterio.open(out, "w", **profile) as dst:
+                if tags:
+                    dst.update_tags(**tags)
                 # In strips, so a large crop never sits in memory whole.
                 for r in range(0, rows, CROP_STRIP):
                     n = min(CROP_STRIP, rows - r)

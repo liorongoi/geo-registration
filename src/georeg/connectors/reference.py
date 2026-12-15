@@ -50,13 +50,15 @@ import rasterio
 import rasterio.shutil
 from numpy.typing import NDArray
 from PIL import Image
-from pydantic import Field
+from pydantic import AnyHttpUrl, Field
 from rasterio.enums import ColorInterp
 from rasterio.transform import Affine
 from rasterio.warp import transform_bounds
 from rasterio.windows import Window
 
+from georeg.connectors import inside
 from georeg.connectors.http import Connection, ConnectorError, ServiceClient, _Model, redact
+from georeg.connectors.inside import Networks
 from georeg.connectors.ogc import (
     CrsInfo,
     TileMatrix,
@@ -131,7 +133,51 @@ class ArcGisLayer(_Model):
     max_piece_px: int = Field(default=DEFAULT_PIECE_PX, ge=64, le=16384)
 
 
-Layer = Annotated[WmsLayer | WmtsLayer | XyzLayer | ArcGisLayer, Field(discriminator="kind")]
+class StacLayer(_Model):
+    """A STAC API 1.0 catalogue of images to register (SRS FR-SRC-001), not an orthophoto:
+    searched by area, dates, cloud, angle and sensor, in ``collections`` (all when
+    empty)."""
+
+    kind: Literal["stac"] = "stac"
+    collections: tuple[Annotated[str, Field(min_length=1, max_length=200)], ...] = Field(
+        default=(), max_length=50
+    )
+    #: The catalogue lists only products the account already holds (a provider's
+    #: delivered orders or storage), so its products may be downloaded (FR-SRC-002, 003).
+    #: Off: search only, with footprints and previews.
+    held: bool = False
+
+
+class OneAtlasLayer(_Model):
+    """Airbus OneAtlas as a catalogue of images to register (:mod:`georeg.connectors.
+    oneatlas`): its archive searched on the connection's host, and the products the
+    account's orders delivered downloaded."""
+
+    kind: Literal["oneatlas"] = "oneatlas"
+    #: The search, relative to the connection's URL.
+    search_path: str = Field(default="api/v2/opensearch", pattern=r"^[A-Za-z0-9._~/-]+$")
+    #: The contract's deliveries (a host the connection signs in to, among its
+    #: ``signed_origins``); None: search only.
+    deliveries_url: AnyHttpUrl | None = None
+
+    @property
+    def held(self) -> bool:
+        """Whether delivered products may be downloaded."""
+        return self.deliveries_url is not None
+
+    @property
+    def collections(self) -> tuple[str, ...]:
+        """Its one pseudo-collection (the routes name items by collection, as STAC does)."""
+        return ("oneatlas",)
+
+
+#: The image catalogues (FR-SRC-001): images to register, not orthophotos.
+Catalogue = StacLayer | OneAtlasLayer
+
+Layer = Annotated[
+    WmsLayer | WmtsLayer | XyzLayer | ArcGisLayer | StacLayer | OneAtlasLayer,
+    Field(discriminator="kind"),
+]
 
 
 class ReferenceSource(_Model):
@@ -533,6 +579,9 @@ def open_provider(client: ServiceClient, layer: Layer) -> Provider:
     ArcGIS reads its description to tell a MapServer from an ImageServer)."""
     url = str(client.connection.url)
     match layer:
+        case StacLayer() | OneAtlasLayer():
+            raise ConnectorError("an image catalogue gives images to register, not an "
+                                 "orthophoto: choose a map service")  # fmt: skip
         case WmsLayer():
             return WmsProvider(url.split("?", maxsplit=1)[0], layer)
         case WmtsLayer():
@@ -612,9 +661,12 @@ def fetch_reference(
     folder: Path,
     *,
     transport: httpx.BaseTransport | None = None,
+    site: Networks | None = None,
 ) -> Reference:
     """The reference over ``area`` from ``source``, as a COG in ``folder`` (reused when an
-    earlier fetch of the same request is there)."""
+    earlier fetch of the same request is there); the service only on the ``site``
+    networks, when given (restricted mode)."""
+    transport = transport or inside.transport(source.connection, site)
     with ServiceClient(source.connection, transport=transport) as client:
         provider = open_provider(client, source.layer)
         return fetch_with(client, provider, area, folder)
@@ -720,9 +772,29 @@ def describe_service(client: ServiceClient, layer: Layer) -> dict[str, Any]:
             return dataclasses.asdict(arcgis_info(client))
         case XyzLayer():
             return {"note": "an XYZ service has no capabilities to list"}
+        case StacLayer():
+            found = client.get_json(urljoin(client.base, "collections"))
+            got = found.get("collections", []) if isinstance(found, dict) else []
+            return {"collections": [{"id": c.get("id"), "title": c.get("title")}
+                                    for c in got if isinstance(c, dict)][:500]}  # fmt: skip
+        case OneAtlasLayer():
+            return {"note": "OneAtlas has no capabilities to list"}
 
 
 # ----------------------------------------------------------- the connection test
+
+
+def _probe_catalogue(client: ServiceClient, layer: StacLayer | OneAtlasLayer) -> str:
+    """Ask an image catalogue the least that shows it answers (and signs in); its kind."""
+    if isinstance(layer, StacLayer):
+        client.get_json(str(client.connection.url))  # the landing page
+        return "STAC catalogue"
+    client.post_json(urljoin(client.base, layer.search_path), {"itemsPerPage": 1,
+                                                               "startPage": 1})  # fmt: skip
+    if layer.deliveries_url is not None:
+        client.get_json(str(layer.deliveries_url))
+    return "OneAtlas catalogue"
+
 
 #: Half the side, in degrees, of the area the connection test asks for, and its GSD.
 _PROBE_HALF_DEG: Final = 0.005
@@ -746,13 +818,19 @@ class Probe:
 
 
 def probe(source: ReferenceSource, point: tuple[float, float] | None = None, *,
-          transport: httpx.BaseTransport | None = None) -> Probe:  # fmt: skip
+          transport: httpx.BaseTransport | None = None,
+          site: Networks | None = None) -> Probe:  # fmt: skip
     """Open ``source`` and fetch one piece near ``point`` (lon, lat): the layer's own
     extent's centre when None and the service gives one, else (0, 0). Raises
     :class:`ConnectorError` with the reason in plain words."""
     # No retries: a test says at once what is wrong, rather than wait out a rate limit.
+    transport = transport or inside.transport(source.connection, site)
     with ServiceClient(source.connection, transport=transport, retries=0) as client:
         t0 = time.perf_counter()
+        if isinstance(source.layer, StacLayer | OneAtlasLayer):  # a catalogue: it answers
+            what = _probe_catalogue(client, source.layer)
+            return Probe((time.perf_counter() - t0) * 1000, 0.0, None, what,
+                         point or (0.0, 0.0), client.quota_remaining)  # fmt: skip
         provider = open_provider(client, source.layer)
         t1 = time.perf_counter()
         if point is None:

@@ -30,6 +30,7 @@ import math
 import re
 import shutil
 import uuid
+from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
 from typing import BinaryIO, Final, Literal
@@ -379,7 +380,7 @@ _PREDICTORS: Final = {"1": "NO", "2": "STANDARD", "3": "FLOATING_POINT"}
 _LOSSLESS: Final = frozenset({"NONE", "LZW", "DEFLATE", "ZSTD", "PACKBITS", "LZMA"})
 
 
-def _write_geotiff(model: RpcModel, image: Path, out: Path) -> None:
+def _write_geotiff(model: RpcModel, image: Path, out: Path, tags: Mapping[str, str]) -> None:
     """A copy of ``image`` with ``model`` in its RPC tag. A Cloud-Optimized GeoTIFF (as
     Planet delivers) stays one: GDAL refuses to update a COG in place, so the COG driver
     writes the copy from an in-memory VRT of the input that carries the new tag, with the
@@ -398,6 +399,8 @@ def _write_geotiff(model: RpcModel, image: Path, out: Path) -> None:
         shutil.copyfile(image, out)
         with open_image(out, "r+", IGNORE_COG_LAYOUT_BREAK="YES") as dst:
             dst.update_tags(ns="RPC", **rpc_to_gdal_metadata(model))
+            if tags:
+                dst.update_tags(**tags)
         return
     vrt = f"/vsimem/georeg_rpc_{uuid.uuid4().hex}.vrt"
     try:
@@ -405,6 +408,8 @@ def _write_geotiff(model: RpcModel, image: Path, out: Path) -> None:
             rasterio.shutil.copy(image, vrt, driver="VRT")
             with rasterio.open(vrt, "r+") as dst:
                 dst.update_tags(ns="RPC", **rpc_to_gdal_metadata(model))
+                if tags:
+                    dst.update_tags(**tags)
             rasterio.shutil.copy(vrt, out, driver="COG", COMPRESS=compression,
                                  BLOCKSIZE=str(tile), PREDICTOR=predictor,
                                  OVERVIEWS="FORCE_USE_EXISTING")  # fmt: skip
@@ -413,20 +418,27 @@ def _write_geotiff(model: RpcModel, image: Path, out: Path) -> None:
             rasterio.shutil.delete(vrt)
 
 
-def write_rpc(model: RpcModel, out: Path, image: Path, fmt: RpcFormat | None = None) -> float:
+def write_rpc(
+    model: RpcModel,
+    out: Path,
+    image: Path,
+    fmt: RpcFormat | None = None,
+    tags: Mapping[str, str] | None = None,
+) -> float:
     """Write ``model`` to ``out`` in ``fmt`` (default: the format its name says; see the
     module notes); GeoTIFF and NITF outputs are copies of ``image``, the image whose
     pixels the model describes, with the RPC replaced, and a DIMAP output a copy of its
     ``RPC_*.XML``. Returns the largest change the format made to the model, in pixels (0
     when it holds it exactly): for NITF the rounding of the TRE, for DIMAP the round-trip
-    error of the refitted image-to-ground model (the ground-to-image model is exact)."""
+    error of the refitted image-to-ground model (the ground-to-image model is exact).
+    ``tags`` go in a GeoTIFF copy's metadata (a licence tag, a marking)."""
     fmt = format_for(out) if fmt is None else fmt
     if fmt is RpcFormat.NITF:
         return _write_nitf(model, image, out)
     if fmt is RpcFormat.DIMAP:
         return write_dimap(model, image, out)
     if fmt is RpcFormat.GEOTIFF:
-        _write_geotiff(model, image, out)
+        _write_geotiff(model, image, out, tags or {})
     else:
         out.write_text(rpc_to_text(model) if fmt is RpcFormat.TEXT else rpc_to_rpb(model))
     return 0.0

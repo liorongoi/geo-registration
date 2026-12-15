@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from georeg.geometry.synthetic import open_rpc_image, scene_model
-from georeg.jobs.mission import Mission
+from georeg.jobs.mission import Licence, Mission
 from georeg.jobs.storage import StorageRoots
 from georeg.watch import (
     MAX_FOLDERS,
@@ -92,6 +93,18 @@ def test_a_delivery_is_taken_once_it_stops_changing(tmp_path: Path) -> None:
     assert folder is not None
     assert folder.files == 1
     assert folder.scanned_at == h.clock()
+
+
+def test_a_folders_licence_tags_its_images(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    tag = Licence(provider="Example Imaging", order_id="PO-7")
+    folder = replace(h.folder, spec=h.folder.spec.model_copy(update={"licence": tag}))
+    h.store.change_folder(folder)
+    _image(h.base / "incoming" / "a.tif")
+    h.scan()
+    h.scan()
+    [mission] = h.submitted
+    assert mission.images[0].licence == tag
 
 
 def test_a_folder_still_growing_waits(tmp_path: Path) -> None:

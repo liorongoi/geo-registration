@@ -30,6 +30,7 @@ dependencies = [
     "pillow>=13.0.0",
     "ldap3>=2.9",
     "cryptography>=46",
+    "mcp>=2.3",
 ]
 
 [project.optional-dependencies]

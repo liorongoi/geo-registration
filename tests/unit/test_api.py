@@ -16,6 +16,8 @@ from georeg.cli import main
 from georeg.connectors import library as library_mod
 from georeg.connectors.vault import Vault
 from georeg.coordinator import api
+from georeg.coordinator import delivery as delivery_mod
+from georeg.coordinator import tokens as tokens_mod
 from georeg.jobs import (
     Ask,
     MemoryOrchestrator,
@@ -342,6 +344,18 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch, tmp_
             made.append(f"watch folders in {schema}")
 
     monkeypatch.setattr(watch_mod, "PostgresWatchStore", FakeWatch)
+
+    class FakeTokens:
+        def __init__(self, connect: object, schema: str) -> None:
+            made.append(f"MCP tokens in {schema}")
+
+    monkeypatch.setattr(tokens_mod, "PostgresTokenStore", FakeTokens)
+
+    class FakeDeliveries:
+        def __init__(self, connect: object, schema: str) -> None:
+            made.append(f"MCP targets in {schema}")
+
+    monkeypatch.setattr(delivery_mod, "PostgresDeliveryStore", FakeDeliveries)
     served: list[object] = []
     monkeypatch.setattr(
         api,
@@ -357,12 +371,14 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch, tmp_
         "AOI library in s1",
         "audit log in s1",
         "watch folders in s1",
+        "MCP tokens in s1",
         "audit log closed",
     ]  # with the queue
     assert served == [None]  # no key file: connections in memory
     key = tmp_path / "keys" / "georeg.key"
     assert main(["serve", "--dsn", "u@h:1/d", "--schema", "s1", "--secret-key-file", str(key)]) == 0
     assert "connections in s1" in made
+    assert "MCP targets in s1" in made  # their tokens sealed with the same key
     store, vault = served[-1]
     assert isinstance(store, FakeConnections)
     assert isinstance(vault, Vault)

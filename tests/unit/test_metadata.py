@@ -127,6 +127,7 @@ def test_worldview(tmp_path: Path) -> None:
     assert (m.sun_elevation_deg, m.gsd_m) == (40.5, 0.35)
     assert m.bands == ("B", "G", "R", "N")
     assert image_band(4, m) == (3, 2, 1)
+    assert m.order_id == "000000000010_01_P001"
 
 
 @pytest.mark.parametrize(

@@ -534,3 +534,51 @@ def watch_scan(ctx: BenchContext) -> Workload:
 
     return Workload(run, items=subs * per / 1000, unit="kfile", params={"files": subs * per},
                     close=tmp.cleanup)  # fmt: skip
+
+
+@register(
+    "coordinator.mcp_points",
+    "One image_to_ground call of 10,000 points at given heights through /mcp: the token "
+    "check, the arguments, the RPC read, the transform, the audit entry and the JSON answer.",
+)
+def mcp_points(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+    from fastapi.testclient import TestClient  # noqa: PLC0415
+
+    from georeg.coordinator.api import create_app  # noqa: PLC0415
+    from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model  # noqa: PLC0415
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+
+    n = 1000 if ctx.quick else 10_000
+    tmp = tempfile.TemporaryDirectory(prefix="georeg-bench-")
+    image = Path(tmp.name, "raw.tif")
+    open_rpc_image(image, scene_model(scene=SMALL_SCENE),
+                   np.zeros((1, 1000, 1000), np.uint8)).close()  # fmt: skip
+    app = create_app(MemoryOrchestrator(), StorageRoots({"in": Path(tmp.name)}))
+    client = TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 5000))
+    client.__enter__()  # the app's lifespan: the MCP session manager runs
+    secret = client.post("/mcp-tokens", json={"name": "bench"}).json()["token"]
+    rng = np.random.default_rng(2)
+    points = [{"line": float(a), "sample": float(b), "height": 450.0}
+              for a, b in rng.uniform(0, 999, (n, 2))]  # fmt: skip
+    arguments = {"image": {"path": "in:raw.tif"}, "points": points, "datum": "ellipsoid"}
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "image_to_ground", "arguments": arguments}}  # fmt: skip
+    headers = {"Authorization": f"Bearer {secret}", "MCP-Protocol-Version": "2025-06-18",
+               "Accept": "application/json, text/event-stream"}  # fmt: skip
+
+    def run() -> object:
+        r = client.post("/mcp", json=body, headers=headers)
+        r.raise_for_status()
+        if r.json()["result"].get("isError"):
+            raise RuntimeError(r.text[:300])
+        return n
+
+    def done() -> None:
+        client.__exit__(None, None, None)
+        tmp.cleanup()
+
+    return Workload(run, items=n / 1e3, unit="kpoint", params={"points": n}, close=done)
