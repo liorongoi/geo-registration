@@ -85,3 +85,10 @@ Move a test site from Windows to the Linux containers and back, as
 [migration.md](migration.md) describes under "The drill". Each import prints its row
 counts and verification as JSON; keep both, with `georeg audit-verify` from the new
 coordinator, for the gate review.
+
+## 4. Pen test (plan: pen test)
+
+The independent pen test runs at the site, on the pilot install. Give the tester
+[security/pen-test.md](security/pen-test.md) (scope and rules) and
+[security/threat-model.md](security/threat-model.md). The gate needs no open high or
+critical finding: list each finding, its severity and its state in the gate review.
