@@ -19,7 +19,7 @@ loki.source.windowsevent "application" {
 
 loki.process "georeg" {
   stage.static_labels {
-    values = { source = "georeg" }
+    values = { source = "georeg", host = constants.hostname }
   }
   stage.json {
     expressions = { level = "level", job_id = "job_id", task = "task" }

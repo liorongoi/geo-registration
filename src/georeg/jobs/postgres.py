@@ -1050,12 +1050,13 @@ class PostgresOrchestrator:
         with self._txn(write=False) as t:
             jobs = t.run("SELECT state, count(*), min(submitted_at) FILTER "
                          "(WHERE state = 'queued') FROM {s}.jobs GROUP BY state")  # fmt: skip
-            # One query for each partial index (tasks_ready, tasks_leased): a scrape reads
-            # only the tasks in play, never the done ones.
+            # The admitted jobs' tasks, one query for each partial index (tasks_ready,
+            # tasks_leased): a scrape reads only the tasks in play, never the done ones.
             tasks = [(state, resource, n) for state in (TaskState.READY, TaskState.LEASED)
-                     for resource, n in t.run("SELECT resource, count(*) FROM {s}.tasks "
-                                              "WHERE state = :st GROUP BY resource",
-                                              st=state.value)]  # fmt: skip
+                     for resource, n in t.run(
+                         "SELECT tk.resource, count(*) FROM {s}.tasks tk JOIN {s}.jobs j "
+                         "ON j.id = tk.job_id WHERE tk.state = :st AND j.state = 'running' "
+                         "GROUP BY tk.resource", st=state.value)]  # fmt: skip
         oldest = [at for _, _, at in jobs if at is not None]
         return QueueStats({state: int(n) for state, n, _ in jobs},
                           {(state.value, resource): int(n) for state, resource, n in tasks},

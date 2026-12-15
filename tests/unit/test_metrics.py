@@ -42,7 +42,10 @@ def test_a_scrape_shows_the_queue_and_each_machine() -> None:
     assert got['georeg_node_up{machine="gpu-box"}'] == 1
     assert got['georeg_node_up{machine="old-box"}'] == 0  # not heard from lately
     assert got['georeg_node_gpu_used_bytes{machine="gpu-box"}'] == 1024 * 2**20
-    assert 'georeg_node_gpu_used_bytes{machine="old-box"}' not in got  # it cannot tell
+    assert 'georeg_node_gpu_used_bytes{machine="old-box"}' not in got
+    # A silent machine's last report is not shown as now: its workers are not on line.
+    silent = Node(GPU_BOX, seen_at=100.0 - OFFLINE_S)
+    assert "georeg_node_workers{" not in render(STATS, [silent], wall=0.0, clock=101.0)
     assert got['georeg_node_disk_free_bytes{machine="gpu-box",root="inputs"}'] == 2048 * 2**20
     assert got['georeg_node_workers{machine="gpu-box",resource="gpu",state="busy"}'] == 1
     assert got['georeg_node_workers{machine="gpu-box",resource="cpu",state="idle"}'] == 1

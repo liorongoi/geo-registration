@@ -1256,9 +1256,9 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.log_format == "json":
-        logs.configure("json")
     try:
+        if args.log_format != "text":  # GEOREG_LOG_FORMAT is not checked by argparse
+            logs.configure(args.log_format)
         return int(args.fn(args))
     except (RpcFormatError, RasterioError, ValueError, OSError, ConnectorError) as exc:
         print(f"error: {exc}", file=sys.stderr)

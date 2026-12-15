@@ -156,9 +156,12 @@ metrics:
   # Required with the metrics: the addresses or networks Prometheus scrapes from (on
   # OpenShift, the user-workload monitoring pods' network).
   allow: []
-  # A ServiceMonitor for the Prometheus operator (OpenShift's user-workload monitoring).
+  # A ServiceMonitor for the Prometheus operator (OpenShift's user-workload monitoring),
+  # where the cluster has the operator's resources.
   serviceMonitor: true
-  # The namespace label of the Prometheus pods, for the network policy.
+  # The namespace label of the Prometheus pods, for the network policy (OpenShift's
+  # monitoring by default; the namespace's name elsewhere, as
+  # kubernetes.io/metadata.name: monitoring).
   namespaceSelector:
     network.openshift.io/policy-group: monitoring
 

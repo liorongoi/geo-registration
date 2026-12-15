@@ -7,11 +7,12 @@ API: Prometheus asks without a session. Only this machine and the networks named
 here (no client library): every value is read from the queue and the machines' latest
 reports when scraped, so nothing is kept between scrapes.
 
-What a scrape shows: jobs by state; ready and leased tasks by resource (the queue depth the
-autoscaler scales the workers on); how long the oldest queued job has waited; and for each
-machine whether it reported lately, its GPU memory, RAM, free disk by storage root, its
-workers busy and idle, and its seconds per task by kind (a matcher's tile batches per
-second are its inverse).
+What a scrape shows: jobs by state; the admitted jobs' ready and leased tasks by resource
+(the queue depth the autoscaler scales the workers on: the work workers can take now); how
+long the oldest queued job has waited; whether each machine reported lately; and for each
+machine that did, its GPU memory, RAM, free disk by storage root, its workers busy and
+idle, and its seconds per task by kind (a matcher's tile batches per second are its
+inverse).
 """
 
 from __future__ import annotations
@@ -75,10 +76,14 @@ def render(stats: QueueStats, nodes: Sequence[Node], *, wall: float, clock: floa
                "How long the oldest queued job has waited for a place (0: none waits).",
                [({}, round(waited, 3))])  # fmt: skip
 
-    reports = [(n.report, {"machine": n.report.machine}) for n in nodes]
+    up = [clock - n.seen_at < OFFLINE_S for n in nodes]
     out.family("georeg_node_up", "1 if the machine reported lately, else 0.",
-               (({"machine": n.report.machine}, float(clock - n.seen_at < OFFLINE_S))
-                for n in nodes))  # fmt: skip
+               (({"machine": n.report.machine}, float(u))
+                for n, u in zip(nodes, up, strict=True)))  # fmt: skip
+    # A silent machine's last report says nothing of now: its health and workers are left
+    # out, so that a lost GPU machine's workers are not counted on line.
+    reports = [(n.report, {"machine": n.report.machine})
+               for n, u in zip(nodes, up, strict=True) if u]  # fmt: skip
     for name, help_text, field in (
         ("georeg_node_gpu_total_bytes", "The machine's GPU memory.", "gpu_total_mb"),
         ("georeg_node_gpu_used_bytes", "GPU memory in use.", "gpu_used_mb"),
@@ -127,6 +132,7 @@ def serve_metrics(
     """Serve ``GET /metrics`` (``scrape()``'s text) on ``host:port`` in a thread, to this
     machine and the networks in ``allow``; returns the server (``shutdown()`` stops it)."""
     allowed = _Allowed(allow)
+    failing = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -138,10 +144,19 @@ def serve_metrics(
             else:
                 try:
                     body = scrape()
-                except Exception:
-                    log.exception("the metrics could not be read")
+                except Exception as exc:
+                    # The first failure with its traceback, then a line each until it reads
+                    # again: a scrape every 15 s must not flood the logs in an outage.
+                    if not failing.is_set():
+                        log.exception("the metrics could not be read")
+                    else:
+                        log.warning("the metrics still cannot be read: %s", exc)
+                    failing.set()
                     self._send(HTTPStatus.SERVICE_UNAVAILABLE, "the queue cannot be read now\n")
                 else:
+                    if failing.is_set():
+                        log.info("the metrics can be read again")
+                        failing.clear()
                     self._send(HTTPStatus.OK, body, CONTENT_TYPE)
 
         def _send(self, code: HTTPStatus, body: str, kind: str = "text/plain") -> None:

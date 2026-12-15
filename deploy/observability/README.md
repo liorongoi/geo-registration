@@ -16,5 +16,7 @@ the air-gapped bundle.
 
 georeg writes JSON log lines with `--log-format json` (or `GEOREG_LOG_FORMAT=json`): each
 names the job, image and task it was logged in, which Alloy turns into Loki labels and
-fields. Replace `prometheus.site.example`, `loki.site.example` and the coordinator
+fields. The Windows services, the backup unit and the Helm chart's pods set it; set
+`Environment=GEOREG_LOG_FORMAT=json` in a Linux site's own `georeg-coordinator` and
+`georeg-worker` units, the names `alloy/linux.alloy` reads. Replace `prometheus.site.example`, `loki.site.example` and the coordinator
 addresses with the site's own; nothing in these files names a real host.

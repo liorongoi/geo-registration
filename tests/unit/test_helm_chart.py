@@ -31,9 +31,10 @@ RESTRICTED_VOLUMES = {"configMap", "downwardAPI", "emptyDir", "ephemeral",
 def _render(values: str, *sets: str) -> subprocess.CompletedProcess[str]:
     assert HELM is not None
     command = [HELM, "template", "georeg", str(CHART), "-n", "georeg", "--kube-version", "1.30.0",
+               "--api-versions", "monitoring.coreos.com/v1/ServiceMonitor",
                "-f", str(CHART / "ci" / values)]  # fmt: skip
-    for s in sets:
-        command += ["--set", s]
+    for s in sets:  # a --set, or other arguments as given ("-f", "file")
+        command += ["--set", s] if "=" in s else [s]
     return subprocess.run(command, capture_output=True, text=True, check=False)  # noqa: S603
 
 
@@ -183,12 +184,21 @@ def test_an_openshift_site_without_nginx_uses_routes_and_the_coordinators_own_tl
         ("route-values.yaml", ["database.external.host="], "database.external.host"),
         ("route-values.yaml", ["route.grpcHost="], "route.grpcHost is required"),
         ("route-values.yaml", ["metrics.allow=null"], "metrics.allow is required"),
+        ("route-values.yaml", ["metrics.allow={}"], 'metrics.allow: "" is not an address'),
     ],
 )
 def test_a_missing_site_setting_is_named(values: str, sets: list[str], message: str) -> None:
     done = _render(values, *sets)
     assert done.returncode != 0
     assert message in done.stderr
+
+
+def test_an_empty_list_of_scrapers_is_refused(tmp_path: Path) -> None:
+    empty = tmp_path / "no-scrapers.yaml"
+    empty.write_text("metrics: {allow: []}\n")
+    done = _render("route-values.yaml", "-f", str(empty))
+    assert done.returncode != 0
+    assert "metrics.allow is required" in done.stderr
 
 
 def test_the_chart_lints_strictly() -> None:

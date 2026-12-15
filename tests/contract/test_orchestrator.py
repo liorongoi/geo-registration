@@ -467,12 +467,12 @@ def test_the_queue_counts_what_waits_and_what_runs(make: Factory, clock: Clock) 
     second = q.submit(job(image("b", ("ingest", CPU, 1))))
     stats = q.queue_stats()
     assert stats.jobs == {"running": 1, "queued": 1}
-    # Each image's first stage is ready, admitted or not: the work waiting for workers.
-    assert stats.tasks == {("ready", "cpu"): 2}
+    # Only the admitted job's tasks: the queued job's are not yet for any worker.
+    assert stats.tasks == {("ready", "cpu"): 1}
     assert stats.oldest_queued_at == q.status(second).submitted_at
     q.complete(take(q, "c1", CPU))  # ingest done: three tile batches ready
     take(q, "g1", GPU)
-    assert q.queue_stats().tasks == {("ready", "gpu"): 2, ("leased", "gpu"): 1, ("ready", "cpu"): 1}
+    assert q.queue_stats().tasks == {("ready", "gpu"): 2, ("leased", "gpu"): 1}
     q.stop(first)
     stats = q.queue_stats()
     assert stats.jobs == {"stopped": 1, "running": 1}

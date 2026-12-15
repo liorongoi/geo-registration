@@ -217,14 +217,20 @@ class Worker:
             self._settle(ctx, partial(self.orchestrator.fail, error=missing))
             self._audit_failure(lease, missing, retry=True)
             return True
+        # Every line logged while the task runs and settles names it (georeg.logs).
+        with in_task(lease.job_id, lease.image, lease.kind):
+            self._run(lease, ctx, handler)
+        return True
+
+    def _run(self, lease: Lease, ctx: TaskContext, handler: Handler) -> None:
+        """Run ``handler`` on the task and settle it with the queue."""
         self._beat_for(ctx)  # the task's start, for its time
         outcome: Callable[[Lease], object]
         error: str | None = None
         retry = True  # whether the queue tries the task again
         asked: str | None = None  # the key of a question the handler asked
         try:
-            with in_task(lease.job_id, lease.image, lease.kind):
-                handler(ctx)
+            handler(ctx)
             outcome = self.orchestrator.complete
             self.speeds.add(lease.kind, time.monotonic() - self._started)
         except NeedsAnswerError as exc:  # not a failure: the image waits for the user
@@ -252,7 +258,6 @@ class Worker:
                                   subject={"job_id": lease.job_id, "image": lease.image,
                                            "stage": lease.kind},
                                   detail={"key": asked})  # fmt: skip
-        return True
 
     def _holds_back(self) -> bool:
         """Whether to take no task now; a hold's start and end are logged once each."""
