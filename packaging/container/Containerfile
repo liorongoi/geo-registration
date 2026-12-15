@@ -59,6 +59,7 @@ RUN --mount=type=secret,id=ca,required=false \
  && umask 022 \
  && uv build --wheel --no-build-isolation --python /usr/local/bin/python --out-dir /tmp/wheel \
  && uv pip install --python /opt/georeg/bin/python --no-deps --prefix /opt/app /tmp/wheel/*.whl \
+ && rm -f /opt/app/.lock \
  && PYTHONPATH=/opt/app/lib/python3.12/site-packages /opt/app/bin/georeg-data \
       fetch src/georeg/matching/weights.toml --root /opt/georeg-data
 
