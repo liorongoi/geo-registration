@@ -14,23 +14,28 @@ worker has no handler for. A handler that cannot go on without the user raises
 answer (FR-ASK-001), which the handler reads with :meth:`TaskContext.answer` when the task
 runs again.
 
-The worker talks to the queue only through :class:`~georeg.jobs.orchestrator.Orchestrator`,
-so it runs the same against the in-memory queue, PostgreSQL, or (from Phase 5) a remote one.
+The worker talks to the queue only through :class:`~georeg.jobs.orchestrator.WorkerQueue`,
+so it runs the same against the in-memory queue, PostgreSQL, or a coordinator on another
+machine (:mod:`georeg.jobs.remote`).
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import threading
+import time
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from functools import partial
 
 import georeg
 from georeg.audit import AuditLog, NullAuditLog, worker_actor
 from georeg.jobs.model import Ask, Lease, Resource, check_worker_resource
-from georeg.jobs.orchestrator import LeaseLostError, Orchestrator
+from georeg.jobs.nodes import MAX_TEXT, Speeds, WorkerState
+from georeg.jobs.orchestrator import LeaseLostError, WorkerQueue
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +65,8 @@ class TaskContext:
     lease: Lease
     #: What the worker runs on: a CPU worker runs a GPU-preferred task on the CPU.
     resource: Resource
+    #: The GPU a worker of a machine with several runs on (``cuda:1``); None for the best.
+    device: str | None = None
     cancelled: threading.Event = field(default_factory=threading.Event)
     #: Reads the answers given for the task's image (see :meth:`answer`).
     _answers: Callable[[], Mapping[str, str]] = dict
@@ -95,17 +102,25 @@ class TaskContext:
 
 class Worker:
     """Runs tasks of ``resource`` from ``orchestrator`` with ``handlers`` (task kind →
-    handler). ``name`` must be unique among the workers of a queue."""
+    handler). ``name`` must be unique among the workers of a queue. ``device`` pins a GPU
+    worker to one GPU of several (``cuda:1``); ``hold`` gives a reason not to take a task
+    now (its machine is short of memory: :class:`~georeg.jobs.nodes.Headroom`), or "";
+    the workers of a machine share ``gate``, so that they check, and count each other as
+    busy, one at a time: idle workers do not all pass a check together."""
 
     def __init__(
         self,
-        orchestrator: Orchestrator,
+        orchestrator: WorkerQueue,
         name: str,
         resource: Resource,
         handlers: Mapping[str, Handler],
         *,
         poll_s: float = 1.0,
         audit: AuditLog | None = None,
+        speeds: Speeds | None = None,
+        device: str | None = None,
+        hold: Callable[[], str] = lambda: "",
+        gate: AbstractContextManager[object] | None = None,
     ) -> None:
         if not name:
             raise ValueError("a worker needs a name")
@@ -117,6 +132,14 @@ class Worker:
         self.handlers = dict(handlers)
         self.poll_s = poll_s
         self.audit: AuditLog = audit or NullAuditLog()
+        #: How long each kind of task took here, for the machine's report (Phase 5).
+        self.speeds = speeds or Speeds()
+        self.device = device
+        self._hold = hold
+        self._gate = gate or contextlib.nullcontext()
+        self._busy = False
+        self._held = ""  # the reason last logged, so that a long hold is logged once
+        self._started = 0.0  # when the running task started (monotonic)
         self.actor = worker_actor(name)
         self._cv = threading.Condition()
         self._ctx: TaskContext | None = None
@@ -152,13 +175,39 @@ class Worker:
             beat.join()
         self._closing = False
 
+    def state(self) -> WorkerState:
+        """What this worker is doing now, for the machine's report."""
+        with self._cv:
+            ctx, started = self._ctx, self._started
+        if ctx is None:
+            return WorkerState(self.name[:MAX_TEXT], str(self.resource))
+        lease = ctx.lease
+        return WorkerState(self.name[:MAX_TEXT], str(self.resource), lease.kind[:MAX_TEXT],
+                           lease.job_id[:MAX_TEXT], lease.image[-MAX_TEXT:],
+                           round(time.monotonic() - started, 1))  # fmt: skip
+
+    @property
+    def busy(self) -> bool:
+        """Whether this worker is claiming or running a task."""
+        return self._busy
+
     def run_once(self) -> bool:
-        """Claim and run one task; False when none was ready."""
+        """Claim and run one task; False when none was ready, or the worker holds back."""
+        with self._gate:  # the machine's workers check their room one at a time
+            if self._holds_back():
+                return False
+            self._busy = True  # before the claim: the next worker's check counts this one
+        try:
+            return self._claim_and_run()
+        finally:
+            self._busy = False
+
+    def _claim_and_run(self) -> bool:
         lease = self.orchestrator.claim(self.name, self.resource)
         if lease is None:
             return False
         answers = partial(self.orchestrator.answers, lease.job_id, lease.image)
-        ctx = TaskContext(lease, self.resource, _answers=answers)
+        ctx = TaskContext(lease, self.resource, self.device, _answers=answers)
         handler = self.handlers.get(lease.kind)
         if handler is None:
             # Retried, not failed for good: another worker of this resource (a newer
@@ -167,7 +216,7 @@ class Worker:
             self._settle(ctx, partial(self.orchestrator.fail, error=missing))
             self._audit_failure(lease, missing, retry=True)
             return True
-        self._beat_for(ctx)
+        self._beat_for(ctx)  # the task's start, for its time
         outcome: Callable[[Lease], object]
         error: str | None = None
         retry = True  # whether the queue tries the task again
@@ -175,6 +224,7 @@ class Worker:
         try:
             handler(ctx)
             outcome = self.orchestrator.complete
+            self.speeds.add(lease.kind, time.monotonic() - self._started)
         except NeedsAnswerError as exc:  # not a failure: the image waits for the user
             outcome = partial(self.orchestrator.ask, ask=exc.ask)
             asked = exc.ask.key
@@ -202,6 +252,21 @@ class Worker:
                                   detail={"key": asked})  # fmt: skip
         return True
 
+    def _holds_back(self) -> bool:
+        """Whether to take no task now; a hold's start and end are logged once each."""
+        try:
+            held = self._hold()
+        except Exception:  # a check that cannot be made holds nothing back
+            log.warning("worker %s: its memory cannot be checked", self.name, exc_info=True)
+            held = ""
+        if held != self._held:
+            if held:
+                log.info("worker %s holds back new tasks: %s", self.name, held)
+            else:
+                log.info("worker %s takes tasks again", self.name)
+            self._held = held
+        return bool(held)
+
     def _audit_failure(self, lease: Lease, error: str, retry: bool) -> None:
         self.audit.record(self.actor, "task.failed", "failed",
                           subject={"job_id": lease.job_id, "image": lease.image,
@@ -214,7 +279,7 @@ class Worker:
 
     def _beat_for(self, ctx: TaskContext | None) -> None:
         with self._cv:
-            self._ctx = ctx
+            self._ctx, self._started = ctx, time.monotonic()
             if self._beat is None and ctx is not None:
                 self._beat = threading.Thread(
                     target=self._heartbeat, name=f"{self.name}-heartbeat", daemon=True

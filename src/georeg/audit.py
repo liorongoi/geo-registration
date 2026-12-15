@@ -552,8 +552,9 @@ def _like_prefix(text: str) -> str:
 
 
 def worker_actor(name: str) -> str:
-    """How a worker is named in the log: its resource, not the machine it runs on."""
-    return "worker/" + name.rsplit("/", 1)[-1]
+    """How a worker is named in the log: its resource, not the machine it runs on, nor
+    which of a machine's GPUs (``gpu1`` is ``worker/gpu``)."""
+    return "worker/" + re.sub(r"^gpu\d+$", "gpu", name.rsplit("/", 1)[-1])
 
 
 _HASH = re.compile(r"[0-9a-f]{64}")

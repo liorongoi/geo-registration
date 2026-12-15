@@ -18,6 +18,7 @@ from georeg.connectors.vault import Vault
 from georeg.coordinator import api
 from georeg.coordinator import delivery as delivery_mod
 from georeg.coordinator import tokens as tokens_mod
+from georeg.coordinator import worker_tokens as worker_tokens_mod
 from georeg.jobs import (
     Ask,
     MemoryOrchestrator,
@@ -27,6 +28,7 @@ from georeg.jobs import (
     model,
     postgres,
 )
+from georeg.jobs import nodes as nodes_mod
 
 
 def stages(*kinds: str, resource: str = "cpu", tasks: int = 1) -> list[dict[str, Any]]:
@@ -56,7 +58,7 @@ def submit(client: TestClient, **kw: Any) -> str:
 
 
 def test_health(client: TestClient) -> None:
-    assert client.get("/health").json() == {"status": "ok"}
+    assert client.get("/health").json() == {"status": "ok", "role": "leader"}
 
 
 def test_submit_then_read_the_job(client: TestClient) -> None:
@@ -351,6 +353,18 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch, tmp_
 
     monkeypatch.setattr(tokens_mod, "PostgresTokenStore", FakeTokens)
 
+    class FakeWorkerTokens:
+        def __init__(self, connect: object, schema: str) -> None:
+            made.append(f"worker tokens in {schema}")
+
+    monkeypatch.setattr(worker_tokens_mod, "PostgresWorkerTokenStore", FakeWorkerTokens)
+
+    class FakeNodes:
+        def __init__(self, connect: object, schema: str) -> None:
+            made.append(f"worker machines in {schema}")
+
+    monkeypatch.setattr(nodes_mod, "PostgresNodeStore", FakeNodes)
+
     class FakeDeliveries:
         def __init__(self, connect: object, schema: str) -> None:
             made.append(f"MCP targets in {schema}")
@@ -372,6 +386,8 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch, tmp_
         "audit log in s1",
         "watch folders in s1",
         "MCP tokens in s1",
+        "worker tokens in s1",
+        "worker machines in s1",
         "audit log closed",
     ]  # with the queue
     assert served == [None]  # no key file: connections in memory

@@ -58,6 +58,23 @@ class LeaseLostError(JobError):
     deleted or completed. The worker drops its work."""
 
 
+class WorkerQueue(Protocol):
+    """The part of the queue a worker and its task handlers use. An
+    :class:`Orchestrator` is one; so is :class:`georeg.jobs.remote.RemoteQueue`, a worker's
+    connection to a coordinator on another machine, which needs no database login (plan,
+    Phase 5). See :class:`Orchestrator` for what each method does."""
+
+    def claim(self, worker: str, resource: Resource) -> Lease | None: ...
+    def renew(self, lease: Lease, progress: float | None = None, message: str = "") -> Lease: ...
+    def complete(self, lease: Lease) -> None: ...
+    def fail(self, lease: Lease, error: str, *, retry: bool = True) -> None: ...
+    def ask(self, lease: Lease, ask: Ask) -> str: ...
+    def answers(self, job_id: str, image: str) -> dict[str, str]: ...
+    def log(self, job_id: str, event: str) -> None: ...
+    def payload(self, job_id: str) -> str: ...
+    def status(self, job_id: str) -> JobStatus: ...
+
+
 class Orchestrator(Protocol):
     """Submit, admit, assign tasks and report progress. Times are seconds on the
     orchestrator's clock."""
@@ -78,6 +95,13 @@ class Orchestrator(Protocol):
         """Extend the lease and record the task's ``progress`` (0 to 1) and current step in
         plain words; returns the lease with its new expiry. Raises :class:`LeaseLostError`
         if this lease (this worker, this try) no longer holds the task."""
+        ...
+
+    def check(self, lease: Lease) -> Lease:
+        """The task as the queue holds it, if ``lease`` (this worker, this try) still holds
+        it; changes nothing. Its job, image and stage come from the queue, not from
+        ``lease``, so a caller that only knows the task id and try (a remote worker) can be
+        held to them. Raises :class:`LeaseLostError` as :meth:`renew` does."""
         ...
 
     def complete(self, lease: Lease) -> None:

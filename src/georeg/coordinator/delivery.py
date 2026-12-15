@@ -983,10 +983,12 @@ class DeliveryService:
     def start(self, every_s: float = 10.0) -> None:
         if self._thread is not None or not self.on:
             return
-        self._stop.clear()
+        # A fresh flag each start: a loop from an earlier start still in its round ends
+        # after it, rather than running on beside this one.
+        self._stop = stop = threading.Event()
 
         def loop() -> None:
-            while not self._stop.wait(every_s):
+            while not stop.wait(every_s):
                 try:
                     self.tick()
                 except Exception:
