@@ -95,6 +95,12 @@ def _build(kind: DeviceKind, index: int) -> ComputeDevice:
     return ComputeDevice(kind, torch.device("cpu"), cpu_model(), torch.float32)
 
 
+def cuda_count() -> int:
+    """How many CUDA GPUs this process may use (``CUDA_VISIBLE_DEVICES`` counts); 0 without
+    CUDA."""
+    return torch.cuda.device_count() if _available(DeviceKind.CUDA) else 0
+
+
 def select_device(prefer: str | None = None) -> ComputeDevice:
     """Return the best available device, or the one asked for.
 

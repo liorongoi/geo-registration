@@ -59,6 +59,7 @@ from georeg.coordinator.delivery import DeliveryService, DeliveryStore, MemoryDe
 from georeg.coordinator.delivery_api import mount_delivery
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
 from georeg.coordinator.image_search import DownloadsFolder, mount_image_search
+from georeg.coordinator.leader import AlwaysLeads, Leader
 from georeg.coordinator.mcp_jobs import JobSources, RefusedError
 from georeg.coordinator.mcp_server import PATH as MCP_PATH
 from georeg.coordinator.mcp_server import Sources, build_server, mount_mcp, mount_tokens
@@ -91,6 +92,7 @@ from georeg.gcp_proposals import image_proposals, proposals_csv
 from georeg.jobs.mission import (
     IMAGE_NAME_PATTERN,
     MAX_DEM_TILES,
+    MAX_MATCH_BATCHES,
     NAME_PATTERN,
     LicenceText,
     Mission,
@@ -606,6 +608,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     downloads: DownloadsFolder | None = None,
     worker_tokens: WorkerTokens | None = None,
     nodes: NodeStore | None = None,
+    match_batches: int = 1,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
@@ -626,7 +629,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     where held products found by image search are downloaded (None: search only);
     ``worker_tokens``, the worker machines' tokens for the queue's gRPC service (None: in
     memory), at ``app.state.worker_tokens``; ``nodes``, the worker machines' latest
-    reports (None: in memory), at ``app.state.nodes``."""
+    reports (None: in memory), at ``app.state.nodes``; ``match_batches``, the tile
+    batches each image's matching is split into, for workers to share (1: none)."""
+    if not 1 <= match_batches <= MAX_MATCH_BATCHES:
+        raise ValueError(f"match_batches: from 1 to {MAX_MATCH_BATCHES}")
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()
@@ -655,9 +661,13 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     # Routes are plain functions: FastAPI runs them in its thread pool, so a queue call
     # that waits on the database does not hold up the others.
 
+    app.state.leader = AlwaysLeads(lambda: None, lambda: None)  # serve() names the real one
+
     @app.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok"}
+    def health(request: Request) -> dict[str, str]:
+        """Up; and whether this coordinator leads the site's background work, or stands
+        by to take it over (Phase 5)."""
+        return {"status": "ok", "role": "leader" if request.app.state.leader.leading else "standby"}
 
     # Sign-in (NFR-SEC-001). Without it every request is the machine's own user.
 
@@ -824,7 +834,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     def queue_mission(mission: Mission) -> str:
         """Check ``mission``'s files and limits, queue it and log it; returns its job id."""
-        mission = mission.model_copy(update={"marking": restricted and restricted.marking})
+        mission = mission.model_copy(update={"marking": restricted and restricted.marking,
+                                             "match_batches": match_batches})  # fmt: skip
         if not mission.dem or mission.ortho_connection:  # the images are read for them:
             images = mission.model_copy(update={"dem": (), "geoid": None, "ortho": None,
                                                 "gcps": None})  # fmt: skip
@@ -1503,9 +1514,13 @@ def serve(
     downloads: DownloadsFolder | None = None,
     worker_tokens: WorkerTokens | None = None,
     nodes: NodeStore | None = None,
+    match_batches: int = 1,
+    lead: Callable[[Callable[[], None], Callable[[], None]], Leader] | None = None,
 ) -> None:
     """Run the API until interrupted: on this machine only unless sign-in is on and the
-    NGINX in front is named."""
+    NGINX in front is named. ``lead(on_lead, on_follow)`` decides whether this coordinator
+    runs the site's background work (:mod:`georeg.coordinator.leader`); without it, it
+    does."""
     check_local(host, access)
     import uvicorn  # noqa: PLC0415 (only the server needs it)
 
@@ -1515,11 +1530,19 @@ def serve(
                      mcp_allow=mcp_allow, deliveries=deliveries, mcc_allow=mcc_allow,
                      reference_cache=reference_cache, restricted=restricted,
                      downloads=downloads, worker_tokens=worker_tokens,
-                     nodes=nodes)  # fmt: skip
-    app.state.watch.start()  # scans the watch folders that are due
-    app.state.delivery.start()  # sends results to MCP targets, when client mode is on
+                     nodes=nodes, match_batches=match_batches)  # fmt: skip
+
+    def leads() -> None:
+        app.state.watch.start()  # scans the watch folders that are due
+        app.state.delivery.start()  # sends results to MCP targets, when client mode is on
+
+    def follows() -> None:
+        app.state.watch.stop()
+        app.state.delivery.stop()
+
+    app.state.leader = (lead or AlwaysLeads)(leads, follows)
+    app.state.leader.start()
     try:
         uvicorn.run(app, host=host, port=port, log_level="info")
     finally:
-        app.state.watch.stop()
-        app.state.delivery.stop()
+        app.state.leader.stop()

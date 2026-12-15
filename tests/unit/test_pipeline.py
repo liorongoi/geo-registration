@@ -3,9 +3,11 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import json
+import logging
 import math
 import os
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,7 +26,7 @@ from rasterio.transform import from_origin
 from georeg import cli, pipeline
 from georeg.aoi import Aoi, RpcScope
 from georeg.compute import ComputeDevice, DeviceKind, select_device
-from georeg.geometry.bias import RpcBias
+from georeg.geometry.bias import AdjustedRpc, RpcBias
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
 from georeg.geometry.synthetic import (
@@ -128,18 +130,18 @@ def test_register_recovers_the_bias(scene: tuple[Path, Path]) -> None:
     assert r.grade.grade == Grade.A, r.grade.reasons
 
 
-@pytest.mark.parametrize("overlap", [False, True])
-def test_ahead_keeps_order_and_overlaps_on_one_thread(overlap: bool) -> None:
+@pytest.mark.parametrize("depth", [0, 1, 3])
+def test_ahead_keeps_order_and_overlaps_on_one_thread(depth: int) -> None:
     names: set[str] = set()
 
     def f(i: int) -> int:
         names.add(threading.current_thread().name)
         return i * i
 
-    assert list(pipeline._ahead(f, range(5), overlap)) == [0, 1, 4, 9, 16]
-    assert list(pipeline._ahead(f, [], overlap)) == []
+    assert list(pipeline._ahead(f, range(5), depth)) == [0, 1, 4, 9, 16]
+    assert list(pipeline._ahead(f, [], depth)) == []
     (name,) = names  # one thread prepares every item
-    expected = "georeg-tile" if overlap else threading.current_thread().name
+    expected = "georeg-tile" if depth else threading.current_thread().name
     assert name.startswith(expected)
 
 
@@ -150,10 +152,30 @@ def test_ahead_raises_an_item_error_and_can_be_left_early() -> None:
         return i
 
     with pytest.raises(ValueError, match="tile 2"):
-        list(pipeline._ahead(f, range(4), True))
-    it = pipeline._ahead(f, range(4), True)
+        list(pipeline._ahead(f, range(4), 2))
+    it = pipeline._ahead(f, range(4), 2)
     assert next(it) == 0
-    it.close()  # the pool shuts down with the generator
+    it.close()  # the thread ends with the generator
+
+
+@pytest.mark.parametrize("depth", [1, 2, 4])
+def test_ahead_prepares_at_most_depth_items_ahead(depth: int) -> None:
+    started: list[int] = []
+    ahead: list[int] = []
+    lock = threading.Lock()
+
+    def f(i: int) -> int:
+        with lock:
+            started.append(i)
+        return i
+
+    for taken, i in enumerate(pipeline._ahead(f, range(20), depth)):
+        time.sleep(0.005)  # the GPU's match: the thread runs as far ahead as it may
+        with lock:
+            ahead.append(len(started) - taken - 1)
+        assert i == taken
+    assert max(ahead) == depth
+    assert started == list(range(20))
 
 
 def test_overlapped_tiles_give_the_same_tie_points(
@@ -162,7 +184,7 @@ def test_overlapped_tiles_give_the_same_tie_points(
     img, ref = scene
     plain = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS)
     ahead = pipeline._ahead
-    monkeypatch.setattr(pipeline, "_ahead", lambda f, items, _: ahead(f, items, True))
+    monkeypatch.setattr(pipeline, "_ahead", lambda f, items, _: ahead(f, items, 2))
     over = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS)
     assert over.tie_points == plain.tie_points
     assert over.bias == plain.bias
@@ -210,6 +232,86 @@ def test_kept_tie_points_are_matched_again_when_unusable(tmp_path: Path) -> None
     assert len(calls) == 3
     assert pipeline._kept_ties(tmp_path, job, "b", collect).count == 3  # read back now
     assert len(calls) == 3
+
+
+@pytest.mark.parametrize(("k", "n"), [(4, 1), (4, 3), (4, 5), (0, 2), (10, 4)])
+def test_tile_batches_split_the_tiles_in_order(k: int, n: int) -> None:
+    items = list(range(k))
+    parts = [pipeline._batch(items, (i, n)) for i in range(n)]
+    assert [x for p in parts for x in p] == items
+    assert max(map(len, parts)) - min(map(len, parts)) <= 1  # nearly equal
+    with pytest.raises(ValueError, match="tile batch"):
+        pipeline._batch(items, (n, n))
+
+
+@pytest.mark.parametrize("n", [4, 12])  # 12: more batches than the scene's 9 tiles
+def test_tile_batches_on_several_workers_give_the_single_node_result(
+    scene: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n: int
+) -> None:
+    """The Phase 5 gate: an image's tiles matched in batches, in any order on any worker,
+    then joined for one fit, give one node's result (within 0.05 px; in fact the same)."""
+    img, ref = scene
+    kw: dict[str, Any] = {"vendor_ce90_m": 10.0, "params": PARAMS, "route": "cpu"}
+    single = register(img, ref, HEIGHTS, BIASED, **kw)
+    counts = [pipeline.match_batch(img, ref, HEIGHTS, BIASED, tmp_path, (i, n), params=PARAMS,
+                                   route="cpu")
+              for i in reversed(range(n))]  # fmt: skip
+    assert sum(counts) == single.tie_points + single.held_out
+    if n == 12:
+        assert 0 in counts  # an empty batch is kept too
+    monkeypatch.setattr(pipeline, "collect_tie_points",
+                        lambda *a: pytest.fail("matched again"))  # fmt: skip
+    joined = register(img, ref, HEIGHTS, BIASED, ties=tmp_path, **kw)
+    assert single.train is not None
+    assert joined.train is not None
+    for f in dataclasses.fields(TiePoints):
+        assert np.array_equal(getattr(joined.train, f.name), getattr(single.train, f.name))
+    assert single.bias is not None
+    assert joined.bias is not None
+    lon, lat, h = ground_points(MODEL, 200)
+    a = AdjustedRpc(BIASED, single.bias).ground_to_image(lon, lat, h)
+    b = AdjustedRpc(BIASED, joined.bias).ground_to_image(lon, lat, h)
+    assert np.hypot(a[0] - b[0], a[1] - b[1]).max() < 0.05
+    assert joined.grade == single.grade
+
+
+def test_tile_batches_are_joined_only_when_all_are_kept(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    job = cast(JobRoute, SimpleNamespace(route=Route.CPU, matcher="cfog"))
+    keep = pipeline._write_ties
+    keep(pipeline._ties_path(tmp_path, job, (0, 3)), "k", _ties(2))
+    keep(pipeline._ties_path(tmp_path, job, (2, 3)), "k", _ties(1))
+    assert pipeline._joined_batches(tmp_path, job, "k") is None  # batch 1 is missing
+    with caplog.at_level(logging.WARNING, logger="georeg.pipeline"):
+        assert pipeline._kept_ties(tmp_path, job, "k", lambda: _ties(4)).count == 4
+    assert "matching every tile again" in caplog.text
+    (tmp_path / "ties-cpu-cfog.npz").unlink()
+    keep(pipeline._ties_path(tmp_path, job, (1, 3)), "other inputs", _ties(1))
+    assert pipeline._joined_batches(tmp_path, job, "k") is None
+    keep(pipeline._ties_path(tmp_path, job, (1, 3)), "k", TiePoints.empty())
+    joined = pipeline._joined_batches(tmp_path, job, "k")
+    assert joined is not None
+    assert joined.lon.tolist() == [0.0, 1.0, 0.0]
+    for i in range(3):
+        keep(pipeline._ties_path(tmp_path, job, (i, 3)), "k", TiePoints.empty())
+    joined = pipeline._joined_batches(tmp_path, job, "k")
+    assert joined is not None
+    assert joined.count == 0
+
+
+def test_tile_batches_are_for_whole_images(scene: tuple[Path, Path], tmp_path: Path) -> None:
+    img, ref = scene
+    with pytest.raises(ValueError, match="whole images"):
+        pipeline.match_batch(
+            img,
+            ref,
+            HEIGHTS,
+            BIASED,
+            tmp_path,
+            (0, 2),
+            params=dataclasses.replace(PARAMS, scope=RpcScope.AOI_FOCUS),
+        )
 
 
 #: Read at collection, before the autouse fixture hides it (see tests/conftest.py).

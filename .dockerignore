@@ -1,0 +1,15 @@
+# Only what the image build reads (packaging/container/Containerfile).
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!packaging/container/build-requirements.txt
+!src/
+!web/
+web/node_modules/
+src/georeg/coordinator/static/
+**/__pycache__/
+# Never a local secret, even one git ignores (hatchling here does not read .gitignore).
+**/.env*
+**/*.pem
+**/*.key

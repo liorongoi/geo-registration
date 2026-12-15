@@ -21,7 +21,12 @@ What the token allows, checked on every call:
 * **its own jobs only**: the job a worker reads (the payload, answers, status) or logs to
   must be the job of a task it holds at that moment;
 * **no user actions**: submitting, pausing, stopping, deleting and answering stay with the
-  API and its users.
+  API and its users;
+* **its job's files only**, for a worker with no shared storage (:mod:`georeg.jobs.cache`):
+  it writes, removes and lists only inside its job's folder, ``<mission output>/<job id>/``,
+  and reads there or the mission's inputs: the files it names, the files a VRT of them
+  names, and the files beside those. Never another job's outputs, and never where a link
+  leads out of its root. The coordinator serves files only when it has storage roots.
 
 A worker's audit entries (task failures, questions asked, data read in restricted mode)
 are sent to the coordinator's log through the same service, as ``worker/<resource>``.
@@ -31,14 +36,16 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import json
 import logging
 import os
 import re
 import ssl
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent import futures
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, NoReturn
 from urllib.parse import urlsplit
@@ -47,6 +54,7 @@ import grpc
 
 from georeg.audit import AuditLog, Outcome
 from georeg.connectors.inside import address_of
+from georeg.jobs import transfer
 from georeg.jobs.model import (
     Ask,
     ImageState,
@@ -56,6 +64,7 @@ from georeg.jobs.model import (
     Lease,
     Resource,
     check_worker_resource,
+    machine_of,
 )
 from georeg.jobs.nodes import MemoryNodeStore, NodeReport, NodeStore
 from georeg.jobs.orchestrator import (
@@ -65,6 +74,8 @@ from georeg.jobs.orchestrator import (
     Orchestrator,
     UnknownJobError,
 )
+from georeg.jobs.storage import StorageRoots, normalize, parent
+from georeg.jobs.transfer import FileInfo, under
 
 log = logging.getLogger(__name__)
 
@@ -82,6 +93,11 @@ _OPTIONS: Final = [
 #: The kind of a refusal, in the trailing metadata, so the client raises the same error the
 #: queue did.
 _KIND: Final = "georeg-error"
+#: The header of a file's upload (its lease and stored path, JSON): binary metadata, as a
+#: stored path may hold any letter.
+_FILE: Final = "georeg-file-bin"
+#: How many jobs' areas the service remembers (read from their payloads).
+_JOB_AREAS: Final = 256
 _ACTOR = re.compile(r"worker/(gpu|cpu)")
 
 
@@ -143,11 +159,13 @@ class _RefusedError(Exception):
 _ERRORS: Final[tuple[tuple[type[Exception], grpc.StatusCode, str], ...]] = (
     (LeaseLostError, grpc.StatusCode.FAILED_PRECONDITION, "lease-lost"),
     (UnknownJobError, grpc.StatusCode.NOT_FOUND, "unknown-job"),
+    (FileNotFoundError, grpc.StatusCode.NOT_FOUND, "no-file"),
     (JobStateError, grpc.StatusCode.FAILED_PRECONDITION, "job-state"),
     (ValueError, grpc.StatusCode.INVALID_ARGUMENT, "invalid"),
 )
 _METHODS: Final = ("Claim", "Renew", "Complete", "Fail", "Ask", "Answers", "Payload", "Status",
-                   "Log", "Record", "Anchor", "Report")  # fmt: skip
+                   "Log", "Record", "Anchor", "Report", "Stat", "List", "Siblings",
+                   "Remove")  # fmt: skip
 #: What workers record in the audit log; the service keeps nothing else from them.
 WORKER_ACTIONS: Final = frozenset(
     {"worker.start", "worker.stop", "task.failed", "task.ask", "image.graded", "image.exported"}
@@ -156,7 +174,9 @@ WORKER_ACTIONS: Final = frozenset(
 
 class WorkerService:
     """The worker side of ``queue``, for the machines ``check`` (a worker token's secret
-    to its machine's name, or None) lets in. Audit entries from workers go to ``audit``."""
+    to its machine's name, or None) lets in. Audit entries from workers go to ``audit``;
+    with ``roots``, the files of missions' jobs are served to workers with no shared
+    storage."""
 
     def __init__(
         self,
@@ -164,9 +184,12 @@ class WorkerService:
         check: Callable[[str | None], str | None],
         audit: AuditLog,
         nodes: NodeStore | None = None,
+        roots: StorageRoots | None = None,
     ) -> None:
         self.queue, self._check, self.audit = queue, check, audit
         self.nodes = nodes or MemoryNodeStore()
+        self.roots = roots
+        self._area = functools.lru_cache(maxsize=_JOB_AREAS)(self._load_area)
 
     # Each method takes the request's JSON object and the caller's machine.
 
@@ -255,8 +278,90 @@ class WorkerService:
         self.nodes.report(report)
         return None
 
-    def _call(self, method: Callable[[str, Mapping[str, Any]], object],
-              request: Any, context: Context) -> object:  # fmt: skip
+    # ------------------------------------------------------------------------- files
+
+    def _load_area(self, job_id: str) -> _JobArea:
+        """What a mission job's tasks may read and write, from its payload (kept for the
+        most recent jobs: ``self._area``)."""
+        from georeg.jobs.mission import Mission  # noqa: PLC0415 (pydantic, on first use)
+
+        assert self.roots is not None  # noqa: S101 (checked by _file)
+        try:
+            m = Mission.model_validate_json(self.queue.payload(job_id))
+        except ValueError:
+            raise _RefusedError(
+                grpc.StatusCode.FAILED_PRECONDITION, "denied", f"job {job_id} has no files"
+            ) from None
+        inputs = [normalize(i) for i in m.inputs()]
+        named = [src for i in inputs if i.lower().endswith(".vrt")
+                 for src in transfer.vrt_closure(self.roots, i)]  # fmt: skip
+        return _JobArea.of(f"{normalize(m.output)}/{job_id}", [*inputs, *named])
+
+    def _file(
+        self, machine: str, r: Mapping[str, Any], *, write: bool = False
+    ) -> tuple[StorageRoots, str, _JobArea]:
+        """The roots, the stored path asked for and what the job may touch, if
+        ``machine``'s worker holds a task of the job and the job may read (or ``write``)
+        the path."""
+        if self.roots is None:
+            raise _RefusedError(
+                grpc.StatusCode.FAILED_PRECONDITION, "denied", "this coordinator serves no files"
+            )
+        job_id = self._held(machine, r["lease"]).job_id
+        area = self._area(job_id)
+        stored = normalize(str(r["path"]))
+        if not (area.writable(stored) if write else area.readable(stored)):
+            raise _RefusedError(grpc.StatusCode.PERMISSION_DENIED, "denied",
+                                f"{stored} is not job {job_id}'s to "
+                                f"{'write' if write else 'read'}")  # fmt: skip
+        return self.roots, stored, area
+
+    def stat(self, machine: str, r: Mapping[str, Any]) -> object:
+        roots, stored, _ = self._file(machine, r)
+        info = transfer.stat(roots, stored)
+        return None if info is None else info.to_json()
+
+    def list_files(self, machine: str, r: Mapping[str, Any]) -> object:
+        roots, stored, area = self._file(machine, r)
+        if not under(stored, area.folder):
+            raise _RefusedError(grpc.StatusCode.PERMISSION_DENIED, "denied",
+                                f"{stored}: a task lists its job's folder only")  # fmt: skip
+        return [i.to_json() for i in transfer.listing(roots, stored)]
+
+    def siblings(self, machine: str, r: Mapping[str, Any]) -> object:
+        roots, stored, area = self._file(machine, r)
+        return [i.to_json() for i in transfer.siblings(roots, stored) if area.readable(i.path)]
+
+    def remove(self, machine: str, r: Mapping[str, Any]) -> object:
+        roots, stored, area = self._file(machine, r, write=True)
+        transfer.remove(roots, stored, keep=area.folder)
+        return None
+
+    def _read(self, request: Any, context: Context) -> Iterator[bytes]:
+        """A file's bytes, in chunks."""
+        machine = self._machine(context)
+        with self._errors(context, "read"):
+            if not isinstance(request, dict):
+                raise _MalformedError("a request is a JSON object")
+            roots, stored, _ = self._file(machine, request)
+            yield from transfer.read(roots, stored)
+
+    def _write(self, chunks: Iterator[bytes], context: Context) -> object:
+        """A file written whole from the chunks sent; its facts as written."""
+        machine = self._machine(context)
+        with self._errors(context, "write"):
+            raw = dict(context.invocation_metadata()).get(_FILE)
+            header = _decode(raw) if isinstance(raw, bytes) else None
+            if not isinstance(header, dict):
+                raise _MalformedError(f"an upload names its file in the {_FILE} header")
+            roots, stored, _ = self._file(machine, header, write=True)
+            return {"r": transfer.write(roots, stored, chunks).to_json()}
+        raise AssertionError("unreachable")  # _errors aborts
+
+    # ---------------------------------------------------------------------- dispatch
+
+    def _machine(self, context: Context) -> str:
+        """The machine whose worker token the call carries, or the call is refused."""
         metadata = dict(context.invocation_metadata())
         scheme, _, secret = str(metadata.get("authorization", "")).partition(" ")
         machine = self._check(secret.strip() if scheme.lower() == "bearer" else None)
@@ -267,10 +372,23 @@ class WorkerService:
                 "denied",
                 "no valid worker token: an administrator issues one for this machine",
             )
-        try:
+        return machine
+
+    def _call(self, method: Callable[[str, Mapping[str, Any]], object],
+              request: Any, context: Context) -> object:  # fmt: skip
+        machine = self._machine(context)
+        with self._errors(context, method.__name__):
             if not isinstance(request, dict):
                 raise _MalformedError("a request is a JSON object")
             return {"r": method(machine, request)}
+        raise AssertionError("unreachable")  # _errors aborts
+
+    @contextlib.contextmanager
+    def _errors(self, context: Context, call: str) -> Iterator[None]:
+        """Refusals and the queue's errors as the call's status, for the client to raise
+        the same."""
+        try:
+            yield
         except _RefusedError as exc:
             _abort(context, exc.code, exc.kind, str(exc))
         except _MalformedError as exc:
@@ -282,7 +400,7 @@ class WorkerService:
             if isinstance(exc, (KeyError, TypeError)):  # a field missing or of a wrong type
                 _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "malformed",
                        f"a malformed request: {type(exc).__name__}: {exc}")  # fmt: skip
-            log.exception("worker call %s failed", method.__name__)
+            log.exception("worker call %s failed", call)
             _abort(
                 context,
                 grpc.StatusCode.INTERNAL,
@@ -296,6 +414,8 @@ class WorkerService:
             "Fail": self.fail, "Ask": self.ask, "Answers": self.answers,
             "Payload": self.payload, "Status": self.status, "Log": self.log,
             "Record": self.record, "Anchor": self.anchor, "Report": self.report,
+            "Stat": self.stat, "List": self.list_files, "Siblings": self.siblings,
+            "Remove": self.remove,
         }  # fmt: skip
 
         def bind(m: Callable[[str, Mapping[str, Any]], object]) -> grpc.RpcMethodHandler[Any, Any]:
@@ -305,9 +425,14 @@ class WorkerService:
                 response_serializer=_encode,
             )
 
-        return grpc.method_handlers_generic_handler(
-            SERVICE, {name: bind(m) for name, m in methods.items()}
+        handlers = {name: bind(m) for name, m in methods.items()}
+        handlers["Read"] = grpc.unary_stream_rpc_method_handler(
+            self._read, request_deserializer=_decode, response_serializer=bytes
         )
+        handlers["Write"] = grpc.stream_unary_rpc_method_handler(
+            self._write, request_deserializer=bytes, response_serializer=_encode
+        )
+        return grpc.method_handlers_generic_handler(SERVICE, handlers)
 
 
 def _not_theirs(machine: str, worker: str) -> _RefusedError:
@@ -315,10 +440,32 @@ def _not_theirs(machine: str, worker: str) -> _RefusedError:
                          f"worker {worker!r} is not machine {machine!r}'s")  # fmt: skip
 
 
+@dataclass(frozen=True)
+class _JobArea:
+    """What a mission job's tasks may touch: its own ``folder``; and read its input
+    ``files`` (with the files its VRTs name) and the files in their ``folders`` (a sidecar,
+    metadata, a licence)."""
+
+    folder: str
+    files: frozenset[str]
+    folders: frozenset[tuple[str, str]]
+
+    @classmethod
+    def of(cls, folder: str, inputs: Iterable[str]) -> _JobArea:
+        files = frozenset(inputs)
+        return cls(folder, files, frozenset(parent(f) for f in files))
+
+    def readable(self, stored: str) -> bool:
+        return under(stored, self.folder) or stored in self.files or parent(stored) in self.folders
+
+    def writable(self, stored: str) -> bool:
+        return under(stored, self.folder) and stored != self.folder
+
+
 def _owns(machine: str, worker: str) -> bool:
     """Whether ``worker`` is ``machine``'s: named after it, or ``<machine>/<resource>``."""
-    name, sep, rest = worker.partition("/")
-    return name == machine and (not sep or (bool(rest) and "/" not in rest))
+    _, sep, rest = worker.partition("/")
+    return machine_of(worker) == machine and (not sep or (bool(rest) and "/" not in rest))
 
 
 def _abort(context: Context, code: grpc.StatusCode, kind: str, message: str) -> NoReturn:
@@ -396,36 +543,75 @@ def _loopback(host: str) -> bool:
     return host == "localhost" or ((a := address_of(host)) is not None and a.is_loopback)
 
 
+class _Endpoint:
+    """One coordinator's channel and the calls on it."""
+
+    def __init__(self, url: str, ca: bytes | None) -> None:
+        target, tls = _target(url)
+        self.url = url
+        if tls:
+            creds = grpc.ssl_channel_credentials(root_certificates=ca or system_cas())
+            self.channel = grpc.secure_channel(target, creds, options=_OPTIONS)
+        else:
+            self.channel = grpc.insecure_channel(target, options=_OPTIONS)
+        self.stubs = {m: self.channel.unary_unary(f"/{SERVICE}/{m}", request_serializer=_encode,
+                                                  response_deserializer=_decode)
+                      for m in _METHODS}  # fmt: skip
+        self.read = self.channel.unary_stream(f"/{SERVICE}/Read", request_serializer=_encode,
+                                              response_deserializer=bytes)  # fmt: skip
+        self.write = self.channel.stream_unary(f"/{SERVICE}/Write", request_serializer=bytes,
+                                               response_deserializer=_decode)  # fmt: skip
+
+
 class RemoteQueue:
     """A :class:`~georeg.jobs.orchestrator.WorkerQueue` on the coordinator at ``url``,
     reached with the worker ``token``; ``ca`` is the PEM of the site's CA when this
     machine's trust store (:func:`system_cas`) does not hold it.
 
+    ``url`` may name several coordinators of one site (a standby, Phase 5): a call that
+    cannot reach one goes to the next, and the worker stays there. Their queue is the same
+    database, so a task's lease holds whichever one renews it. A call that ran out of time
+    is not sent again (it may have been carried out), but the next call goes to the next
+    coordinator. A coordinator that goes between taking a call and answering it makes the
+    worker send it again on the next: a second claim leaves the first task to its lease's
+    end, and a second report or write of the same thing changes nothing.
+
     The client remembers the tasks it holds, so that a handler's reads of its job (the
     payload, answers, status) and its log lines are sent with the lease that allows them."""
 
-    def __init__(self, url: str, token: str, *, ca: bytes | None = None) -> None:
-        target, tls = _target(url)
-        if tls:
-            creds = grpc.ssl_channel_credentials(root_certificates=ca or system_cas())
-            self._channel = grpc.secure_channel(target, creds, options=_OPTIONS)
-        else:
-            self._channel = grpc.insecure_channel(target, options=_OPTIONS)
+    def __init__(self, url: str | Sequence[str], token: str, *, ca: bytes | None = None) -> None:
+        urls = [url] if isinstance(url, str) else list(url)
+        if not urls:
+            raise ValueError("name at least one coordinator")
+        self._endpoints = [_Endpoint(u, ca) for u in urls]
+        self._at = 0  # the coordinator the calls go to
         self._auth = (("authorization", f"Bearer {token}"),)
-        self._stubs = {m: self._channel.unary_unary(f"/{SERVICE}/{m}", request_serializer=_encode,
-                                                    response_deserializer=_decode)
-                       for m in _METHODS}  # fmt: skip
         self._held: dict[str, Lease] = {}
         self._lock = threading.Lock()
 
     def close(self) -> None:
-        self._channel.close()
+        for e in self._endpoints:
+            e.channel.close()
+
+    def _on_any[T](self, call: Callable[[_Endpoint], T]) -> T:
+        """``call`` on the coordinator in use; on the next while one cannot be reached."""
+        n, at = len(self._endpoints), self._at
+        for i in range(at, at + n):
+            endpoint = self._endpoints[i % n]
+            self._at = i % n
+            try:
+                return call(endpoint)
+            except grpc.RpcError as exc:
+                if exc.code() is grpc.StatusCode.DEADLINE_EXCEEDED:  # silent: move on next time
+                    self._at = (i + 1) % n
+                if i == at + n - 1 or exc.code() is not grpc.StatusCode.UNAVAILABLE:
+                    raise _error(exc) from None
+                log.warning("coordinator %s cannot be reached; trying the next", endpoint.url)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def _call(self, method: str, request: Mapping[str, Any]) -> Any:
-        try:
-            reply = self._stubs[method](request, timeout=CALL_TIMEOUT_S, metadata=self._auth)
-        except grpc.RpcError as exc:
-            raise _error(exc) from None
+        reply = self._on_any(lambda e: e.stubs[method](request, timeout=CALL_TIMEOUT_S,
+                                                        metadata=self._auth))  # fmt: skip
         if not isinstance(reply, dict) or "r" not in reply:
             raise RemoteError(f"the coordinator answered {method} with no result")
         return reply["r"]
@@ -503,6 +689,50 @@ class RemoteQueue:
         """The coordinator's log head, noted there for ``image`` of a job of a held task."""
         head = self._call("Anchor", {"lease": self._for_job(job_id), "image": image})
         return head if isinstance(head, str) else None
+
+    # The files of a held task's job, for a machine with no shared storage
+    # (:class:`georeg.jobs.cache.FileSource`).
+
+    def stat(self, job_id: str, path: str) -> FileInfo | None:
+        got = self._call("Stat", {"lease": self._for_job(job_id), "path": path})
+        return None if got is None else FileInfo.from_json(got)
+
+    def listing(self, job_id: str, folder: str) -> list[FileInfo]:
+        got = self._call("List", {"lease": self._for_job(job_id), "path": folder})
+        return [FileInfo.from_json(i) for i in got]
+
+    def siblings(self, job_id: str, path: str) -> list[FileInfo]:
+        got = self._call("Siblings", {"lease": self._for_job(job_id), "path": path})
+        return [FileInfo.from_json(i) for i in got]
+
+    def remove(self, job_id: str, path: str) -> None:
+        self._call("Remove", {"lease": self._for_job(job_id), "path": path})
+
+    def fetch(self, job_id: str, path: str, dest: Path) -> None:
+        """Write the file ``path`` to ``dest`` (no time limit: a file may be large; a
+        coordinator gone is found by the connection's keepalive)."""
+        request = {"lease": self._for_job(job_id), "path": path}
+
+        def read(e: _Endpoint) -> None:
+            with dest.open("wb") as f:  # from the start on each coordinator
+                for chunk in e.read(request, metadata=self._auth):
+                    f.write(chunk)
+
+        self._on_any(read)
+
+    def upload(self, job_id: str, path: str, src: Path) -> FileInfo:
+        """Write ``src`` to the file ``path`` at the coordinator, whole; its facts there."""
+        header = _encode({"lease": self._for_job(job_id), "path": path})
+
+        def chunks() -> Iterator[bytes]:
+            with src.open("rb") as f:
+                while chunk := f.read(transfer.CHUNK):
+                    yield chunk
+
+        reply = self._on_any(lambda e: e.write(chunks(), metadata=(*self._auth, (_FILE, header))))
+        if not isinstance(reply, dict) or "r" not in reply:
+            raise RemoteError("the coordinator answered Write with no result")
+        return FileInfo.from_json(reply["r"])
 
 
 class RemoteAuditLog(AuditLog):

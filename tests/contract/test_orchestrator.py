@@ -35,7 +35,7 @@ from georeg.jobs import (
     UnknownJobError,
     Worker,
 )
-from georeg.jobs.model import IMAGE_ENDED, MAX_PAYLOAD_BYTES
+from georeg.jobs.model import IMAGE_ENDED, MAX_PAYLOAD_BYTES, machine_of
 from georeg.jobs.postgres import PostgresOrchestrator
 from georeg.jobs.remote import RemoteQueue, WorkerService, serve_workers
 
@@ -96,7 +96,7 @@ class _RemoteWorkers:
 
     def __init__(self, queue: MemoryOrchestrator) -> None:
         self._queue = queue
-        service = WorkerService(queue, lambda token: token, NullAuditLog())
+        service = WorkerService(queue, machine_of, NullAuditLog())  # the token: a worker
         self._server, port = serve_workers(service, "127.0.0.1:0", threads=8)
         self._url = f"http://127.0.0.1:{port}"
         self._clients: dict[str, RemoteQueue] = {}
@@ -322,6 +322,125 @@ def test_jobs_run_in_submission_order(q: Orchestrator) -> None:
     q.complete(first)
     gpu = take(q, "g1", GPU)
     assert gpu.job_id == a
+
+
+def test_an_images_tasks_keep_to_the_machine_that_started_it(q: Orchestrator) -> None:
+    """Phase 5: an image's tile batches prefer the machine that took its first, a machine
+    starts an image no one has before helping another's, and job order still comes first."""
+    first = q.submit(job(image("x", ("match", CPU, 3)), image("y", ("match", CPU, 3))))
+    later = q.submit(job(image("z", ("match", CPU, 1)), owner="ben"))
+
+    def image_of(worker: str) -> str:
+        return take(q, worker, CPU).image
+
+    assert image_of("a/cpu") == "x"
+    assert image_of("b/cpu") == "y"  # not x's: y is fresh
+    assert image_of("a/cpu") == "x"
+    assert image_of("b/cpu") == "y"
+    assert image_of("b/cpu") == "y"
+    assert image_of("b/cpu") == "x"  # y has no task left: helps with x, before the later job
+    z = take(q, "c/cpu", CPU)
+    assert (z.job_id, z.image) == (later, "z")
+    assert q.claim("c/cpu", CPU) is None
+    assert {i.name: i.state for i in q.status(first).images} == {
+        "x": ImageState.RUNNING,
+        "y": ImageState.RUNNING,
+    }
+
+
+def test_a_lost_or_rerun_machines_images_are_anyones_again(q: Orchestrator, clock: Clock) -> None:
+    j = q.submit(job(image("x", ("match", CPU, 2)), image("y", ("match", CPU, 2))))
+    take(q, "a/cpu", CPU)  # a starts x, then is lost
+    clock.now += LEASE_S + 1
+    assert take(q, "b/cpu", CPU).image == "x"  # x is fresh again: first in order
+    assert take(q, "b/cpu", CPU).image == "x"
+    q.stop(j)
+    q.rerun(j)
+    assert take(q, "c/cpu", CPU).image == "x"  # a re-run starts fresh
+    assert take(q, "d/cpu", CPU).image == "y"
+
+
+def _spares(make: Factory, clock: Clock, *, spare: bool = True) -> tuple[Orchestrator, list[Lease]]:
+    """A queue with one image of 4 tile batches that may run twice, all taken by machine a,
+    two finished in 1 and 2 s (median 1.5 s); 5 s on, the other two are due a copy."""
+    q = make(lease_s=LEASE_S, clock=clock, spare_min_s=0.0)
+    q.submit(JobSpec("ana", (ImageSpec("x", (StageSpec("match", CPU, 4, spare=spare),)),)))
+    leases = [take(q, "a/cpu", CPU) for _ in range(4)]
+    for lease in leases[:2]:
+        clock.now += 1
+        q.complete(lease)
+    clock.now += 3  # the others have run 5 s: over 3 times the median
+    return q, leases[2:]
+
+
+def test_a_straggler_is_run_again_on_another_machine_and_the_first_copy_wins(
+    make: Factory, clock: Clock
+) -> None:
+    q, (slow, slower) = _spares(make, clock)
+    assert q.claim("a/cpu", CPU) is None  # not on its own machine
+    copy = take(q, "b/cpu", CPU)
+    assert (copy.task_id, copy.worker, copy.attempt) == (slow.task_id, "b/cpu", slow.attempt)
+    copy2 = take(q, "b/cpu", CPU)
+    assert copy2.task_id == slower.task_id
+    assert q.claim("c/cpu", CPU) is None  # one copy a task
+    assert q.check(copy).worker == "b/cpu"
+    copy = q.renew(copy, 0.5)
+    q.complete(copy)  # the copy wins ...
+    with pytest.raises(LeaseLostError):
+        q.complete(slow)  # ... and the first is told
+    q.complete(slower)  # the first wins ...
+    with pytest.raises(LeaseLostError):
+        q.renew(copy2)  # ... and the copy is told
+    (job_status,) = q.jobs()
+    assert job_status.images[0].state is ImageState.SUCCEEDED
+    assert any("match task 3 also run on b/cpu" in e for e in job_status.events)
+
+
+def test_a_copy_goes_on_when_the_first_is_lost_or_fails(make: Factory, clock: Clock) -> None:
+    q, (slow, slower) = _spares(make, clock)
+    copy, copy2 = take(q, "b/cpu", CPU), take(q, "b/cpu", CPU)
+    q.fail(slower, "out of memory")  # a failed first copy: the second goes on, no try lost
+    clock.now += LEASE_S - 4  # a's lease on the other runs out; b's does not
+    q.expire()
+    with pytest.raises(LeaseLostError):
+        q.complete(slow)
+    q.complete(copy)
+    q.complete(copy2)
+    (job_status,) = q.jobs()
+    assert job_status.images[0].state is ImageState.SUCCEEDED
+    assert sum("goes on on b/cpu" in e for e in job_status.events) == 2
+
+
+def test_a_copy_that_fails_or_asks_is_dropped(make: Factory, clock: Clock) -> None:
+    q, (slow, slower) = _spares(make, clock)
+    copy, copy2 = take(q, "b/cpu", CPU), take(q, "b/cpu", CPU)
+    q.renew(slow, 0.25, "matching")
+    q.renew(copy, 0.75, "the copy's word")  # progress counts; the first copy speaks
+    q.fail(copy, "bad bands", retry=False)  # not a try of the task, nor its end
+    with pytest.raises(LeaseLostError):
+        q.ask(copy2, Ask("bands", "Which bands?"))
+    (img,) = q.jobs()[0].images
+    assert (img.state, img.message) == (ImageState.RUNNING, "matching")
+    assert img.progress == pytest.approx((2 + 0.75) / 4)
+    q.complete(slow)
+    q.complete(slower)
+    (job_status,) = q.jobs()
+    assert job_status.images[0].state is ImageState.SUCCEEDED
+
+
+def test_progress_does_not_go_back_when_a_copy_goes_on(make: Factory, clock: Clock) -> None:
+    q, (slow, _) = _spares(make, clock)
+    copy = take(q, "b/cpu", CPU)
+    q.renew(slow, 0.5)
+    q.fail(slow, "out of memory")
+    q.renew(copy, 0.25)
+    (img,) = q.jobs()[0].images
+    assert img.progress == pytest.approx((2 + 0.5) / 4)
+
+
+def test_only_spare_stages_are_run_twice(make: Factory, clock: Clock) -> None:
+    q, _ = _spares(make, clock, spare=False)
+    assert q.claim("b/cpu", CPU) is None
 
 
 def test_only_max_admitted_jobs_run(make: Factory, clock: Clock) -> None:
