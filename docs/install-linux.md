@@ -48,7 +48,7 @@ administrator's password first). Role `both` is a coordinator that also processe
 ## What it does
 
 1. Copies the secrets it was given into a new folder beside `/etc/georeg/secrets`
-   (readable by the containers' user only), keeping the ones it was not given, and makes
+   (root's, readable by group 0, which the containers run in), keeping the ones it was not given, and makes
    the coordinator's map-service key once.
 2. Runs the install checks (`georeg check`) in the service's own image, with the same
    mounts, GPUs and arguments the service will have.

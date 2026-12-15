@@ -54,8 +54,14 @@ ROOT_NAME: Final = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 #: A host name users reach the site by.
 _HOST_NAME: Final = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 _PEM_CERT: Final = b"-----BEGIN CERTIFICATE-----"
-#: The container user the images run as (packaging/container/Containerfile: USER 1001:0).
-CONTAINER_UID: Final = 1001
+# The images run as USER 1001:0 (packaging/container/Containerfile), and Podman here maps
+# no user namespace, so the containers read what is the host's group 0 (root's, with no
+# members on a normal host). Host UID 1001 may be a person's login: nothing is given to it.
+#: The secrets: root's, readable by group 0 (the containers).
+SECRET_MODE: Final = 0o440
+SECRETS_MODE: Final = 0o550
+#: What the containers write (a worker's cache; the secrets while admin-password runs).
+SHARED_MODE: Final = 0o770
 
 COORDINATOR: Final = "georeg-coordinator"
 WORKER: Final = "georeg-worker"
@@ -430,10 +436,8 @@ def _stage(options: Options, layout: Layout, staging: Path) -> None:
         if options.ca_source is not None:
             (staging / SITE_CA).write_bytes(_pem(options.ca_source))
     for path in staging.iterdir():
-        os.chmod(path, 0o400)
-        _chown(path)
-    os.chmod(staging, 0o500)
-    _chown(staging)
+        os.chmod(path, SECRET_MODE)
+    os.chmod(staging, SECRETS_MODE)
 
 
 def _remove(folder: Path) -> None:
@@ -490,10 +494,11 @@ def _pem(path: Path) -> bytes:
     return pem
 
 
-def _chown(path: Path) -> None:
-    """The container's user owns the secrets it reads (as root only: a test cannot)."""
+def _root_owned(path: Path) -> None:
+    """``path``, made by a container (user 1001), given to root (as root only: a test
+    cannot), keeping group 0."""
     if os.geteuid() == 0:
-        os.chown(path, CONTAINER_UID, 0)
+        os.chown(path, 0, 0)
 
 
 def put_in_place(staging: Path, layout: Layout) -> None:
@@ -531,7 +536,7 @@ def setup(options: Options, layout: Layout, *, checks: str = "stop", run: Run = 
             _admin_password(options, staging, run)
         if options.cache_gb is not None:  # the checks mount it too
             layout.cache.mkdir(parents=True, exist_ok=True)
-            _chown(layout.cache)
+            os.chmod(layout.cache, SHARED_MODE)
         checked = service(options, staging, layout, gpu)
         out(f"checking {checked.name} in {checked.image} ...")
         failed = run(checked.check_argv()) != 0
@@ -565,16 +570,16 @@ def setup(options: Options, layout: Layout, *, checks: str = "stop", run: Run = 
 def _admin_password(options: Options, staging: Path, run: Run) -> None:
     """The local administrator's password, asked by ``georeg admin-password`` in the
     coordinator's image, its hash written with the staged secrets."""
-    os.chmod(staging, 0o700)  # the container's user writes it there
+    os.chmod(staging, SHARED_MODE)  # the container writes it there, as group 0
     argv = ["podman", "run", "--rm", "-it", "--network", "none", "--volume",
             f"{staging}:{IN_SECRETS}:Z", "--entrypoint", "georeg",
             options.image(COORDINATOR), "admin-password", str(IN_SECRETS / ADMIN_HASH)]  # fmt: skip
     code = run(argv)
-    os.chmod(staging, 0o500)
+    os.chmod(staging, SECRETS_MODE)
     if code != 0 or not (staging / ADMIN_HASH).exists():
         raise RuntimeError("georeg admin-password failed (above); nothing was changed")
-    os.chmod(staging / ADMIN_HASH, 0o400)
-    _chown(staging / ADMIN_HASH)
+    _root_owned(staging / ADMIN_HASH)
+    os.chmod(staging / ADMIN_HASH, SECRET_MODE)
 
 
 # ------------------------------------------------------------------ the questions

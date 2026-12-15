@@ -189,8 +189,11 @@ def test_a_worker_through_nginx(given: Path, layout: Layout) -> None:
     # the secrets: copied, as the services read them, and only they
     assert sorted(p.name for p in layout.secrets.iterdir()) == ["ca.pem", "worker-token"]
     assert (layout.secrets / "worker-token").read_text() == "tok-0123456789abcdef\n"
-    assert oct(layout.secrets.stat().st_mode & 0o777) == "0o500"
-    assert oct((layout.secrets / "ca.pem").stat().st_mode & 0o777) == "0o400"
+    # root's, readable by group 0 (the containers' group), nothing given to host UID 1001
+    assert oct(layout.secrets.stat().st_mode & 0o777) == "0o550"
+    assert oct((layout.secrets / "ca.pem").stat().st_mode & 0o777) == "0o440"
+    owners = {p.stat().st_uid for p in [layout.secrets, *layout.secrets.iterdir()]}
+    assert 1001 not in owners
     assert "checks passed" in layout.check_report.read_text()
     assert not list(layout.etc.glob(".secrets-*"))
 
