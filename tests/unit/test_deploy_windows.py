@@ -518,8 +518,8 @@ def test_no_defender_is_a_warning(
 def test_av_exclusions_is_1_or_0() -> None:
     from georeg import cli  # noqa: PLC0415
 
+    argv = ["setup-windows", "--home", "h", "--data", "d", "--av-exclusions", "none"]
     with pytest.raises(ValueError, match="AVEXCLUSIONS is 1"):
-        argv = ["setup-windows", "--home", "h", "--data", "d", "--av-exclusions", "none"]
         cli.cmd_setup_windows(build_parser().parse_args(argv))
 
 
