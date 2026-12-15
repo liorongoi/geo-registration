@@ -1,6 +1,6 @@
 # 11. Workers without shared storage fetch their files from the coordinator
 
-Date: 2026-12-15 · Status: proposed
+Date: 2026-12-15 · Status: accepted
 
 ## Context
 

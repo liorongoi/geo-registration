@@ -1,6 +1,6 @@
 # 16. Helm chart: coordinators, workers and their database on Kubernetes and OpenShift
 
-Date: 2026-12-15 · Status: proposed
+Date: 2026-12-15 · Status: accepted
 
 ## Context
 
@@ -63,7 +63,7 @@ are ADR 0015's.
 - The chart has not run on a cluster here: install, upgrade, rollback and `helm test` on
   OpenShift Local are among the gate items only Lior's hardware can prove.
 
-## Open questions for Lior
+## Questions for Lior, settled
 
 - Should worker pods get their tokens some other way (one token per pool, or mutual TLS,
   plan question 3), so scaling needs no token issued per pod name? Today every worker pod
@@ -73,3 +73,5 @@ are ADR 0015's.
   address but its own and the proxy's, `/health` included. Letting `/health` through from
   any address (it says only `ok` and the role) would allow plain HTTP probes: a change to
   the app, so left for Lior.
+
+Settled (Lior, 15 Dec, "keep all"): one token per worker pod, as built; `/health` stays behind the same address check as the rest of the API, with the probes run inside the pod.

@@ -1,6 +1,6 @@
 # 12. GPU prefetch, one worker per GPU, and memory back-pressure
 
-Date: 2026-12-15 · Status: proposed
+Date: 2026-12-15 · Status: accepted
 
 ## Context
 
@@ -60,3 +60,5 @@ one-thread executor. A machine ran one GPU worker whatever its GPU count, on the
   and the GPU are checked there (Windows enforces the budget with a Job Object instead).
 - An Apple GPU (MPS) worker is not held by GPU memory: PyTorch's MPS figures are the
   driver's allocation, not the device's use.
+
+Settled (Lior, 15 Dec, "keep all"): new tasks wait while the machine has under 10% of its RAM free, or the process or GPU is over 90% in use.
