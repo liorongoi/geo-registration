@@ -131,6 +131,11 @@ workers:
   # Empty: https://<host> (or https://<route.grpcHost>). Give one when the proxy is on
   # another port, as https://georeg.site.example:8443.
   coordinatorUrl: ""
+  # Each worker pod first runs the install checks (georeg check, SRS NFR-OPS-012) in an
+  # init container: the coordinator's address and the pod's token, the GPU's driver, the
+  # roots. A failed check keeps the pod from starting; `oc logs <pod> -c check` names
+  # what to fix.
+  checkAtStart: true
   gpu:
     enabled: true
     replicas: 1

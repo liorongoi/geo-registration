@@ -93,7 +93,7 @@ def test_every_pod_meets_openshifts_restricted_policy(site: str) -> None:
         assert not {"runAsUser", "runAsGroup", "fsGroup"} & set(pod["securityContext"])
         assert not pod.get("hostNetwork")
         assert not pod.get("hostPID")
-        for c in pod["containers"]:
+        for c in pod["containers"] + pod.get("initContainers", []):
             sc = c["securityContext"]
             assert sc["allowPrivilegeEscalation"] is False
             assert sc["capabilities"] == {"drop": ["ALL"]}
@@ -147,6 +147,27 @@ def test_an_nginx_site_sends_users_and_workers_through_its_ingress() -> None:
     worker = container(docs, "StatefulSet", "georeg-worker-gpu")
     assert worker["resources"]["limits"]["nvidia.com/gpu"] == 2
     assert worker["image"] == "registry.site.example:5000/georeg/georeg-worker:0.0.1"
+
+
+@pytest.mark.parametrize("site", SITES)
+def test_each_worker_pod_runs_the_install_checks_first(site: str) -> None:
+    docs = render(site)
+    pools = [d["metadata"]["name"] for d in docs
+             if d["kind"] == "StatefulSet" and "-worker-" in d["metadata"]["name"]]  # fmt: skip
+    assert pools
+    for pool in pools:
+        spec = pod(docs, "StatefulSet", pool)
+        (check,) = spec["initContainers"]
+        worker = spec["containers"][0]
+        assert check["command"] == ["georeg", "check", "worker"]
+        assert check["args"] == worker["args"]  # what the worker will use, checked
+        assert check["volumeMounts"] == worker["volumeMounts"]
+        assert check["resources"] == worker["resources"]  # the GPU too, to find its driver
+        assert check["image"] == worker["image"]
+        assert {"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}} in (
+            check["env"])  # fmt: skip
+    off = render(site, "workers.checkAtStart=false")
+    assert "initContainers" not in pod(off, "StatefulSet", pools[0])
 
 
 def test_an_openshift_site_without_nginx_uses_routes_and_the_coordinators_own_tls() -> None:
