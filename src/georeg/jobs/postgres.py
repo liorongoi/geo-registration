@@ -55,6 +55,7 @@ from georeg.jobs.model import (
     machine_of,
 )
 from georeg.jobs.orchestrator import JobStateError, LeaseLostError, UnknownJobError
+from georeg.textfile import first_line
 
 #: Lower-case SQL names; PostgreSQL keeps names starting pg_ for itself.
 _SCHEMA_NAME: Final = re.compile(r"(?!pg_)[a-z_][a-z0-9_]{0,62}")
@@ -1098,12 +1099,9 @@ def quoted_schema(schema: str) -> str:
 def read_password(path: Path) -> str:
     """The database password kept in ``path`` (its first line; UTF-8, with or without a
     byte-order mark, or UTF-16 as Windows PowerShell 5.1 writes it)."""
-    raw = path.read_bytes()
-    text = (raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff")
-            else raw.decode("utf-8-sig")).splitlines()  # fmt: skip
-    if not text or not text[0].strip():
+    if not (password := first_line(path)):
         raise ValueError(f"{path} holds no password")
-    return text[0].strip()
+    return password
 
 
 def parse_dsn(dsn: str) -> tuple[str, str, int, str]:

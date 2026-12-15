@@ -150,6 +150,32 @@ workers:
     tolerations: []
     affinity: {}
 
+# KEDA (OpenShift's Custom Metrics Autoscaler) scales each worker pool on its queue depth
+# (ADR 0018): the ready and leased tasks of running jobs for that pool's resource, read
+# from Prometheus, down to no pods while there is nothing to do. Needs the metrics, and
+# KEDA in the cluster. Each pod a pool may reach needs its worker token first (NOTES).
+# Turning it on for running pools: KEDA takes over their replicas, which the upgrade first
+# sets back to 1 for up to a polling interval (pods stopped hand their tasks back).
+autoscaling:
+  enabled: false
+  prometheus:
+    # OpenShift's Thanos Querier for user workloads (its tenancy port, scoped to this
+    # namespace).
+    serverAddress: https://thanos-querier.openshift-monitoring.svc.cluster.local:9092
+    # openshift: the chart makes a service account that may read this namespace's
+    # metrics, and a TriggerAuthentication with its token. none: no authentication.
+    # Anything else: the name of a TriggerAuthentication of your own.
+    authentication: openshift
+    # How KEDA presents it: bearer (OpenShift's), basic or tls for a site's own.
+    authModes: bearer
+  pollingSeconds: 30
+  # How long a pool keeps its pods once its queue is empty.
+  cooldownSeconds: 600
+  # tasksPerPod: the queued and running tasks one pod is meant to take (defaults to be
+  # measured on the site's machines).
+  gpu: {minReplicas: 0, maxReplicas: 4, tasksPerPod: 2}
+  cpu: {minReplicas: 0, maxReplicas: 4, tasksPerPod: 4}
+
 # Prometheus metrics from the coordinators (ADR 0017), on their own port.
 metrics:
   enabled: true

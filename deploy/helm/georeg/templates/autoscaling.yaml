@@ -1,0 +1,128 @@
+{{- if .Values.autoscaling.enabled }}
+{{- /* KEDA scales each worker pool on its queue depth (ADR 0018). Every coordinator
+     reports the same counts from the one database, so the query takes the highest
+     report of each series, then adds them. */}}
+{{- if not (include "georeg.serviceMonitor" .) }}
+{{- fail "autoscaling needs metrics.enabled and metrics.serviceMonitor, with the Prometheus operator in the cluster: KEDA scales the workers on the queue depth the cluster's monitoring scrapes" }}
+{{- end }}
+{{- if not (.Capabilities.APIVersions.Has "keda.sh/v1alpha1/ScaledObject") }}
+{{- fail "autoscaling needs KEDA in the cluster (OpenShift's Custom Metrics Autoscaler operator)" }}
+{{- end }}
+{{- $a := .Values.autoscaling }}
+{{- $auth := $a.prometheus.authentication }}
+{{- $authName := ternary (printf "%s-metrics-reader" .Release.Name) $auth (eq $auth "openshift") }}
+{{- range $pool := list "gpu" "cpu" }}
+{{- $w := index $.Values.workers $pool }}
+{{- $s := index $a $pool }}
+{{- if $w.enabled }}
+{{- if or (lt (int $s.maxReplicas) 1) (lt (int $s.maxReplicas) (int $s.minReplicas)) (lt (int $s.minReplicas) 0) }}
+{{- fail (printf "autoscaling.%s: 0 <= minReplicas <= maxReplicas, and maxReplicas >= 1" $pool) }}
+{{- end }}
+{{- if lt (float64 $s.tasksPerPod) 1.0 }}
+{{- fail (printf "autoscaling.%s.tasksPerPod must be 1 or more" $pool) }}
+{{- end }}
+{{- /* gpu-preferred tasks go to GPU workers, or to CPU workers where there are none
+     (Resource.GPU_PREFERRED): the pool that will run them counts them. */}}
+{{- $resources := $pool }}
+{{- if or (eq $pool "gpu") (not $.Values.workers.gpu.enabled) }}
+{{- $resources = printf "%s|gpu-preferred" $pool }}
+{{- end }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ $.Release.Name }}-worker-{{ $pool }}
+  labels:
+    {{- include "georeg.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: worker
+    georeg.io/pool: {{ $pool }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: {{ $.Release.Name }}-worker-{{ $pool }}
+  minReplicaCount: {{ int $s.minReplicas }}
+  maxReplicaCount: {{ int $s.maxReplicas }}
+  pollingInterval: {{ int $a.pollingSeconds }}
+  cooldownPeriod: {{ int $a.cooldownSeconds }}
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: {{ $a.prometheus.serverAddress | quote }}
+        namespace: {{ $.Release.Namespace | quote }}
+        query: {{ printf "sum(max by (state, resource) (georeg_tasks{namespace=%q,job=%q,resource=~%q}))" $.Release.Namespace (printf "%s-coordinator" $.Release.Name) $resources | quote }}
+        threshold: {{ $s.tasksPerPod | toString | quote }}
+        activationThreshold: "0"
+        {{- if ne $auth "none" }}
+        authModes: {{ $a.prometheus.authModes | quote }}
+        {{- end }}
+      {{- if ne $auth "none" }}
+      authenticationRef:
+        name: {{ $authName }}
+      {{- end }}
+{{- end }}
+{{- end }}
+{{- if eq $auth "openshift" }}
+---
+# Reads this namespace's metrics from the Thanos Querier, for KEDA.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $authName }}
+  labels:
+    {{- include "georeg.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Secret
+type: kubernetes.io/service-account-token
+metadata:
+  name: {{ $authName }}-token
+  labels:
+    {{- include "georeg.labels" . | nindent 4 }}
+  annotations:
+    kubernetes.io/service-account.name: {{ $authName }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $authName }}
+  labels:
+    {{- include "georeg.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get]
+  - apiGroups: [metrics.k8s.io]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $authName }}
+  labels:
+    {{- include "georeg.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $authName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $authName }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: {{ $authName }}
+  labels:
+    {{- include "georeg.labels" . | nindent 4 }}
+spec:
+  secretTargetRef:
+    - {parameter: bearerToken, name: {{ $authName }}-token, key: token}
+    # The Thanos Querier's certificate is signed by OpenShift's service CA, which
+    # OpenShift adds to every service-account token Secret.
+    - {parameter: ca, name: {{ $authName }}-token, key: service-ca.crt}
+{{- end }}
+{{- end }}

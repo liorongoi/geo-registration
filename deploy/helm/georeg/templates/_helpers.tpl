@@ -149,3 +149,9 @@ exec:
     - "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=5)"
 timeoutSeconds: 10
 {{- end }}
+
+{{- /* "true" when the cluster's Prometheus operator scrapes the coordinators' metrics
+     (a ServiceMonitor), else "". */}}
+{{- define "georeg.serviceMonitor" -}}
+{{- if and .Values.metrics.enabled .Values.metrics.serviceMonitor (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/ServiceMonitor") }}true{{ end }}
+{{- end }}

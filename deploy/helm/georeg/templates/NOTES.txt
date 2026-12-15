@@ -7,6 +7,6 @@ Check it through the proxy:  helm test {{ .Release.Name }} -n {{ .Release.Namesp
 
 Each worker pod needs a token under its own name in the Secret {{ .Values.workers.tokensSecret }}
 {{- range $pool := list "gpu" "cpu" }}{{ $w := index $.Values.workers $pool }}{{ if $w.enabled }}
-  {{ $pool }}: {{ range $i := until (int $w.replicas) }}{{ $.Release.Name }}-worker-{{ $pool }}-{{ $i }} {{ end }}
+  {{ $pool }}: {{ $n := ternary (index $.Values.autoscaling $pool).maxReplicas $w.replicas $.Values.autoscaling.enabled }}{{ range $i := until (int $n) }}{{ $.Release.Name }}-worker-{{ $pool }}-{{ $i }} {{ end }}
 {{- end }}{{ end }}
 An administrator issues them: POST /admin/worker-tokens {"machine": "<pod name>"}.

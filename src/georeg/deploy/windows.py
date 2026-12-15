@@ -12,8 +12,10 @@ password goes only to Windows. This step does what the MSI cannot:
   :data:`ADMIN_HASH`) the coordinator can sit behind the site's NGINX on another server:
   ``TRUSTEDPROXY`` names that server, the coordinator then listens on the network, and a
   firewall rule lets that server alone reach its port;
-* **worker**: writes the worker service's configuration (``georeg worker``), against the
-  coordinator's database, with the password file copied from the coordinator.
+* **worker**: writes the worker service's configuration (``georeg worker``), either
+  through the site's NGINX (``COORDINATOR``, with the worker token an administrator issued
+  for this machine, and no database login: the way into an OpenShift site, ADR 0018), or
+  against the coordinator's database, with the password file copied from the coordinator.
 
 Each service is a WinSW wrapper the MSI puts at ``<data>\\services\\<id>.exe``, reading the
 ``<id>.xml`` written here beside it. An AD account is also given the right to log on as a
@@ -37,7 +39,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from html import escape  # XML-safe: & < > " ' (writing only; nothing is parsed)
 from pathlib import Path, PureWindowsPath
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from georeg.connectors.vault import load_or_create_key
 from georeg.jobs.postgres import connect_from_dsn, read_password
@@ -55,6 +57,9 @@ DB_NAME: Final = "postgres"
 PG_HOST: Final = "127.0.0.1"
 DEFAULT_PG_PORT: Final = 55433
 DEFAULT_ACCOUNT: Final = r"NT AUTHORITY\NetworkService"
+#: What a PEM certificate file holds.
+_PEM_CERT: Final = b"-----BEGIN CERTIFICATE-----"
+
 #: The Windows firewall rule that lets the named NGINX servers reach the coordinator.
 FIREWALL_RULE: Final = "georeg coordinator (from the site's NGINX)"
 #: A host name users reach the site by.
@@ -122,6 +127,21 @@ class Layout:
         return self.data / "secrets" / "admin.hash"
 
     @property
+    def worker_token(self) -> Path:
+        """A remote worker's token, issued for this machine by an administrator."""
+        return self.data / "secrets" / "worker-token.txt"
+
+    @property
+    def ca_file(self) -> Path:
+        """The site's CA certificate, for a remote worker whose trust store lacks it."""
+        return self.data / "secrets" / "ca.pem"
+
+    @property
+    def cache(self) -> Path:
+        """A remote worker's copies of the inputs, where it cannot see the share."""
+        return self.data / "cache"
+
+    @property
     def services(self) -> Path:
         return self.data / "services"
 
@@ -136,8 +156,10 @@ class Layout:
 
 @dataclass(frozen=True, slots=True)
 class Options:
-    """The installer's choices. ``roots`` are ``NAME=FOLDER`` storage roots; ``dsn``
-    (worker only) names the coordinator's database as ``user@host:port/database``.
+    """The installer's choices. ``roots`` are ``NAME=FOLDER`` storage roots. A worker
+    gives either ``coordinators`` (``https://`` addresses through the site's NGINX, with
+    ``token_source``, an optional ``ca_source`` and, with no roots, ``cache_gb``) or
+    ``dsn``, the coordinator's database as ``user@host:port/database``.
     Coordinator only: ``ad_config``, the Active Directory settings to copy in (sign-in);
     ``public_hosts``, the names users reach the site by; ``proxies``, the addresses or
     networks of the NGINX servers in front of it."""
@@ -155,14 +177,18 @@ class Options:
     ad_config: Path | None = None
     public_hosts: tuple[str, ...] = ()
     proxies: tuple[str, ...] = ()
+    coordinators: tuple[str, ...] = ()
+    #: Remote worker only: where the token file and the site's CA were copied (an
+    #: admin-only place); copied into the closed secrets folder. None: already there.
+    token_source: Path | None = None
+    #: FORGET (CAFILE=none): drop the CA copied before, for the machine's trust store.
+    ca_source: Path | Literal["none"] | None = None
+    cache_gb: float | None = None
 
     def __post_init__(self) -> None:
         if self.role not in {"coordinator", "worker"}:
             raise ValueError(f"role must be coordinator or worker, got {self.role!r}")
-        if self.role == "worker":
-            if not self.dsn:
-                raise ValueError("a worker needs --dsn, the coordinator's database")
-            connect_from_dsn(self.dsn)  # checks its form; connects to nothing
+        self._check_worker()
         names = [r.partition("=")[0] for r in self.roots]
         for r in self.roots:  # the service's own rules (StorageRoots), for Windows folders
             name, sep, folder = r.partition("=")
@@ -183,11 +209,42 @@ class Options:
                 raise ValueError(f"a trusted proxy is an address or a network such as "
                                  f"10.0.0.0/24, got {proxy!r}") from None  # fmt: skip
 
+    def _check_worker(self) -> None:
+        """A worker's way to the queue: the coordinator's database or its address."""
+        if self.role != "worker":
+            if self.coordinators:
+                raise ValueError("COORDINATOR is for a worker")
+        elif bool(self.dsn) == bool(self.coordinators):
+            raise ValueError("a worker needs COORDINATOR (through the site's NGINX) or "
+                             "DSN (the coordinator's database), one of them")  # fmt: skip
+        elif self.dsn:
+            connect_from_dsn(self.dsn)  # checks its form; connects to nothing
+        else:
+            from georeg.jobs.remote import coordinator_target  # noqa: PLC0415 (gRPC)
+
+            for url in self.coordinators:
+                coordinator_target(url)
+        if (self.cache_gb is not None) != bool(self.coordinators and not self.roots):
+            raise ValueError("CACHEGB is for a worker that reaches a COORDINATOR and sees no "
+                             "share (no ROOTS), and such a worker needs it")  # fmt: skip
+        if self.cache_gb is not None and not 2**-10 <= self.cache_gb < 1e6:
+            raise ValueError(f"CACHEGB is a size in GB, 1 MB at least, got {self.cache_gb}")
+
+
+#: The installer's word for "clear the choice the last install made".
+FORGET: Final = "none"
+
+
+def one(text: str) -> str:
+    """One installer value, "" for ``none`` (see :func:`listed`)."""
+    value = text.strip()
+    return "" if value.lower() == FORGET else value
+
 
 def listed(text: str) -> tuple[str, ...]:
     """The installer's ``;``-separated items; ``none`` clears a choice the last install
     made (the MSI keeps a property's last value when it is given none)."""
-    if text.strip(" ;").lower() == "none":
+    if text.strip(" ;").lower() == FORGET:
         return ()
     return tuple(r.strip() for r in text.split(";") if r.strip())
 
@@ -246,18 +303,13 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
         argv = ["serve", "--host", host, "--port", str(options.port),
                 "--workers", "auto", "--secret-key-file", str(layout.secret_key_file)
                 ] + ([] if options.basemap else ["--no-basemap"])  # fmt: skip
-        argv += sign_in
+        argv += [*sign_in, "--dsn", dsn, "--password-file", str(layout.password_file)]
         _firewall(options, run)
         service, depends = COORDINATOR, POSTGRES
     else:
-        if options.password_source:  # into the closed folder, then checked
-            shutil.copyfile(options.password_source, layout.password_file)
-        if not layout.password_file.exists():
-            raise ValueError(f"give the coordinator's {layout.password_file.name} "
-                             "(DBPASSWORDFILE)")  # fmt: skip
-        read_password(layout.password_file)
-        dsn, argv, service, depends = options.dsn, ["worker"], WORKER, None
-    argv += ["--dsn", dsn, "--password-file", str(layout.password_file)]
+        argv = (_remote_worker(layout, options, account, run) if options.coordinators
+                else _database_worker(layout, options))  # fmt: skip
+        service, depends = WORKER, None
     for r in options.roots:
         argv += ["--root", r]
     layout.services.mkdir(exist_ok=True)  # the MSI's, with its WinSW copies
@@ -265,6 +317,53 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
     text = service_xml(layout, service, argv, depends)
     atomic_write(xml, lambda p: p.write_text(text, encoding="utf-8"))
     return [xml]
+
+
+def _database_worker(layout: Layout, options: Options) -> list[str]:
+    """A worker against the coordinator's database, with its password file copied into
+    the closed secrets folder and checked."""
+    if options.password_source:
+        shutil.copyfile(options.password_source, layout.password_file)
+    if not layout.password_file.exists():
+        raise ValueError(f"give the coordinator's {layout.password_file.name} "
+                         "(DBPASSWORDFILE)")  # fmt: skip
+    read_password(layout.password_file)
+    return ["worker", "--dsn", options.dsn, "--password-file", str(layout.password_file)]
+
+
+def _remote_worker(layout: Layout, options: Options, account: str, run: Run) -> list[str]:
+    """A worker through the site's NGINX: its token (and the site's CA) copied into the
+    closed secrets folder and checked, and with no share, a cache of its own."""
+    from georeg.jobs.remote import read_token  # noqa: PLC0415 (gRPC)
+
+    if options.token_source:  # checked, and written again as plain UTF-8
+        token = read_token(options.token_source)
+        atomic_write(layout.worker_token, lambda p: p.write_text(token + "\n", encoding="utf-8"))
+    elif layout.worker_token.exists():  # an earlier install's
+        read_token(layout.worker_token)
+    else:
+        raise ValueError("give the worker token an administrator issued for this machine "
+                         "(WORKERTOKENFILE)")  # fmt: skip
+    if options.ca_source == FORGET:
+        layout.ca_file.unlink(missing_ok=True)
+    elif options.ca_source:
+        pem = options.ca_source.read_bytes()
+        if _PEM_CERT not in pem:
+            raise ValueError(f"{options.ca_source} holds no PEM certificate "
+                             f"({_PEM_CERT.decode()}): give the site's CA as a PEM file "
+                             "(CAFILE)")  # fmt: skip
+        atomic_write(layout.ca_file, lambda p: p.write_bytes(pem))
+    argv = ["worker"]
+    for url in options.coordinators:
+        argv += ["--coordinator", url]
+    argv += ["--token-file", str(layout.worker_token)]
+    if layout.ca_file.exists():
+        argv += ["--ca-file", str(layout.ca_file)]
+    if options.cache_gb is not None:
+        layout.cache.mkdir(exist_ok=True)
+        _restrict(layout.cache, account, run, write=True)
+        argv += ["--cache", str(layout.cache), "--cache-gb", str(options.cache_gb)]
+    return argv
 
 
 def _sign_in(layout: Layout, options: Options) -> list[str]:
