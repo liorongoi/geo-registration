@@ -311,6 +311,73 @@ def _password_arg(sp: argparse.ArgumentParser) -> None:
                          "PGPASSWORD; the Windows services use one)")  # fmt: skip
 
 
+def _migrate_parsers(sub: Any) -> None:
+    """``georeg migrate export|import|verify``: moving a site to another setup
+    (:mod:`georeg.migrate`, NFR-OPS-011)."""
+    mp = sub.add_parser("migrate", help="move a site to another setup: export its database, "
+                        "import it there, verify")  # fmt: skip
+    msub = mp.add_subparsers(dest="step", required=True)
+
+    def database(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--dsn", required=True, metavar="USER@HOST:PORT/DB",
+                        help="the site's database (password from --password-file or "
+                             "PGPASSWORD)")  # fmt: skip
+        _password_arg(sp)
+        sp.add_argument("--schema", default="georeg_jobs", help="the queue's schema")
+
+    def renames(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--rename-root", action="append", default=[], metavar="OLD=NEW",
+                        help="a root the new setup names otherwise; repeatable")  # fmt: skip
+
+    ex = msub.add_parser("export", help="the old setup's tables to a folder (workers "
+                         "drained, the coordinator stopped)")  # fmt: skip
+    database(ex)
+    ex.add_argument("--to", type=Path, required=True, help="a new folder for the export")
+    ex.add_argument("--secret-key-file", type=Path, metavar="PATH",
+                    help="the coordinator's map-service key, carried with the export")  # fmt: skip
+    ex.set_defaults(fn=cmd_migrate)
+    im = msub.add_parser("import", help="an export into the new setup's database, verified")
+    database(im)
+    im.add_argument("--from", dest="source", type=Path, required=True)
+    renames(im)
+    im.add_argument("--replace", action="store_true",
+                    help="replace a site already there (its jobs and audit log go)")  # fmt: skip
+    im.set_defaults(fn=cmd_migrate)
+    ve = msub.add_parser("verify", help="the database against an export, and the audit "
+                         "log's chain")  # fmt: skip
+    database(ve)
+    ve.add_argument("--from", dest="source", type=Path, required=True)
+    renames(ve)
+    ve.set_defaults(fn=cmd_migrate)
+
+
+def cmd_migrate(args: argparse.Namespace) -> int:
+    """Each step prints what it did (JSON); 0 when done, 2 when it stopped (it says why)."""
+    from georeg import migrate  # noqa: PLC0415
+
+    connect = _connect(args)
+    try:
+        if args.step == "export":
+            manifest = migrate.export(connect, args.schema, args.to,
+                                      key_file=args.secret_key_file)  # fmt: skip
+            done: dict[str, Any] = {"exported": str(args.to), **manifest}
+        else:
+            rename = migrate.parse_renames(args.rename_root)
+            if args.step == "import":
+                done = migrate.import_(connect, args.schema, args.source, rename=rename,
+                                       replace=args.replace)  # fmt: skip
+                if (args.source / migrate.KEY_FILE).exists():
+                    done["key"] = (f"copy {args.source / migrate.KEY_FILE} to the new "
+                                   "coordinator's --secret-key-file before it starts")  # fmt: skip
+            else:
+                done = migrate.verify(connect, args.schema, args.source, rename=rename)
+    except migrate.MigrateError as exc:
+        print(f"migrate {args.step}: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(done, indent=1))
+    return 0
+
+
 def _queue_args(sp: argparse.ArgumentParser, *, dsn_help: str, dsn_required: bool) -> None:
     """The options naming the queue and this machine's storage roots."""
     sp.add_argument("--dsn", required=dsn_required, metavar="USER@HOST:PORT/DB", help=dsn_help)
@@ -927,6 +994,7 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
 
     _admin_password_parser(sub)
     _backup_parsers(sub)
+    _migrate_parsers(sub)
 
     sp = sub.add_parser("worker", help="run missions' tasks from the coordinator's queue")
     _queue_args(sp, dsn_required=False,
