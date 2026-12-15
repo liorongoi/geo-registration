@@ -58,10 +58,12 @@ Each package checks, before it finishes, what the service it set up will use:
 
 Each failure says what to do. Where they run:
 
-- **MSI**: at the end of the install. A failed check stops it (the reasons are in the MSI
-  log and in `<data>\logs\install-check.txt`); `CHECKS=warn` installs anyway. They run as
-  SYSTEM, so a share only the service account may read is checked as the computer's
-  account.
+- **MSI**: before it changes anything. A failed check stops the install, which leaves the
+  machine as it was (the reasons are in the MSI log, `msiexec /l*v`); `CHECKS=warn`
+  installs anyway. Once installed, the findings are kept in
+  `<data>\logs\install-check.txt`. They run as SYSTEM, so a share only the service
+  account may read is checked as the computer's account. With several `COORDINATOR`s
+  (standbys), one that does not answer while another does is a warning.
 - **Helm chart**: each worker pod's `check` init container, before the worker starts.
   `oc logs <pod> -c check` shows the findings; `workers.checkAtStart: false` turns it off.
 - **Containers, or by hand**: give `georeg check` the service's own command and arguments:
@@ -73,5 +75,5 @@ Each failure says what to do. Where they run:
   georeg check serve --root inputs=/mnt/inputs --ad-config ad.json
   ```
 
-  It exits 0 when every check passed and 2 when one failed (`--json` for the findings as
-  JSON).
+  It exits 0 when every check passed and 2 when one failed. `georeg check --json worker
+  ...` gives the findings as JSON (`--json` goes before the service's name).

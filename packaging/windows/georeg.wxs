@@ -43,9 +43,10 @@
 
   Before it finishes, the install checks what the service will use (georeg check): a
   worker's COORDINATOR address and token, the GPU's driver, each of the ROOTS and the AD
-  settings. A failed check stops the install, naming what to fix (also in
-  <data>\logs\install-check.txt); CHECKS=warn installs anyway. The checks run as SYSTEM:
-  a share the service account alone may read is checked as this computer's account.
+  settings, before anything changes. A failed check stops the install, naming what to
+  fix in the MSI log; CHECKS=warn installs anyway. Once installed, the findings are in
+  <data>\logs\install-check.txt. The checks run as SYSTEM: a share the service account
+  alone may read is checked as this computer's account.
 
   With no SERVICEACCOUNT the services run as Network Service. The account's password
   goes to Windows only (it is a hidden property: never logged, never written to a file).

@@ -17,9 +17,11 @@ from georeg.deploy.windows import (
     COORDINATOR,
     DEFAULT_ACCOUNT,
     FIREWALL_RULE,
+    FORGET,
     WORKER,
     Layout,
     Options,
+    check_argv,
     listed,
     setup,
 )
@@ -380,26 +382,42 @@ def test_a_closed_data_folder_is_checked_only_at_the_top(layout: Layout) -> None
     assert not any("/reset" in c or "/setowner" in c for c in again.calls)
 
 
-def test_the_service_is_checked_before_it_is_written(layout: Layout) -> None:
-    seen: list[list[str]] = []
+def test_the_install_is_checked_before_anything_changes(layout: Layout) -> None:
     copied = layout.data.parent / "db.txt"
     copied.parent.mkdir(parents=True)
     copied.write_text("s3cret\n")
     options = Options(role="worker", dsn="georeg@coordinator:55433/postgres", account=ACCOUNT,
                       password_source=copied, roots=("work=C:\\work",))  # fmt: skip
-    setup(layout, options, Recorder(), lambda _: None, lambda paths, account: [],
-          check=seen.append)  # fmt: skip
-    assert seen == [["worker", "--dsn", "georeg@coordinator:55433/postgres", "--password-file",
-                     str(layout.password_file), "--root", "work=C:\\work"]]  # fmt: skip
 
     def refuse(argv: list[str]) -> None:
         raise ValueError("the install checks failed")
 
-    (layout.services / "georeg-worker.xml").unlink()
     with pytest.raises(ValueError, match="checks failed"):
-        setup(layout, options, Recorder(), lambda _: None, lambda paths, account: [],
-              check=refuse)  # fmt: skip
-    assert not (layout.services / "georeg-worker.xml").exists()
+        setup(layout, options, Recorder(), _refuse, lambda paths, account: [], check=refuse)
+    assert not layout.data.exists()  # nothing written, nothing granted
+    seen: list[list[str]] = []
+    setup(layout, options, Recorder(), lambda _: None, lambda paths, account: [],
+          check=seen.append)  # fmt: skip
+    assert seen == [["worker", "--root", "work=C:\\work"]]
+
+
+def test_the_checks_read_what_the_install_will_copy_in(layout: Layout) -> None:
+    worker = Options(role="worker", coordinators=("https://g.example.test",),
+                     token_source=Path("t.txt"), ca_source=Path("ca.pem"),
+                     cache_gb=5.0)  # fmt: skip
+    assert check_argv(layout, worker) == [
+        "worker", "--coordinator", "https://g.example.test", "--token-file", "t.txt",
+        "--ca-file", "ca.pem"]  # fmt: skip
+    layout.ca_file.parent.mkdir(parents=True)
+    layout.ca_file.write_text("the last install's")
+    again = replace(worker, token_source=None, ca_source=None)  # an upgrade keeps them
+    assert check_argv(layout, again)[4:] == [str(layout.worker_token), "--ca-file",
+                                             str(layout.ca_file)]  # fmt: skip
+    assert "--ca-file" not in check_argv(layout, replace(again, ca_source=FORGET))
+    coordinator = Options(roots=("work=C:\\work",), ad_config=Path("ad.json"))
+    assert check_argv(layout, coordinator) == [
+        "serve", "--workers", "auto", "--ad-config", "ad.json",
+        "--root", "work=C:\\work"]  # fmt: skip
 
 
 @pytest.mark.parametrize(("checks", "code"), [("", 1), ("warn ", 0)])
@@ -419,9 +437,10 @@ def test_failed_install_checks_stop_the_install_unless_told(
     assert cli.main(["setup-windows", "--home", "h", "--data", str(data),
                      "--checks", checks]) == code  # fmt: skip
     out, err = capsys.readouterr()
-    assert "FAIL  share work" in out
-    assert "FAIL  share work" in (data / "logs" / "install-check.txt").read_text()
+    assert "FAIL  share work" in out  # into the MSI's log
     assert ("CHECKS=warn" in err) is (code == 1)
+    kept = data / "logs" / "install-check.txt"  # once installed
+    assert ("FAIL  share work" in kept.read_text()) if code == 0 else not kept.exists()
     with pytest.raises(ValueError, match="CHECKS is warn"):
         cli.cmd_setup_windows(build_parser().parse_args(
             ["setup-windows", "--home", "h", "--data", "d", "--checks", "skip"]))  # fmt: skip

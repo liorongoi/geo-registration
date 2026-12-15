@@ -260,8 +260,8 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
     written. ``run`` runs a command (``subprocess.run(check=True)`` by default); ``grant``
     gives an account the right to log on as a service (the Windows LSA by default);
     ``foreign`` picks, from the paths given, those owned by anyone but SYSTEM,
-    Administrators and the account (read from Windows by default); ``check`` is given the
-    service's command line before it is written (the install checks), and raises to stop
+    Administrators and the account (read from Windows by default); ``check`` is given
+    :func:`check_argv` before anything is changed (the install checks), and raises to stop
     the install."""
     run = run or _run
     account = local_account(options.account)
@@ -277,6 +277,8 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
             shown = ", ".join(str(p) for p in odd[:5])
             raise ValueError(f"{layout.data} holds files owned by other users ({shown}); "
                              "check and remove them, then install again")  # fmt: skip
+    if check is not None:  # before anything changes: a failed check leaves the machine as it was
+        check(check_argv(layout, options))
     if not account.upper().startswith(_BUILT_IN):
         (grant or grant_service_logon)(account)
     layout.data.mkdir(parents=True, exist_ok=True)
@@ -315,13 +317,33 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
         service, depends = WORKER, None
     for r in options.roots:
         argv += ["--root", r]
-    if check is not None:
-        check(argv)
     layout.services.mkdir(exist_ok=True)  # the MSI's, with its WinSW copies
     xml = layout.services / f"{service}.xml"
     text = service_xml(layout, service, argv, depends)
     atomic_write(xml, lambda p: p.write_text(text, encoding="utf-8"))
     return [xml]
+
+
+def check_argv(layout: Layout, options: Options) -> list[str]:
+    """The service's command line as the install checks (``georeg check``) test it, before
+    this install copies its files in: the token, the CA and the AD settings read from
+    where they were given, or from the last install's copies."""
+    if options.role == "coordinator":
+        argv = ["serve", "--workers", "auto"]
+        ad = options.ad_config or (layout.ad_config if layout.ad_config.exists() else None)
+        argv += [] if ad is None else ["--ad-config", str(ad)]
+    else:
+        argv = ["worker"]
+        for url in options.coordinators:
+            argv += ["--coordinator", url]
+        if options.coordinators:
+            argv += ["--token-file", str(options.token_source or layout.worker_token)]
+            ca = (None if options.ca_source == FORGET else options.ca_source
+                  or (layout.ca_file if layout.ca_file.exists() else None))  # fmt: skip
+            argv += [] if ca is None else ["--ca-file", str(ca)]
+    for r in options.roots:
+        argv += ["--root", r]
+    return argv
 
 
 def _database_worker(layout: Layout, options: Options) -> list[str]:

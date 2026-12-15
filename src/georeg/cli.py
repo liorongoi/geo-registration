@@ -1432,21 +1432,23 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
         raise ValueError(f"CHECKS is warn (install even when a check fails), got {checks!r}")
     layout = Layout(args.home, args.data)
 
+    report: list[str] = []
+
     def check(argv: list[str]) -> None:
         from georeg.install_check import findings, summary  # noqa: PLC0415
 
         found = list(findings(argv[0], build_parser().parse_args(argv)))
-        text = summary(found)
-        print(text)
-        log = layout.logs / "install-check.txt"
-        log.write_text(text + "\n", encoding="utf-8")
+        report.append(summary(found))
+        print(report[0])  # into the MSI's log
         if checks == "stop" and not all(f.ok for f in found):
-            raise ValueError(f"the install checks failed (above, and in {log}): fix "
-                             "what they name and install again, or install with "
-                             "CHECKS=warn")  # fmt: skip
+            raise ValueError("the install checks failed (above): fix what they name and "
+                             "install again, or install with CHECKS=warn")  # fmt: skip
 
     for written in setup(layout, options, check=check):
         print(f"wrote {written}")
+    # Kept once the data folder is closed (setup), for the administrator to read again.
+    if report:
+        (layout.logs / "install-check.txt").write_text(report[0] + "\n", encoding="utf-8")
     return 0
 
 

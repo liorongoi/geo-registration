@@ -182,6 +182,44 @@ def grpc_site() -> Iterator[tuple[str, WorkerTokens, MemoryNodeStore]]:
     server.stop(None)
 
 
+@pytest.fixture
+def grpc_tls_site(pki: Pki) -> Iterator[tuple[str, WorkerTokens]]:
+    """A coordinator serving gRPC over TLS itself, with no web API (an OpenShift Route
+    passing TLS through to it)."""
+    tokens = WorkerTokens(MemoryWorkerTokenStore())
+
+    def machine(secret: str | None) -> str | None:
+        token = tokens.check(secret)
+        return None if token is None else token.machine
+
+    service = WorkerService(MemoryOrchestrator(), machine, MemoryAuditLog())
+    server, port = serve_workers(service, "127.0.0.1:0", threads=2,
+                                 tls=(pki.cert.read_bytes(), pki.key.read_bytes()))  # fmt: skip
+    yield f"https://localhost:{port}", tokens
+    server.stop(None)
+
+
+def test_a_grpc_only_coordinator_is_checked_by_its_check_in(
+    grpc_tls_site: tuple[str, WorkerTokens], pki: Pki
+) -> None:
+    url, tokens = grpc_tls_site
+    secret, _ = tokens.issue("vm-01", "root")
+    found = coordinator(url, secret, pki.ca, "vm-01")
+    assert found.ok, found
+    untrusted = coordinator(url, secret, None, "vm-01")  # gRPC fails; HTTPS tells why
+    assert not untrusted.ok
+    assert "not trusted" in untrusted.detail
+
+
+def test_a_ca_file_that_cannot_be_used_is_named(tmp_path: Path) -> None:
+    (tmp_path / "ca.pem").write_text("not a certificate")
+    for ca in (tmp_path / "ca.pem", tmp_path / "missing.pem"):
+        found = coordinator("https://localhost", None, ca, "vm-01")
+        assert not found.ok
+        assert "cannot be used" in found.detail
+        assert "PEM" in found.fix
+
+
 def test_the_worker_token_is_checked_in(
     grpc_site: tuple[str, WorkerTokens, MemoryNodeStore],
 ) -> None:
@@ -189,7 +227,7 @@ def test_the_worker_token_is_checked_in(
     secret, _ = tokens.issue("vm-01", "root")
     found = coordinator(url, secret, None, "vm-01")
     assert found.ok, found
-    assert "took vm-01's token" in found.detail
+    assert "took vm-01's worker token" in found.detail
     assert [n.report.machine for n in nodes.nodes()] == ["vm-01"]  # listed for the admin
 
     wrong = coordinator(url, "not-a-token", None, "vm-01")
@@ -384,3 +422,44 @@ def test_check_takes_the_coordinators_own_arguments(
     assert cli.main([*argv, "--workers", "auto"]) == 2  # workers here: the driver is missing
     report = json.loads(capsys.readouterr().out)
     assert [c["check"] for c in report["checks"] if not c["ok"]] == ["GPU"]
+
+
+def test_a_down_standby_is_a_warning_when_another_coordinator_answers(
+    grpc_site: tuple[str, WorkerTokens, MemoryNodeStore], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    url, tokens, _ = grpc_site
+    secret, _ = tokens.issue("vm-01", "root")
+    (tmp_path / "token.txt").write_text(secret + "\n")
+    monkeypatch.setattr(install_check, "gpu_seen", _no_gpu)
+    down = f"http://127.0.0.1:{_closed_port()}"
+    argv = ["check", "worker", "--coordinator", url, "--coordinator", down, "--token-file",
+            str(tmp_path / "token.txt"), "--name", "vm-01"]  # fmt: skip
+    assert cli.main(argv) == 0
+    out = capsys.readouterr().out
+    assert f"WARN  coordinator {down}: not reached now" in out
+    alone = ["check", "worker", "--coordinator", down, "--token-file",
+             str(tmp_path / "token.txt"), "--name", "vm-01"]  # fmt: skip
+    assert cli.main(alone) == 2  # with no other: a failure
+
+
+@pytest.mark.parametrize(
+    ("argv", "check", "says"),
+    [(["worker", "--coordinator", "https://localhost", "--token-file", "{tmp}/none.txt"],
+      "worker token", "none.txt"),
+     (["worker", "--root", "nameless"], "shares", "name=folder"),
+     (["serve", "--root", "dem={tmp}", "--height", "{tmp}/none.json"], "heights", "none.json"),
+     (["serve", "--root", "dem={tmp}", "--height", "{tmp}/other.json"], "heights", "other")],
+)  # fmt: skip
+def test_unusable_settings_are_findings_not_tracebacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    *, argv: list[str], check: str, says: str,
+) -> None:  # fmt: skip
+    monkeypatch.setattr(install_check, "gpu_seen", _no_gpu)
+    (tmp_path / "other.json").write_text(json.dumps({"folders": [
+        {"name": "glo30", "folder": "other:dem", "datum": "ellipsoid"}]}))  # fmt: skip
+    argv = [a.replace("{tmp}", str(tmp_path)) for a in argv]
+    assert cli.main(["check", "--json", *argv]) == 2
+    failed = [c for c in json.loads(capsys.readouterr().out)["checks"] if not c["ok"]]
+    assert failed[0]["check"] == check
+    assert says in failed[0]["detail"]

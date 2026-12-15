@@ -494,7 +494,8 @@ def serve_workers(
     if tls is None:
         port = server.add_insecure_port(address)
     else:
-        port = server.add_secure_port(address, grpc.ssl_server_credentials([tls]))
+        chain, key = tls  # gRPC takes the key first
+        port = server.add_secure_port(address, grpc.ssl_server_credentials([(key, chain)]))
     if port == 0:
         raise ValueError(f"cannot listen on {address}")
     server.start()
@@ -567,7 +568,8 @@ class _Endpoint:
 class RemoteQueue:
     """A :class:`~georeg.jobs.orchestrator.WorkerQueue` on the coordinator at ``url``,
     reached with the worker ``token``; ``ca`` is the PEM of the site's CA when this
-    machine's trust store (:func:`system_cas`) does not hold it.
+    machine's trust store (:func:`system_cas`) does not hold it; ``timeout`` is how long a
+    call may take, in seconds.
 
     ``url`` may name several coordinators of one site (a standby, Phase 5): a call that
     cannot reach one goes to the next, and the worker stays there. Their queue is the same
@@ -580,13 +582,15 @@ class RemoteQueue:
     The client remembers the tasks it holds, so that a handler's reads of its job (the
     payload, answers, status) and its log lines are sent with the lease that allows them."""
 
-    def __init__(self, url: str | Sequence[str], token: str, *, ca: bytes | None = None) -> None:
+    def __init__(self, url: str | Sequence[str], token: str, *, ca: bytes | None = None,
+                 timeout: float = CALL_TIMEOUT_S) -> None:  # fmt: skip
         urls = [url] if isinstance(url, str) else list(url)
         if not urls:
             raise ValueError("name at least one coordinator")
         self._endpoints = [_Endpoint(u, ca) for u in urls]
         self._at = 0  # the coordinator the calls go to
         self._auth = (("authorization", f"Bearer {token}"),)
+        self._timeout = timeout
         self._held: dict[str, Lease] = {}
         self._lock = threading.Lock()
 
@@ -611,7 +615,7 @@ class RemoteQueue:
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _call(self, method: str, request: Mapping[str, Any]) -> Any:
-        reply = self._on_any(lambda e: e.stubs[method](request, timeout=CALL_TIMEOUT_S,
+        reply = self._on_any(lambda e: e.stubs[method](request, timeout=self._timeout,
                                                         metadata=self._auth))  # fmt: skip
         if not isinstance(reply, dict) or "r" not in reply:
             raise RemoteError(f"the coordinator answered {method} with no result")
