@@ -21,16 +21,20 @@
 #   podman build --build-context offline=buildkit/ \
 #     --build-arg PYTHON_IMAGE=registry.site.example/library/python:3.12-slim-bookworm \
 #     --build-arg NODE_IMAGE=registry.site.example/library/node:22-bookworm-slim \
+#     --build-arg RUNTIME_BASE=registry.site.example/georeg/georeg-runtime-base:TAG \
 #     -f packaging/container/Containerfile --target worker -t georeg-worker .
 #
 # Its wheels, npm cache and weights then stand for the internet, with the same hashes and
-# checksums checked; the base images' packages are taken as mirrored (no apt). Each RUN
-# that would download mounts the kit and, when the kit is there (its SHA256SUMS), sources
-# offline.env beside this file, which points pip, uv and npm at it. Nothing in the kit
-# runs: its files are only read, and checked.
+# checksums checked; the runtime's Debian packages come with the mirrored runtime base (no
+# apt). Each RUN that would download mounts the kit and, when the kit is there (its
+# SHA256SUMS), sources offline.env beside this file, which points pip, uv and npm at it.
+# Nothing in the kit runs: its files are only read, and checked.
 
 ARG PYTHON_IMAGE=python:3.12-slim-bookworm
 ARG NODE_IMAGE=node:22-bookworm-slim
+# The runtime stage's base: this build's own runtime-base stage, or (air-gapped) that
+# stage built with the kit and mirrored.
+ARG RUNTIME_BASE=runtime-base
 
 # Empty unless the build is given the build kit as this context (see above).
 FROM scratch AS offline
@@ -90,16 +94,17 @@ RUN --mount=type=secret,id=ca,required=false --mount=type=bind,from=offline,targ
       fetch src/georeg/matching/weights.toml --root /opt/georeg-data
 
 # ---------------------------------------------------------------- the runtime base
-FROM ${PYTHON_IMAGE} AS runtime
+FROM ${PYTHON_IMAGE} AS runtime-base
 # GDAL's wheels need expat from the system; nothing else comes from apt. The upgrade takes
 # the base image's Debian security fixes that came out after it was built (Trivy, ADR 0004).
-# Air-gapped there is no apt: the base image, mirrored when the kit was made, must already
-# have expat (the official Python images do: Python's own XML parser links it).
-RUN --mount=type=bind,from=offline,target=/offline \
-    if [ -f /offline/SHA256SUMS ]; then dpkg -s libexpat1 >/dev/null; else \
-      apt-get update && apt-get upgrade -y \
-      && apt-get install -y --no-install-recommends libexpat1 \
-      && rm -rf /var/lib/apt/lists/*; fi
+# This is the one stage that needs apt: an air-gapped build is given it ready made, built
+# on the connected machine with the kit and mirrored (RUNTIME_BASE, deploy/airgap/README.md).
+RUN apt-get update && apt-get upgrade -y \
+ && apt-get install -y --no-install-recommends libexpat1 \
+ && rm -rf /var/lib/apt/lists/*
+
+# ---------------------------------------------------------------- the runtime
+FROM ${RUNTIME_BASE} AS runtime
 # Group 0 owns what a random user must write (OpenShift: any UID, GID 0); nothing is
 # world-writable. HOME and the caches are under /var/lib/georeg.
 RUN mkdir -p /var/lib/georeg/numba /var/lib/georeg/home \

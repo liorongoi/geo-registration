@@ -63,20 +63,31 @@ uv run python tools/airgap.py buildkit buildkit/
 | `base-images.txt`    | the base images to mirror into the site's registry (the skopeo loop above) |
 | `SHA256SUMS`         | `sha256sum -c SHA256SUMS` checks the kit arrived whole |
 
-Inside, give the kit to the build as its `offline` context, and the base images from the
-site's registry (Podman 4.3 or later, Buildah, or Docker with BuildKit):
+The images' runtime takes one system package (expat) and the base image's Debian
+security fixes from apt, which a site does not have. So on the same connected machine,
+build that one stage and mirror it with the base images (the skopeo loop above):
+
+```sh
+podman build -f packaging/container/Containerfile --target runtime-base \
+  -t georeg-runtime-base:$(date +%Y%m%d) .
+```
+
+Inside, give the kit to the build as its `offline` context, and the base images and the
+runtime base from the site's registry (Podman 4.3 or later, Buildah, or Docker with
+BuildKit):
 
 ```sh
 podman build --build-context offline=buildkit/ \
   --build-arg PYTHON_IMAGE=registry.site.example/library/python:3.12-slim-bookworm \
   --build-arg NODE_IMAGE=registry.site.example/library/node:22-bookworm-slim \
+  --build-arg RUNTIME_BASE=registry.site.example/georeg/georeg-runtime-base:TAG \
   -f packaging/container/Containerfile --target worker -t registry.site.example/georeg/georeg-worker:TAG .
 ```
 
-The same for `--target coordinator`. An air-gapped build has no apt, so the images get
-the base image's Debian packages as they were mirrored: mirror the base images when you
-make the kit, not from an old copy, and scan the built images (Trivy, with its database
-carried in) as CI scans its own. With the kit, pip, uv and npm use no index, and each
+The same for `--target coordinator`. Nothing in the build runs apt: the images get the
+runtime base's Debian packages as it was built, so build it when you make the kit, not
+from an old copy, and scan the built images (Trivy, with its database carried in) as CI
+scans its own. With the kit, pip, uv and npm use no index, and each
 package is still checked against its hash; the weights are checked against their
 checksums; nothing is fetched. Push both images to the registry the chart's
 `image.registry` names. A kit is for one commit: make a new one when uv.lock,
@@ -89,6 +100,6 @@ digest, and renders the chart for each CI site (between them, every optional par
 It fails if the chart runs an image the bundle does not carry, or if the rendered chart or
 an observability file names a host outside the site or any object storage.
 
-The `offline-build` job makes a build kit and builds the coordinator image from it with
-no network at all (`docker buildx build --network=none`), so a kit that misses anything
+The `offline-build` job makes a build kit and the runtime base, and builds the coordinator
+image from them with no network at all (`docker buildx build --network=none`), so a kit that misses anything
 fails there first.

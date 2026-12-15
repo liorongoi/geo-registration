@@ -247,11 +247,15 @@ jobs:
           uv run python tools/airgap.py buildkit kit
           (cd kit && sha256sum -c --quiet SHA256SUMS)
           du -sh kit kit/*
-      - name: The base images, as the site's registry would hold them
-        run: xargs -n1 docker pull < kit/base-images.txt
+      - name: The base images and the runtime base, as the site's registry would hold them
+        run: |
+          xargs -n1 docker pull < kit/base-images.txt
+          docker buildx build --load -f packaging/container/Containerfile \
+            --target runtime-base -t georeg-runtime-base:ci .
       - name: Build the coordinator image with no network
         run: >
           docker buildx build --network=none --build-context offline=kit --load
+          --build-arg RUNTIME_BASE=georeg-runtime-base:ci
           -f packaging/container/Containerfile --target coordinator
           -t georeg-coordinator:offline .
       - name: Check it as a random user in group 0

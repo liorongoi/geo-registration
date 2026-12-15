@@ -166,11 +166,17 @@ def test_a_build_kit_holds_what_the_images_build_fetches(tmp_path: Path) -> None
 
 
 def test_every_download_in_the_image_build_takes_the_kit_when_given() -> None:
-    """Each RUN that may reach the internet (it takes the site's CA, or runs apt) also
-    mounts the "offline" context, so a build with the kit needs no network."""
-    steps = airgap.CONTAINERFILE.read_text().split("\nRUN ")[1:]
-    reaching = [step for step in steps if "id=ca" in step or "apt-get" in step]
-    assert len(reaching) >= 5
+    """Each RUN that may reach the internet (it takes the site's CA) also mounts the
+    "offline" context, so a build with the kit needs no network; apt runs only in the
+    runtime base, which an air-gapped build is given ready made (RUNTIME_BASE)."""
+    text = airgap.CONTAINERFILE.read_text()
+    steps = text.split("\nRUN ")[1:]
+    reaching = [step for step in steps if "id=ca" in step]
+    assert len(reaching) >= 4
+    (base,) = [stage for stage in text.split("\nFROM ") if "apt-get" in stage]
+    assert base.startswith("${PYTHON_IMAGE} AS runtime-base\n")
+    assert "\nARG RUNTIME_BASE=runtime-base\n" in text
+    assert "\nFROM ${RUNTIME_BASE} AS runtime\n" in text
     for step in reaching:
         assert "from=offline" in step.splitlines()[0], step.splitlines()[0]
         assert "if [ -f /offline/SHA256SUMS ]" in step
