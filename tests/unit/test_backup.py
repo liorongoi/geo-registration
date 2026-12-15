@@ -108,8 +108,9 @@ def test_a_restore_time_has_its_zone(text: str, ok: bool) -> None:
 def test_the_programs_are_found_or_named(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("PATH", "")
     monkeypatch.setenv("GEOREG_PG_BIN", str(tmp_path))
-    (tmp_path / "pg_ctl").write_text("")
-    assert backup.pg_bin("pg_ctl") == str(tmp_path / "pg_ctl")
+    program = tmp_path / ("pg_ctl.exe" if os.name == "nt" else "pg_ctl")
+    program.write_text("")
+    assert backup.pg_bin("pg_ctl") == str(program)
     with pytest.raises(backup.BackupError, match="GEOREG_PG_BIN"):
         backup.pg_bin("no_such_program")
 
