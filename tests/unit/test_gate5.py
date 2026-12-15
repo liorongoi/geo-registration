@@ -52,7 +52,7 @@ def test_jobs_that_start_and_end_in_submission_order_pass() -> None:
     site = Site({"j1": ["running", "running", "done"],
                  "j2": ["queued", "running", "running", "done"],
                  "j3": ["queued", "queued", "running", "running", "done"]})  # fmt: skip
-    report = gate5.order(site, {"m": 1}, 3, poll_s=0.0, clock=_ticks(), sleep=lambda _: None)
+    report = gate5.order(site, [{"m": 1}] * 3, poll_s=0.0, clock=_ticks(), sleep=lambda _: None)
     assert report["passed"], report
     assert site.submitted == ["j1", "j2", "j3"]
     assert [j["started_s"] for j in report["jobs"]] < [j["ended_s"] for j in report["jobs"]]
@@ -63,7 +63,7 @@ def test_jobs_that_start_and_end_in_submission_order_pass() -> None:
 def test_a_later_job_that_starts_or_ends_first_fails_the_order() -> None:
     site = Site({"j1": ["queued", "queued", "queued", "running", "done"],
                  "j2": ["running", "done"]})  # fmt: skip
-    report = gate5.order(site, {}, 2, poll_s=0.0, clock=_ticks(), sleep=lambda _: None)
+    report = gate5.order(site, [{}, {}], poll_s=0.0, clock=_ticks(), sleep=lambda _: None)
     assert not report["passed"]
     assert report["started_before_an_earlier_job"] == ["j2"]
     assert report["ended_before_an_earlier_job"] == ["j2"]
@@ -74,7 +74,7 @@ def test_a_later_job_that_starts_or_ends_first_fails_the_order() -> None:
 
 def test_a_failed_job_fails_the_order_gate() -> None:
     site = Site({"j1": ["running", "failed"], "j2": ["queued", "running", "done"]})
-    report = gate5.order(site, {}, 2, poll_s=0.0, clock=_ticks(), sleep=lambda _: None)
+    report = gate5.order(site, [{}, {}], poll_s=0.0, clock=_ticks(), sleep=lambda _: None)
     assert not report["passed"]
     assert report["states"] == {"failed": 1, "done": 1}
 
@@ -187,10 +187,8 @@ def test_no_leader_after_the_stop_fails_the_drill() -> None:
     def follow(api: Any, mission: dict[str, Any]) -> dict[str, Any]:
         return {"job_id": "j", "state": "done"}
 
-    ticks = iter(range(0, 10_000, 100))
     report = gate5.failover(["a", "b"], {}, lambda: up.update(a=False), after_s=0.0,
-                            follow=follow, connect=connect, takeover_limit_s=300.0,
-                            clock=lambda: float(next(ticks)), sleep=lambda _: None)  # fmt: skip
+                            follow=follow, connect=connect, sleep=lambda _: None)  # fmt: skip
     assert (report["failover"]["leader"], report["failover"]["takeover_s"]) == (None, None)
     assert not report["failover"]["passed"]
     with pytest.raises(ValueError, match="leads"):
@@ -302,3 +300,30 @@ def test_the_cli(made: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(gate, "http", lambda url: site)
     assert cli.main(["gate", "order", str(made), "--jobs", "2", "--poll", "0"]) == 0
     assert site.submitted == ["j1", "j2"]
+    # Each job's images from a folder the site names.
+    site = Site({"j1": ["done"], "j2": ["done"]})
+    folders = {"site-a": ["a1.tif", "a1.RPB"], "site-b": ["b1.ntf", "b2.ntf", "notes.txt"]}
+    sent: list[dict[str, Any]] = []
+
+    def coordinator(path: str, body: dict[str, Any] | None = None) -> Any:
+        if path.startswith("/storage/inputs?path="):
+            rel = path.split("=", 1)[1]
+            kinds = {"tif": "raw", "ntf": "raw", "RPB": "rpc", "txt": "other"}
+            names = folders[rel]
+            return {"cut": False, "kinds": {n: kinds[n.rsplit(".", 1)[1]] for n in names},
+                    "files": [{"name": n, "path": f"inputs:{rel}/{n}"} for n in names]}  # fmt: skip
+        if body is not None:
+            sent.append(body)
+        return site(path, body)
+
+    monkeypatch.setattr(gate, "http", lambda url: coordinator)
+    argv = ["gate", "order", str(made / "mission.json"), "--poll", "0"]
+    assert cli.main([*argv, "--source", "inputs:site-a", "--source", "inputs:site-b"]) == 0
+    assert [[i["path"] for i in m["images"]] for m in sent] == [
+        ["inputs:site-a/a1.tif"],
+        ["inputs:site-b/b1.ntf", "inputs:site-b/b2.ntf"],
+    ]
+    assert sent[0]["output"] == json.loads((made / "mission.json").read_text())["output"]
+    assert cli.main([*argv, "--source", "inputs:site-a"]) == 1  # one job has no order
+    with pytest.raises(ValueError, match="root:folder"):
+        gate5.from_folder(coordinator, {}, "site-a")

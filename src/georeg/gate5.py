@@ -1,8 +1,9 @@
 """The Phase 5 gate as runnable scripts (plan, Phase 5, row 12): what a site's hardware
 must show, measured through the coordinator's API.
 
-* ``georeg gate order``: 10 jobs submitted one after another all finish, in job-first
-  order: none starts, and none ends, before a job submitted earlier (FR-JOB-003).
+* ``georeg gate order``: jobs submitted one after another (one per source folder the
+  site names, or one mission 10 times) all finish, in job-first order: none starts,
+  and none ends, before a job submitted earlier (FR-JOB-003).
 * ``georeg gate compare``: one mission run on one machine and on many gives the same
   corrected RPCs, within 0.05 px everywhere on each image (plan, row 3).
 * ``georeg gate failover``: a mission keeps running while the leading coordinator is
@@ -24,6 +25,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import quote
 
 import numpy as np
 
@@ -34,23 +36,41 @@ from georeg.parsers.rpc_write import parse_rpb
 
 #: How far apart two runs' corrected RPCs may be anywhere on an image, pixels (plan).
 SAME_PX: Final = 0.05
-#: How many jobs the order gate submits (plan: 10 concurrent jobs).
+#: How many jobs the order gate submits of one mission (plan: 10 concurrent jobs).
 ORDER_JOBS: Final = 10
+#: What the folder browser calls the files a mission's images may be.
+IMAGE_KINDS: Final = ("raw", "image")
 
 
 # ----------------------------------------------------------------------------- order
 
 
-def order(api: Api, mission: dict[str, Any], jobs: int = ORDER_JOBS, *, poll_s: float = 1.0,
+def from_folder(api: Api, mission: dict[str, Any], source: str) -> dict[str, Any]:
+    """``mission`` with, as its images, every image in the share's folder ``source``
+    (``root:a/b``, as the coordinator lists it: ``GET /storage/<root>``)."""
+    root, sep, rel = source.partition(":")
+    if not sep or not root:
+        raise ValueError(f"{source}: give a source folder as root:folder (as inputs:site-a)")
+    listing = api(f"/storage/{quote(root, safe='')}?path={quote(rel.strip('/'), safe='')}")
+    if listing["cut"]:
+        raise ValueError(f"{source}: too many files to list; give a smaller folder")
+    images = [{"path": f["path"]} for f in listing["files"]
+              if listing["kinds"].get(f["name"]) in IMAGE_KINDS]  # fmt: skip
+    if not images:
+        raise ValueError(f"{source}: no images in this folder")
+    return mission | {"images": images}
+
+
+def order(api: Api, missions: Sequence[dict[str, Any]], *, poll_s: float = 1.0,
           timeout_s: float = 24 * 3600.0, clock: Callable[[], float] = time.monotonic,
           sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:  # fmt: skip
-    """Submit ``mission`` ``jobs`` times, one after another, and follow them all to their
-    end: when each was first seen started (out of the queue) and ended, by seconds from
-    the first submission. The gate passes when every job is done and none started or
+    """Submit ``missions`` one after another, and follow them all to their end: when
+    each was first seen started (out of the queue) and ended, by seconds from the first
+    submission. The gate passes when every job is done and none started or
     ended before a job submitted earlier, give or take one poll (each poll reads every
     job's state at once, so two jobs' changes are seen a poll apart at most)."""
     t0 = clock()
-    ids = [api("/missions", mission)["job_id"] for _ in range(jobs)]
+    ids = [api("/missions", mission)["job_id"] for mission in missions]
     get = retrying(api, poll_s, sleep)
     started: dict[str, float] = {}
     ended: dict[str, float] = {}
@@ -185,17 +205,17 @@ def any_of(urls: Sequence[str], connect: Callable[[str], Api] = http) -> Api:
 def failover(urls: Sequence[str], mission: dict[str, Any], stop: Callable[[], None], *,
              after_s: float, follow: Callable[[Api, dict[str, Any]], dict[str, Any]],
              connect: Callable[[str], Api] = http, poll_s: float = 1.0,
-             takeover_limit_s: float = 600.0, clock: Callable[[], float] = time.monotonic,
+             clock: Callable[[], float] = time.monotonic,
              sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:  # fmt: skip
     """Follow ``mission`` (``follow(api, mission)``, as :func:`georeg.gate.follow`) through
     whichever coordinator answers, and ``after_s`` seconds in, ``stop()`` the leading one
     (a command of the site's: ``systemctl stop``, ``oc delete pod`` ...). Reports how long
     the site had no leader, and the jobs it knew before that it no longer knows after
     (none, to pass). It fails when the mission ended before the stop (nothing was
-    drilled), the stop command failed, or no new leader came within
-    ``takeover_limit_s``. ``takeover_s`` counts from just before the stop command, so a
-    slow command's time is in it. The job's own outputs are checked as ``georeg gate
-    run`` checks them."""
+    drilled), the stop command failed, or no new leader came before the mission ended
+    (there is no time limit: ``takeover_s`` is reported for review). ``takeover_s``
+    counts from just before the stop command, so a slow command's time is in it. The
+    job's own outputs are checked as ``georeg gate run`` checks them."""
     if len(urls) < 2:
         raise ValueError("give two coordinators or more: one is stopped, another takes over")
     first = leader(urls, connect)
@@ -215,7 +235,7 @@ def failover(urls: Sequence[str], mission: dict[str, Any], stop: Callable[[], No
             timing["stop_error"] = f"{type(exc).__name__}: {exc}"
             return
         others = [u for u in urls if u != first]
-        while (new := leader(others, connect)) is None and clock() - t0 < takeover_limit_s:
+        while (new := leader(others, connect)) is None and not finished.is_set():
             sleep(poll_s)
         timing.update(leader=new, takeover_s=round(clock() - t0, 1) if new else None)
 

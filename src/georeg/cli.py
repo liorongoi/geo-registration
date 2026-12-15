@@ -1171,9 +1171,15 @@ def _gate_parsers(sub: Any) -> None:
 
 def _gate5_parsers(gate: Any) -> None:
     """The Phase 5 gate's scripts (see :mod:`georeg.gate5`)."""
-    od = gate.add_parser("order", help="10 jobs at once finish in job-first order")
-    od.add_argument("folder", type=Path, help="a folder 'gate make' wrote (a small mission)")
-    od.add_argument("--jobs", type=int, default=10)
+    od = gate.add_parser("order", help="jobs submitted together finish in job-first order")
+    od.add_argument("mission", type=Path,
+                    help="a mission's JSON (its orthophoto, output ...), or a folder 'gate "
+                         "make' wrote")  # fmt: skip
+    od.add_argument("--source", action="append", default=[], metavar="ROOT:FOLDER",
+                    help="a job's images: every image in this folder of the share, one job "
+                         "per --source, in the order given (as inputs:site-a)")  # fmt: skip
+    od.add_argument("--jobs", type=int, default=10,
+                    help="without --source: how many times to submit the mission")  # fmt: skip
     od.add_argument("--url", default="http://127.0.0.1:8000", help="the coordinator's API")
     od.add_argument("--poll", type=float, default=1.0, metavar="S")
     od.set_defaults(fn=cmd_gate_order)
@@ -1205,12 +1211,18 @@ def _report(result: dict[str, Any]) -> int:
 
 def cmd_gate_order(args: argparse.Namespace) -> int:
     from georeg.gate import http  # noqa: PLC0415
-    from georeg.gate5 import order  # noqa: PLC0415
+    from georeg.gate5 import from_folder, order  # noqa: PLC0415
 
-    if args.jobs < 2:
-        raise ValueError("--jobs: 2 or more, to have an order")
-    mission = json.loads((args.folder / "mission.json").read_text())
-    return _report(order(http(args.url), mission, args.jobs, poll_s=args.poll))
+    path: Path = args.mission
+    mission = json.loads((path / "mission.json" if path.is_dir() else path).read_text())
+    api = http(args.url)
+    if args.source:
+        missions = [from_folder(api, mission, source) for source in args.source]
+    else:
+        missions = [mission] * args.jobs
+    if len(missions) < 2:
+        raise ValueError("give 2 jobs or more (--source, or --jobs), to have an order")
+    return _report(order(api, missions, poll_s=args.poll))
 
 
 def cmd_gate_compare(args: argparse.Namespace) -> int:

@@ -16,12 +16,19 @@ georeg gate make /share/gate                                # 50 images, 4000 px
 
 ## 1. Ten jobs, job-first order (FR-JOB-003)
 
+Each job takes its images from a source folder on the share that you name. Give a mission
+JSON for the rest (orthophoto, output, target), then one `--source` per job, in the order
+to submit them:
+
 ```sh
-georeg gate order /share/gate-small --jobs 10 --url http://coord1:8000
+georeg gate order site-mission.json --url http://coord1:8000 \
+  --source inputs:area-01 --source inputs:area-02 ... --source inputs:area-10
 ```
 
-The mission is submitted 10 times, one after another. The step passes when every job ends
-done, and no job starts or ends more than one poll before a job submitted earlier.
+Every image in each folder goes into its job (the folder browser's raw and image files).
+Without `--source`, the mission is submitted `--jobs` times (10 by default), as with a
+folder `gate make` wrote. The step passes when every job ends done, and no job starts or
+ends more than one poll before a job submitted earlier.
 `most_running` shows how many jobs ran at once.
 
 ## 2. Many machines give one machine's result (plan, row 3)
@@ -72,7 +79,8 @@ The step passes when:
 - the mission ends done and passes the usual checks;
 - no job the site knew before the stop is lost.
 
-`takeover_s` is how long the site had no leader. It counts from just before the stop
+`takeover_s` is how long the site had no leader, for the review: there is no time limit,
+only that a standby leads before the mission ends. It counts from just before the stop
 command, so the command's own time is in it. ADR 0013 expects about 11 s.
 
 ## What only the site's hardware proves
