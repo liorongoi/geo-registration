@@ -10,7 +10,7 @@ import pytest
 import uvicorn
 from fastapi.testclient import TestClient
 
-from georeg import aoi_library, audit, gcp_library, logs, settings
+from georeg import aoi_library, audit, gcp_library, settings
 from georeg import watch as watch_mod
 from georeg.cli import main
 from georeg.connectors import library as library_mod
@@ -224,8 +224,7 @@ def test_serve_runs_uvicorn_on_the_app(monkeypatch: pytest.MonkeyPatch) -> None:
     api.serve(MemoryOrchestrator(), port=8123)
     assert calls == [{"host": "127.0.0.1", "port": 8123, "log_level": "info"}]
     # With JSON logs the server keeps no log settings of its own (ADR 0017).
-    monkeypatch.setattr(logs, "current", lambda: "json")
-    api.serve(MemoryOrchestrator(), port=8123)
+    api.serve(MemoryOrchestrator(), port=8123, json_logs=True)
     assert calls[1]["log_config"] is None
 
 

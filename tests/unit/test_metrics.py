@@ -9,13 +9,14 @@ import urllib.request
 import pytest
 
 from georeg.cli import main
+from georeg.connectors.inside import local_or_in, networks
 from georeg.coordinator import api
-from georeg.coordinator.metrics import CONTENT_TYPE, _Allowed, render, scraper, serve_metrics
+from georeg.coordinator.metrics import CONTENT_TYPE, render, scraper, serve_metrics
 from georeg.jobs.model import QueueStats
 from georeg.jobs.nodes import OFFLINE_S, Node, NodeReport, WorkerState
 
 STATS = QueueStats({"running": 2, "queued": 1}, {("ready", "gpu"): 7, ("leased", "gpu"): 2},
-                   oldest_queued_at=1000.0)  # fmt: skip
+                   wait_s=60.0)  # fmt: skip
 GPU_BOX = NodeReport(
     "gpu-box", "0.0.1", "Xeon", 32, gpu="RTX", gpu_total_mb=24576, gpu_used_mb=1024,
     ram_total_mb=65536, ram_available_mb=32768, disk_free_mb={"inputs": 2048},
@@ -32,7 +33,7 @@ def samples(text: str) -> dict[str, float]:
 
 def test_a_scrape_shows_the_queue_and_each_machine() -> None:
     old = Node(NodeReport("old-box", "0.0.1", "i7", 8), seen_at=100.0 - OFFLINE_S)
-    text = render(STATS, [Node(GPU_BOX, seen_at=100.0), old], wall=1060.0, clock=101.0)
+    text = render(STATS, [Node(GPU_BOX, seen_at=100.0), old], 101.0)
     got = samples(text)
     assert got['georeg_jobs{state="queued"}'] == 1
     assert got['georeg_tasks{state="ready",resource="gpu"}'] == 7
@@ -45,7 +46,7 @@ def test_a_scrape_shows_the_queue_and_each_machine() -> None:
     assert 'georeg_node_gpu_used_bytes{machine="old-box"}' not in got
     # A silent machine's last report is not shown as now: its workers are not on line.
     silent = Node(GPU_BOX, seen_at=100.0 - OFFLINE_S)
-    assert "georeg_node_workers{" not in render(STATS, [silent], wall=0.0, clock=101.0)
+    assert "georeg_node_workers{" not in render(STATS, [silent], 101.0)
     assert got['georeg_node_disk_free_bytes{machine="gpu-box",root="inputs"}'] == 2048 * 2**20
     assert got['georeg_node_workers{machine="gpu-box",resource="gpu",state="busy"}'] == 1
     assert got['georeg_node_workers{machine="gpu-box",resource="cpu",state="idle"}'] == 1
@@ -55,13 +56,13 @@ def test_a_scrape_shows_the_queue_and_each_machine() -> None:
 
 
 def test_an_empty_queue_has_waited_nothing() -> None:
-    got = samples(render(QueueStats({}, {}, None), [], wall=5.0, clock=5.0))
+    got = samples(render(QueueStats({}, {}, 0.0), [], 5.0))
     assert got["georeg_queue_wait_seconds"] == 0
 
 
 def test_label_values_are_escaped() -> None:
-    odd = QueueStats({'a"b\\c\nd': 1}, {}, None)
-    assert 'georeg_jobs{state="a\\"b\\\\c\\nd"} 1' in render(odd, [], wall=0.0, clock=0.0)
+    odd = QueueStats({'a"b\\c\nd': 1}, {}, 0.0)
+    assert 'georeg_jobs{state="a\\"b\\\\c\\nd"} 1' in render(odd, [], 0.0)
 
 
 @pytest.mark.parametrize(
@@ -70,7 +71,7 @@ def test_label_values_are_escaped() -> None:
      ("10.2.0.1", False), ("192.168.0.1", False), ("testclient", False)],
 )  # fmt: skip
 def test_only_this_machine_and_the_allowed_networks_scrape(client: str, ok: bool) -> None:
-    assert _Allowed(["10.1.0.0/16"])(client) is ok
+    assert local_or_in(client, networks(["10.1.0.0/16"])) is ok
 
 
 def test_the_metrics_are_served_and_a_failed_read_says_so() -> None:

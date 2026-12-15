@@ -23,7 +23,6 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
-import ipaddress
 import json
 import os
 import re
@@ -46,10 +45,9 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from georeg import logs
 from georeg.aoi_library import Aoi, AoiLibrary, MemoryAoiLibrary
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
-from georeg.connectors.inside import Networks, networks
+from georeg.connectors.inside import Networks, local_or_in, networks
 from georeg.connectors.library import ConnectionStore, MemoryConnectionStore
 from georeg.connectors.vault import Vault
 from georeg.coordinator import chips, gcp_files, review
@@ -280,16 +278,10 @@ class _FromProxies:
 
     def __init__(self, app: ASGIApp, proxies: tuple[str, ...]) -> None:
         self.app = app
-        self.networks = [ipaddress.ip_network(p, strict=False) for p in proxies]
+        self.networks = networks(proxies)
 
     def allowed(self, client: str) -> bool:
-        try:
-            address = ipaddress.ip_address(client)
-        except ValueError:  # not an address (a test client): no network holds it
-            return False
-        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-            address = address.ipv4_mapped  # an IPv4 proxy on a dual-stack listener
-        return address.is_loopback or any(address in n for n in self.networks)
+        return local_or_in(client, self.networks)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] in {"http", "websocket"}:
@@ -1517,11 +1509,13 @@ def serve(
     nodes: NodeStore | None = None,
     match_batches: int = 1,
     lead: Callable[[Callable[[], None], Callable[[], None]], Leader] | None = None,
+    json_logs: bool = False,
 ) -> None:
     """Run the API until interrupted: on this machine only unless sign-in is on and the
     NGINX in front is named. ``lead(on_lead, on_follow)`` decides whether this coordinator
     runs the site's background work (:mod:`georeg.coordinator.leader`); without it, it
-    does."""
+    does. ``json_logs``: the server's lines go to the process's JSON handler
+    (:mod:`georeg.logs`), with no log settings of its own."""
     check_local(host, access)
     import uvicorn  # noqa: PLC0415 (only the server needs it)
 
@@ -1546,7 +1540,7 @@ def serve(
     try:
         # With JSON logs the server keeps no log settings of its own: its lines go to the
         # process's JSON handler (georeg.logs).
-        if logs.current() == "json":
+        if json_logs:
             uvicorn.run(app, host=host, port=port, log_level="info", log_config=None)
         else:
             uvicorn.run(app, host=host, port=port, log_level="info")

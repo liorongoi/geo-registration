@@ -21,8 +21,6 @@ from typing import Final
 #: The formats ``--log-format`` takes.
 FORMATS: Final = ("text", "json")
 
-_format = ["text"]
-
 #: The task the current thread runs, as :func:`in_task` set it.
 _TASK: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
     "georeg_task", default=None
@@ -59,23 +57,16 @@ class JsonFormatter(logging.Formatter):
 
 
 def configure(fmt: str, level: int = logging.INFO) -> None:
-    """Send the process's log lines to stderr in ``fmt`` (one of :data:`FORMATS`)."""
+    """Log the process's lines in ``fmt`` (one of :data:`FORMATS`): ``text`` leaves
+    Python's defaults as they are; ``json`` sends every line to stderr as JSON."""
     if fmt not in FORMATS:
         raise ValueError(f"the log format is one of {', '.join(FORMATS)}, not {fmt!r}")
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setFormatter(
-        JsonFormatter() if fmt == "json"
-        else logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
-    )  # fmt: skip
-    root = logging.getLogger()
-    root.handlers[:] = [handler]
-    root.setLevel(level)
-    _format[0] = fmt
+    if fmt == "json":
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(JsonFormatter())
+        root = logging.getLogger()
+        root.handlers[:] = [handler]
+        root.setLevel(level)
 
 
-def current() -> str:
-    """The format :func:`configure` set last (``text`` before any)."""
-    return _format[0]
-
-
-__all__ = ["FORMATS", "JsonFormatter", "configure", "current", "in_task"]
+__all__ = ["FORMATS", "JsonFormatter", "configure", "in_task"]

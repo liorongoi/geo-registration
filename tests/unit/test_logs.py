@@ -19,7 +19,6 @@ def restore_logging() -> Iterator[None]:
     handlers, level = root.handlers[:], root.level
     yield
     root.handlers[:], root.level = handlers, level
-    logs._format[0] = "text"
 
 
 def test_a_line_names_the_task_it_was_logged_in(
@@ -42,15 +41,14 @@ def test_a_line_names_the_task_it_was_logged_in(
     assert first["time"].endswith("+00:00")
     assert "job_id" not in second  # outside a task
     assert "OSError: disk full" in third["error"]
-    assert logs.current() == "json"
 
 
 def test_text_stays_text_and_an_unknown_format_is_refused(
     restore_logging: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    logs.configure("text")
-    logging.getLogger("georeg.test").warning("plain")
-    assert capsys.readouterr().err.rstrip().endswith("WARNING georeg.test: plain")
+    before = logging.getLogger().handlers[:]
+    logs.configure("text")  # Python's own defaults, as they were
+    assert logging.getLogger().handlers == before
     with pytest.raises(ValueError, match="text, json"):
         logs.configure("xml")
 
@@ -63,4 +61,4 @@ def test_the_command_line_turns_json_on(
     audit = tmp_path / "audit.jsonl"
     audit.write_text("")
     main(["--log-format", "json", "audit-verify", "--audit-file", str(audit)])
-    assert logs.current() == "json"
+    assert isinstance(logging.getLogger().handlers[0].formatter, logs.JsonFormatter)

@@ -652,13 +652,16 @@ class MemoryOrchestrator:
 
     def queue_stats(self) -> QueueStats:
         with self._lock:
-            jobs = Counter(j.state.value for j in self._jobs.values())
+            # The jobs in play only: a scrape's time under the lock does not grow with
+            # the jobs already ended.
+            jobs = Counter(j.state.value for j in self._active)
             tasks = Counter((t.state.value, image.spec.stages[t.stage].resource.value)
-                            for job, image, t in self._tasks.values()
-                            if job.state is JobState.RUNNING
-                            and t.state in (TaskState.READY, TaskState.LEASED))  # fmt: skip
+                            for job in self._active if job.state is JobState.RUNNING
+                            for image in job.images for stage in image.stages for t in stage
+                            if t.state in (TaskState.READY, TaskState.LEASED))  # fmt: skip
             waiting = [j.submitted_at for j in self._active if j.state is JobState.QUEUED]
-            return QueueStats(dict(jobs), dict(tasks), min(waiting, default=None))
+            wait = self._wall() - min(waiting) if waiting else 0.0
+            return QueueStats(dict(jobs), dict(tasks), max(wait, 0.0))
 
     def _status(self, job: _Job, positions: dict[str, int] | None = None) -> JobStatus:
         if positions is None:

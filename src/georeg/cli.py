@@ -600,7 +600,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
     for stored in (args.reference_cache, args.downloads):
         if stored is not None:
             roots.resolve(stored)  # StorageError names a root that is not there
-    for network in (*args.mcp_allow, *args.mcc_allow):
+    for network in (*args.mcp_allow, *args.mcc_allow, *args.metrics_allow):
         ipaddress.ip_network(network, strict=False)  # ValueError names it
     restricted = _restricted(args)
     orchestrator: Orchestrator
@@ -672,7 +672,8 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
               downloads=None if args.downloads is None else DownloadsFolder(
                   args.downloads, int(args.download_max_gb * 2**30)),
               worker_tokens=worker_tokens, nodes=nodes,
-              match_batches=args.match_batches, lead=_lead(args))  # fmt: skip
+              match_batches=args.match_batches, lead=_lead(args),
+              json_logs=args.log_format == "json")  # fmt: skip
     finally:
         if metrics is not None:
             metrics.shutdown()
@@ -1257,8 +1258,7 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        if args.log_format != "text":  # GEOREG_LOG_FORMAT is not checked by argparse
-            logs.configure(args.log_format)
+        logs.configure(args.log_format)  # GEOREG_LOG_FORMAT is not checked by argparse
         return int(args.fn(args))
     except (RpcFormatError, RasterioError, ValueError, OSError, ConnectorError) as exc:
         print(f"error: {exc}", file=sys.stderr)

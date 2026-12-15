@@ -462,21 +462,21 @@ def test_the_queue_counts_what_waits_and_what_runs(make: Factory, clock: Clock) 
     leased tasks by resource, and how long the oldest queued job has waited."""
     q = make(max_admitted=1, clock=clock)
     assert q.queue_stats().tasks == {}
-    assert q.queue_stats().oldest_queued_at is None
+    assert q.queue_stats().wait_s == 0
     first = q.submit(job(scene("a", tiles=3)))
-    second = q.submit(job(image("b", ("ingest", CPU, 1))))
+    q.submit(job(image("b", ("ingest", CPU, 1))))
     stats = q.queue_stats()
     assert stats.jobs == {"running": 1, "queued": 1}
     # Only the admitted job's tasks: the queued job's are not yet for any worker.
     assert stats.tasks == {("ready", "cpu"): 1}
-    assert stats.oldest_queued_at == q.status(second).submitted_at
+    assert 0 <= stats.wait_s < 60  # the second job waits, by the wall clock
     q.complete(take(q, "c1", CPU))  # ingest done: three tile batches ready
     take(q, "g1", GPU)
     assert q.queue_stats().tasks == {("ready", "gpu"): 2, ("leased", "gpu"): 1}
     q.stop(first)
     stats = q.queue_stats()
-    assert stats.jobs == {"stopped": 1, "running": 1}
-    assert stats.oldest_queued_at is None
+    assert stats.jobs == {"running": 1}
+    assert stats.wait_s == 0
     assert stats.tasks == {("ready", "cpu"): 1}
 
 

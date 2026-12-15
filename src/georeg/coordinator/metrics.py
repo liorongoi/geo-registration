@@ -17,7 +17,6 @@ inverse).
 
 from __future__ import annotations
 
-import ipaddress
 import logging
 import socket
 import threading
@@ -28,8 +27,9 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Final
 
+from georeg.connectors.inside import local_or_in, networks
 from georeg.jobs.model import QueueStats, Resource, TaskState
-from georeg.jobs.nodes import OFFLINE_S, Node, WorkerState
+from georeg.jobs.nodes import Node, WorkerState
 
 log = logging.getLogger(__name__)
 
@@ -61,9 +61,9 @@ class _Text:
             self.lines.append(f"{name}{{{inside}}} {number}" if inside else f"{name} {number}")
 
 
-def render(stats: QueueStats, nodes: Sequence[Node], *, wall: float, clock: float) -> str:
-    """The metrics text for ``stats`` and ``nodes``. ``wall`` is now by the wall clock
-    (jobs' submission times), ``clock`` by the nodes' store's clock (their reports)."""
+def render(stats: QueueStats, nodes: Sequence[Node], now: float) -> str:
+    """The metrics text for ``stats`` and ``nodes``, ``now`` by the nodes' store's clock
+    (their reports')."""
     out = _Text()
     out.family("georeg_jobs", "Jobs by state.",
                (({"state": s}, n) for s, n in sorted(stats.jobs.items())))  # fmt: skip
@@ -71,12 +71,11 @@ def render(stats: QueueStats, nodes: Sequence[Node], *, wall: float, clock: floa
     out.family("georeg_tasks", "Tasks ready for a worker or leased to one, by resource.",
                (({"state": s, "resource": r}, n)
                 for (s, r), n in sorted(tasks.items())))  # fmt: skip
-    waited = 0.0 if stats.oldest_queued_at is None else max(wall - stats.oldest_queued_at, 0.0)
     out.family("georeg_queue_wait_seconds",
                "How long the oldest queued job has waited for a place (0: none waits).",
-               [({}, round(waited, 3))])  # fmt: skip
+               [({}, round(stats.wait_s, 3))])  # fmt: skip
 
-    up = [clock - n.seen_at < OFFLINE_S for n in nodes]
+    up = [n.online(now) for n in nodes]
     out.family("georeg_node_up", "1 if the machine reported lately, else 0.",
                (({"machine": n.report.machine}, float(u))
                 for n, u in zip(nodes, up, strict=True)))  # fmt: skip
@@ -110,33 +109,17 @@ def _workers(workers: Iterable[WorkerState]) -> Counter[tuple[str, str]]:
     return Counter((w.resource, "busy" if w.task_kind else "idle") for w in workers)
 
 
-class _Allowed:
-    """This machine, and the networks given."""
-
-    def __init__(self, networks: Sequence[str]) -> None:
-        self.networks = [ipaddress.ip_network(n, strict=False) for n in networks]
-
-    def __call__(self, client: str) -> bool:
-        try:
-            address = ipaddress.ip_address(client)
-        except ValueError:
-            return False
-        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-            address = address.ipv4_mapped
-        return address.is_loopback or any(address in n for n in self.networks)
-
-
 def serve_metrics(
     scrape: Callable[[], str], host: str, port: int, allow: Sequence[str] = ()
 ) -> ThreadingHTTPServer:
     """Serve ``GET /metrics`` (``scrape()``'s text) on ``host:port`` in a thread, to this
     machine and the networks in ``allow``; returns the server (``shutdown()`` stops it)."""
-    allowed = _Allowed(allow)
+    nets = networks(allow)
     failing = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            if not allowed(self.client_address[0]):
+            if not local_or_in(self.client_address[0], nets):
                 self._send(HTTPStatus.FORBIDDEN, "metrics are served to this machine and "
                            "the --metrics-allow networks only\n")  # fmt: skip
             elif self.path.split("?")[0] != "/metrics":
@@ -184,7 +167,7 @@ def serve_metrics(
 def scraper(queue_stats: Callable[[], QueueStats], nodes: Callable[[], list[Node]],
             *, clock: Callable[[], float] = time.time) -> Callable[[], str]:  # fmt: skip
     """What :func:`serve_metrics` calls: the queue's counts and the machines, read now."""
-    return lambda: render(queue_stats(), nodes(), wall=time.time(), clock=clock())
+    return lambda: render(queue_stats(), nodes(), clock())
 
 
 __all__ = ["CONTENT_TYPE", "render", "scraper", "serve_metrics"]

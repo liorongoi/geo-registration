@@ -28,7 +28,7 @@ def exported() -> set[str]:
                         ram_total_mb=1, ram_available_mb=1, ram_budget_mb=1,
                         disk_free_mb={"r": 1}, workers=(WorkerState("m/cpu", "cpu"),),
                         seconds_per_task={"k": 1.0})  # fmt: skip
-    text = render(QueueStats({"running": 1}, {}, 0.0), [Node(report, 0.0)], wall=0, clock=0)
+    text = render(QueueStats({"running": 1}, {}, 0.0), [Node(report, 0.0)], 0.0)
     return set(re.findall(r"^# TYPE (\S+) ", text, re.MULTILINE))
 
 

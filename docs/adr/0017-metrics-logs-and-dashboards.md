@@ -19,17 +19,19 @@ cluster's own monitoring scrapes the metrics (SRS NFR-REL-002, NFR-EFF-009, NFR-
   firewall that Prometheus cannot cross. So `georeg serve --metrics-port 9464` serves one
   `/metrics` for the whole fleet, read at scrape time from the queue and the machines'
   latest reports:
-  - `georeg_jobs{state}`, `georeg_tasks{state,resource}` (ready and leased: the queue
+  - `georeg_jobs{state}` (jobs not yet ended: queued, running, paused),
+    `georeg_tasks{state,resource}` (ready and leased tasks of running jobs: the queue
     depth; all four series always present, so the autoscaler never loses one),
-    `georeg_queue_wait_seconds` (the oldest queued job's wait);
+    `georeg_queue_wait_seconds` (the oldest queued job's wait, by the orchestrator's own
+    clock);
   - per machine: `georeg_node_up`, GPU memory, RAM, the workers' RAM budget, free disk by
     storage root, workers busy and idle, and `georeg_task_seconds{kind}` (a matcher's
     tile batches per second are its inverse).
 - **A port of its own, no library.** Prometheus scrapes without a session, so the metrics
   are not on the signed-in API: they answer this machine and the `--metrics-allow`
-  networks only, and show counts and machine names, never a job's files or a user. The
+  networks only (the same check as `--trusted-proxy`, `local_or_in`), and show counts and machine names, never a job's files or a user. The
   text format is written by hand (60 lines) rather than adding a dependency. The counts
-  are one read: `queue_stats()` on every orchestrator, two GROUP BY queries on PostgreSQL
+  are one read: `queue_stats()` on every orchestrator, three small GROUP BY queries on PostgreSQL
   that read only the tasks in play (`jobs.pg_queue_stats`: about 2 ms a scrape for 8,400
   tasks).
 - **JSON log lines.** `georeg --log-format json` (or `GEOREG_LOG_FORMAT=json`): one object
