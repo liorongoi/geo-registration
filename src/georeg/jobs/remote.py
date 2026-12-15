@@ -106,7 +106,13 @@ class RemoteError(JobError):
     """The coordinator refused a call for a reason other than the queue's own: a token it
     does not know, a call the token does not allow, or a request it cannot read (a worker
     of another version). Never a reason to fail an image for good: the task is tried
-    again."""
+    again. ``code`` is the gRPC status (``UNAUTHENTICATED``: an unknown token;
+    ``PERMISSION_DENIED``: a call the token does not allow); "" when the answer itself was
+    wrong."""
+
+    def __init__(self, message: str, code: str = "") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class _MalformedError(Exception):
@@ -788,7 +794,7 @@ def _error(exc: grpc.RpcError) -> Exception:
             return error(message)
     if call.code() in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
         return ConnectionError(f"the coordinator cannot be reached: {message}")
-    return RemoteError(message)
+    return RemoteError(message, call.code().name)
 
 
 def read_token(path: Path) -> str:

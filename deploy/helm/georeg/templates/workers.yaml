@@ -1,44 +1,6 @@
 {{- /* One StatefulSet per pool: a worker's pod name is its machine name, which its token
      names (ADR 0016). Workers reach the coordinators through the site's NGINX, as remote
      workers do, with a token and no database login. */ -}}
-{{- /* The worker's arguments: the service's, and its install check's (georeg check). */ -}}
-{{- define "georeg.workerArgs" }}
-{{- $root := index . 0 }}
-{{- $pool := index . 1 }}
-- --coordinator
-- {{ include "georeg.coordinatorUrl" $root | quote }}
-- --token-file
-- /var/run/georeg/tokens/$(POD_NAME)
-- --name
-- $(POD_NAME)
-- --resource
-- {{ $pool }}
-{{- if $root.Values.tls.caSecretName }}
-- --ca-file
-- /var/run/georeg/ca/ca.crt
-{{- end }}
-{{- if not $root.Values.workers.cacheGB }}
-{{- include "georeg.rootArgs" $root | trim | nindent 0 }}
-{{- else }}
-- --cache
-- /var/cache/georeg
-- --cache-gb
-- {{ $root.Values.workers.cacheGB | quote }}
-{{- end }}
-{{- end }}
-{{- define "georeg.workerMounts" }}
-{{- $root := index . 0 }}
-{{- include "georeg.scratchMounts" $root | nindent 0 }}
-- {name: tokens, mountPath: /var/run/georeg/tokens, readOnly: true}
-{{- if $root.Values.tls.caSecretName }}
-- {name: ca, mountPath: /var/run/georeg/ca, readOnly: true}
-{{- end }}
-{{- if not $root.Values.workers.cacheGB }}
-{{- include "georeg.rootMounts" $root | trim | nindent 0 }}
-{{- else }}
-- {name: cache, mountPath: /var/cache/georeg}
-{{- end }}
-{{- end }}
 {{- if .Values.kueue.enabled }}
 {{- if not .Values.kueue.queueName }}
 {{- fail "kueue.queueName is required with Kueue: the LocalQueue in this namespace that admits the worker pools" }}
@@ -118,7 +80,7 @@ spec:
           resources:
             {{- toYaml $w.resources | nindent 12 }}
           volumeMounts:
-            {{- include "georeg.workerMounts" (list $) | trim | nindent 12 }}
+            {{- include "georeg.workerMounts" $ | trim | nindent 12 }}
       {{- end }}
       containers:
         - name: worker
@@ -136,7 +98,7 @@ spec:
           resources:
             {{- toYaml $w.resources | nindent 12 }}
           volumeMounts:
-            {{- include "georeg.workerMounts" (list $) | trim | nindent 12 }}
+            {{- include "georeg.workerMounts" $ | trim | nindent 12 }}
       volumes:
         {{- include "georeg.scratchVolumes" $ | nindent 8 }}
         - name: tokens

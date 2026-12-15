@@ -254,15 +254,12 @@ Foreign = Callable[[list[Path], str], list[Path]]
 
 def setup(layout: Layout, options: Options, run: Run | None = None,
           grant: Callable[[str], None] | None = None,
-          foreign: Foreign | None = None, *,
-          check: Callable[[list[str]], None] | None = None) -> list[Path]:  # fmt: skip
+          foreign: Foreign | None = None) -> list[Path]:  # fmt: skip
     """Prepares this machine for the services the MSI registers; returns the files
     written. ``run`` runs a command (``subprocess.run(check=True)`` by default); ``grant``
     gives an account the right to log on as a service (the Windows LSA by default);
     ``foreign`` picks, from the paths given, those owned by anyone but SYSTEM,
-    Administrators and the account (read from Windows by default); ``check`` is given
-    :func:`check_argv` before anything is changed (the install checks), and raises to stop
-    the install."""
+    Administrators and the account (read from Windows by default)."""
     run = run or _run
     account = local_account(options.account)
     # Any user may create folders in ProgramData, so a data folder this step has not
@@ -277,8 +274,6 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
             shown = ", ".join(str(p) for p in odd[:5])
             raise ValueError(f"{layout.data} holds files owned by other users ({shown}); "
                              "check and remove them, then install again")  # fmt: skip
-    if check is not None:  # before anything changes: a failed check leaves the machine as it was
-        check(check_argv(layout, options))
     if not account.upper().startswith(_BUILT_IN):
         (grant or grant_service_logon)(account)
     layout.data.mkdir(parents=True, exist_ok=True)
@@ -325,22 +320,26 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
 
 
 def check_argv(layout: Layout, options: Options) -> list[str]:
-    """The service's command line as the install checks (``georeg check``) test it, before
-    this install copies its files in: the token, the CA and the AD settings read from
-    where they were given, or from the last install's copies."""
+    """The service's command line as the install checks (``georeg check``) test it before
+    :func:`setup` copies anything in: the token, the CA and the AD settings read from where
+    they were given, or else from the last install's copies."""
+
+    def given_or_kept(given: Path | None, kept: Path, flag: str) -> list[str]:
+        path = given or (kept if kept.exists() else None)
+        return [] if path is None else [flag, str(path)]
+
     if options.role == "coordinator":
-        argv = ["serve", "--workers", "auto"]
-        ad = options.ad_config or (layout.ad_config if layout.ad_config.exists() else None)
-        argv += [] if ad is None else ["--ad-config", str(ad)]
+        argv = ["serve", "--workers", "auto",
+                *given_or_kept(options.ad_config, layout.ad_config, "--ad-config")]  # fmt: skip
+    elif options.dsn:
+        argv = ["worker", "--dsn", options.dsn]
     else:
         argv = ["worker"]
         for url in options.coordinators:
             argv += ["--coordinator", url]
-        if options.coordinators:
-            argv += ["--token-file", str(options.token_source or layout.worker_token)]
-            ca = (None if options.ca_source == FORGET else options.ca_source
-                  or (layout.ca_file if layout.ca_file.exists() else None))  # fmt: skip
-            argv += [] if ca is None else ["--ca-file", str(ca)]
+        argv += ["--token-file", str(options.token_source or layout.worker_token)]
+        if options.ca_source != FORGET:
+            argv += given_or_kept(options.ca_source, layout.ca_file, "--ca-file")
     for r in options.roots:
         argv += ["--root", r]
     return argv

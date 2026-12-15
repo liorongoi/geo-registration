@@ -152,3 +152,42 @@ timeoutSeconds: 10
 {{- define "georeg.serviceMonitor" -}}
 {{- if and .Values.metrics.enabled .Values.metrics.serviceMonitor (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/ServiceMonitor") }}true{{ end }}
 {{- end }}
+
+{{- /* The worker's arguments: the service's, and its install check's (georeg check). */ -}}
+{{- define "georeg.workerArgs" }}
+{{- $root := index . 0 }}
+{{- $pool := index . 1 }}
+- --coordinator
+- {{ include "georeg.coordinatorUrl" $root | quote }}
+- --token-file
+- /var/run/georeg/tokens/$(POD_NAME)
+- --name
+- $(POD_NAME)
+- --resource
+- {{ $pool }}
+{{- if $root.Values.tls.caSecretName }}
+- --ca-file
+- /var/run/georeg/ca/ca.crt
+{{- end }}
+{{- if not $root.Values.workers.cacheGB }}
+{{- include "georeg.rootArgs" $root | trim | nindent 0 }}
+{{- else }}
+- --cache
+- /var/cache/georeg
+- --cache-gb
+- {{ $root.Values.workers.cacheGB | quote }}
+{{- end }}
+{{- end }}
+{{- /* The worker's volume mounts, its install check's too. */ -}}
+{{- define "georeg.workerMounts" }}
+{{- include "georeg.scratchMounts" . | nindent 0 }}
+- {name: tokens, mountPath: /var/run/georeg/tokens, readOnly: true}
+{{- if .Values.tls.caSecretName }}
+- {name: ca, mountPath: /var/run/georeg/ca, readOnly: true}
+{{- end }}
+{{- if not .Values.workers.cacheGB }}
+{{- include "georeg.rootMounts" . | trim | nindent 0 }}
+{{- else }}
+- {name: cache, mountPath: /var/cache/georeg}
+{{- end }}
+{{- end }}

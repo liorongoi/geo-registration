@@ -167,36 +167,36 @@ def test_nothing_listening_is_named() -> None:
     assert "nothing answers" in found.detail
 
 
-@pytest.fixture
-def grpc_site() -> Iterator[tuple[str, WorkerTokens, MemoryNodeStore]]:
-    tokens = WorkerTokens(MemoryWorkerTokenStore())
-    nodes = MemoryNodeStore()
+@contextlib.contextmanager
+def _coordinator(tls: tuple[bytes, bytes] | None = None) -> Iterator[
+        tuple[int, WorkerTokens, MemoryNodeStore]]:  # fmt: skip
+    """A coordinator's gRPC service on a free port (``tls``: serving TLS itself)."""
+    tokens, nodes = WorkerTokens(MemoryWorkerTokenStore()), MemoryNodeStore()
 
     def machine(secret: str | None) -> str | None:
         token = tokens.check(secret)
         return None if token is None else token.machine
 
     service = WorkerService(MemoryOrchestrator(), machine, MemoryAuditLog(), nodes=nodes)
-    server, port = serve_workers(service, "127.0.0.1:0", threads=2)
-    yield f"http://127.0.0.1:{port}", tokens, nodes
-    server.stop(None)
+    server, port = serve_workers(service, "127.0.0.1:0", threads=2, tls=tls)
+    try:
+        yield port, tokens, nodes
+    finally:
+        server.stop(None)
+
+
+@pytest.fixture
+def grpc_site() -> Iterator[tuple[str, WorkerTokens, MemoryNodeStore]]:
+    with _coordinator() as (port, tokens, nodes):
+        yield f"http://127.0.0.1:{port}", tokens, nodes
 
 
 @pytest.fixture
 def grpc_tls_site(pki: Pki) -> Iterator[tuple[str, WorkerTokens]]:
     """A coordinator serving gRPC over TLS itself, with no web API (an OpenShift Route
     passing TLS through to it)."""
-    tokens = WorkerTokens(MemoryWorkerTokenStore())
-
-    def machine(secret: str | None) -> str | None:
-        token = tokens.check(secret)
-        return None if token is None else token.machine
-
-    service = WorkerService(MemoryOrchestrator(), machine, MemoryAuditLog())
-    server, port = serve_workers(service, "127.0.0.1:0", threads=2,
-                                 tls=(pki.cert.read_bytes(), pki.key.read_bytes()))  # fmt: skip
-    yield f"https://localhost:{port}", tokens
-    server.stop(None)
+    with _coordinator((pki.cert.read_bytes(), pki.key.read_bytes())) as (port, tokens, _):
+        yield f"https://localhost:{port}", tokens
 
 
 def test_a_grpc_only_coordinator_is_checked_by_its_check_in(

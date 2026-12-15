@@ -1347,12 +1347,12 @@ def _check_parser(sub: Any) -> None:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    from georeg.install_check import as_json, findings, summary  # noqa: PLC0415
+    from georeg.install_check import as_json, findings, passed, summary  # noqa: PLC0415
 
     service = build_parser().parse_args([args.command, *args.args])
     found = list(findings(args.command, service))
     print(as_json(found) if args.json else summary(found))
-    return 0 if all(f.ok for f in found) else 2
+    return 0 if passed(found) else 2
 
 
 def _setup_windows_parser(sub: Any) -> None:
@@ -1408,10 +1408,12 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
         FORGET,
         Layout,
         Options,
+        check_argv,
         listed,
         one,
         setup,
     )
+    from georeg.install_check import findings, passed, summary  # noqa: PLC0415
 
     def path(text: str) -> Path | None:
         return Path(text.strip()) if text.strip() else None
@@ -1432,23 +1434,17 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
         raise ValueError(f"CHECKS is warn (install even when a check fails), got {checks!r}")
     layout = Layout(args.home, args.data)
 
-    report: list[str] = []
-
-    def check(argv: list[str]) -> None:
-        from georeg.install_check import findings, summary  # noqa: PLC0415
-
-        found = list(findings(argv[0], build_parser().parse_args(argv)))
-        report.append(summary(found))
-        print(report[0])  # into the MSI's log
-        if checks == "stop" and not all(f.ok for f in found):
-            raise ValueError("the install checks failed (above): fix what they name and "
-                             "install again, or install with CHECKS=warn")  # fmt: skip
-
-    for written in setup(layout, options, check=check):
+    # The install checks, before anything changes: a failed one leaves the machine as it was.
+    argv = check_argv(layout, options)
+    found = list(findings(argv[0], build_parser().parse_args(argv)))
+    print(summary(found))  # into the MSI's log
+    if checks == "stop" and not passed(found):
+        raise ValueError("the install checks failed (above): fix what they name and install "
+                         "again, or install with CHECKS=warn")  # fmt: skip
+    for written in setup(layout, options):
         print(f"wrote {written}")
     # Kept once the data folder is closed (setup), for the administrator to read again.
-    if report:
-        (layout.logs / "install-check.txt").write_text(report[0] + "\n", encoding="utf-8")
+    (layout.logs / "install-check.txt").write_text(summary(found) + "\n", encoding="utf-8")
     return 0
 
 

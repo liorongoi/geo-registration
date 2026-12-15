@@ -29,9 +29,10 @@ import socket
 import ssl
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Final, Literal
@@ -48,12 +49,18 @@ Want = Literal["gpu", "cpu", "auto"]
 @dataclass(frozen=True, slots=True)
 class Finding:
     """One check's result: what was checked, whether it passed, what was seen, and (when
-    it failed) what to do. One that passed with something to do is a warning."""
+    it failed, or passed with a ``warning``) what to do."""
 
     check: str
     ok: bool
     detail: str
     fix: str = ""
+    warning: bool = False
+
+
+def passed(found: Sequence[Finding]) -> bool:
+    """Whether every check passed (warnings pass)."""
+    return all(f.ok for f in found)
 
 
 # ----------------------------------------------------------------------- coordinator
@@ -161,16 +168,16 @@ def _check_in(url: str, token: str, ca: bytes | None, machine: str,
     try:
         queue.report(gather(machine, StorageRoots({}), (), Speeds()))
     except (ConnectionError, RemoteError, ValueError) as exc:
-        text = str(exc)
-        if "is not machine" in text:
-            return (f"the coordinator refused this machine ({text})",
+        code = getattr(exc, "code", "")
+        if code == "PERMISSION_DENIED":
+            return (f"the coordinator refused this machine ({exc})",
                     "the token was issued for another machine: give this worker that name "
                     "(--name), or ask for a token for this one")  # fmt: skip
-        if "worker token" in text:
-            return (f"the coordinator refused this machine ({text})",
+        if code == "UNAUTHENTICATED":
+            return (f"the coordinator refused this machine ({exc})",
                     "ask an administrator for this machine's worker token "
                     "(POST /admin/worker-tokens)")  # fmt: skip
-        return text, ""  # not reached, or not georeg's gRPC
+        return str(exc), ""  # not reached, or not georeg's gRPC
     finally:
         queue.close()
     return None
@@ -179,12 +186,11 @@ def _check_in(url: str, token: str, ca: bytes | None, machine: str,
 # ------------------------------------------------------------------------------ GPU
 
 
-def nvidia_gpus(sys_pci: Path = Path("/sys/bus/pci/devices"),
-                windows: Callable[[], str] | None = None) -> int:  # fmt: skip
+def nvidia_gpus(sys_pci: Path = Path("/sys/bus/pci/devices")) -> int:
     """How many NVIDIA GPUs the machine holds, driver or not (Linux: the PCI devices;
     Windows: the display adapters); 0 where it cannot tell."""
     if sys.platform == "win32":  # pragma: no cover (Windows; its CI installs the MSI)
-        names = (windows or _windows_adapters)()
+        names = _windows_adapters()
         return sum("nvidia" in line.lower() for line in names.splitlines())
     count = 0
     try:
@@ -242,8 +248,9 @@ def gpu_seen() -> Gpu:
     from georeg.compute.device import DeviceKind, select_device  # noqa: PLC0415 (PyTorch)
 
     best = select_device("auto")
-    return Gpu(nvidia_gpus(), best.name if best.kind is DeviceKind.CUDA else "",
-               best.kind is DeviceKind.MPS)  # fmt: skip
+    if best.kind is DeviceKind.CPU:  # only then is a GPU CUDA cannot use worth looking for
+        return Gpu(nvidia_gpus(), "", mps=False)
+    return Gpu(0, best.name if best.kind is DeviceKind.CUDA else "", best.kind is DeviceKind.MPS)
 
 
 def gpu(want: Want, seen: Gpu) -> Finding:
@@ -269,34 +276,47 @@ def gpu(want: Want, seen: Gpu) -> Finding:
 
 
 def share(name: str, folder: Path, *, timeout: float = TIMEOUT_S) -> Finding:
-    """``folder`` is a folder this machine can list, within ``timeout`` (an unreachable
-    network share can hang a listing for minutes: it is left to a thread that does not
-    hold the process up)."""
-    check = f"share {name} ({folder})"
-    seen: list[str | OSError] = []
+    """``folder`` is a folder this machine can list, within ``timeout``."""
+    return shares([(name, folder)], timeout=timeout)[0]
 
-    def listed() -> None:
+
+def shares(named: Sequence[tuple[str, Path]], *, timeout: float = TIMEOUT_S) -> list[Finding]:
+    """Each folder can be listed, all within one ``timeout``. An unreachable network share
+    can hang a listing for minutes, so each is listed on a thread that does not hold the
+    process up, and all at once."""
+    seen: dict[int, str | OSError] = {}
+
+    def listed(i: int, folder: Path) -> None:
         try:
             if not folder.is_dir():
                 raise FileNotFoundError("not found, or not a folder")
             with os.scandir(folder) as entries:
                 next(entries, None)
             free = _free(folder)
-            seen.append(f"{free} free" if free else "readable")
+            seen[i] = f"{free} free" if free else "readable"
         except OSError as exc:
-            seen.append(exc)
+            seen[i] = exc
 
-    thread = threading.Thread(target=listed, name=f"check {name}", daemon=True)
-    thread.start()
-    thread.join(timeout)
-    if not seen:
-        return Finding(check, False, f"did not answer in {timeout:g} s",
-                       "check the share is up and reachable from this machine")  # fmt: skip
-    if isinstance(result := seen[0], OSError):
-        return Finding(check, False, f"cannot be listed ({result.strerror or result})",
-                       "check the path, that the share is mounted, and that the service's "
-                       "account may read it")  # fmt: skip
-    return Finding(check, True, result)
+    threads = [threading.Thread(target=listed, args=(i, folder), daemon=True)
+               for i, (_, folder) in enumerate(named)]  # fmt: skip
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + timeout
+    for t in threads:
+        t.join(max(deadline - time.monotonic(), 0))
+    out = []
+    for i, (name, folder) in enumerate(named):
+        check, result = f"share {name} ({folder})", seen.get(i)
+        if result is None:
+            out.append(Finding(check, False, f"did not answer in {timeout:g} s",
+                               "check the share is up and reachable from here"))  # fmt: skip
+        elif isinstance(result, OSError):
+            out.append(Finding(check, False, f"cannot be listed ({result.strerror or result})",
+                               "check the path, that the share is mounted, and that the "
+                               "service's account may read it"))  # fmt: skip
+        else:
+            out.append(Finding(check, True, result))
+    return out
 
 
 def _free(folder: Path) -> str:
@@ -351,18 +371,18 @@ def _want(resources: Sequence[str] | None) -> Want:
     return "gpu" if "gpu" in resources else "cpu"
 
 
-def findings(command: str, args: argparse.Namespace,
-             seen: Callable[[], Gpu] | None = None) -> Iterator[Finding]:  # fmt: skip
-    """The checks for a service started as ``georeg COMMAND`` with ``args``; ``seen``
-    gives the machine's GPUs (:func:`gpu_seen` by default)."""
+def findings(command: str, args: argparse.Namespace) -> Iterator[Finding]:
+    """The checks for a service started as ``georeg COMMAND`` with ``args``."""
     if command == "worker":
         yield from _coordinators(args)
-    elif args.ad_config is not None:
-        yield directory(args.ad_config)
-    resources = args.resource if command == "worker" else args.workers
+        resources, height = args.resource, None
+    else:
+        if args.ad_config is not None:
+            yield directory(args.ad_config)
+        resources, height = args.workers, args.height
     if command == "worker" or resources is not None:  # tasks run on this machine
-        yield gpu(_want(resources), (seen or gpu_seen)())
-    yield from _shares(args.root, args.height if command == "serve" else None)
+        yield gpu(_want(resources), gpu_seen())
+    yield from _shares(args.root, height)
 
 
 def _coordinators(args: argparse.Namespace) -> Iterator[Finding]:
@@ -380,8 +400,8 @@ def _coordinators(args: argparse.Namespace) -> Iterator[Finding]:
                           "(POST /admin/worker-tokens)")  # fmt: skip
     found = [coordinator(url, token, args.ca_file, args.name) for url in args.coordinator or ()]
     if any(f.ok for f in found):
-        found = [f if f.ok else Finding(f.check, True, f"not reached now: {f.detail}", f.fix)
-                 for f in found]  # fmt: skip
+        found = [f if f.ok else Finding(f.check, True, f"not reached now: {f.detail}", f.fix,
+                                        warning=True) for f in found]  # fmt: skip
     yield from found
 
 
@@ -391,23 +411,22 @@ def _shares(items: Sequence[str], height: Path | None) -> Iterator[Finding]:
     try:
         roots = StorageRoots.parse(items)
     except StorageError as exc:
-        yield Finding("shares", False, str(exc), "give each share as NAME=FOLDER, once")
+        yield Finding(
+            "shares", False, str(exc), "give each share once, as NAME=FOLDER with a full path"
+        )
         return
-    for name in roots.names:
-        yield share(name, roots.folder(name))
-    if height is None:
-        return
-    from georeg.connectors.height import HeightConfig  # noqa: PLC0415
+    named = [(name, roots.folder(name)) for name in roots.names]
+    if height is not None:
+        from georeg.connectors.height import HeightConfig  # noqa: PLC0415
 
-    try:
-        folders = [(f.name, roots.resolve(f.folder)) for f in
-                   HeightConfig.model_validate_json(height.read_bytes()).folders]  # fmt: skip
-    except (OSError, ValueError) as exc:  # pydantic's and the roots' errors among them
-        yield Finding("heights", False, f"{height}: {exc}",
-                      "fix the height settings; each folder names one of the shares")  # fmt: skip
-        return
-    for name, folder in folders:
-        yield share(f"heights {name}", folder)
+        try:
+            config = HeightConfig.model_validate_json(height.read_bytes())
+            named += [(f"heights {f.name}", roots.resolve(f.folder)) for f in config.folders]
+        except (OSError, ValueError) as exc:  # pydantic's and the roots' errors among them
+            yield Finding("heights", False, f"{height}: {exc}",
+                          "fix the height settings; each folder names one of the "
+                          "shares")  # fmt: skip
+    yield from shares(named)
 
 
 def summary(found: Sequence[Finding]) -> str:
@@ -415,7 +434,7 @@ def summary(found: Sequence[Finding]) -> str:
     logs are not always UTF-8)."""
     lines = []
     for f in found:
-        lines.append(f"{'FAIL' if not f.ok else 'WARN' if f.fix else 'ok  '}  {f.check}: "
+        lines.append(f"{'FAIL' if not f.ok else 'WARN' if f.warning else 'ok  '}  {f.check}: "
                      f"{f.detail}")  # fmt: skip
         if f.fix:
             lines.append(f"      fix: {f.fix}")
@@ -425,9 +444,9 @@ def summary(found: Sequence[Finding]) -> str:
 
 
 def as_json(found: Sequence[Finding]) -> str:
-    return json.dumps({"passed": all(f.ok for f in found),
+    return json.dumps({"passed": passed(found),
                        "checks": [asdict(f) for f in found]}, indent=1)  # fmt: skip
 
 
 __all__ = ["Finding", "Gpu", "as_json", "coordinator", "directory", "findings", "gpu",
-           "gpu_seen", "nvidia_gpus", "share", "summary"]  # fmt: skip
+           "gpu_seen", "nvidia_gpus", "passed", "share", "shares", "summary"]  # fmt: skip
