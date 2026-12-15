@@ -168,13 +168,17 @@ _SEEN_EVERY = 4
 #: then the rest: an image's tasks keep to one machine while it has workers free
 #: (``node``, set by the image's first claim).
 _CLAIM = (
-    "WITH {seen}picked AS (SELECT tk.id FROM {{s}}.tasks tk "
-    "JOIN {{s}}.jobs j ON j.id = tk.job_id "
-    "JOIN {{s}}.images i ON i.job_id = tk.job_id AND i.idx = tk.image_idx "
-    "WHERE tk.state = 'ready' AND tk.stage = i.stage AND {takes} "
-    "AND j.state = 'running' AND i.state IN ('waiting', 'running') "
+    # The image first (a job has far fewer images than ready tasks), then its next task.
+    "WITH {seen}im AS (SELECT i.job_id, i.idx, i.stage FROM {{s}}.images i "
+    "JOIN {{s}}.jobs j ON j.id = i.job_id "
+    "WHERE j.state = 'running' AND i.state IN ('waiting', 'running') AND EXISTS "
+    "(SELECT 1 FROM {{s}}.tasks tk WHERE tk.job_id = i.job_id AND tk.image_idx = i.idx "
+    "AND tk.state = 'ready' AND tk.stage = i.stage AND {takes}) "
     "ORDER BY j.seq, CASE WHEN i.node = :m THEN 0 WHEN i.node IS NULL THEN 1 ELSE 2 END, "
-    "i.idx, tk.ready_seq LIMIT 1), "
+    "i.idx LIMIT 1), "
+    "picked AS (SELECT tk.id FROM im JOIN {{s}}.tasks tk ON tk.job_id = im.job_id "
+    "AND tk.image_idx = im.idx WHERE tk.state = 'ready' AND tk.stage = im.stage AND {takes} "
+    "ORDER BY tk.ready_seq LIMIT 1), "
     "leased AS (UPDATE {{s}}.tasks tk SET state = 'leased', worker = :w, "
     "attempts = attempts + 1, progress = 0, expires_at = :until FROM picked "
     "WHERE tk.id = picked.id RETURNING tk.*), "
@@ -680,17 +684,14 @@ class PostgresOrchestrator:
         for task_id, worker in rows:
             if self._requeue(t, task_id, f"the lease of {worker} ran out"):
                 out.append(task_id)
-                # The machine may be gone: the image is anyone's again.
-                t.run("UPDATE {s}.images i SET node = NULL FROM {s}.tasks tk WHERE "
-                      "tk.id = :id AND i.job_id = tk.job_id AND i.idx = tk.image_idx "
-                      "AND i.node = :m", id=task_id, m=machine_of(worker))  # fmt: skip
         return out
 
     def _requeue(self, t: _Txn, task_id: str, why: str) -> bool:
         """Queue a leased task again, or fail its image on its last try; False if it is no
         longer leased (a sibling's failure earlier in the same sweep cancelled it)."""
-        ((job_id, image, name, kind, idx, attempts, state),) = t.run(
-            "SELECT tk.job_id, tk.image_idx, i.name, tk.kind, tk.idx, tk.attempts, tk.state "
+        ((job_id, image, name, kind, idx, attempts, state, worker),) = t.run(
+            "SELECT tk.job_id, tk.image_idx, i.name, tk.kind, tk.idx, tk.attempts, tk.state, "
+            "tk.worker "
             "FROM {s}.tasks tk JOIN {s}.images i ON i.job_id = tk.job_id "
             "AND i.idx = tk.image_idx WHERE tk.id = :id",
             id=task_id,
@@ -708,6 +709,12 @@ class PostgresOrchestrator:
             "ready_seq = nextval('{s}.ready_seq') * 1000000 WHERE id = :id",
             id=task_id,
         )
+        t.run(
+            "UPDATE {s}.images SET node = NULL WHERE job_id = :j AND idx = :i AND node = :m",
+            j=job_id,
+            i=image,
+            m=machine_of(worker),
+        )  # it may be gone
         t.event(job_id, f"{name}: {kind} task {idx + 1} queued again ({why})")
         return True
 

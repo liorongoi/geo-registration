@@ -21,8 +21,8 @@ worker.
 - **Affinity.** Within a job, and never ahead of an earlier job, a worker claims first from
   an image its machine started, then from an image no machine has started, then from the
   others. A machine is the worker name's part before `/`. The machine is noted on the
-  image's first claim and forgotten when its lease there runs out (the machine may be gone)
-  or the job is re-run. So each machine works through its own images, and a machine with
+  image's first claim and forgotten when a task it held there is queued again (its lease
+  ran out, or the task failed: the machine may be gone or unfit) or the job is re-run. So each machine works through its own images, and a machine with
   nothing of its own left helps the others.
 - **Stragglers** are run again by a later change (Phase 5, PR 3c).
 

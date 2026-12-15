@@ -43,8 +43,8 @@ def _claim_complete(ctx: BenchContext, *, machines: int) -> Workload:
     jobs, images, tiles = (2, 5, 16) if ctx.quick else (10, 50, 160)
     specs = full_load(jobs, images, tiles)
     tasks = jobs * images * (tiles + 2)
-    names = {r: [f"m{i}/{r.value}" for i in range(machines)] for r in (Resource.CPU,
-                                                                       Resource.GPU)}  # fmt: skip
+    resources = (Resource.CPU, Resource.GPU)
+    names = {r: [f"m{i}/{r.value}" for i in range(machines)] for r in resources}
 
     def run() -> object:
         q = MemoryOrchestrator(max_admitted=jobs)
@@ -53,14 +53,10 @@ def _claim_complete(ctx: BenchContext, *, machines: int) -> Workload:
         done = 0
         while done < tasks:
             for resource in (Resource.CPU, Resource.GPU):
-                held = [lease for w in names[resource]
-                        if (lease := q.claim(w, resource)) is not None]  # fmt: skip
-                while held:
+                while held := [x for w in names[resource] if (x := q.claim(w, resource))]:
                     for lease in held:
                         q.complete(lease)
                     done += len(held)
-                    held = [lease for w in names[resource]
-                            if (lease := q.claim(w, resource)) is not None]  # fmt: skip
         return done
 
     params: dict[str, object] = {"jobs": jobs, "images": images, "tiles": tiles}

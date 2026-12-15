@@ -56,6 +56,7 @@ from georeg.jobs.model import (
     Lease,
     Resource,
     check_worker_resource,
+    machine_of,
 )
 from georeg.jobs.nodes import MemoryNodeStore, NodeReport, NodeStore
 from georeg.jobs.orchestrator import (
@@ -317,8 +318,8 @@ def _not_theirs(machine: str, worker: str) -> _RefusedError:
 
 def _owns(machine: str, worker: str) -> bool:
     """Whether ``worker`` is ``machine``'s: named after it, or ``<machine>/<resource>``."""
-    name, sep, rest = worker.partition("/")
-    return name == machine and (not sep or (bool(rest) and "/" not in rest))
+    _, sep, rest = worker.partition("/")
+    return machine_of(worker) == machine and (not sep or (bool(rest) and "/" not in rest))
 
 
 def _abort(context: Context, code: grpc.StatusCode, kind: str, message: str) -> NoReturn:

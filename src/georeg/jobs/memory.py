@@ -107,8 +107,6 @@ class _Job:
     #: Whether any image has a whole-job stage.
     whole_job: bool = False
     questions: list[_Question] = field(default_factory=list)
-    #: The machines that started any of its images (a few may since have let them go).
-    nodes: set[str] = field(default_factory=set)
 
     def open_questions(self, image: str) -> list[_Question]:
         return [q for q in self.questions
@@ -206,19 +204,19 @@ class MemoryOrchestrator:
             for job in self._active:
                 if job.state is not JobState.RUNNING:
                     continue
-                # A machine that started none of the job's images takes the first fresh
-                # one it finds; otherwise its own come first, so the whole job is looked at.
-                mine = node in job.nodes
-                best: _Image | None = None  # the job's first claimable image, by affinity
+                # As the PostgreSQL claim's order: the machine's own image, a fresh one,
+                # then another machine's; the first of the best rank.
+                best: _Image | None = None
+                rank = 3
                 for image in job.images:
                     if image.state not in _CLAIMABLE:
                         continue
                     if image.ready and image.spec.stages[image.stage].resource in wanted:
-                        if image.node == node or (image.node is None and not mine):
-                            best = image
-                            break
-                        if best is None or (best.node is not None and image.node is None):
-                            best = image
+                        r = 0 if image.node == node else 1 if image.node is None else 2
+                        if r < rank:
+                            best, rank = image, r
+                            if r == 0:
+                                break
                 if best is not None:
                     task = best.ready.popleft()
                     task.state, task.worker = TaskState.LEASED, worker
@@ -228,7 +226,6 @@ class MemoryOrchestrator:
                     best.state = ImageState.RUNNING
                     if best.node is None:
                         best.node = node
-                        job.nodes.add(node)
                     return self._lease(job, best, task)
             return None
 
@@ -374,11 +371,8 @@ class MemoryOrchestrator:
             # this sweep included) or a later try replaced.
             if (task.state is TaskState.LEASED and task.attempts == attempt
                     and task.expires_at == until):  # fmt: skip
-                lost = machine_of(task.worker)
                 self._requeue(job, image, task, f"the lease of {task.worker} ran out")
                 out.append(task.id)
-                if image.node == lost:  # the machine may be gone: the image is anyone's again
-                    image.node = None
         return out
 
     def _requeue(self, job: _Job, image: _Image, task: _Task, why: str) -> None:
@@ -389,6 +383,8 @@ class MemoryOrchestrator:
             self._end_image(job, image, ImageState.FAILED,
                             f"{kind} failed after {task.attempts} tries: {why}")  # fmt: skip
             return
+        if image.node == machine_of(task.worker):  # it may be gone: the image is anyone's
+            image.node = None
         task.state, task.worker, task.progress = TaskState.READY, "", 0.0
         image.ready.append(task)
         job.events.append(f"{name} queued again ({why})")
