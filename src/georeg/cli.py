@@ -1165,6 +1165,103 @@ def _gate_parsers(sub: Any) -> None:
     )
     run.add_argument("--summary", type=Path, help="and append its totals (Markdown) here")
     run.set_defaults(fn=cmd_gate_run)
+    _gate5_parsers(gate)
+
+
+def _gate5_parsers(gate: Any) -> None:
+    """The Phase 5 gate's scripts (see :mod:`georeg.gate5`)."""
+    od = gate.add_parser("order", help="10 jobs at once finish in job-first order")
+    od.add_argument("folder", type=Path, help="a folder 'gate make' wrote (a small mission)")
+    od.add_argument("--jobs", type=int, default=10)
+    od.add_argument("--url", default="http://127.0.0.1:8000", help="the coordinator's API")
+    od.add_argument("--poll", type=float, default=1.0, metavar="S")
+    od.set_defaults(fn=cmd_gate_order)
+    cp = gate.add_parser("compare", help="two runs' corrected RPCs agree within 0.05 px")
+    cp.add_argument("first", type=Path, help="a run's job folder, <output>/<job id>")
+    cp.add_argument("second", type=Path, help="the other run's job folder")
+    cp.add_argument("--tolerance-px", type=float, default=0.05)
+    cp.set_defaults(fn=cmd_gate_compare)
+    fo = gate.add_parser("failover", help="a mission outlives its leading coordinator")
+    fo.add_argument("folder", type=Path, help="a folder 'gate make' wrote")
+    fo.add_argument("--url", action="append", required=True,
+                    help="each coordinator's API, directly (not through the proxy)")  # fmt: skip
+    fo.add_argument("--stop", required=True, metavar="COMMAND",
+                    help="what stops the leading coordinator, as \"ssh coord1 sudo systemctl "
+                         "stop georeg-coordinator\" (run as given, with no shell)")  # fmt: skip
+    fo.add_argument("--after", type=float, default=60.0, metavar="S",
+                    help="seconds into the mission to stop it")  # fmt: skip
+    fo.add_argument("--poll", type=float, default=1.0, metavar="S")
+    fo.set_defaults(fn=cmd_gate_failover)
+    sc = gate.add_parser("scale", help="images per hour against the number of workers")
+    sc.add_argument("reports", type=Path, nargs="+", help="'gate run --report' files")
+    sc.set_defaults(fn=cmd_gate_scale)
+
+
+def _report(result: dict[str, Any]) -> int:
+    print(json.dumps(result, indent=1))
+    return 0 if result["passed"] else 2
+
+
+def cmd_gate_order(args: argparse.Namespace) -> int:
+    from georeg.gate import http  # noqa: PLC0415
+    from georeg.gate5 import order  # noqa: PLC0415
+
+    if args.jobs < 2:
+        raise ValueError("--jobs: 2 or more, to have an order")
+    mission = json.loads((args.folder / "mission.json").read_text())
+    return _report(order(http(args.url), mission, args.jobs, poll_s=args.poll))
+
+
+def cmd_gate_compare(args: argparse.Namespace) -> int:
+    from georeg.gate5 import compare  # noqa: PLC0415
+
+    return _report(compare(args.first, args.second, args.tolerance_px))
+
+
+def cmd_gate_failover(args: argparse.Namespace) -> int:
+    import shlex  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+
+    from georeg.gate import EARLY_SLACK_S, check, follow  # noqa: PLC0415
+    from georeg.gate5 import failover  # noqa: PLC0415
+    from georeg.jobs.mission import Mission  # noqa: PLC0415
+
+    folder: Path = args.folder
+    body = json.loads((folder / "mission.json").read_text())
+    m = Mission.model_validate(body)
+    output = folder / "outputs/gate"
+
+    def stop() -> None:  # the site's own command, run as given (no shell)
+        subprocess.run(shlex.split(args.stop), check=True)  # noqa: S603
+
+    def run(api: Any, mission: dict[str, Any]) -> dict[str, Any]:
+        return follow(api, mission, poll_s=args.poll, output=output if m.joint else None)
+
+    job = failover(args.url, body, stop, after_s=args.after, follow=run, poll_s=args.poll)
+    report = check(job, output, folder / "truth", m.target_ce90_m, joint=m.joint,
+                   slack_s=EARLY_SLACK_S + args.poll) | {"failover": job["failover"]}  # fmt: skip
+    report["passed"] = report["passed"] and job["failover"]["passed"]
+    return _report(report)
+
+
+def cmd_gate_scale(args: argparse.Namespace) -> int:
+    from georeg.gate5 import scale, scale_table  # noqa: PLC0415
+
+    result = scale([json.loads(p.read_text()) for p in args.reports])
+    print(scale_table(result))
+    print(json.dumps(result, indent=1))
+    return 0
+
+
+def _workers_on_line(api: Any) -> dict[str, int] | None:
+    """The site's workers on line by resource, or None where the API does not say (sign-in
+    on, or an older coordinator)."""
+    from georeg.gate5 import workers_on_line  # noqa: PLC0415
+
+    try:
+        return workers_on_line(api("/admin/nodes"))
+    except (OSError, ValueError):
+        return None
 
 
 def cmd_gate_make(args: argparse.Namespace) -> int:
@@ -1189,9 +1286,13 @@ def cmd_gate_run(args: argparse.Namespace) -> int:
         mission, output, truth = args.mission, args.output, None
     body = json.loads(mission.read_text())
     m = Mission.model_validate(body)
-    job = follow(http(args.url), body, poll_s=args.poll, output=output if m.joint else None)
+    api = http(args.url)
+    workers = _workers_on_line(api)
+    job = follow(api, body, poll_s=args.poll, output=output if m.joint else None)
     slack = EARLY_SLACK_S + args.poll  # an early export is seen at the next poll
     report = check(job, output, truth, m.target_ce90_m, joint=m.joint, slack_s=slack)
+    if workers is not None:  # for 'gate scale'
+        report["workers"] = workers
     text = json.dumps(report, indent=1)
     if args.summary is not None:  # appended: a CI summary page gathers several steps
         with args.summary.open("a", encoding="utf-8") as f:

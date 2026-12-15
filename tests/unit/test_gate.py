@@ -261,7 +261,7 @@ def test_the_cli(made: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     job = _finished(made, out)
     for seen in job["timeline"].values():  # a joint mission: exported early
         seen |= {"stage:1": 1.0, "provisional": 1.0}
-    monkeypatch.setattr(gate, "http", lambda url: None)
+    monkeypatch.setattr(gate, "http", lambda url: lambda path: [])  # no machine on line
     monkeypatch.setattr(gate, "follow", lambda api, body, poll_s, output: job)
     report, summary = tmp_path / "report.json", tmp_path / "summary.md"
     summary.write_text("earlier steps\n")
