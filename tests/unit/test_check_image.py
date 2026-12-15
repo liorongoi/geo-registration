@@ -24,7 +24,7 @@ GOOD_CONFIG = {"User": "1001:0", "Entrypoint": ["georeg", "worker"]}
 GOOD_PROBE = {
     "uid": check.RANDOM_UID, "gid": 0,
     "writable": {"HOME": True, "NUMBA_CACHE_DIR": True},
-    "world_writable": [], "import_failed": {},
+    "import_failed": {}, "weights_missing": None,
 }  # fmt: skip
 
 
@@ -54,10 +54,19 @@ def test_the_image_settings_openshift_refuses_are_named(config: dict, fault: str
     [
         ({"uid": 1001}, "ran as"),
         ({"writable": {"HOME": False, "NUMBA_CACHE_DIR": True}}, "HOME is not writable"),
-        ({"world_writable": ["/opt/georeg/.lock"]}, "world-writable: /opt/georeg/.lock"),
         ({"import_failed": {"rasterio": "ImportError()"}}, "import rasterio failed"),
+        ({"weights_missing": "the matcher weights"}, "the image lacks the matcher weights"),
     ],
 )
 def test_what_a_random_user_meets_is_named(probe: dict, fault: str) -> None:
     problems = check.probe_problems(GOOD_PROBE | probe)
     assert any(fault in p for p in problems), problems
+
+
+def test_the_report_is_read_after_whatever_the_imports_printed() -> None:
+    output = 'a banner a library printed\n{"uid": 1}\n'
+    assert check.parse_report(output) == {"uid": 1}
+    with pytest.raises(SystemExit, match="no report"):
+        check.parse_report("Traceback ...\n")
+    with pytest.raises(SystemExit, match="no report"):
+        check.parse_report("")

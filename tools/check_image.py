@@ -3,7 +3,7 @@
 OpenShift starts a container as a random user ID in group 0 and refuses root. So the
 image must name a numeric non-root user in group 0, run as some other random user ID,
 let that user write its home and caches (group 0 owns them), keep nothing
-world-writable, and import what its role needs.
+world-writable, import what its role needs and hold the matcher weights.
 
 Usage: ``python tools/check_image.py IMAGE [--import MODULE ...]``
 """
@@ -19,35 +19,26 @@ from typing import Any
 #: The user ID OpenShift might give; any ID outside the image's own must work.
 RANDOM_UID = 1000680000
 
-#: Runs inside the image: who it runs as, what it can write, what imports.
+#: Every world-writable file or directory, save links and sticky directories (/tmp).
+FIND_LOOSE = ["/", "-xdev", "-perm", "-o+w", "!", "-type", "l", "!", "(", "-type", "d",
+              "-perm", "-1000", ")", "-print"]  # fmt: skip
+
+#: Runs inside the image as the random user: who it runs as, what it can write, what
+#: imports; its report is the last line it prints.
 PROBE = r"""
-import importlib, json, os, stat, sys
-skip = {"/proc", "/sys", "/dev", "/run"}
-loose = []
-for top, dirs, files in os.walk("/"):
-    dirs[:] = [d for d in dirs if os.path.join(top, d) not in skip]
-    for name in dirs + files:
-        path = os.path.join(top, name)
-        try:
-            st = os.lstat(path)
-        except OSError:
-            continue
-        sticky_dir = stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX
-        if stat.S_ISLNK(st.st_mode) or sticky_dir:
-            continue
-        if st.st_mode & stat.S_IWOTH:
-            loose.append(path)
+import importlib, json, os, sys
 failed = {}
 for module in sys.argv[1:]:
     try:
         importlib.import_module(module)
     except Exception as error:
         failed[module] = repr(error)
+from georeg.matching.learned import weights_missing
 print(json.dumps({
     "uid": os.getuid(), "gid": os.getgid(),
     "writable": {k: os.access(os.environ.get(k, "/"), os.W_OK)
                  for k in ("HOME", "NUMBA_CACHE_DIR")},
-    "world_writable": loose[:20], "import_failed": failed,
+    "import_failed": failed, "weights_missing": weights_missing(),
 }))
 """
 
@@ -74,9 +65,21 @@ def probe_problems(probe: dict[str, Any]) -> list[str]:
     problems += [
         f"{k} is not writable by a random user" for k, ok in probe["writable"].items() if not ok
     ]
-    problems += [f"world-writable: {path}" for path in probe["world_writable"]]
     problems += [f"import {m} failed: {e}" for m, e in probe["import_failed"].items()]
+    if probe["weights_missing"]:
+        problems.append(f"the image lacks {probe['weights_missing']}")
     return problems
+
+
+def parse_report(output: str) -> dict[str, Any]:
+    """The probe's report: its last line, after anything the imports printed."""
+    try:
+        report: dict[str, Any] = json.loads(output.splitlines()[-1])
+    except (IndexError, ValueError):
+        raise SystemExit(
+            f"the probe printed no report; its output ended: {output[-500:]!r}"
+        ) from None
+    return report
 
 
 def _docker(*args: str) -> str:
@@ -91,12 +94,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("image")
     parser.add_argument("--import", dest="modules", action="append", default=["georeg.cli"])
     args = parser.parse_args(argv)
+    run = ("run", "--rm", "--network", "none")
     config = json.loads(_docker("image", "inspect", "--format", "{{json .Config}}", args.image))
-    report = _docker(
-        "run", "--rm", "--network", "none", "--user", f"{RANDOM_UID}:0",
-        "--entrypoint", "python", args.image, "-c", PROBE, *args.modules,
-    )  # fmt: skip
-    problems = config_problems(config) + probe_problems(json.loads(report))
+    report = _docker(*run, "--user", f"{RANDOM_UID}:0", "--entrypoint", "python", args.image,
+                     "-c", PROBE, *args.modules)  # fmt: skip
+    # As root, so no folder is hidden from the search.
+    loose = _docker(*run, "--user", "0", "--entrypoint", "find", args.image, *FIND_LOOSE)
+    problems = config_problems(config) + probe_problems(parse_report(report))
+    problems += [f"world-writable: {path}" for path in loose.split()]
     for problem in problems:
         print(f"{args.image}: {problem}", file=sys.stderr)
     if not problems:

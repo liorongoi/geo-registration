@@ -3,6 +3,7 @@
 !pyproject.toml
 !uv.lock
 !README.md
+!packaging/container/build-requirements.txt
 !src/
 !web/
 web/node_modules/

@@ -16,7 +16,6 @@
 
 ARG PYTHON_IMAGE=python:3.12-slim-bookworm
 ARG NODE_IMAGE=node:22-bookworm-slim
-ARG UV_VERSION=0.11.32
 
 # ---------------------------------------------------------------- the web app
 FROM ${NODE_IMAGE} AS web
@@ -29,29 +28,39 @@ COPY web/ ./
 RUN mkdir -p ../src/georeg/coordinator && npm run build
 
 # ---------------------------------------------------------------- the Python install
-FROM ${PYTHON_IMAGE} AS build
-ARG UV_VERSION
-# The site CA, when given, for pip, uv and the weights' download (see the top).
-ENV CA_SECRET=/run/secrets/ca
+# Every RUN that downloads starts with the same line: the site CA, when given, for pip, uv,
+# npm and the weights' download (see the top).
+FROM ${PYTHON_IMAGE} AS deps
+# The build tools, hashed like everything else: uv, and hatchling to build georeg's wheel.
+COPY packaging/container/build-requirements.txt /tmp/
 RUN --mount=type=secret,id=ca,required=false \
-    if [ -f "$CA_SECRET" ]; then export PIP_CERT="$CA_SECRET"; fi \
- && pip install --no-cache-dir --root-user-action=ignore "uv==${UV_VERSION}"
+    if [ -f /run/secrets/ca ]; then export PIP_CERT=/run/secrets/ca SSL_CERT_FILE=/run/secrets/ca REQUESTS_CA_BUNDLE=/run/secrets/ca; fi \
+ && pip install --no-cache-dir --root-user-action=ignore --require-hashes \
+      -r /tmp/build-requirements.txt
 ENV UV_PYTHON_DOWNLOADS=never UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 WORKDIR /src
 COPY pyproject.toml uv.lock README.md ./
+# The locked dependencies alone: this layer changes only with uv.lock. Nothing in it is
+# left writable by others (uv's own .lock file is).
 RUN --mount=type=secret,id=ca,required=false \
-    if [ -f "$CA_SECRET" ]; then export SSL_CERT_FILE="$CA_SECRET"; fi \
+    if [ -f /run/secrets/ca ]; then export PIP_CERT=/run/secrets/ca SSL_CERT_FILE=/run/secrets/ca REQUESTS_CA_BUNDLE=/run/secrets/ca; fi \
  && uv venv /opt/georeg \
  && uv export --frozen --no-dev --no-emit-project --format requirements-txt -o /tmp/req.txt \
- && uv pip install --python /opt/georeg/bin/python --require-hashes --no-deps -r /tmp/req.txt
+ && uv pip install --python /opt/georeg/bin/python --require-hashes --no-deps -r /tmp/req.txt \
+ && rm -f /opt/georeg/.lock && chmod -R o-w /opt/georeg
+
+FROM deps AS build
 COPY src/ src/
 COPY --from=web /src/src/georeg/coordinator/static/ src/georeg/coordinator/static/
+# georeg itself goes under /opt/app, laid out as the venv is, so the runtime adds it to the
+# dependencies as a small layer of its own; then the matcher weights.
 RUN --mount=type=secret,id=ca,required=false \
-    if [ -f "$CA_SECRET" ]; then export SSL_CERT_FILE="$CA_SECRET" REQUESTS_CA_BUNDLE="$CA_SECRET"; fi \
- && uv build --wheel --out-dir /tmp/wheel \
- && uv pip install --python /opt/georeg/bin/python --no-deps /tmp/wheel/*.whl \
- && /opt/georeg/bin/georeg-data fetch src/georeg/matching/weights.toml --root /opt/georeg-data \
- && rm -f /opt/georeg/.lock && chmod -R o-w /opt/georeg /opt/georeg-data
+    if [ -f /run/secrets/ca ]; then export PIP_CERT=/run/secrets/ca SSL_CERT_FILE=/run/secrets/ca REQUESTS_CA_BUNDLE=/run/secrets/ca; fi \
+ && umask 022 \
+ && uv build --wheel --no-build-isolation --python /usr/local/bin/python --out-dir /tmp/wheel \
+ && uv pip install --python /opt/georeg/bin/python --no-deps --prefix /opt/app /tmp/wheel/*.whl \
+ && PYTHONPATH=/opt/app/lib/python3.12/site-packages /opt/app/bin/georeg-data \
+      fetch src/georeg/matching/weights.toml --root /opt/georeg-data
 
 # ---------------------------------------------------------------- the runtime base
 FROM ${PYTHON_IMAGE} AS runtime
@@ -62,7 +71,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends libexpat1 \
 # world-writable. HOME and the caches are under /var/lib/georeg.
 RUN mkdir -p /var/lib/georeg/numba /var/lib/georeg/home \
  && chgrp -R 0 /var/lib/georeg && chmod -R g=u,o-rwx /var/lib/georeg
-COPY --from=build /opt/georeg /opt/georeg
+COPY --from=deps /opt/georeg /opt/georeg
+COPY --from=build /opt/app/ /opt/georeg/
 COPY --from=build /opt/georeg-data /opt/georeg-data
 ENV PATH=/opt/georeg/bin:$PATH \
     HOME=/var/lib/georeg/home \
@@ -84,6 +94,7 @@ ENTRYPOINT ["georeg", "serve"]
 # ---------------------------------------------------------------- the workers
 FROM runtime AS worker
 LABEL org.opencontainers.image.title="georeg worker"
-# The NVIDIA container toolkit reads these on a GPU node; a CPU node ignores them.
-ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
+# Which GPUs a worker sees is the node's to say (Kubernetes' device plugin for a pod that
+# requests them; `docker run --gpus`), never the image's: a CPU pod on a GPU node sees none.
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
 ENTRYPOINT ["georeg", "worker"]
