@@ -53,19 +53,13 @@ scans and the deliveries to MCP targets.
   and a failover loses none. A coordinator's connections to the old primary are cut;
   each store opens a new connection at its next call, so a request in flight at that
   moment fails once and the next succeeds. Workers retry their next call anyway.
-- **Database failover on Windows: open.** The plan's one-week spike needs Windows hosts,
-  which this container does not have. The options it would compare, for Lior:
-  1. A PostgreSQL streaming replica on a second Windows host, promoted by a georeg command
-     an operator runs (`pg_ctl promote`), with the coordinators' DSN on a DNS name moved
-     to it. Simple, no extra software; failover is manual (minutes, not seconds).
-  2. Windows Server Failover Clustering with PostgreSQL as a clustered service on shared
-     storage (a cluster disk). Automatic, but needs WSFC and shared storage, and a site's
-     IT to run it.
-  3. Patroni on Windows. Patroni runs there but is not supported there, and etcd needs
-     three hosts.
-  4. The database on two or three small Linux VMs with Patroni, while the coordinators
-     and workers stay on Windows. Automatic and the same as Linux sites, at the cost of
-     Linux VMs on a Windows site.
+- **Database failover on Windows sites: Linux DB VMs with Patroni** (Lior, 15 Dec). The
+  database runs on two or three small Linux VMs with Patroni, etcd and HAProxy, set up as
+  on Linux sites (`deploy/linux/patroni/`), while the coordinators and workers stay on
+  Windows and reach it through HAProxy. Failover is automatic and the same at every site,
+  at the cost of the Linux VMs. The options weighed were a manually promoted streaming
+  replica, Windows Server Failover Clustering on a cluster disk, and Patroni on Windows
+  (runs there but is not supported).
 
 ## Consequences
 
@@ -75,5 +69,4 @@ scans and the deliveries to MCP targets.
   elsewhere; the user starts them again.
 - The node report and audit log name no coordinator, so they read the same after a
   failover.
-- The Windows database failover stays open until Lior chooses, or the spike runs on the
-  site's Windows hosts.
+- A Windows site needs two or three Linux VMs for its database.
