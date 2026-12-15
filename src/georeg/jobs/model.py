@@ -48,6 +48,12 @@ def check_worker_resource(resource: Resource | str) -> Resource:
     return r
 
 
+def machine_of(worker: str) -> str:
+    """The machine a worker runs on: workers are named ``<machine>/<resource>`` (a name
+    without ``/`` is a machine of its own)."""
+    return worker.partition("/")[0]
+
+
 _GPU_TAKES = frozenset((Resource.GPU, Resource.GPU_PREFERRED))
 _CPU_TAKES = frozenset((Resource.CPU,))
 _CPU_TAKES_ALONE = frozenset((Resource.CPU, Resource.GPU_PREFERRED))

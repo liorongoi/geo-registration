@@ -34,6 +34,7 @@ from georeg.jobs.model import (
     Resource,
     TaskState,
     check_worker_resource,
+    machine_of,
     takes,
 )
 from georeg.jobs.orchestrator import JobStateError, LeaseLostError, UnknownJobError
@@ -74,6 +75,8 @@ class _Image:
     left: int = 0
     #: Waiting at a whole-job stage for the job's other images.
     held: bool = False
+    #: The machine that took the image's first task: its other tasks prefer it.
+    node: str | None = None
 
     @property
     def tasks(self) -> list[_Task]:
@@ -197,20 +200,29 @@ class MemoryOrchestrator:
                 self._gpus.add(worker)
                 self._gpu_seen = now
             wanted = takes(resource, self._gpu_seen >= now - self.lease_s)
+            node = machine_of(worker)
             for job in self._active:
                 if job.state is not JobState.RUNNING:
                     continue
+                best: _Image | None = None  # the job's first claimable image, by affinity
                 for image in job.images:
                     if image.state not in _CLAIMABLE:
                         continue
                     if image.ready and image.spec.stages[image.stage].resource in wanted:
-                        task = image.ready.popleft()
-                        task.state, task.worker = TaskState.LEASED, worker
-                        task.attempts += 1
-                        task.progress = 0.0
-                        self._lease_until(task, now + self.lease_s)
-                        image.state = ImageState.RUNNING
-                        return self._lease(job, image, task)
+                        if image.node == node:
+                            best = image
+                            break
+                        if best is None or (best.node is not None and image.node is None):
+                            best = image
+                if best is not None:
+                    task = best.ready.popleft()
+                    task.state, task.worker = TaskState.LEASED, worker
+                    task.attempts += 1
+                    task.progress = 0.0
+                    self._lease_until(task, now + self.lease_s)
+                    best.state = ImageState.RUNNING
+                    best.node = best.node or node
+                    return self._lease(job, best, task)
             return None
 
     def _lease(self, job: _Job, image: _Image, task: _Task) -> Lease:

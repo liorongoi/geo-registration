@@ -35,7 +35,7 @@ from georeg.jobs import (
     UnknownJobError,
     Worker,
 )
-from georeg.jobs.model import IMAGE_ENDED, MAX_PAYLOAD_BYTES
+from georeg.jobs.model import IMAGE_ENDED, MAX_PAYLOAD_BYTES, machine_of
 from georeg.jobs.postgres import PostgresOrchestrator
 from georeg.jobs.remote import RemoteQueue, WorkerService, serve_workers
 
@@ -96,7 +96,7 @@ class _RemoteWorkers:
 
     def __init__(self, queue: MemoryOrchestrator) -> None:
         self._queue = queue
-        service = WorkerService(queue, lambda token: token, NullAuditLog())
+        service = WorkerService(queue, machine_of, NullAuditLog())  # the token: a worker
         self._server, port = serve_workers(service, "127.0.0.1:0", threads=8)
         self._url = f"http://127.0.0.1:{port}"
         self._clients: dict[str, RemoteQueue] = {}
@@ -322,6 +322,30 @@ def test_jobs_run_in_submission_order(q: Orchestrator) -> None:
     q.complete(first)
     gpu = take(q, "g1", GPU)
     assert gpu.job_id == a
+
+
+def test_an_images_tasks_keep_to_the_machine_that_started_it(q: Orchestrator) -> None:
+    """Phase 5: an image's tile batches prefer the machine that took its first, a machine
+    starts an image no one has before helping another's, and job order still comes first."""
+    first = q.submit(job(image("x", ("match", CPU, 3)), image("y", ("match", CPU, 3))))
+    later = q.submit(job(image("z", ("match", CPU, 1)), owner="ben"))
+
+    def image_of(worker: str) -> str:
+        return take(q, worker, CPU).image
+
+    assert image_of("a/cpu") == "x"
+    assert image_of("b/cpu") == "y"  # not x's: y is fresh
+    assert image_of("a/cpu") == "x"
+    assert image_of("b/cpu") == "y"
+    assert image_of("b/cpu") == "y"
+    assert image_of("b/cpu") == "x"  # y is done: helps a with x, before the later job
+    z = take(q, "c/cpu", CPU)
+    assert (z.job_id, z.image) == (later, "z")
+    assert q.claim("c/cpu", CPU) is None
+    assert {i.name: i.state for i in q.status(first).images} == {
+        "x": ImageState.RUNNING,
+        "y": ImageState.RUNNING,
+    }
 
 
 def test_only_max_admitted_jobs_run(make: Factory, clock: Clock) -> None:

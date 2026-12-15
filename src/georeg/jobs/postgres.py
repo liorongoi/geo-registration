@@ -48,6 +48,7 @@ from georeg.jobs.model import (
     Resource,
     TaskState,
     check_worker_resource,
+    machine_of,
 )
 from georeg.jobs.orchestrator import JobStateError, LeaseLostError, UnknownJobError
 
@@ -102,6 +103,7 @@ ALTER TABLE {s}.images ADD COLUMN IF NOT EXISTS total_tasks integer NOT NULL DEF
 ALTER TABLE {s}.images ADD COLUMN IF NOT EXISTS done_tasks integer NOT NULL DEFAULT 0;
 ALTER TABLE {s}.images ADD COLUMN IF NOT EXISTS stage_tasks integer NOT NULL DEFAULT 0;
 ALTER TABLE {s}.images ADD COLUMN IF NOT EXISTS stage_kind text NOT NULL DEFAULT '';
+ALTER TABLE {s}.images ADD COLUMN IF NOT EXISTS node text;
 CREATE TABLE IF NOT EXISTS {s}.tasks (
     id text PRIMARY KEY,
     job_id text NOT NULL REFERENCES {s}.jobs ON DELETE CASCADE,
@@ -161,18 +163,23 @@ CREATE TABLE IF NOT EXISTS {s}.workers (
 _SEEN_EVERY = 4
 
 #: A claim: pick the first ready task this worker takes, lease it and mark its image
-#: running. ``{seen}`` and ``{takes}`` are filled per worker resource below.
+#: running. ``{seen}`` and ``{takes}`` are filled per worker resource below. Within a job,
+#: an image the worker's machine started comes first, then one no machine has started,
+#: then the rest: an image's tasks keep to one machine while it has workers free
+#: (``node``, set by the image's first claim).
 _CLAIM = (
     "WITH {seen}picked AS (SELECT tk.id FROM {{s}}.tasks tk "
     "JOIN {{s}}.jobs j ON j.id = tk.job_id "
     "JOIN {{s}}.images i ON i.job_id = tk.job_id AND i.idx = tk.image_idx "
     "WHERE tk.state = 'ready' AND tk.stage = i.stage AND {takes} "
     "AND j.state = 'running' AND i.state IN ('waiting', 'running') "
-    "ORDER BY j.seq, i.idx, tk.ready_seq LIMIT 1), "
+    "ORDER BY j.seq, CASE WHEN i.node = :m THEN 0 WHEN i.node IS NULL THEN 1 ELSE 2 END, "
+    "i.idx, tk.ready_seq LIMIT 1), "
     "leased AS (UPDATE {{s}}.tasks tk SET state = 'leased', worker = :w, "
     "attempts = attempts + 1, progress = 0, expires_at = :until FROM picked "
     "WHERE tk.id = picked.id RETURNING tk.*), "
-    "image AS (UPDATE {{s}}.images i SET state = 'running' FROM leased "
+    "image AS (UPDATE {{s}}.images i SET state = 'running', node = COALESCE(i.node, :m) "
+    "FROM leased "
     "WHERE i.job_id = leased.job_id AND i.idx = leased.image_idx RETURNING i.name) "
     "SELECT leased.id, leased.job_id, image.name, leased.stage, leased.kind, "
     "leased.idx, leased.resource, leased.worker, leased.expires_at, "
@@ -413,7 +420,8 @@ class PostgresOrchestrator:
                 sql, more = _CLAIM_GPU_SEEN, {"now": t.now}
             else:
                 sql, more = _CLAIM_GPU, {}
-            rows = t.run(sql, w=worker, until=t.now + self.lease_s, **more)
+            rows = t.run(sql, w=worker, m=machine_of(worker), until=t.now + self.lease_s,
+                         **more)  # fmt: skip
             return self._to_lease(rows[0]) if rows else None
 
     def _due(self, worker: str, now: float) -> bool:
