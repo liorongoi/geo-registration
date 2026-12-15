@@ -1,0 +1,18 @@
+# An OpenShift site with no NGINX Ingress, an external database, and workers that cannot
+# mount the share (they fetch through the coordinators).
+host: georeg.apps.site.example
+tls: {secretName: georeg-tls}
+expose: route
+route: {grpcHost: georeg-workers.apps.site.example, grpcTlsSecretName: georeg-workers-tls}
+trustedProxies: [10.0.0.0/16]
+signIn: {adminPasswordSecret: georeg-admin}
+secretKeySecret: georeg-secret-key
+database:
+  cloudnativepg: {enabled: false}
+  external: {host: pg.site.example, passwordSecret: georeg-db}
+roots:
+  - {name: inputs, claimName: georeg-inputs}
+workers:
+  tokensSecret: georeg-worker-tokens
+  cacheGB: 200
+  gpu: {enabled: false}

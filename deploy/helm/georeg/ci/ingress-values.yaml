@@ -1,0 +1,18 @@
+# A site with NGINX Ingress, PostgreSQL in the cluster and an NFS share (chart tests).
+image: {registry: registry.site.example:5000/georeg}
+host: georeg.site.example
+tls: {secretName: georeg-tls, caSecretName: site-ca}
+trustedProxies: [10.128.0.0/14]
+signIn: {adConfigSecret: georeg-ad, adminPasswordSecret: georeg-admin}
+secretKeySecret: georeg-secret-key
+database:
+  cloudnativepg:
+    snapshots: {enabled: true, className: csi-snapshots}
+roots:
+  - {name: inputs, claimName: georeg-inputs}
+  - {name: height, claimName: georeg-height, readOnly: true}
+workers:
+  tokensSecret: georeg-worker-tokens
+  gpu:
+    replicas: 2
+    resources: {limits: {memory: 64Gi, nvidia.com/gpu: 2}}

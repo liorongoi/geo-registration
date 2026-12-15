@@ -159,10 +159,11 @@ def bands_question(count: int, unusable: str | None = None) -> Ask:
     return Ask(BANDS, text, options, suggestion, json.dumps({"bands": count}), free=True)
 
 
-def _device(resource: Resource) -> ComputeDevice | None:
-    """The device a worker of ``resource`` runs on: the CPU for a CPU worker (it may have
-    taken a GPU-preferred task while no GPU was on line), else the machine's best."""
-    return select_device("cpu") if resource is Resource.CPU else None
+def _device(ctx: TaskContext) -> ComputeDevice:
+    """The device a task runs on: the CPU for a CPU worker (it may have taken a
+    GPU-preferred task while no GPU was on line), a GPU worker's own GPU on a machine with
+    several, else the machine's best."""
+    return select_device("cpu" if ctx.resource is Resource.CPU else ctx.device)
 
 
 def _input_errors_final(handler: Handler) -> Handler:
@@ -364,7 +365,7 @@ class MissionTasks:
         # A straggler's two copies may both write the batch: the same bytes, written whole
         # (atomic_write), so the later one, even after register has read it, changes nothing.
         match_batch(resolve(img.path), resolve(m.ortho), heights, model, ties, (lease.index, n),
-                    params=_params(m, band), device=_device(ctx.resource), route=m.route,
+                    params=_params(m, band), device=_device(ctx), route=m.route,
                     matcher=m.matcher)  # fmt: skip
 
     # -------------------------------------------------------------------------- register
@@ -386,10 +387,10 @@ class MissionTasks:
         ctx.check()
         target = m.target_ce90_m
         params = _params(m, band)
-        dev = _device(ctx.resource)
+        dev = _device(ctx)
         job = None  # the route the tie points with other images are matched on
         if m.ortho is None:  # graded in the adjustment, by its agreement with the others
-            job = choose_route(dev or select_device(), m.route, m.matcher)
+            job = choose_route(dev, m.route, m.matcher)
             le90 = scene_dem_le90_m(heights.grid.steep_share(params.steep_grade), params)
             result = relative(image, model, None, dem_le90_m=le90,
                               vendor_ce90_m=m.vendor_ce90(img), eros_c=img.eros_c,
@@ -486,8 +487,7 @@ class MissionTasks:
             partners += [p for p in _matched_by(m.images, img)
                          if left_to(self._folders(m, job_id, p.name)[1], img.name)]  # fmt: skip
         if route is None:
-            route = choose_route(_device(ctx.resource) or select_device(), result.route,
-                                 result.matcher)  # fmt: skip
+            route = choose_route(_device(ctx), result.route, result.matcher)
         with open_image(resolve(img.path)) as src:
             me = PairImage(src, model, result.band)
             for n, other in enumerate(partners):
@@ -582,7 +582,7 @@ class MissionTasks:
                                  joint.image_fit(img.name), me.control,
                                  vendor_ce90_m=m.vendor_ce90(img), held=me.held,
                                  shift_only=me.shift_only, eros_c=img.eros_c,
-                                 params=params, device=_device(ctx.resource),
+                                 params=params, device=_device(ctx),
                                  route=own["route"], matcher=own["route_matcher"],
                                  gcps=self.gcps(m, lease.job_id).get(img.name))  # fmt: skip
         except ValueError as exc:

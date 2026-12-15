@@ -43,7 +43,7 @@ import os
 import re
 import ssl
 import threading
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent import futures
 from dataclasses import dataclass
 from pathlib import Path
@@ -543,40 +543,75 @@ def _loopback(host: str) -> bool:
     return host == "localhost" or ((a := address_of(host)) is not None and a.is_loopback)
 
 
+class _Endpoint:
+    """One coordinator's channel and the calls on it."""
+
+    def __init__(self, url: str, ca: bytes | None) -> None:
+        target, tls = _target(url)
+        self.url = url
+        if tls:
+            creds = grpc.ssl_channel_credentials(root_certificates=ca or system_cas())
+            self.channel = grpc.secure_channel(target, creds, options=_OPTIONS)
+        else:
+            self.channel = grpc.insecure_channel(target, options=_OPTIONS)
+        self.stubs = {m: self.channel.unary_unary(f"/{SERVICE}/{m}", request_serializer=_encode,
+                                                  response_deserializer=_decode)
+                      for m in _METHODS}  # fmt: skip
+        self.read = self.channel.unary_stream(f"/{SERVICE}/Read", request_serializer=_encode,
+                                              response_deserializer=bytes)  # fmt: skip
+        self.write = self.channel.stream_unary(f"/{SERVICE}/Write", request_serializer=bytes,
+                                               response_deserializer=_decode)  # fmt: skip
+
+
 class RemoteQueue:
     """A :class:`~georeg.jobs.orchestrator.WorkerQueue` on the coordinator at ``url``,
     reached with the worker ``token``; ``ca`` is the PEM of the site's CA when this
     machine's trust store (:func:`system_cas`) does not hold it.
 
+    ``url`` may name several coordinators of one site (a standby, Phase 5): a call that
+    cannot reach one goes to the next, and the worker stays there. Their queue is the same
+    database, so a task's lease holds whichever one renews it. A call that ran out of time
+    is not sent again (it may have been carried out), but the next call goes to the next
+    coordinator. A coordinator that goes between taking a call and answering it makes the
+    worker send it again on the next: a second claim leaves the first task to its lease's
+    end, and a second report or write of the same thing changes nothing.
+
     The client remembers the tasks it holds, so that a handler's reads of its job (the
     payload, answers, status) and its log lines are sent with the lease that allows them."""
 
-    def __init__(self, url: str, token: str, *, ca: bytes | None = None) -> None:
-        target, tls = _target(url)
-        if tls:
-            creds = grpc.ssl_channel_credentials(root_certificates=ca or system_cas())
-            self._channel = grpc.secure_channel(target, creds, options=_OPTIONS)
-        else:
-            self._channel = grpc.insecure_channel(target, options=_OPTIONS)
+    def __init__(self, url: str | Sequence[str], token: str, *, ca: bytes | None = None) -> None:
+        urls = [url] if isinstance(url, str) else list(url)
+        if not urls:
+            raise ValueError("name at least one coordinator")
+        self._endpoints = [_Endpoint(u, ca) for u in urls]
+        self._at = 0  # the coordinator the calls go to
         self._auth = (("authorization", f"Bearer {token}"),)
-        self._stubs = {m: self._channel.unary_unary(f"/{SERVICE}/{m}", request_serializer=_encode,
-                                                    response_deserializer=_decode)
-                       for m in _METHODS}  # fmt: skip
-        self._read = self._channel.unary_stream(f"/{SERVICE}/Read", request_serializer=_encode,
-                                                response_deserializer=bytes)  # fmt: skip
-        self._write = self._channel.stream_unary(f"/{SERVICE}/Write", request_serializer=bytes,
-                                                 response_deserializer=_decode)  # fmt: skip
         self._held: dict[str, Lease] = {}
         self._lock = threading.Lock()
 
     def close(self) -> None:
-        self._channel.close()
+        for e in self._endpoints:
+            e.channel.close()
+
+    def _on_any[T](self, call: Callable[[_Endpoint], T]) -> T:
+        """``call`` on the coordinator in use; on the next while one cannot be reached."""
+        n, at = len(self._endpoints), self._at
+        for i in range(at, at + n):
+            endpoint = self._endpoints[i % n]
+            self._at = i % n
+            try:
+                return call(endpoint)
+            except grpc.RpcError as exc:
+                if exc.code() is grpc.StatusCode.DEADLINE_EXCEEDED:  # silent: move on next time
+                    self._at = (i + 1) % n
+                if i == at + n - 1 or exc.code() is not grpc.StatusCode.UNAVAILABLE:
+                    raise _error(exc) from None
+                log.warning("coordinator %s cannot be reached; trying the next", endpoint.url)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def _call(self, method: str, request: Mapping[str, Any]) -> Any:
-        try:
-            reply = self._stubs[method](request, timeout=CALL_TIMEOUT_S, metadata=self._auth)
-        except grpc.RpcError as exc:
-            raise _error(exc) from None
+        reply = self._on_any(lambda e: e.stubs[method](request, timeout=CALL_TIMEOUT_S,
+                                                        metadata=self._auth))  # fmt: skip
         if not isinstance(reply, dict) or "r" not in reply:
             raise RemoteError(f"the coordinator answered {method} with no result")
         return reply["r"]
@@ -677,12 +712,13 @@ class RemoteQueue:
         """Write the file ``path`` to ``dest`` (no time limit: a file may be large; a
         coordinator gone is found by the connection's keepalive)."""
         request = {"lease": self._for_job(job_id), "path": path}
-        try:
-            with dest.open("wb") as f:
-                for chunk in self._read(request, metadata=self._auth):
+
+        def read(e: _Endpoint) -> None:
+            with dest.open("wb") as f:  # from the start on each coordinator
+                for chunk in e.read(request, metadata=self._auth):
                     f.write(chunk)
-        except grpc.RpcError as exc:
-            raise _error(exc) from None
+
+        self._on_any(read)
 
     def upload(self, job_id: str, path: str, src: Path) -> FileInfo:
         """Write ``src`` to the file ``path`` at the coordinator, whole; its facts there."""
@@ -693,10 +729,7 @@ class RemoteQueue:
                 while chunk := f.read(transfer.CHUNK):
                     yield chunk
 
-        try:
-            reply = self._write(chunks(), metadata=(*self._auth, (_FILE, header)))
-        except grpc.RpcError as exc:
-            raise _error(exc) from None
+        reply = self._on_any(lambda e: e.write(chunks(), metadata=(*self._auth, (_FILE, header))))
         if not isinstance(reply, dict) or "r" not in reply:
             raise RemoteError("the coordinator answered Write with no result")
         return FileInfo.from_json(reply["r"])

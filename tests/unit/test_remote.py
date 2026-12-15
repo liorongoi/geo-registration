@@ -122,9 +122,9 @@ def test_a_failure_is_reported_and_audited_by_the_coordinator(site: Site) -> Non
     def match(ctx: TaskContext) -> None:
         raise RuntimeError("out of film")
 
-    Worker(remote, "vm-01/gpu", GPU, {"match": match}, audit=RemoteAuditLog(remote)).run_once()
+    Worker(remote, "vm-01/gpu1", GPU, {"match": match}, audit=RemoteAuditLog(remote)).run_once()
     [entry] = [e for e in site.audit.entries() if e.action == "task.failed"]
-    assert entry.actor == "worker/gpu"
+    assert entry.actor == "worker/gpu"  # which of the machine's GPUs is not its concern
     assert entry.detail["machine"] == "vm-01"
     assert "out of film" in str(entry.detail["error"])
     again = remote.claim("vm-01/gpu", GPU)  # tried again
@@ -222,6 +222,7 @@ def test_a_malformed_request_is_refused_and_never_fails_an_image(site: Site) -> 
 @pytest.mark.parametrize(
     ("entry", "message"),
     [({"actor": "dana", "action": "task.failed"}, "worker/gpu or worker/cpu"),
+     ({"actor": "worker/gpu1", "action": "task.failed"}, "worker/gpu or worker/cpu"),
      ({"actor": "worker/gpu", "action": "worker.token.removed"}, "does not record"),
      ({"actor": "worker/gpu", "action": "task.failed", "subject": "x"}, "JSON objects"),
      ({"actor": "worker/gpu", "action": "task.failed", "duration_ms": "1"}, "milliseconds")],
@@ -413,3 +414,17 @@ def test_a_cache_holds_some_bytes(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         cli.main(["worker", "--cache-gb", "0"])
     assert "above 0" in capsys.readouterr().err
+
+
+def test_a_worker_goes_on_to_the_next_coordinator_it_can_reach(site: Site) -> None:
+    site.job()
+    secret, _ = site.tokens.issue("vm-01", "root")
+    gone = "http://127.0.0.1:1"  # nothing listens there
+    remote = RemoteQueue([gone, site.url], secret)
+    assert remote.claim("vm-01/gpu", GPU) is not None
+    assert remote._at == 1  # and stays with the one it reached
+    remote.close()
+    with pytest.raises(ConnectionError, match="cannot be reached"):
+        RemoteQueue([gone], secret).claim("vm-01/gpu", GPU)
+    with pytest.raises(ValueError, match="at least one"):
+        RemoteQueue([], secret)

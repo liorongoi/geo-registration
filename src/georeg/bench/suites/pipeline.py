@@ -10,6 +10,8 @@ import dataclasses
 import shutil
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import rasterio
@@ -153,3 +155,69 @@ def aoi_weights(ctx: BenchContext) -> Workload:
         return aoi.raster(grid).weights(px, py, 0.1)
 
     return Workload(run, items=1.0, unit="AOIs", params={"side_px": side, "points": 50_000})
+
+
+@register(
+    "pipeline.prefetch_tiles",
+    "The tiles of a 1 Mpx image prepared on the CPU (orthorectified, harmonised) ahead of "
+    "a stand-in GPU matcher that takes 2 or 8 ms a tile in turn (Phase 5): how well the "
+    "CPU keeps the GPU fed.",
+)
+def prefetch_tiles(ctx: BenchContext) -> Workload:
+    import time  # noqa: PLC0415
+
+    from rasterio.crs import CRS  # noqa: PLC0415
+    from rasterio.transform import from_origin  # noqa: PLC0415
+    from rasterio.warp import transform  # noqa: PLC0415
+
+    from georeg.geometry.height import Grid, HeightService  # noqa: PLC0415
+    from georeg.geometry.ortho import TargetGrid  # noqa: PLC0415
+    from georeg.geometry.synthetic import SMALL_SCENE, open_rpc_image, scene_model, texture  # noqa: PLC0415
+    from georeg.pipeline import PREFETCH_TILES, RegisterParams, match_tiles  # noqa: PLC0415
+
+    model = scene_model(scene=SMALL_SCENE)
+    dem_t = from_origin(35.20, 31.78, 0.0005, 0.0005)
+    heights = HeightService.from_dem(Grid(np.full((40, 40), 400.0, np.float32), dem_t), None)
+    n = 500 if ctx.quick else 1000
+    data = (1000.0 + 400.0 * texture((n, n), seed=4)).astype(np.float32)
+    img = "/vsimem/georeg-bench/prefetch_eo.tif"
+    utm = CRS.from_epsg(32636)
+    x, y = transform(CRS.from_epsg(4326), utm, [35.21], [31.77])
+    half = n // 2
+    grid = TargetGrid(utm, from_origin(x[0] - half, y[0] + half, 1.0, 1.0), 2 * half, 2 * half)
+    params = RegisterParams(tile_px=192, tile_overlap_px=16)
+    ref = np.full((params.tile_px + 2 * 16,) * 2, 1000.0, np.float32)
+    none = np.zeros((0, 2))
+
+    class _Gpu:
+        """A route that matches on the GPU, in 2 or 8 ms a tile in turn (as long as a tile takes
+        to prepare, on average)."""
+
+        matches_on_gpu = True
+        tiles = 0
+
+        def match_tile(self, *_: object) -> Any:
+            self.tiles += 1
+            time.sleep(0.002 if self.tiles % 2 else 0.008)
+            return SimpleNamespace(eo_xy=none, ref_xy=none, score=np.zeros(0))
+
+    def reference(tile: TargetGrid) -> tuple[Any, Any, None]:
+        r = ref[: tile.height, : tile.width]
+        return r, np.ones_like(r), None
+
+    src = open_rpc_image(img, model, data[np.newaxis])
+
+    def run() -> int:
+        gpu = _Gpu()
+        for _ in match_tiles(src, model, heights, grid, gpu, params, reference):  # type: ignore[arg-type]
+            pass
+        return gpu.tiles
+
+    def close() -> None:
+        src.close()
+        rasterio.shutil.delete(img)
+
+    tiles = run()  # how many, and the kernels compiled
+    return Workload(run, items=float(tiles), unit="tiles", close=close,
+                    params={"mpx": n * n / 1e6, "tile": params.tile_px,
+                            "prefetch": PREFETCH_TILES})  # fmt: skip

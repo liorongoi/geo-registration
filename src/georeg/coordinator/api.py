@@ -59,6 +59,7 @@ from georeg.coordinator.delivery import DeliveryService, DeliveryStore, MemoryDe
 from georeg.coordinator.delivery_api import mount_delivery
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
 from georeg.coordinator.image_search import DownloadsFolder, mount_image_search
+from georeg.coordinator.leader import AlwaysLeads, Leader
 from georeg.coordinator.mcp_jobs import JobSources, RefusedError
 from georeg.coordinator.mcp_server import PATH as MCP_PATH
 from georeg.coordinator.mcp_server import Sources, build_server, mount_mcp, mount_tokens
@@ -660,9 +661,13 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     # Routes are plain functions: FastAPI runs them in its thread pool, so a queue call
     # that waits on the database does not hold up the others.
 
+    app.state.leader = AlwaysLeads(lambda: None, lambda: None)  # serve() names the real one
+
     @app.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok"}
+    def health(request: Request) -> dict[str, str]:
+        """Up; and whether this coordinator leads the site's background work, or stands
+        by to take it over (Phase 5)."""
+        return {"status": "ok", "role": "leader" if request.app.state.leader.leading else "standby"}
 
     # Sign-in (NFR-SEC-001). Without it every request is the machine's own user.
 
@@ -1510,9 +1515,12 @@ def serve(
     worker_tokens: WorkerTokens | None = None,
     nodes: NodeStore | None = None,
     match_batches: int = 1,
+    lead: Callable[[Callable[[], None], Callable[[], None]], Leader] | None = None,
 ) -> None:
     """Run the API until interrupted: on this machine only unless sign-in is on and the
-    NGINX in front is named."""
+    NGINX in front is named. ``lead(on_lead, on_follow)`` decides whether this coordinator
+    runs the site's background work (:mod:`georeg.coordinator.leader`); without it, it
+    does."""
     check_local(host, access)
     import uvicorn  # noqa: PLC0415 (only the server needs it)
 
@@ -1523,10 +1531,18 @@ def serve(
                      reference_cache=reference_cache, restricted=restricted,
                      downloads=downloads, worker_tokens=worker_tokens,
                      nodes=nodes, match_batches=match_batches)  # fmt: skip
-    app.state.watch.start()  # scans the watch folders that are due
-    app.state.delivery.start()  # sends results to MCP targets, when client mode is on
+
+    def leads() -> None:
+        app.state.watch.start()  # scans the watch folders that are due
+        app.state.delivery.start()  # sends results to MCP targets, when client mode is on
+
+    def follows() -> None:
+        app.state.watch.stop()
+        app.state.delivery.stop()
+
+    app.state.leader = (lead or AlwaysLeads)(leads, follows)
+    app.state.leader.start()
     try:
         uvicorn.run(app, host=host, port=port, log_level="info")
     finally:
-        app.state.watch.stop()
-        app.state.delivery.stop()
+        app.state.leader.stop()

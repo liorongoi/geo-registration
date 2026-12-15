@@ -188,14 +188,23 @@ def _write_outputs(
     return entry
 
 
-def _connect(args: argparse.Namespace) -> Callable[[], Any]:
+def _connect(args: argparse.Namespace, timeout: float | None = None) -> Callable[[], Any]:
     """Connections to the database ``--dsn`` names (password from ``--password-file``,
-    else ``PGPASSWORD``)."""
-    from georeg.jobs.postgres import connect_from_dsn, read_password  # noqa: PLC0415
+    else ``PGPASSWORD``); a call waits ``timeout`` seconds at most (None: no limit)."""
+    from georeg.jobs.postgres import connect_from_dsn  # noqa: PLC0415
 
-    if args.password_file is not None:
-        return connect_from_dsn(args.dsn, read_password(args.password_file))
-    return connect_from_dsn(args.dsn, os.environ.get("PGPASSWORD"))
+    return connect_from_dsn(args.dsn, _password(args), timeout=timeout)
+
+
+def _lead(args: argparse.Namespace) -> Callable[..., Any] | None:
+    """Several coordinators on one database: the one holding the leader's lock runs the
+    site's background work (Phase 5); None without a database (this one leads)."""
+    if not args.dsn:
+        return None
+    from georeg.coordinator.leader import TIMEOUT_S, Leadership  # noqa: PLC0415
+
+    connect = _connect(args, timeout=TIMEOUT_S)
+    return lambda leads, follows: Leadership(connect, args.schema, leads, follows)
 
 
 def _pg_store[T](args: argparse.Namespace, store: Callable[..., T], what: str) -> T:
@@ -229,23 +238,55 @@ def _start_workers(
     *,
     send: Callable[[NodeReport], None],
 ) -> tuple[threading.Event, list[threading.Thread]]:
-    """One worker thread per resource, running missions' tasks, and the machine's report
-    sent with ``send`` every few seconds; set the event to stop."""
+    """One worker thread per resource, and per GPU on a machine with several CUDA GPUs
+    (``<name>/gpu0``, ``<name>/gpu1``, each pinned to its GPU), running missions' tasks,
+    each holding back new tasks while its machine is short of memory; and the machine's
+    report sent with ``send`` every few seconds. Set the event to stop."""
     from georeg.jobs import Worker  # noqa: PLC0415
-    from georeg.jobs.nodes import Reporter, Speeds, gather  # noqa: PLC0415
+    from georeg.jobs.nodes import Headroom, Reporter, Speeds, budget_mb, gather  # noqa: PLC0415
     from georeg.jobs.registration import MissionTasks  # noqa: PLC0415 (loads the engine)
 
     handlers = MissionTasks(orchestrator, roots, audit).handlers()
     stop = threading.Event()
     speeds = Speeds()  # the machine's, shared by its workers
-    workers = [Worker(orchestrator, f"{name}/{r}", r, handlers, audit=audit, speeds=speeds)
-               for r in resources]  # fmt: skip
+    budget = budget_mb()
+    workers: list[Worker] = []
+    gate = threading.Lock()
+
+    def busy() -> bool:
+        return any(w.busy for w in workers)
+
+    for r, label, index in _slots(resources):
+        hold = Headroom(busy, budget_mb=budget, device=index)
+        device = f"cuda:{index}" if label != r else None  # one of several GPUs
+        workers.append(Worker(orchestrator, f"{name}/{label}", r, handlers, audit=audit,
+                              speeds=speeds, device=device, hold=hold, gate=gate))  # fmt: skip
     threads = []
     for w in workers:
         threads.append(threading.Thread(target=w.run, args=(stop,), name=w.name, daemon=True))
         threads[-1].start()
     Reporter(lambda: gather(name, roots, workers, speeds), send).start(stop)
     return stop, threads
+
+
+def _slots(resources: Sequence[Resource]) -> list[tuple[Resource, str, int | None]]:
+    """Each worker to start: its resource, the last part of its name and the CUDA GPU it
+    watches. A GPU worker per CUDA GPU (``gpu0``, ``gpu1``, pinned to it) when there are
+    several, unless ``GEOREG_DEVICE`` names one."""
+    from georeg.compute.device import ENV_VAR, cuda_count, select_device  # noqa: PLC0415
+
+    gpus = cuda_count() if Resource.GPU in resources else 0
+    first: int | None = 0 if gpus else None
+    if gpus and os.environ.get(ENV_VAR, "auto").strip().lower() not in ("", "auto"):
+        chosen = select_device().torch_device  # the one device GEOREG_DEVICE names
+        gpus, first = 1, (chosen.index or 0) if chosen.type == "cuda" else None
+    slots: list[tuple[Resource, str, int | None]] = []
+    for r in resources:
+        if r is Resource.GPU and gpus > 1:
+            slots += [(r, f"gpu{i}", i) for i in range(gpus)]
+        else:
+            slots.append((r, str(r), first if r is Resource.GPU else None))
+    return slots
 
 
 def _resources(text: str) -> list[Resource]:
@@ -306,6 +347,139 @@ def _sign_in_args(sp: argparse.ArgumentParser) -> None:
                     help="the address or network (10.0.0.0/24) of an NGINX in front of the "
                          "app; others are refused. Needed to listen beyond this machine; "
                          "repeatable")  # fmt: skip
+
+
+def _backup_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """``georeg backup ...`` and ``georeg restore`` (Phase 5, NFR-OPS-004)."""
+    sp = sub.add_parser("backup", help="back up the database: base backups and its WAL")
+    bp = sp.add_subparsers(dest="backup_cmd", required=True)
+    base = bp.add_parser("base", help="take a base backup now (run daily, or more often)")
+    base.add_argument("--dsn", required=True, metavar="USER@HOST:PORT/DB",
+                      help="the database; its user needs the REPLICATION right")  # fmt: skip
+    _password_arg(base)
+    base.add_argument("--to", required=True, type=Path, metavar="FOLDER",
+                      help="the backups' folder, on the share")  # fmt: skip
+    base.add_argument("--file", action="append", type=Path, default=[], metavar="PATH",
+                      help="a file to keep with it (the secret key, the AD settings); "
+                           "repeatable")  # fmt: skip
+    base.add_argument("--keep-days", type=float, default=None, metavar="DAYS",
+                      help="then remove base backups older than this, and the WAL they "
+                           "alone need (the newest always stays)")  # fmt: skip
+    base.set_defaults(fn=cmd_backup_base)
+    conf = bp.add_parser("configure", help="set the server to archive its WAL to a folder "
+                                           "(a superuser; restart PostgreSQL after)")  # fmt: skip
+    conf.add_argument("--dsn", required=True, metavar="USER@HOST:PORT/DB")
+    _password_arg(conf)
+    conf.add_argument("--to", required=True, type=Path, metavar="FOLDER")
+    conf.set_defaults(fn=cmd_backup_configure)
+    wal = bp.add_parser("wal", help="PostgreSQL's archive_command: keep one WAL file")
+    wal.add_argument("path", type=Path, help="%%p")
+    wal.add_argument("name", help="%%f")
+    wal.add_argument("--to", required=True, type=Path, metavar="FOLDER")
+    wal.set_defaults(fn=cmd_backup_wal)
+    get = bp.add_parser("wal-get", help="PostgreSQL's restore_command: give back a WAL file")
+    get.add_argument("name", help="%%f")
+    get.add_argument("path", type=Path, help="%%p")
+    get.add_argument("--from", dest="source", required=True, type=Path, metavar="FOLDER")
+    get.set_defaults(fn=cmd_backup_wal_get)
+    chk = bp.add_parser("check", help="the restore drill: the newest backup restored into a "
+                        "scratch folder, started, and the queue read back")  # fmt: skip
+    chk.add_argument("--from", dest="source", required=True, type=Path, metavar="FOLDER")
+    chk.add_argument("--dsn", required=True, metavar="USER@HOST:PORT/DB",
+                     help="the backed-up database's user and name (not its host)")  # fmt: skip
+    _password_arg(chk)
+    chk.add_argument("--schema", default="georeg_jobs")
+    chk.set_defaults(fn=cmd_backup_check)
+    rs = sub.add_parser("restore", help="restore the database into a new data folder; "
+                        "PostgreSQL started there replays the WAL")  # fmt: skip
+    rs.add_argument("--from", dest="source", required=True, type=Path, metavar="FOLDER")
+    rs.add_argument("--data", required=True, type=Path, metavar="FOLDER",
+                    help="PostgreSQL's new data folder (empty or not there yet)")  # fmt: skip
+    rs.add_argument("--at", type=_moment, default=None, metavar="TIME",
+                    help="the moment to restore to, ISO 8601 with its zone "
+                         "(2026-12-15T09:30+02:00), within the archive; default: "
+                         "its end")  # fmt: skip
+    rs.set_defaults(fn=cmd_restore)
+
+
+def _moment(text: str) -> float:
+    from datetime import datetime  # noqa: PLC0415
+
+    try:
+        when = datetime.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an ISO 8601 time: {text!r}") from None
+    if when.tzinfo is None:
+        raise argparse.ArgumentTypeError("give the time's zone (Z or +02:00)")
+    return when.timestamp()
+
+
+def _password(args: argparse.Namespace) -> str | None:
+    from georeg.jobs.postgres import read_password  # noqa: PLC0415
+
+    if args.password_file is not None:
+        return read_password(args.password_file)
+    return os.environ.get("PGPASSWORD")
+
+
+def cmd_backup_base(args: argparse.Namespace) -> int:
+    from georeg import backup  # noqa: PLC0415
+
+    taken = backup.take_base(args.dsn, _password(args), args.to, args.file)
+    print(f"base backup {taken.folder}")
+    if args.keep_days is not None:
+        for gone in backup.prune(args.to, args.keep_days):
+            print(f"removed {gone}")
+    return 0
+
+
+def cmd_backup_configure(args: argparse.Namespace) -> int:
+    from georeg import backup  # noqa: PLC0415
+
+    if backup.Dsn.parse(args.dsn).host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("run backup configure on the database's own machine (a DSN on "
+                         "127.0.0.1): PostgreSQL runs the archive command there")  # fmt: skip
+    args.to.mkdir(parents=True, exist_ok=True)
+    conn = _connect(args)()
+    try:
+        backup.configure(conn, args.to)
+    finally:
+        conn.close()
+    print(f"the server archives its WAL to {args.to} once PostgreSQL restarts")
+    return 0
+
+
+def cmd_backup_wal(args: argparse.Namespace) -> int:
+    from georeg import backup  # noqa: PLC0415
+
+    backup.archive_wal(args.path, args.name, args.to)
+    return 0
+
+
+def cmd_backup_wal_get(args: argparse.Namespace) -> int:
+    from georeg import backup  # noqa: PLC0415
+
+    return 0 if backup.fetch_wal(args.name, args.path, args.source) else 1
+
+
+def cmd_backup_check(args: argparse.Namespace) -> int:
+    from georeg import backup  # noqa: PLC0415
+
+    d = backup.Dsn.parse(args.dsn)
+    found = backup.check(args.source, d.user, _password(args), database=d.database,
+                         schema=args.schema)  # fmt: skip
+    print(json.dumps(found, indent=2))
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    from georeg import backup  # noqa: PLC0415
+
+    base = backup.restore(args.source, args.data, args.at)
+    kept = f"; the kept files are in {args.data / 'georeg-files'}" if base.files else ""
+    print(f"restored base backup {base.folder.name} into {args.data}; start PostgreSQL "
+          f"there and it replays the archived WAL{kept}")  # fmt: skip
+    return 0
 
 
 def _admin_password_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -491,7 +665,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
               downloads=None if args.downloads is None else DownloadsFolder(
                   args.downloads, int(args.download_max_gb * 2**30)),
               worker_tokens=worker_tokens, nodes=nodes,
-              match_batches=args.match_batches)  # fmt: skip
+              match_batches=args.match_batches, lead=_lead(args))  # fmt: skip
     finally:
         if rpc is not None:
             rpc.stop(grace=5.0)
@@ -729,14 +903,16 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
     sp.set_defaults(fn=cmd_serve)
 
     _admin_password_parser(sub)
+    _backup_parsers(sub)
 
     sp = sub.add_parser("worker", help="run missions' tasks from the coordinator's queue")
     _queue_args(sp, dsn_required=False,
                 dsn_help="the PostgreSQL queue (password from PGPASSWORD), on the "
                          "coordinator's own machine; others use --coordinator")  # fmt: skip
-    sp.add_argument("--coordinator", metavar="URL",
+    sp.add_argument("--coordinator", metavar="URL", action="append",
                     help="the coordinator's address, https://host[:port] (through the "
-                         "site's NGINX): the queue over gRPC, with no database login")  # fmt: skip
+                         "site's NGINX): the queue over gRPC, with no database login; "
+                         "repeat for a site's standby coordinators, tried in turn")  # fmt: skip
     sp.add_argument("--token-file", type=Path, metavar="PATH",
                     help="with --coordinator: the worker token an administrator issued for "
                          "this machine, on the file's first line")  # fmt: skip
