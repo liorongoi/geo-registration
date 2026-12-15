@@ -126,3 +126,87 @@ def test_a_bundle_holds_the_chart_the_lists_and_their_sums(tmp_path: Path) -> No
         assert hashlib.sha256((out / name).read_bytes()).hexdigest() == digest, name
     with pytest.raises(FileExistsError):
         airgap.bundle(out, "registry.site.example/georeg", "4.18", airgap.load())
+
+
+@pytest.fixture
+def kit_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Linux x86-64 machine whose kit inputs are committed."""
+    monkeypatch.setattr(airgap.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(airgap.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(airgap, "_changed", lambda paths: [])
+
+
+@pytest.mark.usefixtures("kit_machine")
+def test_a_build_kit_holds_what_the_images_build_fetches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    out = tmp_path / "kit"
+    ran: list[list[str]] = []
+
+    def run(argv: list[str], cwd: Path | None) -> None:
+        ran.append(argv)
+        if argv[:2] == ["git", "bundle"]:
+            Path(argv[3]).write_text("bundle")
+
+    written = airgap.buildkit(Path("kit"), run)  # relative, as CI gives it: each step
+    names = {p.relative_to(out).as_posix() for p in written}  # runs in its own folder
+    assert {"georeg.bundle", "base-images.txt", "SHA256SUMS"} <= names
+    downloads = [argv for argv in ran if "download" in argv]
+    (download,) = downloads  # the locked wheels, and the build tools
+    assert download.count("-r") == 2
+    assert "--require-hashes" in download
+    assert "--only-binary=:all:" in download
+    assert download[download.index("-d") + 1] == str(out / "wheels")
+    (npm,) = [argv for argv in ran if argv[0] == "npm"]
+    assert npm[npm.index("--cache") + 1] == str(out / "npm-cache")
+    assert {"--os=linux", "--cpu=x64", "--libc=glibc"} <= set(npm)  # the image's packages
+    (fetch,) = [argv for argv in ran if "fetch" in argv]
+    assert fetch[fetch.index("--root") + 1] == str(out / "data")
+    assert airgap.base_images() == (out / "base-images.txt").read_text().split()
+    with pytest.raises(FileExistsError):
+        airgap.buildkit(out, run)
+
+
+def test_every_download_in_the_image_build_takes_the_kit_when_given() -> None:
+    """Each RUN that may reach the internet (it takes the site's CA) also mounts the
+    "offline" context, so a build with the kit needs no network; apt runs only in the
+    runtime base, which an air-gapped build is given ready made (RUNTIME_BASE)."""
+    text = airgap.CONTAINERFILE.read_text()
+    steps = text.split("\nRUN ")[1:]
+    reaching = [step for step in steps if "id=ca" in step]
+    assert len(reaching) >= 4
+    (base,) = [stage for stage in text.split("\nFROM ") if "apt-get" in stage]
+    assert base.startswith("${PYTHON_IMAGE} AS runtime-base\n")
+    assert "\nARG RUNTIME_BASE=runtime-base\n" in text
+    assert "\nFROM ${RUNTIME_BASE} AS runtime\n" in text
+    for step in reaching:
+        assert "from=offline" in step.splitlines()[0], step.splitlines()[0]
+        assert "if [ -f /offline/SHA256SUMS ]" in step
+    assert airgap.base_images() == ["python:3.12-slim-bookworm", "node:22-bookworm-slim"]
+
+
+@pytest.mark.usefixtures("kit_machine")
+def test_a_kit_is_made_where_the_images_are_built_and_from_the_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def run(argv: list[str], cwd: Path | None) -> None:
+        raise AssertionError("nothing runs")
+
+    monkeypatch.setattr(airgap.platform, "machine", lambda: "arm64")
+    with pytest.raises(airgap.BuildKitError, match="Linux x86-64"):
+        airgap.buildkit(tmp_path / "kit", run)
+    monkeypatch.setattr(airgap.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(airgap, "_changed", lambda paths: ["uv.lock"])
+    with pytest.raises(airgap.BuildKitError, match=r"commit uv\.lock first"):
+        airgap.buildkit(tmp_path / "kit", run)
+    assert not (tmp_path / "kit").exists()
+
+
+def test_the_offline_settings_keep_pip_uv_and_npm_off_the_network() -> None:
+    """uv pip takes no UV_NO_INDEX (it went to PyPI with it): UV_OFFLINE is what keeps it
+    to the kit."""
+    text = (airgap.REPO / "packaging/container/offline.env").read_text()
+    for setting in ("PIP_NO_INDEX=1", "UV_OFFLINE=1", "npm_config_offline=true"):
+        assert setting in text
+    assert "UV_NO_INDEX=" not in text

@@ -4,6 +4,7 @@
 !uv.lock
 !README.md
 !packaging/container/build-requirements.txt
+!packaging/container/offline.env
 !src/
 !web/
 web/node_modules/
