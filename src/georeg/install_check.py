@@ -186,15 +186,19 @@ def _check_in(url: str, token: str, ca: bytes | None, machine: str,
 # ------------------------------------------------------------------------------ GPU
 
 
-def nvidia_gpus(sys_pci: Path = Path("/sys/bus/pci/devices")) -> int:
+def nvidia_gpus() -> int:
     """How many NVIDIA GPUs the machine holds, driver or not (Linux: the PCI devices;
     Windows: the display adapters); 0 where it cannot tell."""
     if sys.platform == "win32":  # pragma: no cover (Windows; its CI installs the MSI)
-        names = _windows_adapters()
-        return sum("nvidia" in line.lower() for line in names.splitlines())
+        return sum("nvidia" in line.lower() for line in _windows_adapters().splitlines())
+    return pci_nvidia_gpus(Path("/sys/bus/pci/devices"))
+
+
+def pci_nvidia_gpus(devices: Path) -> int:
+    """The NVIDIA display and 3D controllers among the PCI ``devices`` (Linux sysfs)."""
     count = 0
     try:
-        for dev in sys_pci.iterdir():
+        for dev in devices.iterdir():
             try:
                 vendor = (dev / "vendor").read_text().strip()
                 cls = (dev / "class").read_text().strip()[:6]
@@ -449,4 +453,5 @@ def as_json(found: Sequence[Finding]) -> str:
 
 
 __all__ = ["Finding", "Gpu", "as_json", "coordinator", "directory", "findings", "gpu",
-           "gpu_seen", "nvidia_gpus", "passed", "share", "shares", "summary"]  # fmt: skip
+           "gpu_seen", "nvidia_gpus", "passed", "pci_nvidia_gpus", "share", "shares",
+           "summary"]  # fmt: skip

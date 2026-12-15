@@ -23,7 +23,16 @@ import pytest
 from georeg import cli, install_check
 from georeg.audit import MemoryAuditLog
 from georeg.coordinator.worker_tokens import MemoryWorkerTokenStore, WorkerTokens
-from georeg.install_check import Finding, Gpu, coordinator, directory, gpu, nvidia_gpus, share
+from georeg.install_check import (
+    Finding,
+    Gpu,
+    coordinator,
+    directory,
+    gpu,
+    nvidia_gpus,
+    pci_nvidia_gpus,
+    share,
+)
 from georeg.jobs import MemoryOrchestrator
 from georeg.jobs.nodes import MemoryNodeStore
 from georeg.jobs.remote import WorkerService, serve_workers
@@ -282,9 +291,10 @@ def test_nvidia_gpus_are_counted_from_the_pci_devices(tmp_path: Path) -> None:
         dev.mkdir()
         (dev / "vendor").write_text(vendor + "\n")
         (dev / "class").write_text(cls + "\n")
-    (tmp_path / "0000:04:00.0").mkdir()  # unreadable: skipped
-    assert nvidia_gpus(tmp_path) == 2
-    assert nvidia_gpus(tmp_path / "none") == 0
+    (tmp_path / "0000-04-00.0").mkdir()  # unreadable: skipped
+    assert pci_nvidia_gpus(tmp_path) == 2
+    assert pci_nvidia_gpus(tmp_path / "none") == 0
+    assert nvidia_gpus() >= 0  # this machine's
 
 
 def test_this_machines_gpu_is_seen() -> None:
