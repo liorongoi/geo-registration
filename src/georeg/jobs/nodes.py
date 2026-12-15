@@ -323,11 +323,12 @@ def gpu_mb() -> tuple[str, int | None, int | None]:
     return "", None, None
 
 
-def rss_mb() -> int | None:
-    """This process's resident memory, in MiB (None: cannot tell, as on Windows and
-    macOS, where the budget is enforced or not set)."""
+def rss_mb(pid: int | str = "self") -> int | None:
+    """Process ``pid``'s resident memory (this process's by default), in MiB (None:
+    cannot tell, as on Windows and macOS, where the budget is enforced or not set, or
+    the process is gone)."""
     try:
-        with open("/proc/self/statm", encoding="ascii") as f:
+        with open(f"/proc/{pid}/statm", encoding="ascii") as f:
             pages = int(f.read().split()[1])
         return pages * os.sysconf("SC_PAGE_SIZE") // _MB
     except (OSError, ValueError, IndexError, AttributeError):
