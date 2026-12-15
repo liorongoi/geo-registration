@@ -347,7 +347,11 @@ def test_ad_out_of_reach_is_named(tmp_path: Path) -> None:
 @pytest.fixture
 def ldaps(pki: Pki) -> Iterator[int]:
     """A TLS listener (all the check needs of AD is its handshake)."""
-    listener = socket.create_server(("127.0.0.1", 0))
+    # Both of localhost's addresses (a Mac tries ::1 first), where the machine has both.
+    if socket.has_dualstack_ipv6():
+        listener = socket.create_server(("::", 0), family=socket.AF_INET6, dualstack_ipv6=True)
+    else:
+        listener = socket.create_server(("127.0.0.1", 0))
     context = _tls(pki)
 
     def accept() -> None:
