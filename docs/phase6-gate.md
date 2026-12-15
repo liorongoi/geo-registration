@@ -78,3 +78,10 @@ kind.
 
 Run it once while the site is idle, and once during a soak to see how answers hold up
 while jobs run.
+
+## Pen test (plan: pen test)
+
+The independent pen test runs at the site, on the pilot install. Give the tester
+[security/pen-test.md](security/pen-test.md) (scope and rules) and
+[security/threat-model.md](security/threat-model.md). The gate needs no open high or
+critical finding: list each finding, its severity and its state in the gate review.

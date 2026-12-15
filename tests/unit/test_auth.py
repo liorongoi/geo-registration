@@ -355,3 +355,36 @@ def test_a_live_list_ends_with_its_session() -> None:
         return [f async for f in feed.stream(Page(), alive=lambda: False)]  # type: ignore[arg-type]
 
     assert asyncio.run(frames()) == ["retry: 2000\n\n"]
+
+
+def test_every_route_but_the_sign_in_needs_a_session(served: tuple) -> None:
+    """A sweep of the whole API, as a pen tester's first pass: without a session, every
+    route but the sign-in's few and the web app's files answers 401, whatever its method."""
+    from fastapi.routing import APIRoute  # noqa: PLC0415
+
+    client, _, _ = served
+    client.cookies.clear()
+    swept = 0
+    for route in client.app.routes:
+        if not isinstance(route, APIRoute):
+            continue
+        path = route.path_format
+        for name in route.param_convertors:
+            path = path.replace("{" + name + "}", "x")
+        open_route = api._open(path) or path.rstrip("/") in {"", "/mcp"}
+        for method in route.methods - {"HEAD"}:
+            r = client.request(method, path)
+            swept += 1
+            if open_route:
+                assert r.status_code != 401, (method, path)
+            else:
+                assert r.status_code == 401, (method, path, r.status_code)
+    assert swept > 50
+
+
+@pytest.mark.parametrize("path", ["/mex", "/messages", "/healthz", "/login-as", "/web-configs",
+                                  "/favicon.svg", "/mcp-tokens"])  # fmt: skip
+def test_a_path_that_only_starts_like_an_open_one_is_closed(served: tuple, path: str) -> None:
+    client, _, _ = served
+    client.cookies.clear()
+    assert client.get(path).status_code == 401
