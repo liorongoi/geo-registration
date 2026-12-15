@@ -298,6 +298,9 @@ class _FromProxies:
 #: the web app's files are the one open folder.
 _OPEN: Final = frozenset({"/health", "/login", "/logout", "/me", "/web-config", "/favicon.ico"})
 _OPEN_FOLDER: Final = "/app/"
+#: Also without a session, but read as data: / (it redirects to the web app) and /mcp,
+#: which checks its own (bearer) tokens.
+_SELF_GUARDED: Final = frozenset({"", MCP_PATH})
 
 
 def _open(path: str) -> bool:
@@ -320,8 +323,7 @@ class _SignedIn:
             # the live job list's reconnects are not the user at work: no idle reset
             user = self.sessions.user(cookies.get(COOKIE), touch=path != "/jobs/stream")
             scope.setdefault("state", {})["user"] = user
-            # / redirects to the web app; /mcp checks its own (bearer) tokens
-            if user is None and not _open(path) and path.rstrip("/") not in {"", MCP_PATH}:
+            if user is None and not _open(path) and path.rstrip("/") not in _SELF_GUARDED:
                 response = JSONResponse({"detail": "sign in first"}, 401)
                 await response(scope, receive, send)
                 return

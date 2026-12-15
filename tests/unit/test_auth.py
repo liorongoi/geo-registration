@@ -371,7 +371,7 @@ def test_every_route_but_the_sign_in_needs_a_session(served: tuple) -> None:
         path = route.path_format
         for name in route.param_convertors:
             path = path.replace("{" + name + "}", "x")
-        open_route = api._open(path) or path.rstrip("/") in {"", "/mcp"}
+        open_route = api._open(path) or path.rstrip("/") in api._SELF_GUARDED
         for method in route.methods - {"HEAD"}:
             r = client.request(method, path)
             swept += 1
