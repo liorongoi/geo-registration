@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -129,18 +130,18 @@ def test_register_recovers_the_bias(scene: tuple[Path, Path]) -> None:
     assert r.grade.grade == Grade.A, r.grade.reasons
 
 
-@pytest.mark.parametrize("overlap", [False, True])
-def test_ahead_keeps_order_and_overlaps_on_one_thread(overlap: bool) -> None:
+@pytest.mark.parametrize("depth", [0, 1, 3])
+def test_ahead_keeps_order_and_overlaps_on_one_thread(depth: int) -> None:
     names: set[str] = set()
 
     def f(i: int) -> int:
         names.add(threading.current_thread().name)
         return i * i
 
-    assert list(pipeline._ahead(f, range(5), overlap)) == [0, 1, 4, 9, 16]
-    assert list(pipeline._ahead(f, [], overlap)) == []
+    assert list(pipeline._ahead(f, range(5), depth)) == [0, 1, 4, 9, 16]
+    assert list(pipeline._ahead(f, [], depth)) == []
     (name,) = names  # one thread prepares every item
-    expected = "georeg-tile" if overlap else threading.current_thread().name
+    expected = "georeg-tile" if depth else threading.current_thread().name
     assert name.startswith(expected)
 
 
@@ -151,10 +152,30 @@ def test_ahead_raises_an_item_error_and_can_be_left_early() -> None:
         return i
 
     with pytest.raises(ValueError, match="tile 2"):
-        list(pipeline._ahead(f, range(4), True))
-    it = pipeline._ahead(f, range(4), True)
+        list(pipeline._ahead(f, range(4), 2))
+    it = pipeline._ahead(f, range(4), 2)
     assert next(it) == 0
-    it.close()  # the pool shuts down with the generator
+    it.close()  # the thread ends with the generator
+
+
+@pytest.mark.parametrize("depth", [1, 2, 4])
+def test_ahead_prepares_at_most_depth_items_ahead(depth: int) -> None:
+    started: list[int] = []
+    ahead: list[int] = []
+    lock = threading.Lock()
+
+    def f(i: int) -> int:
+        with lock:
+            started.append(i)
+        return i
+
+    for taken, i in enumerate(pipeline._ahead(f, range(20), depth)):
+        time.sleep(0.005)  # the GPU's match: the thread runs as far ahead as it may
+        with lock:
+            ahead.append(len(started) - taken - 1)
+        assert i == taken
+    assert max(ahead) == depth
+    assert started == list(range(20))
 
 
 def test_overlapped_tiles_give_the_same_tie_points(
@@ -163,7 +184,7 @@ def test_overlapped_tiles_give_the_same_tie_points(
     img, ref = scene
     plain = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS)
     ahead = pipeline._ahead
-    monkeypatch.setattr(pipeline, "_ahead", lambda f, items, _: ahead(f, items, True))
+    monkeypatch.setattr(pipeline, "_ahead", lambda f, items, _: ahead(f, items, 2))
     over = register(img, ref, HEIGHTS, BIASED, vendor_ce90_m=10.0, params=PARAMS)
     assert over.tie_points == plain.tie_points
     assert over.bias == plain.bias

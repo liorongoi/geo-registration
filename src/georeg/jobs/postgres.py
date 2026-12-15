@@ -35,6 +35,9 @@ from georeg.jobs.memory import LEASE_S, MAX_ADMITTED, MAX_ATTEMPTS
 from georeg.jobs.model import (
     IMAGE_ENDED,
     JOB_ACTIVE,
+    SPARE_AFTER,
+    SPARE_MIN_DONE,
+    SPARE_MIN_S,
     WAITING_FOR_JOB,
     Ask,
     ImageState,
@@ -120,10 +123,19 @@ CREATE TABLE IF NOT EXISTS {s}.tasks (
     ready_seq bigint NOT NULL DEFAULT 0
 );
 ALTER TABLE {s}.tasks ADD COLUMN IF NOT EXISTS whole_job boolean NOT NULL DEFAULT false;
+ALTER TABLE {s}.tasks ADD COLUMN IF NOT EXISTS spares boolean NOT NULL DEFAULT false;
+ALTER TABLE {s}.tasks ADD COLUMN IF NOT EXISTS started_at double precision NOT NULL DEFAULT 0;
+ALTER TABLE {s}.tasks ADD COLUMN IF NOT EXISTS took_s double precision;
+ALTER TABLE {s}.tasks ADD COLUMN IF NOT EXISTS spare text NOT NULL DEFAULT '';
+ALTER TABLE {s}.tasks ADD COLUMN IF NOT EXISTS spare_started double precision NOT NULL DEFAULT 0;
+ALTER TABLE {s}.tasks ADD COLUMN IF NOT EXISTS spare_until double precision NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS tasks_by_image ON {s}.tasks (job_id, image_idx, stage);
 CREATE INDEX IF NOT EXISTS tasks_ready ON {s}.tasks (job_id, image_idx, ready_seq)
     WHERE state = 'ready';
 CREATE INDEX IF NOT EXISTS tasks_leased ON {s}.tasks (expires_at) WHERE state = 'leased';
+-- The tasks a straggler's copy may be taken from: an idle worker's claim looks here.
+CREATE INDEX IF NOT EXISTS tasks_spares ON {s}.tasks (job_id, image_idx)
+    WHERE state = 'leased' AND spares;
 -- Images queued before the counts were kept get theirs once.
 UPDATE {s}.images i SET total_tasks = c.total, done_tasks = c.done, stage_tasks = c.at,
     stage_kind = COALESCE(c.kind, '')
@@ -180,7 +192,8 @@ _CLAIM = (
     "AND tk.image_idx = im.idx WHERE tk.state = 'ready' AND tk.stage = im.stage AND {takes} "
     "ORDER BY tk.ready_seq LIMIT 1), "
     "leased AS (UPDATE {{s}}.tasks tk SET state = 'leased', worker = :w, "
-    "attempts = attempts + 1, progress = 0, expires_at = :until FROM picked "
+    "attempts = attempts + 1, progress = 0, expires_at = :until, started_at = :now, "
+    "spare = '' FROM picked "
     "WHERE tk.id = picked.id RETURNING tk.*), "
     "image AS (UPDATE {{s}}.images i SET state = 'running', node = COALESCE(i.node, :m) "
     "FROM leased "
@@ -200,15 +213,50 @@ _CLAIM_GPU_SEEN = _CLAIM.format(
     takes=_GPU_TAKES,
 )
 #: A CPU worker takes CPU tasks, and GPU-preferred ones while no GPU worker is on line.
-_CLAIM_CPU = _CLAIM.format(
-    seen="",
-    takes="(tk.resource = 'cpu' OR (tk.resource = 'gpu-preferred' AND NOT EXISTS "
-    "(SELECT 1 FROM {s}.workers WHERE resource = 'gpu' AND last_seen >= :since)))",
+_CPU_TAKES = (
+    "(tk.resource = 'cpu' OR (tk.resource = 'gpu-preferred' AND NOT EXISTS "
+    "(SELECT 1 FROM {s}.workers WHERE resource = 'gpu' AND last_seen >= :since)))"
 )
+_CLAIM_CPU = _CLAIM.format(seen="", takes=_CPU_TAKES)
 
+#: With nothing ready for it, a worker takes a second copy of a task of a spare stage that
+#: has run SPARE_AFTER times the median of its stage's finished tasks (at least
+#: :min_s), on another machine, in job order: its task, image name, the time it has run and
+#: the median. ``{takes}`` as for a claim.
+_SPARE = (
+    # The tasks long enough under way first (few, through tasks_spares), then one median
+    # for each of their images' stages: not a median for every leased task.
+    "WITH late AS MATERIALIZED (SELECT tk.id, tk.job_id, tk.image_idx, tk.stage, tk.idx, "
+    "tk.started_at FROM {{s}}.tasks tk WHERE tk.state = 'leased' AND tk.spares AND {takes} "
+    "AND :now - tk.started_at > :min_s AND split_part(tk.worker, '/', 1) <> :m "
+    "AND (tk.spare = '' OR tk.spare_until < :now)), "
+    "med AS (SELECT d.job_id, d.image_idx, d.stage, "
+    "percentile_cont(0.5) WITHIN GROUP (ORDER BY d.took_s) AS median FROM {{s}}.tasks d "
+    "WHERE (d.job_id, d.image_idx, d.stage) IN (SELECT job_id, image_idx, stage FROM late) "
+    "AND d.state = 'done' GROUP BY d.job_id, d.image_idx, d.stage "
+    "HAVING count(*) >= :min_done) "
+    "SELECT late.id, i.name, :now - late.started_at, med.median FROM late "
+    "JOIN med ON med.job_id = late.job_id AND med.image_idx = late.image_idx "
+    "AND med.stage = late.stage "
+    "JOIN {{s}}.jobs j ON j.id = late.job_id "
+    "JOIN {{s}}.images i ON i.job_id = late.job_id AND i.idx = late.image_idx "
+    "WHERE late.stage = i.stage AND j.state = 'running' AND i.state IN ('waiting', 'running') "
+    "AND :now - late.started_at > :after * med.median "
+    "ORDER BY j.seq, i.idx, late.idx LIMIT 1"
+)
+_SPARE_GPU = _SPARE.format(takes=_GPU_TAKES)
+_SPARE_CPU = _SPARE.format(takes=_CPU_TAKES)
+
+#: A renewal: progress only forward, whichever copy reports it (a copy that goes on
+#: after the first is lost starts from the first's progress, not from its own).
 _RENEW = (
     "UPDATE {s}.tasks SET expires_at = :until, "
-    "progress = COALESCE(CAST(:p AS double precision), progress) WHERE id = :id"
+    "progress = GREATEST(progress, COALESCE(CAST(:p AS double precision), 0)) WHERE id = :id"
+)
+#: A second copy's renewal: its own lease.
+_RENEW_SPARE = (
+    "UPDATE {s}.tasks SET spare_until = :until, "
+    "progress = GREATEST(progress, COALESCE(CAST(:p AS double precision), 0)) WHERE id = :id"
 )
 #: A GPU worker's renewal also notes it on line, at most _SEEN_EVERY times a lease.
 _RENEW_SEEN = "WITH seen AS (UPDATE {s}.workers SET last_seen = :now WHERE name = :w) "
@@ -246,9 +294,11 @@ class PostgresOrchestrator:
         max_attempts: int = MAX_ATTEMPTS,
         clock: Callable[[], float] | None = None,
         wall: Callable[[], float] = time.time,
+        spare_min_s: float = SPARE_MIN_S,
     ) -> None:
         if max_admitted < 1 or lease_s <= 0 or max_attempts < 1:
             raise ValueError("max_admitted, lease_s and max_attempts must be positive")
+        self.spare_min_s = spare_min_s
         self._quoted = quoted_schema(schema)
         self.max_admitted, self.lease_s, self.max_attempts = max_admitted, lease_s, max_attempts
         self._connect, self._s, self._clock, self._wall = connect, schema, clock, wall
@@ -363,20 +413,20 @@ class PostgresOrchestrator:
                 ns=[len(i.stages) for i in spec.images],
             )
             rows = [
-                (i, s, k, stage.kind, stage.resource.value, stage.whole_job)
+                (i, s, k, stage.kind, stage.resource.value, stage.whole_job, stage.spare)
                 for i, image in enumerate(spec.images)
                 for s, stage in enumerate(image.stages)
                 for k in range(stage.tasks)
             ]
             t.run(
                 "INSERT INTO {s}.tasks (id, job_id, image_idx, stage, idx, kind, resource, "
-                "whole_job, state, ready_seq) "
-                "SELECT :j || '.' || (n - 1), :j, i, st, k, kind, r, wj, "
+                "whole_job, spares, state, ready_seq) "
+                "SELECT :j || '.' || (n - 1), :j, i, st, k, kind, r, wj, sp, "
                 "CASE WHEN st = 0 THEN 'ready' ELSE 'blocked' END, "
                 "CASE WHEN st = 0 THEN base.b + k ELSE 0 END "
                 "FROM unnest(CAST(:i AS int[]), CAST(:st AS int[]), CAST(:k AS int[]), "
-                "CAST(:kind AS text[]), CAST(:r AS text[]), CAST(:wj AS boolean[])) "
-                "WITH ORDINALITY AS u(i, st, k, kind, r, wj, n), "
+                "CAST(:kind AS text[]), CAST(:r AS text[]), CAST(:wj AS boolean[]), "
+                "CAST(:sp AS boolean[])) WITH ORDINALITY AS u(i, st, k, kind, r, wj, sp, n), "
                 "(SELECT nextval('{s}.ready_seq') * 1000000 AS b) base",
                 j=job_id,
                 i=[r[0] for r in rows],
@@ -385,6 +435,7 @@ class PostgresOrchestrator:
                 kind=[r[3] for r in rows],
                 r=[r[4] for r in rows],
                 wj=[r[5] for r in rows],
+                sp=[r[6] for r in rows],
             )
             # Each image starts on its first stage, its tasks ready (above).
             t.run(
@@ -418,15 +469,35 @@ class PostgresOrchestrator:
             # its slot up meanwhile and goes on once answered. Pick, lease and mark the
             # image running in one round trip; a GPU worker also notes itself on line (see
             # model.takes for the rule).
+            more = {"since": t.now - self.lease_s} if resource is Resource.CPU else {}
             if resource is Resource.CPU:
-                sql, more = _CLAIM_CPU, {"since": t.now - self.lease_s}
+                sql = _CLAIM_CPU
             elif self._due(worker, t.now):
-                sql, more = _CLAIM_GPU_SEEN, {"now": t.now}
+                sql = _CLAIM_GPU_SEEN
             else:
-                sql, more = _CLAIM_GPU, {}
-            rows = t.run(sql, w=worker, m=machine_of(worker), until=t.now + self.lease_s,
-                         **more)  # fmt: skip
-            return self._to_lease(rows[0]) if rows else None
+                sql = _CLAIM_GPU
+            until, machine = t.now + self.lease_s, machine_of(worker)
+            rows = t.run(sql, w=worker, m=machine, until=until, now=t.now, **more)
+            if rows:
+                return self._to_lease(rows[0])
+            spare = _SPARE_CPU if resource is Resource.CPU else _SPARE_GPU
+            found = t.run(spare, m=machine, now=t.now, min_s=self.spare_min_s,
+                          after=SPARE_AFTER, min_done=SPARE_MIN_DONE, **more)  # fmt: skip
+            if not found:
+                return None
+            ((task_id, name, ran, median),) = found
+            row = t.run(
+                "UPDATE {s}.tasks SET spare = :w, spare_started = :now, spare_until = :until "
+                "WHERE id = :id RETURNING id, job_id, :name, stage, kind, idx, resource, "
+                "spare, spare_until, attempts",
+                w=worker, now=t.now, until=until, id=task_id, name=name,
+            )[0]  # fmt: skip
+            lease = self._to_lease(row)
+            ran_for = f"running {ran:.0f} s, the stage's median {median:.0f} s"
+            t.event(lease.job_id,
+                    f"{name}: {lease.kind} task {lease.index + 1} also run on {worker} "
+                    f"({ran_for})")  # fmt: skip
+            return lease
 
     def _due(self, worker: str, now: float) -> bool:
         """Whether GPU ``worker`` should note itself on line now; if so, counts it as done."""
@@ -451,27 +522,32 @@ class PostgresOrchestrator:
             self.lease_s,
         )
 
-    def _held(self, t: _Txn, lease: Lease) -> tuple[str, int, int]:
-        """The held task's job, image index and stage."""
+    def _held(self, t: _Txn, lease: Lease) -> tuple[str, int, int, bool]:
+        """The held task's job, image index and stage, and whether ``lease`` is its second
+        copy's."""
         rows = t.run(
-            "SELECT job_id, image_idx, stage, state, worker, attempts, expires_at "
-            "FROM {s}.tasks WHERE id = :id FOR UPDATE",
+            "SELECT job_id, image_idx, stage, state, worker, attempts, expires_at, spare, "
+            "spare_until FROM {s}.tasks WHERE id = :id FOR UPDATE",
             id=lease.task_id,
         )
         if not rows:
             raise LeaseLostError(f"task {lease.task_id} no longer exists (its job was deleted)")
-        job_id, image, stage, state, worker, attempts, until = rows[0]
-        if state != TaskState.LEASED.value or worker != lease.worker or attempts != lease.attempt:
+        job_id, image, stage, state, worker, attempts, until, spare, spare_until = rows[0]
+        copy = bool(spare) and lease.worker == spare != worker
+        if (state != TaskState.LEASED.value or attempts != lease.attempt
+                or (worker != lease.worker and not copy)):  # fmt: skip
             raise LeaseLostError(
                 f"task {lease.task_id} is no longer leased to {lease.worker} "
                 f"for try {lease.attempt} (it is {state})"
             )
-        if until < t.now:
+        if copy and spare_until < t.now:  # passed over by the next copy or expiry
+            raise LeaseLostError(f"task {lease.task_id}: the lease of {lease.worker} ran out")
+        if not copy and until < t.now:
             raise _ExpiredError(lease)
-        return job_id, image, stage
+        return job_id, image, stage, copy
 
     @contextmanager
-    def _holding(self, lease: Lease) -> Iterator[tuple[_Txn, str, int, int]]:
+    def _holding(self, lease: Lease) -> Iterator[tuple[_Txn, str, int, int, bool]]:
         """A transaction with ``lease``'s task held. A lease found run out is queued again
         (committed) before :class:`LeaseLostError` is raised."""
         try:
@@ -488,10 +564,12 @@ class PostgresOrchestrator:
         # One read, no lock: a lease found run out is put back by the next claim or expire.
         with self._txn(write=False) as t:
             rows = t.run(
-                "SELECT t.id, t.job_id, i.name, t.stage, t.kind, t.idx, t.resource, t.worker, "
-                "t.expires_at, t.attempts FROM {s}.tasks t JOIN {s}.images i "
+                "SELECT t.id, t.job_id, i.name, t.stage, t.kind, t.idx, t.resource, :w, "
+                "CASE WHEN t.worker = :w THEN t.expires_at ELSE t.spare_until END, "
+                "t.attempts FROM {s}.tasks t JOIN {s}.images i "
                 "ON i.job_id = t.job_id AND i.idx = t.image_idx WHERE t.id = :id "
-                "AND t.state = 'leased' AND t.worker = :w AND t.attempts = :a",
+                "AND t.state = 'leased' AND (t.worker = :w OR t.spare = :w) "
+                "AND t.attempts = :a",
                 id=lease.task_id,
                 w=lease.worker,
                 a=lease.attempt,
@@ -507,17 +585,17 @@ class PostgresOrchestrator:
     def renew(self, lease: Lease, progress: float | None = None, message: str = "") -> Lease:
         if progress is not None and not 0.0 <= progress <= 1.0:
             raise ValueError(f"progress is 0 to 1, got {progress}")
-        with self._holding(lease) as (t, job_id, image, _):
+        with self._holding(lease) as (t, job_id, image, _, copy):
             until = t.now + self.lease_s
             seen = lease.worker in self._noted and self._due(lease.worker, t.now)
             t.run(
-                (_RENEW_SEEN if seen else "") + _RENEW,
+                (_RENEW_SEEN if seen else "") + (_RENEW_SPARE if copy else _RENEW),
                 until=until,
                 p=progress,
                 id=lease.task_id,
                 **({"now": t.now, "w": lease.worker} if seen else {}),
             )
-            if message:
+            if message and not copy:  # the first copy speaks
                 t.run(
                     "UPDATE {s}.images SET message = :m WHERE job_id = :j AND idx = :i",
                     m=message,
@@ -527,14 +605,18 @@ class PostgresOrchestrator:
             return dataclasses.replace(lease, expires_at=until)
 
     def complete(self, lease: Lease) -> None:
-        with self._holding(lease) as (t, job_id, image, stage):
+        with self._holding(lease) as (t, job_id, image, stage, copy):
             left, n_stages = t.run(
-                "WITH done AS (UPDATE {s}.tasks SET state = 'done', progress = 1 WHERE id = :id) "
+                "WITH done AS (UPDATE {s}.tasks SET state = 'done', progress = 1, spare = '', "
+                "took_s = :now - CASE WHEN :copy THEN spare_started ELSE started_at END "
+                "WHERE id = :id) "
                 "UPDATE {s}.images SET left_tasks = left_tasks - 1, done_tasks = done_tasks + 1 "
                 "WHERE job_id = :j AND idx = :i RETURNING left_tasks, n_stages",
                 id=lease.task_id,
                 j=job_id,
                 i=image,
+                now=t.now,
+                copy=copy,
             )[0]
             if left == 0:
                 if stage + 1 < n_stages:
@@ -543,7 +625,18 @@ class PostgresOrchestrator:
                     self._end_image(t, job_id, image, ImageState.SUCCEEDED, "succeeded")
 
     def fail(self, lease: Lease, error: str, *, retry: bool = True) -> None:
-        with self._holding(lease) as (t, job_id, image, _):
+        with self._holding(lease) as (t, job_id, image, _, copy):
+            if copy:  # the first copy runs on: not a try, nor the end
+                name = t.one(
+                    "WITH dropped AS (UPDATE {s}.tasks SET spare = '' WHERE id = :id) "
+                    "SELECT name FROM {s}.images WHERE job_id = :j AND idx = :i",
+                    id=lease.task_id, j=job_id, i=image,
+                )  # fmt: skip
+                t.event(job_id, f"{name}: the copy on {lease.worker} failed ({error}); "
+                        "the first runs on")  # fmt: skip
+                return
+            if retry and self._promote(t, lease.task_id, error):
+                return
             if retry and lease.attempt < self.max_attempts:
                 self._requeue(t, lease.task_id, error)
             else:
@@ -559,47 +652,51 @@ class PostgresOrchestrator:
     # ------------------------------------------------------------------- questions
 
     def ask(self, lease: Lease, ask: Ask) -> str:
-        with self._holding(lease) as (t, job_id, image, _):
-            question_id = uuid.uuid4().hex
-            t.run(
-                "UPDATE {s}.questions SET state = 'withdrawn' WHERE job_id = :j "
-                "AND image_idx = :i AND key = :k AND state = 'open'",
-                j=job_id,
-                i=image,
-                k=ask.key,
-            )
-            t.run(
-                "INSERT INTO {s}.questions (id, job_id, image_idx, key, text, options, "
-                "suggestion, evidence, free, asked_at, state) VALUES (:id, :j, :i, :k, :text, "
-                "CAST(:o AS text[]), :sug, :ev, :free, :at, 'open')",
-                id=question_id,
-                j=job_id,
-                i=image,
-                k=ask.key,
-                text=ask.text,
-                o=list(ask.options),
-                sug=ask.suggestion,
-                ev=ask.evidence,
-                free=ask.free,
-                at=self._wall(),
-            )
-            # Back in its place in the queue, this try not counted: nothing went wrong.
-            t.run(
-                "UPDATE {s}.tasks SET state = 'ready', worker = '', progress = 0, "
-                "attempts = attempts - 1 WHERE id = :id",
-                id=lease.task_id,
-            )
-            name = t.one(
-                "UPDATE {s}.images SET message = :m, state = CASE WHEN state = 'paused' "
-                "THEN 'paused' ELSE 'needs-input' END WHERE job_id = :j AND idx = :i "
-                "RETURNING name",
-                m=f"needs your input: {ask.text}",
-                j=job_id,
-                i=image,
-            )
-            t.event(job_id, f"{name}: asked ({ask.key}): {ask.text}")
-            self._admit(t)  # the job may now wait only on answers, and free its slot
-            return question_id
+        with self._holding(lease) as (t, job_id, image, _, copy):
+            if copy:  # the first copy asks, if it must
+                t.run("UPDATE {s}.tasks SET spare = '' WHERE id = :id", id=lease.task_id)
+            else:
+                question_id = uuid.uuid4().hex
+                t.run(
+                    "UPDATE {s}.questions SET state = 'withdrawn' WHERE job_id = :j "
+                    "AND image_idx = :i AND key = :k AND state = 'open'",
+                    j=job_id,
+                    i=image,
+                    k=ask.key,
+                )
+                t.run(
+                    "INSERT INTO {s}.questions (id, job_id, image_idx, key, text, options, "
+                    "suggestion, evidence, free, asked_at, state) VALUES (:id, :j, :i, :k, :text, "
+                    "CAST(:o AS text[]), :sug, :ev, :free, :at, 'open')",
+                    id=question_id,
+                    j=job_id,
+                    i=image,
+                    k=ask.key,
+                    text=ask.text,
+                    o=list(ask.options),
+                    sug=ask.suggestion,
+                    ev=ask.evidence,
+                    free=ask.free,
+                    at=self._wall(),
+                )
+                # Back in its place in the queue, this try not counted: nothing went wrong.
+                t.run(
+                    "UPDATE {s}.tasks SET state = 'ready', worker = '', progress = 0, "
+                    "attempts = attempts - 1 WHERE id = :id",
+                    id=lease.task_id,
+                )
+                name = t.one(
+                    "UPDATE {s}.images SET message = :m, state = CASE WHEN state = 'paused' "
+                    "THEN 'paused' ELSE 'needs-input' END WHERE job_id = :j AND idx = :i "
+                    "RETURNING name",
+                    m=f"needs your input: {ask.text}",
+                    j=job_id,
+                    i=image,
+                )
+                t.event(job_id, f"{name}: asked ({ask.key}): {ask.text}")
+                self._admit(t)  # the job may now wait only on answers, and free its slot
+                return question_id
+        raise LeaseLostError(f"task {lease.task_id}: a copy does not ask; dropped")
 
     def answer(self, job_id: str, question_id: str, answer: str, by: str) -> None:
         with self._txn() as t:
@@ -682,22 +779,50 @@ class PostgresOrchestrator:
             now=t.now,
         )
         for task_id, worker in rows:
-            if self._requeue(t, task_id, f"the lease of {worker} ran out"):
+            why = f"the lease of {worker} ran out"
+            if self._requeue(t, task_id, why):
                 out.append(task_id)
         return out
 
+    def _promote(self, t: _Txn, task_id: str, why: str) -> bool:
+        """Whether a live second copy of ``task_id`` takes its place, its first copy ended
+        by ``why``."""
+        rows = t.run(
+            "UPDATE {s}.tasks tk SET worker = old.spare, started_at = old.spare_started, "
+            "expires_at = old.spare_until, spare = '' FROM {s}.tasks old "
+            "WHERE tk.id = :id AND old.id = tk.id AND tk.state = 'leased' AND tk.spare <> '' "
+            "AND tk.spare_until >= :now RETURNING tk.job_id, tk.image_idx, tk.kind, tk.idx, "
+            "tk.worker, old.worker",
+            id=task_id,
+            now=t.now,
+        )
+        if not rows:
+            return False
+        ((job_id, image, kind, idx, worker, lost),) = rows
+        name = t.one(
+            "UPDATE {s}.images SET node = CASE WHEN node = :m THEN NULL ELSE node END "
+            "WHERE job_id = :j AND idx = :i RETURNING name",
+            m=machine_of(lost), j=job_id, i=image,
+        )  # fmt: skip
+        t.event(job_id, f"{name}: {kind} task {idx + 1} goes on on {worker} ({why})")
+        return True
+
     def _requeue(self, t: _Txn, task_id: str, why: str) -> bool:
-        """Queue a leased task again, or fail its image on its last try; False if it is no
-        longer leased (a sibling's failure earlier in the same sweep cancelled it)."""
-        ((job_id, image, name, kind, idx, attempts, state, worker),) = t.run(
+        """Hand a leased task to its live copy, or queue it again, or fail its image on its
+        last try; False if it is no longer leased (a sibling's failure earlier in the same
+        sweep cancelled it)."""
+        ((job_id, image, name, kind, idx, attempts, state, worker, copy),) = t.run(
             "SELECT tk.job_id, tk.image_idx, i.name, tk.kind, tk.idx, tk.attempts, tk.state, "
-            "tk.worker "
+            "tk.worker, tk.spare <> '' AND tk.spare_until >= :now "
             "FROM {s}.tasks tk JOIN {s}.images i ON i.job_id = tk.job_id "
             "AND i.idx = tk.image_idx WHERE tk.id = :id",
             id=task_id,
+            now=t.now,
         )
         if state != TaskState.LEASED.value:
             return False
+        if copy:
+            return self._promote(t, task_id, why)
         if attempts >= self.max_attempts:
             t.run("UPDATE {s}.tasks SET state = 'failed' WHERE id = :id", id=task_id)
             self._end_image(
@@ -705,7 +830,7 @@ class PostgresOrchestrator:
             )
             return True
         t.run(
-            "UPDATE {s}.tasks SET state = 'ready', worker = '', progress = 0, "
+            "UPDATE {s}.tasks SET state = 'ready', worker = '', progress = 0, spare = '', "
             "ready_seq = nextval('{s}.ready_seq') * 1000000 WHERE id = :id",
             id=task_id,
         )
@@ -872,7 +997,7 @@ class PostgresOrchestrator:
                 )
                 t.run(
                     "UPDATE {s}.tasks SET state = 'blocked', attempts = 0, worker = '', "
-                    "progress = 0 WHERE job_id = :j AND image_idx = :i",
+                    "progress = 0, spare = '' WHERE job_id = :j AND image_idx = :i",
                     j=job_id,
                     i=idx,
                 )
@@ -961,19 +1086,26 @@ def read_password(path: Path) -> str:
     return text[0].strip()
 
 
-def connect_from_dsn(
-    dsn: str, password: str | None = None
-) -> Callable[[], pg8000.native.Connection]:
-    """A ``connect`` for :class:`PostgresOrchestrator` from ``user@host:port/database``.
-    The password, if the server asks for one, is passed apart (the CLI reads ``PGPASSWORD``)
-    so it never sits in a command line or a log."""
+def parse_dsn(dsn: str) -> tuple[str, str, int, str]:
+    """``user@host:port/database``'s user, host, port and database."""
     user, sep, rest = dsn.partition("@")
     hostport, sep2, database = rest.partition("/")
     host, sep3, port = hostport.rpartition(":")
     if not (sep and sep2 and sep3 and user and host and database and port.isdigit()):
         raise ValueError(f"expected user@host:port/database, got {dsn!r}")
+    return user, host, int(port), database
+
+
+def connect_from_dsn(
+    dsn: str, password: str | None = None, *, timeout: float | None = None
+) -> Callable[[], pg8000.native.Connection]:
+    """A ``connect`` for :class:`PostgresOrchestrator` from ``user@host:port/database``.
+    The password, if the server asks for one, is passed apart (the CLI reads ``PGPASSWORD``)
+    so it never sits in a command line or a log. ``timeout``: the most a call waits on the
+    server, in seconds (None: no limit)."""
+    user, host, port, database = parse_dsn(dsn)
     return lambda: pg8000.native.Connection(
-        user, host=host, port=int(port), database=database, password=password
+        user, host=host, port=port, database=database, password=password, timeout=timeout
     )
 
 

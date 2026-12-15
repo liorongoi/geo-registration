@@ -1,0 +1,159 @@
+# georeg's Helm chart (ADR 0016). Install into a namespace you name:
+#   helm install georeg deploy/helm/georeg -n <namespace> -f site-values.yaml
+# Every value marked "required" has no default: the chart refuses to render without it.
+# Nothing here points at the internet or at object storage (air-gapped sites, no S3).
+
+image:
+  # The site's mirror registry (the air-gapped bundle lists the images), as
+  # registry.site.example:5000/georeg. Empty: the names below as they are.
+  registry: ""
+  coordinator: georeg-coordinator
+  worker: georeg-worker
+  # Empty: the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+# Required: the host name users and remote workers reach georeg by, through the site's
+# NGINX (the TLS certificate's name).
+host: ""
+
+tls:
+  # Required: the site's certificate for `host`, a kubernetes.io/tls Secret.
+  secretName: ""
+  # The site's CA (a Secret with ca.crt), when the workers' trust store does not hold it,
+  # as on an air-gapped site with its own CA.
+  caSecretName: ""
+
+# Required: the addresses or networks (10.128.0.0/14) the proxy in front connects from:
+# the NGINX controller's pods, or the OpenShift router's with the Route. The coordinator
+# refuses every other address, so nobody goes round the proxy; the network policy below
+# keeps other pods out as well.
+trustedProxies: []
+
+# How users and remote workers reach georeg: ingress (the site's NGINX Ingress) or route
+# (OpenShift's Route, only where the site has no NGINX Ingress).
+expose: ingress
+
+# How long a quiet connection is kept: jobs stream progress over WebSockets and
+# server-sent events for hours.
+proxyTimeoutSeconds: 86400
+
+ingress:
+  className: nginx
+  # The namespace the NGINX controller runs in, for the network policy.
+  controllerNamespace: ingress-nginx
+  # Uploads (mission images and GCP files) can be large; 0 means no limit.
+  maxBodySize: "0"
+  annotations: {}
+
+# With expose: route, one edge Route for the web app and the API, and a passthrough Route
+# for the workers' gRPC on its own host, where the coordinator serves TLS itself.
+route:
+  # Required with the Route: the host remote workers reach the gRPC port by.
+  grpcHost: ""
+  # Required with the Route: a kubernetes.io/tls Secret whose certificate names grpcHost.
+  grpcTlsSecretName: ""
+
+signIn:
+  # Sign-in is required to listen beyond the pod. One or both:
+  # A Secret whose key ad.json holds the AD settings (georeg.coordinator.ldap).
+  adConfigSecret: ""
+  # A Secret whose key admin-password holds the hash `georeg admin-password` wrote.
+  adminPasswordSecret: ""
+
+# Required: a Secret whose key secret.key holds the key that seals saved map-service
+# passwords (64 hex digits: python3 -c "import secrets; print(secrets.token_hex(32))").
+# Every coordinator shares it; keep a copy outside the cluster and its backups.
+secretKeySecret: ""
+
+coordinator:
+  # Every coordinator serves; one leads the watch and delivery loops, the others take over
+  # within seconds (ADR 0013).
+  replicas: 2
+  # The map uses no online basemap (air-gapped).
+  noBasemap: true
+  # More `georeg serve` arguments, as ["--match-batches", "4"].
+  extraArgs: []
+  resources:
+    requests: {cpu: "1", memory: 4Gi}
+    limits: {memory: 8Gi}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+database:
+  # The queue's schema, as `georeg serve --schema` (the same default).
+  schema: georeg_jobs
+  # PostgreSQL inside the cluster, run by the CloudNativePG operator (installed beforehand,
+  # from the air-gapped bundle): the plan's default (question 1).
+  cloudnativepg:
+    enabled: true
+    instances: 3
+    # Empty: the operator's default PostgreSQL image (mirrored with the bundle).
+    imageName: ""
+    storage:
+      size: 50Gi
+      storageClass: ""
+    # Backups as volume snapshots (no object storage). Needs a CSI driver with snapshots.
+    snapshots:
+      enabled: false
+      className: ""
+      schedule: "0 30 1 * * *"
+  # A PostgreSQL outside the cluster (the Linux Patroni cluster, ADR 0013), when
+  # cloudnativepg is off.
+  external:
+    host: ""
+    port: 5432
+    name: georeg
+    user: georeg
+    # A Secret whose key password holds the user's password.
+    passwordSecret: ""
+
+# Required: the storage roots missions name files under (`--root NAME=FOLDER`), mounted at
+# /mnt/NAME in the coordinators, and in the workers unless they fetch (workers.cacheGB). Each is an existing claim, as an NFS share's
+# PersistentVolume (ReadWriteMany); OpenShift's restricted policy allows no NFS mount in
+# the pod itself.
+#   - {name: inputs, claimName: georeg-inputs}
+#   - {name: height, claimName: georeg-height, readOnly: true}
+roots: []
+
+workers:
+  # A Secret holding one worker token per worker pod, under the pod's name
+  # (<release>-worker-gpu-0 ...): an administrator issues each (POST /admin/worker-tokens).
+  tokensSecret: ""
+  # 0: workers mount the roots as the coordinators do. More: workers that cannot mount the
+  # share fetch their inputs from the coordinators into a cache this large, per pod
+  # (ADR 0011).
+  cacheGB: 0
+  # Empty: https://<host> (or https://<route.grpcHost>). Give one when the proxy is on
+  # another port, as https://georeg.site.example:8443.
+  coordinatorUrl: ""
+  gpu:
+    enabled: true
+    replicas: 1
+    # nvidia.com/gpu: the GPUs per pod; each gets a worker of its own (ADR 0012).
+    resources:
+      requests: {cpu: "4", memory: 16Gi}
+      limits: {memory: 32Gi, nvidia.com/gpu: 1}
+    nodeSelector: {}
+    tolerations:
+      - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+    affinity: {}
+  cpu:
+    enabled: true
+    replicas: 2
+    resources:
+      requests: {cpu: "8", memory: 16Gi}
+      limits: {memory: 32Gi}
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+
+networkPolicy:
+  # Only the NGINX controller reaches the coordinators' web port; workers reach it through
+  # NGINX too.
+  enabled: true
+  # More peers allowed in, as an NGINX controller on the host network:
+  #   - ipBlock: {cidr: 10.0.0.0/24}
+  extraFrom: []

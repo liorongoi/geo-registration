@@ -1,0 +1,60 @@
+{{- if eq .Values.expose "ingress" }}
+{{- $common := dict
+  "nginx.ingress.kubernetes.io/proxy-body-size" (toString .Values.ingress.maxBodySize)
+  "nginx.ingress.kubernetes.io/proxy-read-timeout" (toString .Values.proxyTimeoutSeconds)
+  "nginx.ingress.kubernetes.io/proxy-send-timeout" (toString .Values.proxyTimeoutSeconds)
+  "nginx.ingress.kubernetes.io/ssl-redirect" "true" }}
+{{- /* The web app, the API and its WebSocket and event streams (NGINX upgrades WebSockets
+     by itself); uploads streamed, not buffered on the controller's disk. */}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ .Release.Name }}-web
+  labels:
+    {{- include "georeg.labels" . | nindent 4 }}
+  annotations:
+    {{- toYaml (merge (deepCopy .Values.ingress.annotations) (dict
+      "nginx.ingress.kubernetes.io/proxy-request-buffering" "off"
+      "nginx.ingress.kubernetes.io/proxy-buffering" "off") $common) | nindent 4 }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  tls:
+    - hosts: [{{ required "host is required" .Values.host | quote }}]
+      secretName: {{ required "tls.secretName is required" .Values.tls.secretName }}
+  rules:
+    - host: {{ .Values.host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ .Release.Name }}-coordinator
+                port: {name: http}
+---
+{{- /* The workers' queue over gRPC (HTTP/2), on the same host under its service's path. */}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ .Release.Name }}-grpc
+  labels:
+    {{- include "georeg.labels" . | nindent 4 }}
+  annotations:
+    {{- toYaml (merge (deepCopy .Values.ingress.annotations) (dict
+      "nginx.ingress.kubernetes.io/backend-protocol" "GRPC") $common) | nindent 4 }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  tls:
+    - hosts: [{{ required "host is required" .Values.host | quote }}]
+      secretName: {{ required "tls.secretName is required" .Values.tls.secretName }}
+  rules:
+    - host: {{ .Values.host | quote }}
+      http:
+        paths:
+          - path: /georeg.WorkerQueue/
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ .Release.Name }}-coordinator
+                port: {name: grpc}
+{{- end }}

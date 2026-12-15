@@ -1,0 +1,57 @@
+# Patroni for the coordinator's PostgreSQL on Linux, one copy per database host
+# (ADR 0013). Values in ${...} are the site's: fill them in at install. Passwords come
+# from the environment (PATRONI_SUPERUSER_PASSWORD, PATRONI_REPLICATION_PASSWORD), never
+# from this file. Air-gapped: no address here leaves the site.
+scope: georeg
+name: ${NODE_NAME}                     # this host's name, unique in the cluster
+
+restapi:
+  listen: ${NODE_ADDRESS}:8008
+  connect_address: ${NODE_ADDRESS}:8008  # HAProxy asks here which host is the primary
+  certfile: /etc/georeg/tls/patroni.pem  # the site's certificate for this host
+  keyfile: /etc/georeg/tls/patroni.key
+  authentication:                      # for the calls that change the cluster; set
+    username: georeg-admin              # PATRONI_RESTAPI_PASSWORD in the environment
+
+etcd3:
+  hosts: ${ETCD_HOSTS}                 # host1:2379,host2:2379,host3:2379 (an odd number)
+  protocol: https
+  cacert: /etc/georeg/tls/site-ca.pem
+  cert: /etc/georeg/tls/etcd-client.pem
+  key: /etc/georeg/tls/etcd-client.key
+
+bootstrap:
+  dcs:
+    ttl: 30                            # a primary not heard from for 30 s is replaced
+    loop_wait: 10
+    retry_timeout: 10
+    maximum_lag_on_failover: 1048576   # a replica more than 1 MiB behind is not promoted
+    synchronous_mode: true             # a committed change is on two hosts: none is lost
+    postgresql:
+      use_pg_rewind: true
+      parameters:
+        wal_level: replica
+        hot_standby: "on"
+        max_wal_senders: 10
+        max_replication_slots: 10
+        wal_log_hints: "on"
+  initdb:
+    - encoding: UTF8
+    - data-checksums
+  pg_hba:
+    - host replication replicator ${SITE_NETWORK} scram-sha-256
+    - host all all ${SITE_NETWORK} scram-sha-256
+
+postgresql:
+  listen: 0.0.0.0:5432
+  connect_address: ${NODE_ADDRESS}:5432
+  data_dir: /var/lib/georeg/postgresql
+  authentication:
+    superuser:
+      username: postgres
+    replication:
+      username: replicator
+
+tags:
+  nofailover: false
+  noloadbalance: false

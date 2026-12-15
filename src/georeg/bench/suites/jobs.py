@@ -7,10 +7,17 @@ workers at once, so the queue must stay far below the time a task takes.
 from __future__ import annotations
 
 import os
+import shutil
 import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from georeg.bench.registry import BenchContext, Workload, register
 from georeg.jobs import ImageSpec, JobSpec, MemoryOrchestrator, Resource, StageSpec
+
+if TYPE_CHECKING:
+    from georeg.jobs.postgres import PostgresOrchestrator
 
 
 def full_load(jobs: int, images: int, tiles: int) -> list[JobSpec]:
@@ -98,24 +105,36 @@ def _pg_missing() -> str | None:
     return None if os.environ.get("GEOREG_BENCH_PG") else "set GEOREG_BENCH_PG (user@host:port/db)"
 
 
+def _pg_queue(**kwargs: Any) -> tuple[PostgresOrchestrator, Callable[[], None]]:
+    """A queue in a schema of its own on GEOREG_BENCH_PG, and how to drop it."""
+    from georeg.jobs.postgres import (  # noqa: PLC0415 (only these benchmarks need pg8000)
+        PostgresOrchestrator,
+        connect_from_dsn,
+    )
+
+    connect = connect_from_dsn(os.environ["GEOREG_BENCH_PG"])
+    schema = f"georeg_bench_{uuid.uuid4().hex[:12]}"
+    q = PostgresOrchestrator(connect, schema=schema, **kwargs)
+
+    def close() -> None:
+        conn = connect()
+        conn.run(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        conn.close()
+        q.close()
+
+    return q, close
+
+
 @register(
     "jobs.pg_claim_complete",
     "The persistent queue: submit one 10-image job, then claim and complete every task.",
     missing=_pg_missing,
 )
 def pg_claim_complete(ctx: BenchContext) -> Workload:
-    from georeg.jobs.postgres import (  # noqa: PLC0415 (only this benchmark needs pg8000)
-        PostgresOrchestrator,
-        connect_from_dsn,
-    )
-
-    connect = connect_from_dsn(os.environ["GEOREG_BENCH_PG"])
-
     images, tiles = (2, 8) if ctx.quick else (10, 40)
     [spec] = full_load(1, images, tiles)
     tasks = images * (tiles + 2)
-    schema = f"georeg_bench_{uuid.uuid4().hex[:12]}"
-    q = PostgresOrchestrator(connect, schema=schema)
+    q, close = _pg_queue()
 
     def run() -> object:
         job_id = q.submit(spec)
@@ -128,13 +147,37 @@ def pg_claim_complete(ctx: BenchContext) -> Workload:
         q.delete(job_id)
         return done
 
-    def close() -> None:
-        conn = connect()
-        conn.run(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        conn.close()
-        q.close()
-
     return Workload(run, items=tasks / 1e3, unit="ktasks", close=close,
+                    params={"images": images, "tiles": tiles})  # fmt: skip
+
+
+@register(
+    "jobs.pg_claim_idle",
+    "The persistent queue with every task of 10 images of 40 tile batches that may run "
+    "twice taken, 2 an image done in 100 s, the rest running 200 s (Phase 5): an idle "
+    "worker's claim, which weighs each for a copy and finds none due.",
+    missing=_pg_missing,
+)
+def pg_claim_idle(ctx: BenchContext) -> Workload:
+    images, tiles, claims = (2, 8, 50) if ctx.quick else (10, 40, 500)
+    stage = StageSpec("match", Resource.CPU, tiles, spare=True)
+    spec = JobSpec("bench", tuple(ImageSpec(f"i{i}", (stage,)) for i in range(images)))
+    now = [0.0]
+    q, close = _pg_queue(clock=lambda: now[0], lease_s=1e6)
+    q.submit(spec)
+    held = []
+    while (lease := q.claim("a/cpu", Resource.CPU)) is not None:  # all on machine a
+        held.append(lease)
+    now[0] = 100.0
+    for lease in held:
+        if lease.index < 2:  # each image's median: 100 s
+            q.complete(lease)
+    now[0] = 200.0  # the rest past SPARE_MIN_S, not yet SPARE_AFTER times the median
+
+    def run() -> object:
+        return sum(q.claim("b/cpu", Resource.CPU) is None for _ in range(claims))
+
+    return Workload(run, items=claims / 1e3, unit="kclaims", close=close,
                     params={"images": images, "tiles": tiles})  # fmt: skip
 
 
@@ -213,6 +256,23 @@ def gcp_read(ctx: BenchContext) -> Workload:
 
     return Workload(run, items=images * per / 1e3, unit="kpoints",
                     params={"images": images, "points_per_image": per})  # fmt: skip
+
+
+@register(
+    "jobs.headroom",
+    "A busy worker's check, before each claim, that its machine has RAM and GPU memory to "
+    "spare: /proc/meminfo and the process's resident size read each time.",
+)
+def headroom(ctx: BenchContext) -> Workload:
+    from georeg.jobs.nodes import Headroom  # noqa: PLC0415
+
+    checks = 100 if ctx.quick else 1000
+    check = Headroom(lambda: True, budget_mb=2**40, device=0)
+
+    def run() -> object:
+        return [check() for _ in range(checks)]
+
+    return Workload(run, items=checks / 1e3, unit="kchecks", params={"checks": checks})
 
 
 @register(
@@ -307,3 +367,52 @@ def remote_claim_complete(ctx: BenchContext) -> Workload:
 
     return Workload(run, items=tasks / 1e3, unit="ktasks", close=close,
                     params={"images": images, "tiles": tiles})  # fmt: skip
+
+
+@register(
+    "jobs.remote_fetch",
+    "A machine with no shared storage (Phase 5): fetch a 64 MB input from the coordinator "
+    "over gRPC into its file cache, then resolve it 100 times from the cache (each a "
+    "check that the coordinator's file is unchanged).",
+)
+def remote_fetch(ctx: BenchContext) -> Workload:
+    import tempfile  # noqa: PLC0415
+
+    from georeg.audit import NullAuditLog  # noqa: PLC0415
+    from georeg.jobs.cache import FetchedRoots, FileCache  # noqa: PLC0415
+    from georeg.jobs.mission import Mission  # noqa: PLC0415
+    from georeg.jobs.remote import RemoteQueue, WorkerService, serve_workers  # noqa: PLC0415
+    from georeg.jobs.storage import StorageRoots  # noqa: PLC0415
+
+    mb, hits = (4, 10) if ctx.quick else (64, 100)
+    tmp = Path(tempfile.mkdtemp(prefix="georeg-bench-"))
+    (tmp / "inputs").mkdir()
+    (tmp / "inputs" / "eo.tif").write_bytes(os.urandom(mb << 20))
+    roots = StorageRoots({"inputs": tmp / "inputs", "outputs": tmp / "outputs"})
+    q = MemoryOrchestrator(lease_s=1e9)  # held through every round
+    mission = Mission.model_validate({"owner": "bench", "images": [{"path": "inputs:eo.tif"}],
+                                      "ortho": "inputs:eo.tif", "dem": ["inputs:eo.tif"],
+                                      "output": "outputs:runs", "vendor_ce90_m": 10})  # fmt: skip
+    job_id = q.submit(mission.job_spec())
+    service = WorkerService(q, lambda t: t, NullAuditLog(), roots=roots)
+    server, port = serve_workers(service, "127.0.0.1:0", threads=4)
+    remote = RemoteQueue(f"http://127.0.0.1:{port}", "bench")
+    remote.claim("bench/gpu", Resource.GPU)
+    remote.claim("bench/cpu", Resource.CPU)  # one of the two takes the image's task
+
+    def run() -> object:
+        shutil.rmtree(tmp / "cache", ignore_errors=True)
+        cache = FileCache(tmp / "cache", 1 << 34)
+        fetched = FetchedRoots(remote, cache)
+        for _ in range(hits):
+            with fetched.task(job_id, f"outputs:runs/{job_id}"):
+                fetched.resolve("inputs:eo.tif")
+        cache.close()
+        return mb
+
+    def close() -> None:
+        remote.close()
+        server.stop(None)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    return Workload(run, items=mb, unit="MB", close=close, params={"mb": mb, "hits": hits})

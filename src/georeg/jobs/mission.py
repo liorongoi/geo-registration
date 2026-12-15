@@ -420,7 +420,9 @@ class Mission(MissionModel):
         where = _WHERE.get(self.route, Resource.GPU_PREFERRED)
         stages = self._stages(where)
         if (n := self.match_batches_of()) > 1:
-            stages = (StageSpec(MATCH, where, tasks=n), *stages)
+            # A batch's tie points are the same whichever copy writes them: a straggler
+            # may run twice.
+            stages = (StageSpec(MATCH, where, tasks=n, spare=True), *stages)
         images = tuple(ImageSpec(u.name, stages) for u in self.units())
         # Every field, defaults included: a worker of a later version reads the same mission.
         # But match_batches only when the images are split: a worker of the version before

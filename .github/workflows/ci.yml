@@ -144,6 +144,54 @@ jobs:
         env:
           GEOREG_WEIGHTS: ~/georeg-weights
 
+  chart:
+    name: Helm chart (lint, tests, Kubernetes schemas)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync
+      - name: Lint and render the chart for an NGINX site and an OpenShift Route site
+        run: uv run pytest tests/unit/test_helm_chart.py
+        env:
+          GEOREG_CHART_TESTS: "1"
+      - name: Check the rendered resources against Kubernetes' schemas
+        run: |
+          mkdir -p rendered
+          for site in deploy/helm/georeg/ci/*.yaml; do
+            helm template georeg deploy/helm/georeg -n georeg --kube-version 1.30.0 -f "$site" \
+              > "rendered/$(basename "$site")"
+          done
+          docker run --rm -v "$PWD/rendered:/rendered:ro" ghcr.io/yannh/kubeconform:v0.8.0 \
+            -summary -strict -kubernetes-version 1.30.0 \
+            -schema-location default \
+            -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+            -skip Route /rendered
+
+  images:
+    name: Container images (random non-root user)
+    # NFR-OPS-010: both images build and run as OpenShift's restricted policy runs them.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - name: Make room (the worker image carries PyTorch with CUDA)
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Build the worker image
+        run: docker build -f packaging/container/Containerfile --target worker -t georeg-worker:ci .
+      - name: Build the coordinator image
+        run: docker build -f packaging/container/Containerfile --target coordinator -t georeg-coordinator:ci .
+      - name: Check both as a random user in group 0
+        run: |
+          python3 tools/check_image.py georeg-worker:ci --import torch --import cv2 --import rasterio
+          python3 tools/check_image.py georeg-coordinator:ci
+
   bench-smoke:
     name: Benchmark smoke run
     # Shared runners are too noisy to gate on speed. This only proves every benchmark
