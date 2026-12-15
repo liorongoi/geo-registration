@@ -119,6 +119,8 @@ class Options:
     ca_source: Path | None = None
     cache_gb: float | None = None
     gpu: str = "auto"
+    #: Coordinator: set the local administrator's password (asked in its image) first.
+    set_admin_password: bool = False
     #: The worker's name in the queue, and the name its token was issued for.
     name: str = field(default_factory=socket.gethostname)
 
@@ -131,8 +133,6 @@ class Options:
             raise ValueError(f"the image registry is host[:port]/path, got {self.image_registry!r}")
         if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", self.version):
             raise ValueError(f"the version is an image tag, got {self.version!r}")
-        if not _HOST_NAME.fullmatch(self.name):
-            raise ValueError(f"the worker's name is a host name, got {self.name!r}")
         self._check_roots()
         if self.dsn:
             parse_dsn(self.dsn)
@@ -178,6 +178,7 @@ class Options:
             raise ValueError("--cache-gb is for a worker that sees no share")
 
     def _check_worker(self) -> None:
+        _plain(self.name, "the worker's name")
         if bool(self.dsn) == bool(self.coordinators):
             raise ValueError("a worker needs --coordinator (through the site's NGINX) or "
                              "--dsn (the coordinator's database), one of them")  # fmt: skip
@@ -191,9 +192,9 @@ class Options:
                              "sees no share (no --root), and such a worker needs it")  # fmt: skip
         if self.cache_gb is not None and not 2**-10 <= self.cache_gb < 1e6:
             raise ValueError(f"--cache-gb is a size in GB, 1 MB at least, got {self.cache_gb}")
-        if self.ad_config or self.proxies or self.public_hosts:
-            raise ValueError("--ad-config, --trusted-proxy and --public-host are for a "
-                             "coordinator")  # fmt: skip
+        if self.ad_config or self.proxies or self.public_hosts or self.set_admin_password:
+            raise ValueError("--ad-config, --set-admin-password, --trusted-proxy and "
+                             "--public-host are for a coordinator")  # fmt: skip
 
     def image(self, service: str) -> str:
         return f"{self.image_registry.rstrip('/')}/{service}:{self.version}"
@@ -398,6 +399,11 @@ def stage_secrets(options: Options, layout: Layout) -> Path:
     """A new folder beside the secrets: the ones kept from before, with those given
     copied over them (each checked), and the coordinator's key made if there is none."""
     layout.etc.mkdir(parents=True, exist_ok=True, mode=0o755)
+    old = layout.etc / ".secrets-old"
+    if old.is_dir() and not layout.secrets.exists():  # a run stopped while swapping them
+        old.rename(layout.secrets)
+    for left in layout.etc.glob(".secrets-*"):  # a run stopped before it cleaned up
+        _remove(left)
     staging = Path(tempfile.mkdtemp(prefix=".secrets-", dir=layout.etc))
     try:
         _stage(options, layout, staging)
@@ -454,7 +460,8 @@ def _coordinator_secrets(options: Options, staging: Path) -> None:
             (staging / AD_CA).write_bytes(_pem(ca))
             ad["ca_file"] = str(IN_SECRETS / AD_CA)
         (staging / AD_CONFIG).write_text(json.dumps(ad, indent=1) + "\n", encoding="utf-8")
-    if not (staging / AD_CONFIG).exists() and not (staging / ADMIN_HASH).exists():
+    if not ((staging / AD_CONFIG).exists() or (staging / ADMIN_HASH).exists()
+            or options.set_admin_password):  # fmt: skip
         raise ValueError("the coordinator needs sign-in: give --ad-config, or set the local "
                          "administrator's password first (--set-admin-password)")  # fmt: skip
 
@@ -512,6 +519,11 @@ def setup(options: Options, layout: Layout, *, checks: str = "stop", run: Run = 
     gpu = use_gpu(options, pci_nvidia_gpus() if gpus is None else gpus, specs)
     staging = stage_secrets(options, layout)
     try:
+        if options.set_admin_password:
+            _admin_password(options, staging, run)
+        if options.cache_gb is not None:  # the checks mount it too
+            layout.cache.mkdir(parents=True, exist_ok=True)
+            _chown(layout.cache)
         failed = []
         for service in services(options, staging, layout, gpu):
             out(f"checking {service.name} in {service.image} ...")
@@ -524,9 +536,6 @@ def setup(options: Options, layout: Layout, *, checks: str = "stop", run: Run = 
     except BaseException:
         _remove(staging)
         raise
-    if options.cache_gb is not None:
-        layout.cache.mkdir(parents=True, exist_ok=True)
-        _chown(layout.cache)
     put_in_place(staging, layout)
     layout.units.mkdir(parents=True, exist_ok=True)
     written = []
@@ -551,16 +560,19 @@ def setup(options: Options, layout: Layout, *, checks: str = "stop", run: Run = 
     return written
 
 
-def set_admin_password(options: Options, layout: Layout, run: Run = _run) -> None:
+def _admin_password(options: Options, staging: Path, run: Run) -> None:
     """The local administrator's password, asked by ``georeg admin-password`` in the
-    coordinator's image, its hash kept with the secrets."""
-    layout.secrets.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _chown(layout.secrets)
+    coordinator's image, its hash written with the staged secrets."""
+    os.chmod(staging, 0o700)  # the container's user writes it there
     argv = ["podman", "run", "--rm", "-it", "--network", "none", "--volume",
-            f"{layout.secrets}:{IN_SECRETS}:Z", "--entrypoint", "georeg",
+            f"{staging}:{IN_SECRETS}:Z", "--entrypoint", "georeg",
             options.image(COORDINATOR), "admin-password", str(IN_SECRETS / ADMIN_HASH)]  # fmt: skip
-    if run(argv) != 0:
-        raise RuntimeError("georeg admin-password failed (above)")
+    code = run(argv)
+    os.chmod(staging, 0o500)
+    if code != 0 or not (staging / ADMIN_HASH).exists():
+        raise RuntimeError("georeg admin-password failed (above); nothing was changed")
+    os.chmod(staging / ADMIN_HASH, 0o400)
+    _chown(staging / ADMIN_HASH)
 
 
 # ------------------------------------------------------------------ the questions
@@ -569,9 +581,10 @@ def set_admin_password(options: Options, layout: Layout, run: Run = _run) -> Non
 Ask = Callable[[str], str]
 
 
-def interview(ask: Ask, have: argparse.Namespace) -> argparse.Namespace:
+def interview(ask: Ask, have: argparse.Namespace, kept: Sequence[str] = ()) -> argparse.Namespace:
     """Asks for what the flags left out, in the decision guide's order (role, then where
-    the queue is, then the shares and the GPU). ``ask`` returns the answer to a prompt."""
+    the queue is, then the shares and the GPU). ``ask`` returns the answer to a prompt;
+    ``kept`` names the secrets an earlier install left, which it does not ask for again."""
 
     def question(prompt: str, default: str = "", choices: Sequence[str] = ()) -> str:
         shown = f" [{default}]" if default else ""
@@ -610,7 +623,8 @@ def interview(ask: Ask, have: argparse.Namespace) -> argparse.Namespace:
     if a.role != "worker":
         a.trusted_proxy = a.trusted_proxy or many("The site's NGINX servers' addresses")
         a.public_host = a.public_host or many("The names users reach georeg by")
-        if a.ad_config is None and not a.set_admin_password:
+        signed_in = AD_CONFIG in kept or ADMIN_HASH in kept
+        if a.ad_config is None and not a.set_admin_password and not signed_in:
             ad = ask("The AD settings' file (Enter: sign in as the local administrator "
                      "only, and set its password now): ").strip()  # fmt: skip
             a.ad_config = Path(ad) if ad else None
@@ -679,18 +693,18 @@ def options_from(a: argparse.Namespace) -> Options:
         proxies=tuple(a.trusted_proxy), port=a.port, worker_port=a.worker_port,
         coordinators=tuple(a.coordinator), token_source=a.token_file, ca_source=a.ca_file,
         cache_gb=a.cache_gb, gpu=a.gpu or "auto", name=a.name,
+        set_admin_password=a.set_admin_password,
     )  # fmt: skip
 
 
 def main(argv: Sequence[str] | None = None, ask: Ask = input) -> int:
     a = parser().parse_args(argv)
     try:
-        if not a.yes:
-            a = interview(ask, a)
-        options = options_from(a)
         layout = Layout()
-        if a.set_admin_password:
-            set_admin_password(options, layout)
+        if not a.yes:
+            kept = [p.name for p in layout.secrets.iterdir()] if layout.secrets.is_dir() else []
+            a = interview(ask, a, kept)
+        options = options_from(a)
         for unit in setup(options, layout, checks=a.checks):
             print(f"wrote {unit}")
     except (ValueError, OSError, RuntimeError) as exc:

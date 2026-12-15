@@ -120,7 +120,8 @@ def test_the_script_needs_nothing_but_the_standard_library() -> None:
         ({"cache_gb": 4.0}, "--cache-gb"),
         ({"proxies": ("10.0.0.5",)}, "for a coordinator"),
         ({"gpu": "tpu"}, "auto, gpu or cpu"),
-        ({"name": "has space"}, "host name"),
+        ({"name": "has space"}, "spaces"),
+        ({"set_admin_password": True}, "for a coordinator"),
         ({"coordinators": (), "dsn": "g@pg:5432/g"}, "--password-file"),
     ],
 )
@@ -331,14 +332,54 @@ def test_unusable_ad_settings(given: Path, layout: Layout, ad: str, match: str) 
 def test_a_coordinator_needs_sign_in(given: Path, layout: Layout) -> None:
     with pytest.raises(ValueError, match="needs sign-in"):
         linux.setup(coordinator(given, ad_config=None), layout, run=Recorder())
-    run = Recorder()
-    linux.set_admin_password(coordinator(given, ad_config=None), layout, run=run)
-    assert run.argv[0][-2:] == ["admin-password", "/run/georeg/secrets/admin.hash"]
-    (layout.secrets / "admin.hash").write_text("hash\n")
-    [unit] = linux.setup(coordinator(given, ad_config=None), layout, run=Recorder())
+    assert coordinator(given, name="geo_coord01").role  # a coordinator uses no name
+
+    def admin_password(argv: Sequence[str]) -> int:
+        """georeg admin-password, writing the hash where the staging folder is mounted."""
+        if "admin-password" in argv:
+            volume = argv[argv.index("--volume") + 1]
+            tmp = Path(volume.split(":")[0], "admin.hash.tmp")  # as atomic_write does
+            tmp.write_text("hash\n")
+            tmp.replace(tmp.with_name("admin.hash"))
+        return 0
+
+    options = coordinator(given, ad_config=None, set_admin_password=True)
+    [unit] = linux.setup(options, layout, run=admin_password)
     assert "--ad-config" not in unit.read_text()
+    assert (layout.secrets / "admin.hash").read_text() == "hash\n"
+    # an upgrade keeps it, and a failed reset changes nothing
+    linux.setup(coordinator(given, ad_config=None), layout, run=Recorder())
     with pytest.raises(RuntimeError, match="admin-password failed"):
-        linux.set_admin_password(coordinator(given), layout, run=lambda argv: 1)
+        linux.setup(options, layout, run=lambda argv: 1)
+    assert (layout.secrets / "admin.hash").read_text() == "hash\n"
+    run = Recorder(fail=True)  # set before the checks, and thrown away when they fail
+    with pytest.raises(ValueError, match="install checks failed"):
+        linux.setup(options, layout, run=lambda argv: admin_password(argv) or run(argv))
+    assert not list(layout.etc.glob(".secrets-*"))
+
+
+def test_a_run_stopped_midway_is_recovered(given: Path, layout: Layout) -> None:
+    linux.setup(coordinator(given), layout, run=Recorder())
+    key = (layout.secrets / "connections.key").read_text()
+    # stopped between the two renames: the secrets are in .secrets-old alone
+    layout.secrets.rename(layout.etc / ".secrets-old")
+    stale = layout.etc / ".secrets-abc123"  # and a staging folder left behind
+    stale.mkdir(mode=0o500)
+    linux.setup(coordinator(given), layout, run=Recorder())
+    assert (layout.secrets / "connections.key").read_text() == key
+    assert not list(layout.etc.glob(".secrets-*"))
+
+
+def test_a_cache_exists_before_its_check(given: Path, layout: Layout) -> None:
+    seen: list[bool] = []
+
+    def run(argv: Sequence[str]) -> int:
+        if "check" in argv:
+            seen.append(layout.cache.is_dir())
+        return 0
+
+    linux.setup(worker(given, roots=(), cache_gb=4.0), layout, run=run, gpus=0)
+    assert seen == [True]
 
 
 def test_a_failed_restart_is_reported(given: Path, layout: Layout) -> None:
@@ -387,6 +428,12 @@ def test_the_questions_for_a_coordinator(given: Path) -> None:
     a = linux.interview(ask, linux.parser().parse_args([]))
     assert a.set_admin_password
     assert a.ad_config is None
+    # run again on a coordinator that has sign-in: not asked again
+    again = answers("both", REGISTRY, "1.1.0", "georeg@pg:5432/georeg",
+                    str(given / "db.txt"), "10.0.0.5", "", "", "")  # fmt: skip
+    b = linux.interview(again, linux.parser().parse_args([]), kept=["admin.hash"])
+    assert not b.set_admin_password
+    assert b.ad_config is None
     options = linux.options_from(a)
     assert options.role == "both"
     assert options.proxies == ("10.0.0.5", "10.0.0.6")
