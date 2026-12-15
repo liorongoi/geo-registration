@@ -353,6 +353,8 @@ def _migrate_parsers(sub: Any) -> None:
 
 def cmd_migrate(args: argparse.Namespace) -> int:
     """Each step prints what it did (JSON); 0 when done, 2 when it stopped (it says why)."""
+    import pg8000.exceptions  # noqa: PLC0415
+
     from georeg import migrate  # noqa: PLC0415
 
     connect = _connect(args)
@@ -371,7 +373,7 @@ def cmd_migrate(args: argparse.Namespace) -> int:
                                    "coordinator's --secret-key-file before it starts")  # fmt: skip
             else:
                 done = migrate.verify(connect, args.schema, args.source, rename=rename)
-    except migrate.MigrateError as exc:
+    except (migrate.MigrateError, OSError, pg8000.exceptions.Error) as exc:
         print(f"migrate {args.step}: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(done, indent=1))

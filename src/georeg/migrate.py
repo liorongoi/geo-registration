@@ -27,6 +27,8 @@ import gzip
 import hashlib
 import importlib
 import json
+import os
+import re
 import shutil
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -66,6 +68,16 @@ STORES: Final = (
 #: Tables whose rows are copied exactly as they are: the audit log's hash chain covers
 #: its entries' text, so no root is renamed in them (the entries say what happened then).
 _AS_THEY_ARE: Final = ("audit",)
+#: Columns of people's and the pipeline's own words, never renamed: "data:checked" in a
+#: question is prose, whatever root is named data.
+_PROSE: Final = {
+    "questions": frozenset({"text", "suggestion", "evidence", "answer", "options"}),
+    "images": frozenset({"message"}),
+}
+#: JSON keys of words, not paths, wherever they are.
+_PROSE_KEYS: Final = frozenset({"message", "reason", "error", "note", "text", "comment"})
+#: A data: URI ("data:image/png;base64,...") is no path on a root named data.
+_DATA_URI: Final = re.compile(r"data:[\w.+-]+/[\w.+-]+[;,]")
 
 
 class MigrateError(ValueError):
@@ -86,7 +98,11 @@ def export(connect: Connect, schema: str, to: Path, *, key_file: Path | None = N
     from georeg.jobs.postgres import quoted_schema  # noqa: PLC0415
 
     s = quoted_schema(schema)
-    to.mkdir(parents=True)
+    if key_file is not None and not key_file.is_file():
+        raise MigrateError(f"no key file {key_file}")
+    if to.exists():
+        raise MigrateError(f"{to} exists: export into a new folder")
+    made = False
     conn = connect()
     try:
         conn.run("START TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")  # one snapshot
@@ -99,24 +115,42 @@ def export(connect: Connect, schema: str, to: Path, *, key_file: Path | None = N
                     f"{leased} task(s) are running: drain the workers (georeg drain, or stop "
                     "them) and stop the coordinator first"
                 )
-        found: list[Table] = []
-        roots: set[str] = set()
-        for name in tables:
-            digest, n = hashlib.sha256(), 0
-            with gzip.open(to / f"{name}.jsonl.gz", "wt", encoding="utf-8") as f:
-                for line in _rows(conn, s, name, in_transaction=True):
-                    f.write(line + "\n")
-                    digest.update(line.encode() + b"\n")
-                    n += 1
-                    roots |= _roots(json.loads(line))
-            found.append(Table(name, n, digest.hexdigest()))
-        sequences = dict(conn.run("SELECT sequencename, last_value FROM pg_sequences WHERE "
-                                  "schemaname = :s ORDER BY 1", s=schema))  # fmt: skip
-        conn.run("COMMIT")
+        # the export holds the site's tokens, audit log and key: its owner's alone
+        to.mkdir(parents=True, mode=0o700)
+        made = True
+        to.chmod(0o700)
+        manifest = _export_tables(conn, schema, s, tables, to, key_file=key_file, now=now)
+    except BaseException:
+        if made:
+            shutil.rmtree(to, ignore_errors=True)  # a part export is no export
+        raise
     finally:
         conn.close()
+    return manifest
+
+
+def _export_tables(conn: pg8000.native.Connection, schema: str, s: str, tables: list[str],
+                   to: Path, *, key_file: Path | None,
+                   now: Callable[[], float]) -> dict[str, Any]:  # fmt: skip
+    """Writes each table, the key and the manifest into ``to`` (in the snapshot)."""
+    found: list[Table] = []
+    roots: set[str] = set()
+    for name in tables:
+        digest, n = hashlib.sha256(), 0
+        with gzip.open(to / f"{name}.jsonl.gz", "wt", encoding="utf-8") as f:
+            for line in _rows(conn, s, name, in_transaction=True):
+                f.write(line + "\n")
+                digest.update(line.encode() + b"\n")
+                n += 1
+                roots |= _roots(_paths_of(name, json.loads(line)))
+        found.append(Table(name, n, digest.hexdigest()))
+    sequences = dict(conn.run("SELECT sequencename, last_value FROM pg_sequences WHERE "
+                              "schemaname = :s ORDER BY 1", s=schema))  # fmt: skip
+    conn.run("COMMIT")
     if key_file is not None:
-        shutil.copyfile(key_file, to / KEY_FILE)
+        fd = os.open(to / KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(key_file.read_bytes())
     manifest = {
         "format": FORMAT,
         "schema": schema,
@@ -167,6 +201,9 @@ def import_(
         for name, value in manifest["sequences"].items():
             if value is not None:  # None: never used
                 conn.run("SELECT setval(:q, :v)", q=f"{s}.{_ident(name)}", v=value)
+        if differ := _differ(conn, s, manifest, source, renames, in_transaction=True):
+            raise MigrateError(f"these tables do not match the export, so nothing was kept: "
+                               f"{'; '.join(differ)}")  # fmt: skip
         conn.run("COMMIT")
     except BaseException:
         with contextlib.suppress(Exception):  # the connection may be gone: the error says why
@@ -174,7 +211,7 @@ def import_(
         raise
     finally:
         conn.close()
-    return verify(connect, schema, source, rename=rename)
+    return _checked(connect, schema, manifest, renames)
 
 
 def verify(connect: Connect, schema: str, source: Path, *,
@@ -182,7 +219,6 @@ def verify(connect: Connect, schema: str, source: Path, *,
     """Reads the schema's tables back against the export (with ``rename`` applied to it)
     and checks the audit log's hash chain; raises :class:`MigrateError` at a difference.
     Returns what was checked."""
-    from georeg.audit import PostgresAuditLog  # noqa: PLC0415
     from georeg.jobs.postgres import quoted_schema  # noqa: PLC0415
 
     manifest = read_manifest(source)
@@ -190,16 +226,35 @@ def verify(connect: Connect, schema: str, source: Path, *,
     s = quoted_schema(schema)
     conn = connect()
     try:
-        differ = []
-        for name in manifest["tables"]:  # compared as JSON: renamed rows are written anew
-            want = _digest(_canonical(_read(source, name, renames)))
-            got = _digest(_canonical(_rows(conn, s, name)))
-            if want != got:
-                differ.append(f"{name} ({got[1]} rows here, {want[1]} exported)")
+        differ = _differ(conn, s, manifest, source, renames)
     finally:
         conn.close()
     if differ:
         raise MigrateError(f"these tables do not match the export: {'; '.join(differ)}")
+    return _checked(connect, schema, manifest, renames)
+
+
+def _differ(conn: pg8000.native.Connection, s: str, manifest: Mapping[str, Any],
+            source: Path, renames: Mapping[str, str], *,
+            in_transaction: bool = False) -> list[str]:  # fmt: skip
+    """The tables whose rows differ from the export's, compared as JSON (renamed rows are
+    written anew) in the exported columns (a later georeg's new ones hold defaults)."""
+    differ = []
+    for name in manifest["tables"]:
+        want_rows = _canonical(_read(source, name, renames))
+        keys = set(json.loads(want_rows[0])) if want_rows else None
+        want = _digest(want_rows)
+        got = _digest(_canonical(_rows(conn, s, name, in_transaction=in_transaction), keys))
+        if want != got:
+            differ.append(f"{name} ({got[1]} rows here, {want[1]} exported)")
+    return differ
+
+
+def _checked(connect: Connect, schema: str, manifest: Mapping[str, Any],
+             renames: Mapping[str, str]) -> dict[str, Any]:  # fmt: skip
+    """Checks the audit log's hash chain; what was checked."""
+    from georeg.audit import PostgresAuditLog  # noqa: PLC0415
+
     audit = PostgresAuditLog(connect, schema)
     try:
         chain = audit.verify()
@@ -301,12 +356,16 @@ def _read(source: Path, table: str, renames: Mapping[str, str]) -> Iterator[str]
     with gzip.open(path, "rt", encoding="utf-8") as f:
         for line in f:
             row = line.rstrip("\n")
-            yield row if keep else _rename_row(row, renames)
+            yield row if keep else _rename_row(row, renames, _PROSE.get(table, frozenset()))
 
 
-def _canonical(lines: Iterable[str]) -> list[str]:
-    """Rows as JSON with their keys sorted, in sorted order: equal rows, equal lists."""
-    return sorted(json.dumps(json.loads(line), sort_keys=True) for line in lines)
+def _canonical(lines: Iterable[str], keys: set[str] | None = None) -> list[str]:
+    """Rows as JSON with their keys sorted (only ``keys`` when given), in sorted order:
+    equal rows, equal lists."""
+    rows = (json.loads(line) for line in lines)
+    if keys is not None:
+        rows = ({k: v for k, v in row.items() if k in keys} for row in rows)
+    return sorted(json.dumps(row, sort_keys=True) for row in rows)
 
 
 def _digest(lines: Iterable[str]) -> tuple[str, int]:
@@ -378,12 +437,20 @@ def _stored(text: str) -> tuple[str, str] | None:
         root, rel = split(text)
     except StorageError:
         return None
-    return None if rel[:1].isspace() else (root, rel)
+    return None if rel[:1].isspace() or _DATA_URI.match(text) else (root, rel)
 
 
 def _roots(value: Any) -> set[str]:
     """The storage roots the stored paths in ``value`` name (JSON in text values too)."""
     return {found[0] for text in _strings(value) if (found := _stored(text))}
+
+
+def _paths_of(table: str, row: dict[str, Any]) -> dict[str, Any]:
+    """The row without its prose columns (the audit log's: none, it is never renamed)."""
+    if table.startswith(_AS_THEY_ARE):
+        return {}
+    prose = _PROSE.get(table, frozenset())
+    return {k: v for k, v in row.items() if k not in prose}
 
 
 def _strings(value: Any) -> Iterator[str]:
@@ -393,8 +460,9 @@ def _strings(value: Any) -> Iterator[str]:
             with contextlib.suppress(ValueError):
                 yield from _strings(json.loads(value))
     elif isinstance(value, dict):
-        for v in value.values():
-            yield from _strings(v)
+        for k, v in value.items():
+            if k not in _PROSE_KEYS:
+                yield from _strings(v)
     elif isinstance(value, list):
         for v in value:
             yield from _strings(v)
@@ -404,6 +472,8 @@ def _check_renames(renames: Mapping[str, str], used: Iterable[str]) -> dict[str,
     if unknown := sorted(set(renames) - set(used)):
         raise MigrateError(f"no stored path names root {', '.join(unknown)} (the export "
                            f"names {', '.join(sorted(used)) or 'none'})")  # fmt: skip
+    if len(set(renames.values())) < len(renames):
+        raise MigrateError("two roots renamed to one would merge two roots")
     if clash := sorted(set(renames.values()) & (set(used) - set(renames))):
         raise MigrateError(f"root {', '.join(clash)} is named already: renaming onto it "
                            "would merge two roots")  # fmt: skip
@@ -414,11 +484,12 @@ def _renamed(roots: Iterable[str], renames: Mapping[str, str]) -> set[str]:
     return {renames.get(r, r) for r in roots}
 
 
-def _rename_row(line: str, renames: Mapping[str, str]) -> str:
+def _rename_row(line: str, renames: Mapping[str, str],
+                prose: frozenset[str] = frozenset()) -> str:  # fmt: skip
     """The row (PostgreSQL's JSON) with each stored path on a renamed root renamed, in
-    its values and in the JSON text its text values hold."""
+    its values and in the JSON text its text values hold (not in its ``prose`` columns)."""
     row = json.loads(line)
-    new = {k: _rename(v, renames) for k, v in row.items()}
+    new = {k: v if k in prose else _rename(v, renames) for k, v in row.items()}
     return line if new == row else json.dumps(new, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -426,7 +497,7 @@ def _rename(value: Any, renames: Mapping[str, str]) -> Any:
     if isinstance(value, str):
         return _rename_text(value, renames)
     if isinstance(value, dict):
-        return {k: _rename(v, renames) for k, v in value.items()}
+        return {k: v if k in _PROSE_KEYS else _rename(v, renames) for k, v in value.items()}
     if isinstance(value, list):
         return [_rename(v, renames) for v in value]
     return value

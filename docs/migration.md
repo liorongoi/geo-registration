@@ -32,6 +32,8 @@ georeg migrate export --dsn georeg@old-db:5432/georeg --password-file db.txt \
 
 - `--to` must be a new folder. Each table goes into it as `<table>.jsonl.gz`, read in one
   read-only snapshot, with `manifest.json` holding each table's row count and SHA-256.
+  The folder is made readable by its owner only, and an export that stops part way is
+  removed, so the same command can run again.
 - `--secret-key-file` is the old coordinator's map-service key. The saved connections'
   passwords are encrypted with it, so it is copied beside the tables as `connections.key`.
   Keep the folder as you keep that key: it holds the site's tokens and its audit log.
@@ -47,12 +49,16 @@ georeg migrate import --dsn georeg@new-db:5432/georeg --password-file db.txt \
 ```
 
 - The import makes the tables, refuses a schema that already holds jobs or an audit log
-  (`--replace` empties it first), loads every table in one transaction, and sets the
-  sequences, so new job numbers follow the old ones. On any error nothing is kept.
+  (`--replace` empties it first), loads every table in one transaction, sets the
+  sequences, so new job numbers follow the old ones, and compares every table with the
+  export before it commits. On any error nothing is kept. A later georeg takes an
+  export: columns it added hold their defaults.
 - `--rename-root OLD=NEW` (repeatable) renames a storage root in every stored path, for a
   new setup whose roots are named otherwise. It refuses a root no stored path uses, and a
   rename that would merge two roots. The audit log is copied as it is: its hash chain
-  covers the entries' text, and the entries say what happened then.
+  covers the entries' text, and the entries say what happened then. Words are not
+  renamed either: questions and answers, image messages, and JSON values under keys
+  such as `message`, `reason` or `note`, nor `data:` URIs.
 - Copy `connections.key` from the export to the new coordinator's `--secret-key-file`
   before it starts. The import's output reminds you.
 

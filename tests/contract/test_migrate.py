@@ -104,6 +104,7 @@ def test_a_root_is_renamed(pg_schema: tuple[Connect, str], tmp_path: Path) -> No
     [
         (["dem=height"], "no stored path names root dem"),
         (["inputs=outputs"], "would merge two roots"),
+        (["inputs=share", "outputs=share"], "would merge two roots"),
     ],
 )
 def test_a_rename_that_cannot_be(
@@ -136,6 +137,70 @@ def test_a_running_task_stops_the_export(pg_schema: tuple[Connect, str], tmp_pat
     conn.close()
     with pytest.raises(MigrateError, match="drain the workers"):
         migrate.export(connect, f"{prefix}_old", tmp_path / "out")
+    assert not (tmp_path / "out").exists()  # drained, the same command runs again
+    conn = connect()
+    conn.run(f"UPDATE {prefix}_old.tasks SET state = 'done' WHERE state = 'leased'")
+    conn.close()
+    migrate.export(connect, f"{prefix}_old", tmp_path / "out")
+
+
+def test_the_export_is_its_owners_alone(pg_schema: tuple[Connect, str], tmp_path: Path) -> None:
+    connect, prefix = pg_schema
+    _site(connect, f"{prefix}_old")
+    key = tmp_path / "connections.key"
+    key.write_text("00" * 32 + "\n")
+    with pytest.raises(MigrateError, match="no key file"):
+        migrate.export(connect, f"{prefix}_old", tmp_path / "out", key_file=tmp_path / "nokey")
+    migrate.export(connect, f"{prefix}_old", tmp_path / "out", key_file=key)
+    assert (tmp_path / "out").stat().st_mode & 0o777 == 0o700
+    assert (tmp_path / "out" / migrate.KEY_FILE).stat().st_mode & 0o777 == 0o600
+    with pytest.raises(MigrateError, match="exists"):
+        migrate.export(connect, f"{prefix}_old", tmp_path / "out")
+
+
+def test_prose_is_not_renamed(pg_schema: tuple[Connect, str], tmp_path: Path) -> None:
+    connect, prefix = pg_schema
+    _site(connect, f"{prefix}_old")
+    conn = connect()
+    conn.run(f"UPDATE {prefix}_old.images SET message = 'inputs:checked the tie points'")
+    conn.run(f"UPDATE {prefix}_old.jobs SET payload = :p",
+             p=json.dumps({**PAYLOAD, "reason": "inputs:day1 looks dark",
+                           "thumb": "inputs:image/png;base64,AAAA"}))  # fmt: skip
+    conn.close()
+    migrate.export(connect, f"{prefix}_old", tmp_path / "out")
+    migrate.import_(connect, f"{prefix}_new", tmp_path / "out",
+                    rename=migrate.parse_renames(["inputs=imagery"]))  # fmt: skip
+    assert _value(connect, f"SELECT DISTINCT message FROM {prefix}_new.images") == (
+        "inputs:checked the tie points"
+    )
+    payload = json.loads(str(_value(connect, f"SELECT payload FROM {prefix}_new.jobs")))
+    assert payload["reason"] == "inputs:day1 looks dark"
+    assert payload["orthophoto"] == "imagery:ortho/site.tif"
+
+
+def test_a_later_georeg_takes_the_export(pg_schema: tuple[Connect, str], tmp_path: Path) -> None:
+    """A column a later georeg adds holds its default: the import still verifies."""
+    connect, prefix = pg_schema
+    _site(connect, f"{prefix}_old")
+    migrate.export(connect, f"{prefix}_old", tmp_path / "out")
+    migrate.make_tables(connect, f"{prefix}_new")
+    conn = connect()
+    conn.run(f"ALTER TABLE {prefix}_new.jobs ADD COLUMN later text NOT NULL DEFAULT 'x'")
+    conn.close()
+    migrate.import_(connect, f"{prefix}_new", tmp_path / "out")
+    migrate.verify(connect, f"{prefix}_new", tmp_path / "out")
+
+
+def test_a_failed_check_keeps_nothing(
+    pg_schema: tuple[Connect, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connect, prefix = pg_schema
+    _site(connect, f"{prefix}_old")
+    migrate.export(connect, f"{prefix}_old", tmp_path / "out")
+    monkeypatch.setattr(migrate, "_differ", lambda *_a, **_k: ["jobs (0 rows here, 1 exported)"])
+    with pytest.raises(MigrateError, match="nothing was kept"):
+        migrate.import_(connect, f"{prefix}_new", tmp_path / "out")
+    assert _value(connect, f"SELECT count(*) FROM {prefix}_new.jobs") == 0
 
 
 def test_a_damaged_export_is_refused(pg_schema: tuple[Connect, str], tmp_path: Path) -> None:
