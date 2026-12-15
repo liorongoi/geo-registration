@@ -63,9 +63,9 @@ also in the **System** log, under the Service Control Manager.
 georeg reads and writes large rasters and keeps a PostgreSQL database. When on-access
 scanning covers these folders, the scanning slows georeg down and can lock its files
 mid-write. The exclusions below are what we recommend. **The site's security team
-decides** whether to apply them; the MSI adds none. Apply them through the site's
-antivirus management (for Microsoft Defender, Group Policy or Intune), or on one machine
-for a test:
+decides** whether to apply them. By default the MSI adds none. Apply them through the
+site's antivirus management (for Microsoft Defender, Group Policy or Intune), or on one
+machine:
 
 | Folder or process                          | Why                                             |
 |--------------------------------------------|-------------------------------------------------|
@@ -84,3 +84,14 @@ Add-MpPreference -ExclusionProcess "C:\Program Files\georeg\pgsql\bin\postgres.e
 
 Keep scanning the input shares, where images arrive from outside, and
 `C:\Program Files\georeg` itself.
+
+Or let the MSI add them, for this machine's folders and `postgres.exe` (not the shares):
+
+```powershell
+msiexec /i georeg.msi /qn ... AVEXCLUSIONS=1
+```
+
+An upgrade keeps the choice; `AVEXCLUSIONS=0` removes them, and so does uninstalling. If
+Defender is not there, or the site's policy does not let local settings change it, the
+install goes on and its log says the exclusions were not added. Check with
+`Get-MpPreference | Select-Object ExclusionPath, ExclusionProcess`.

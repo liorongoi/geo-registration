@@ -443,6 +443,34 @@ def _firewall(options: Options, run: Run) -> None:
              f"remoteip={','.join(options.proxies)}"])  # fmt: skip
 
 
+def defender_exclusions(layout: Layout) -> tuple[list[Path], list[Path]]:
+    """The folders and processes the Windows operations guide recommends excluding from
+    on-access scanning on this machine: its data folders and the database process. The
+    shares are the site's to decide (inputs arrive from outside: keep scanning them)."""
+    folders = [layout.pgdata, layout.numba, layout.cache]
+    return folders, [layout.home / "pgsql" / "bin" / "postgres.exe"]
+
+
+def defender(layout: Layout, *, add: bool, run: Run | None = None) -> None:
+    """Adds (or removes) :func:`defender_exclusions` to Microsoft Defender's own settings
+    on this machine, through PowerShell's Add-MpPreference (Remove-MpPreference). The
+    site's policy (Group Policy, Intune) still wins; with no Defender the command fails."""
+    folders, processes = defender_exclusions(layout)
+
+    def quoted(paths: list[Path]) -> str:
+        return ",".join("'" + str(p).replace("'", "''") + "'" for p in paths)
+
+    verb = "Add-MpPreference" if add else "Remove-MpPreference"
+    command = f"{verb} -ExclusionPath {quoted(folders)} -ExclusionProcess {quoted(processes)}"
+    (run or _run)([str(_powershell()), "-NoProfile", "-NonInteractive", "-Command", command])
+
+
+def _powershell() -> Path:
+    """Windows PowerShell, from Windows' own folder (not whatever PATH finds first)."""
+    root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+    return Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+
+
 def _walk(folder: Path) -> list[Path]:
     """``folder`` and everything under it."""
     return [folder] + [Path(d) / n for d, dirs, files in os.walk(folder) for n in dirs + files]

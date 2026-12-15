@@ -459,3 +459,65 @@ def test_none_clears_a_choice_the_last_install_made() -> None:
 def test_the_msi_removes_the_rule_setup_adds() -> None:
     wxs = Path(__file__).parents[2] / "packaging" / "windows" / "georeg.wxs"
     assert f"name={FIREWALL_RULE}" in wxs.read_text(encoding="utf-8")
+
+
+def test_defender_exclusions_are_this_machines_folders(tmp_path: Path) -> None:
+    from georeg.deploy.windows import defender  # noqa: PLC0415
+
+    layout = Layout(tmp_path / "Program Files" / "geo'reg", tmp_path / "data")
+    ran: list[list[str]] = []
+    defender(layout, add=True, run=lambda argv: ran.append(list(argv)))
+    defender(layout, add=False, run=lambda argv: ran.append(list(argv)))
+    (add, remove) = ran
+    assert add[0].endswith("powershell.exe")
+    assert add[1:4] == ["-NoProfile", "-NonInteractive", "-Command"]
+    assert add[4].startswith("Add-MpPreference -ExclusionPath ")
+    assert remove[4].startswith("Remove-MpPreference -ExclusionPath ")
+    for folder in (layout.pgdata, layout.numba, layout.cache):
+        assert f"'{folder}'" in add[4]
+    assert "geo''reg" in add[4]  # a quote in a path stays in the string
+    assert "-ExclusionProcess '" in add[4]
+    assert "postgres.exe'" in add[4]
+
+
+@pytest.mark.parametrize(("given", "added"), [("", None), ("1 ", True), ("0", False)])
+def test_av_exclusions_are_added_only_when_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, given: str, added: bool | None
+) -> None:
+    from georeg import cli  # noqa: PLC0415
+
+    def fake(layout: Layout, options: Options) -> list[Path]:
+        layout.logs.mkdir(parents=True)
+        return []
+
+    calls: list[bool] = []
+    monkeypatch.setattr("georeg.deploy.windows.setup", fake)
+    monkeypatch.setattr("georeg.deploy.windows.defender",
+                        lambda layout, *, add, run=None: calls.append(add))  # fmt: skip
+    argv = ["setup-windows", "--home", "h", "--data", str(tmp_path / "d"), "--no-basemap",
+            "--checks", "warn", "--av-exclusions", given]  # fmt: skip
+    assert cli.main(argv) == 0
+    assert calls == ([] if added is None else [added])
+
+
+def test_no_defender_is_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import subprocess  # noqa: PLC0415
+
+    from georeg import cli  # noqa: PLC0415
+
+    def fail(layout: Layout, *, add: bool, run: object = None) -> None:
+        raise subprocess.CalledProcessError(1, "powershell.exe")
+
+    monkeypatch.setattr("georeg.deploy.windows.defender", fail)
+    assert cli.main(["defender-exclusions", "--home", "h", "--data", str(tmp_path)]) == 1
+    assert "were not removed" in capsys.readouterr().err
+
+
+def test_av_exclusions_is_1_or_0() -> None:
+    from georeg import cli  # noqa: PLC0415
+
+    with pytest.raises(ValueError, match="AVEXCLUSIONS is 1"):
+        cli.cmd_setup_windows(build_parser().parse_args(
+            ["setup-windows", "--home", "h", "--data", "d", "--av-exclusions", "yes"]))  # fmt: skip
