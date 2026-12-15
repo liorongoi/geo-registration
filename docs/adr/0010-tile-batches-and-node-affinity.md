@@ -1,0 +1,36 @@
+# 10. Tile batches any worker runs, and an image's tasks kept to one machine
+
+Date: 2026-12-15 · Status: proposed
+
+## Context
+
+The Phase 5 plan (row 3, accepted by Lior on 14 Dec 2026) asks for each image's matching to
+be split into tile-batch tasks that any worker can run, sized by that worker's measured
+speed, then joined for one adjustment per image. It also asks that an image's tiles prefer
+one node, and that a task running far longer than expected be run again on a faster free
+worker.
+
+## Decision
+
+- **Batches.** The coordinator splits each image's tiles into `--match-batches` contiguous,
+  nearly equal batches (`match` stage). A fast worker finishes its batch sooner and claims
+  the next, so the work each worker does follows its speed without a claim of several tasks.
+  The coordinator recommended this on 15 Dec, and it stands until Lior answers otherwise.
+  `register` joins the batches in tile order: the same tie points, so the same fit, as one
+  task over every tile.
+- **Affinity.** Within a job, and never ahead of an earlier job, a worker claims first from
+  an image its machine started, then from an image no machine has started, then from the
+  others. A machine is the worker name's part before `/`. The machine is noted on the
+  image's first claim and forgotten when its lease there runs out (the machine may be gone)
+  or the job is re-run. So each machine works through its own images, and a machine with
+  nothing of its own left helps the others.
+- **Stragglers** are run again by a later change (Phase 5, PR 3c).
+
+## Consequences
+
+- Images of one job may finish in a different order than their place in the job, since
+  machines start fresh images before helping with others'. Job order is unchanged.
+- A worker of the version before PR 3 cannot run a mission split into batches. Missions
+  that are not split carry no new field.
+- The orchestrator contract tests hold the rule for memory, PostgreSQL and the gRPC
+  service; `jobs.claim_complete_machines` times the claims of 8 machines.

@@ -680,6 +680,10 @@ class PostgresOrchestrator:
         for task_id, worker in rows:
             if self._requeue(t, task_id, f"the lease of {worker} ran out"):
                 out.append(task_id)
+                # The machine may be gone: the image is anyone's again.
+                t.run("UPDATE {s}.images i SET node = NULL FROM {s}.tasks tk WHERE "
+                      "tk.id = :id AND i.job_id = tk.job_id AND i.idx = tk.image_idx "
+                      "AND i.node = :m", id=task_id, m=machine_of(worker))  # fmt: skip
         return out
 
     def _requeue(self, t: _Txn, task_id: str, why: str) -> bool:
@@ -854,8 +858,8 @@ class PostgresOrchestrator:
             ]
             for idx in redo:
                 t.run(
-                    "UPDATE {s}.images SET state = 'waiting', message = '', done_tasks = 0 "
-                    "WHERE job_id = :j AND idx = :i",
+                    "UPDATE {s}.images SET state = 'waiting', message = '', done_tasks = 0, "
+                    "node = NULL WHERE job_id = :j AND idx = :i",
                     j=job_id,
                     i=idx,
                 )

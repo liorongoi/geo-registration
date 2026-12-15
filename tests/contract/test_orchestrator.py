@@ -338,7 +338,7 @@ def test_an_images_tasks_keep_to_the_machine_that_started_it(q: Orchestrator) ->
     assert image_of("a/cpu") == "x"
     assert image_of("b/cpu") == "y"
     assert image_of("b/cpu") == "y"
-    assert image_of("b/cpu") == "x"  # y is done: helps a with x, before the later job
+    assert image_of("b/cpu") == "x"  # y has no task left: helps with x, before the later job
     z = take(q, "c/cpu", CPU)
     assert (z.job_id, z.image) == (later, "z")
     assert q.claim("c/cpu", CPU) is None
@@ -346,6 +346,18 @@ def test_an_images_tasks_keep_to_the_machine_that_started_it(q: Orchestrator) ->
         "x": ImageState.RUNNING,
         "y": ImageState.RUNNING,
     }
+
+
+def test_a_lost_or_rerun_machines_images_are_anyones_again(q: Orchestrator, clock: Clock) -> None:
+    j = q.submit(job(image("x", ("match", CPU, 2)), image("y", ("match", CPU, 2))))
+    take(q, "a/cpu", CPU)  # a starts x, then is lost
+    clock.now += LEASE_S + 1
+    assert take(q, "b/cpu", CPU).image == "x"  # x is fresh again: first in order
+    assert take(q, "b/cpu", CPU).image == "x"
+    q.stop(j)
+    q.rerun(j)
+    assert take(q, "c/cpu", CPU).image == "x"  # a re-run starts fresh
+    assert take(q, "d/cpu", CPU).image == "y"
 
 
 def test_only_max_admitted_jobs_run(make: Factory, clock: Clock) -> None:

@@ -27,9 +27,24 @@ def full_load(jobs: int, images: int, tiles: int) -> list[JobSpec]:
     "Queue a full job load (10 jobs of 50 images), then claim and complete every task.",
 )
 def claim_complete(ctx: BenchContext) -> Workload:
+    return _claim_complete(ctx, machines=1)
+
+
+@register(
+    "jobs.claim_complete_machines",
+    "As jobs.claim_complete, from 8 machines in turn (Phase 5): each holds a task while "
+    "the next claims, so a claim weighs which images its machine started.",
+)
+def claim_complete_machines(ctx: BenchContext) -> Workload:
+    return _claim_complete(ctx, machines=8)
+
+
+def _claim_complete(ctx: BenchContext, *, machines: int) -> Workload:
     jobs, images, tiles = (2, 5, 16) if ctx.quick else (10, 50, 160)
     specs = full_load(jobs, images, tiles)
     tasks = jobs * images * (tiles + 2)
+    names = {r: [f"m{i}/{r.value}" for i in range(machines)] for r in (Resource.CPU,
+                                                                       Resource.GPU)}  # fmt: skip
 
     def run() -> object:
         q = MemoryOrchestrator(max_admitted=jobs)
@@ -38,13 +53,20 @@ def claim_complete(ctx: BenchContext) -> Workload:
         done = 0
         while done < tasks:
             for resource in (Resource.CPU, Resource.GPU):
-                while (lease := q.claim("w", resource)) is not None:
-                    q.complete(lease)
-                    done += 1
+                held = [lease for w in names[resource]
+                        if (lease := q.claim(w, resource)) is not None]  # fmt: skip
+                while held:
+                    for lease in held:
+                        q.complete(lease)
+                    done += len(held)
+                    held = [lease for w in names[resource]
+                            if (lease := q.claim(w, resource)) is not None]  # fmt: skip
         return done
 
-    return Workload(run, items=tasks / 1e3, unit="ktasks",
-                    params={"jobs": jobs, "images": images, "tiles": tiles})  # fmt: skip
+    params: dict[str, object] = {"jobs": jobs, "images": images, "tiles": tiles}
+    if machines > 1:
+        params["machines"] = machines
+    return Workload(run, items=tasks / 1e3, unit="ktasks", params=params)
 
 
 @register(
