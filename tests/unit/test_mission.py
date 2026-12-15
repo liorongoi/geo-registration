@@ -23,6 +23,7 @@ from tests.unit.test_restricted import pages_marked
 
 from georeg import cli
 from georeg.audit import AuditLog, FileAuditLog, MemoryAuditLog
+from georeg.compute import select_device
 from georeg.coordinator.api import create_app, missing_files
 from georeg.geometry.height import Grid, HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
@@ -1349,8 +1350,9 @@ def test_serve_finds_the_machines_workers(
 def test_a_cpu_worker_registers_on_the_cpu() -> None:
     """A CPU worker may take a GPU-preferred task while no GPU is on line: it must not then
     run it on the machine's GPU, which a GPU worker may be using."""
-    assert _device(Resource.CPU).kind == "cpu"
-    assert _device(Resource.GPU) is None  # the machine's best
+    lease: Any = None  # _device reads the resource and the device only
+    assert _device(TaskContext(lease, Resource.CPU)).kind == "cpu"
+    assert _device(TaskContext(lease, Resource.GPU)).kind == select_device().kind  # the best
 
 
 def test_detection_fails_cleanly_on_a_missing_device(
