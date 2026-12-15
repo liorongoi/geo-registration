@@ -78,6 +78,9 @@ random names, so a pod could no longer hold a token of its own.
   The pods stopped hand their tasks back, as above.
 - A pool at zero waits up to one polling interval (30 s) plus a pod's start for its first
   task.
+- The trigger checks the Thanos Querier's certificate against OpenShift's service CA
+  (`service-ca.crt` in the token Secret). Red Hat's example names `ca.crt`, the API
+  server's CA, which does not sign that certificate.
 - The query, the tenancy port and the Role follow Red Hat's documentation but have not
   run on a cluster here. Scaling on OpenShift Local is one of the gate items that only
   Lior's hardware can prove.
