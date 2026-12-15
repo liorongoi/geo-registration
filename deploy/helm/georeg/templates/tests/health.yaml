@@ -1,0 +1,42 @@
+{{- /* `helm test`: the coordinators answer through the site's proxy, as users and workers
+     reach them. */}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ .Release.Name }}-test-health
+  labels:
+    {{- include "georeg.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  {{- include "georeg.podCommon" . | nindent 2 }}
+  containers:
+    - name: health
+      image: {{ include "georeg.image" (list $ "coordinator") }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      command: [python, -c]
+      args:
+        - |
+          import json, ssl, sys, urllib.request
+          ca = sys.argv[2] if len(sys.argv) > 2 else None
+          context = ssl.create_default_context(cafile=ca)
+          answer = json.load(urllib.request.urlopen(sys.argv[1], timeout=20, context=context))
+          print(answer)
+          sys.exit(0 if answer.get("status") == "ok" else 1)
+        - {{ printf "https://%s/health" .Values.host | quote }}
+        {{- if .Values.tls.caSecretName }}
+        - /var/run/georeg/ca/ca.crt
+        {{- end }}
+      securityContext:
+        {{- include "georeg.containerSecurity" . | nindent 8 }}
+      {{- if .Values.tls.caSecretName }}
+      volumeMounts:
+        - {name: ca, mountPath: /var/run/georeg/ca, readOnly: true}
+  volumes:
+    - name: ca
+      secret:
+        secretName: {{ .Values.tls.caSecretName }}
+        items: [{key: ca.crt, path: ca.crt}]
+      {{- end }}

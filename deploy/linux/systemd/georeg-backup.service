@@ -1,0 +1,13 @@
+# A base backup of the coordinator's database, and old ones removed (ADR 0014). Fill in
+# the ${...} values at install. The database password is read from the file named, never
+# from this unit. Started by georeg-backup.timer.
+[Unit]
+Description=georeg base backup
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=georeg
+ExecStart=/opt/georeg/bin/georeg backup base --dsn ${DSN} --password-file /etc/georeg/db-password --to ${BACKUP_FOLDER} --keep-days 14
+# The drill reads the queue back as its owner (CHECK_DSN), not as the replication user.
+ExecStartPost=/opt/georeg/bin/georeg backup check --from ${BACKUP_FOLDER} --dsn ${CHECK_DSN} --password-file /etc/georeg/check-password

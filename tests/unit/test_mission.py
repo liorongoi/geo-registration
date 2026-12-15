@@ -1391,6 +1391,7 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
         worker_tokens: object = None,
         nodes: object = None,
         match_batches: object = 1,
+        lead: object = None,
     ) -> None:
         seen["settings"] = settings
         seen["match_batches"] = match_batches

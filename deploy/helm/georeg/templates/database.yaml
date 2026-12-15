@@ -1,0 +1,47 @@
+{{- with .Values.database.cloudnativepg }}
+{{- if .enabled }}
+{{- /* PostgreSQL run by the CloudNativePG operator (installed beforehand): one primary and
+     its streaming replicas, failing over by itself. The operator makes the Secret
+     <release>-db-app (username, password) the coordinators log in with. */}}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ $.Release.Name }}-db
+  labels:
+    {{- include "georeg.labels" $ | nindent 4 }}
+spec:
+  instances: {{ .instances }}
+  {{- with .imageName }}
+  imageName: {{ . }}
+  {{- end }}
+  bootstrap:
+    initdb:
+      database: georeg
+      owner: georeg
+  storage:
+    size: {{ .storage.size }}
+    {{- with .storage.storageClass }}
+    storageClass: {{ . }}
+    {{- end }}
+  {{- if .snapshots.enabled }}
+  backup:
+    volumeSnapshot:
+      className: {{ required "database.cloudnativepg.snapshots.className is required" .snapshots.className }}
+  {{- end }}
+{{- if .snapshots.enabled }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: {{ $.Release.Name }}-db
+  labels:
+    {{- include "georeg.labels" $ | nindent 4 }}
+spec:
+  schedule: {{ .snapshots.schedule | quote }}
+  method: volumeSnapshot
+  backupOwnerReference: self
+  cluster:
+    name: {{ $.Release.Name }}-db
+{{- end }}
+{{- end }}
+{{- end }}
