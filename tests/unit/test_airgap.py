@@ -201,3 +201,12 @@ def test_a_kit_is_made_where_the_images_are_built_and_from_the_commit(
     with pytest.raises(airgap.BuildKitError, match=r"commit uv\.lock first"):
         airgap.buildkit(tmp_path / "kit", run)
     assert not (tmp_path / "kit").exists()
+
+
+def test_the_offline_settings_keep_pip_uv_and_npm_off_the_network() -> None:
+    """uv pip takes no UV_NO_INDEX (it went to PyPI with it): UV_OFFLINE is what keeps it
+    to the kit."""
+    text = (airgap.REPO / "packaging/container/offline.env").read_text()
+    for setting in ("PIP_NO_INDEX=1", "UV_OFFLINE=1", "npm_config_offline=true"):
+        assert setting in text
+    assert "UV_NO_INDEX=" not in text
