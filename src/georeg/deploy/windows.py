@@ -156,7 +156,7 @@ class Layout:
     @property
     def drain_file(self) -> Path:
         """The worker's ``--drain-file``: ``georeg drain`` writes it before an update, and
-        the worker removes it once its running tasks are done (and when it starts)."""
+        the worker renames it to ``drain.done`` once its running tasks are done."""
         return self.data / "control" / "drain"
 
 
@@ -288,7 +288,7 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
         run(["icacls", str(layout.data), "/reset", "/T", "/C", "/Q"])
     _restrict(layout.data, account, run, write=False)
     marker.touch()
-    for d in (layout.logs, layout.numba, layout.drain_file.parent):
+    for d in (layout.logs, layout.numba):
         d.mkdir(exist_ok=True)
         _restrict(d, account, run, write=True)
     layout.password_file.parent.mkdir(exist_ok=True)
@@ -315,6 +315,8 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
     else:
         argv = (_remote_worker(layout, options, account, run) if options.coordinators
                 else _database_worker(layout, options))  # fmt: skip
+        layout.drain_file.parent.mkdir(exist_ok=True)  # the account answers drains there
+        _restrict(layout.drain_file.parent, account, run, write=True)
         argv += ["--drain-file", str(layout.drain_file)]
         service, depends = WORKER, None
     for r in options.roots:

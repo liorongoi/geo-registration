@@ -55,18 +55,18 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "message": record.getMessage(),
         }
-        if (task := _TASK.get()) is not None:
+        if (task := current_task()) is not None:
             line |= task
         if record.exc_info:
             line["error"] = self.formatException(record.exc_info)
         return json.dumps(line, ensure_ascii=False)
 
 
-def configure(fmt: str, level: int = logging.INFO, event_source: str | None = None) -> None:
+def configure(fmt: str, level: int = logging.INFO) -> None:
     """Log the process's lines in ``fmt`` (one of :data:`FORMATS`): ``text`` leaves
     Python's defaults as they are; ``json`` sends every line to stderr as JSON. On
-    Windows, ``event_source`` (``GEOREG_EVENT_LOG`` by default, as the MSI's services set
-    it) also sends warnings and errors to the Event Log (:mod:`georeg.eventlog`)."""
+    Windows, ``GEOREG_EVENT_LOG`` (a source's name, as the MSI's services set it) also
+    sends warnings and errors to the Event Log (:mod:`georeg.eventlog`)."""
     if fmt not in FORMATS:
         raise ValueError(f"the log format is one of {', '.join(FORMATS)}, not {fmt!r}")
     if fmt == "json":
@@ -75,8 +75,9 @@ def configure(fmt: str, level: int = logging.INFO, event_source: str | None = No
         root = logging.getLogger()
         root.handlers[:] = [handler]
         root.setLevel(level)
-    source = os.environ.get("GEOREG_EVENT_LOG") if event_source is None else event_source
-    if source and sys.platform == "win32":  # pragma: no cover (the MSI job runs it)
+    if sys.platform == "win32" and (
+        source := os.environ.get("GEOREG_EVENT_LOG")
+    ):  # pragma: no cover
         from georeg.eventlog import EventLogHandler  # noqa: PLC0415
 
         try:

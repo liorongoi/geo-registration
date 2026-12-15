@@ -15,10 +15,9 @@ from typing import Any, Final
 
 from georeg import logs
 
-#: The Event Log's types for a record's level.
+#: The Event Log's types for a record's level (warnings and errors only are sent).
 ERROR: Final = 0x0001
 WARNING: Final = 0x0002
-INFORMATION: Final = 0x0004
 #: The event id every record is logged under (EventLogMessages.dll: any id is "%1").
 EVENT_ID: Final = 1000
 #: An event's text is cut to this many characters (the Event Log's limit is 31,839).
@@ -26,9 +25,7 @@ MAX_TEXT: Final = 30_000
 
 
 def event_type(level: int) -> int:
-    if level >= logging.ERROR:
-        return ERROR
-    return WARNING if level >= logging.WARNING else INFORMATION
+    return ERROR if level >= logging.ERROR else WARNING
 
 
 class EventLogHandler(logging.Handler):
@@ -36,8 +33,8 @@ class EventLogHandler(logging.Handler):
     job and image when one runs, and the traceback. ``api`` is advapi32 (a stand-in in
     tests)."""
 
-    def __init__(self, source: str, level: int = logging.WARNING, api: Any = None) -> None:
-        super().__init__(level)
+    def __init__(self, source: str, api: Any = None) -> None:
+        super().__init__(logging.WARNING)
         self.api = api if api is not None else _advapi32()
         self.event_source: int | None = self.api.RegisterEventSourceW(None, source)
         if not self.event_source:

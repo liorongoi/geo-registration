@@ -94,7 +94,6 @@ def test_a_failing_event_log_does_not_stop_the_service(
         (logging.CRITICAL, eventlog.ERROR),
         (logging.ERROR, eventlog.ERROR),
         (logging.WARNING, eventlog.WARNING),
-        (logging.INFO, eventlog.INFORMATION),
     ],
 )
 def test_event_types(level: int, kind: int) -> None:

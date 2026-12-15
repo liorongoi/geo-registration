@@ -731,8 +731,6 @@ def cmd_worker(args: argparse.Namespace) -> int:
 
         queue, audit = _queue(args), _pg_store(args, PostgresAuditLog, "audit log")
         send = _pg_store(args, PostgresNodeStore, "worker machines").report
-    if args.drain_file is not None:  # the last drain's answer, read by now
-        drained(args.drain_file).unlink(missing_ok=True)
     stop, threads = _start_workers(queue, roots, resources, args.name, audit, send=send)
     print(f"worker {args.name}: running {', '.join(resources)} tasks; Ctrl+C stops",
           file=sys.stderr)  # fmt: skip
@@ -791,7 +789,7 @@ def cmd_drain(args: argparse.Namespace) -> int:
                   f"or stop the service (they then go back to the queue)",
                   file=sys.stderr)  # fmt: skip
             return 2
-        time.sleep(min(1.0, args.timeout))
+        time.sleep(max(0.0, min(1.0, deadline - time.monotonic())))
     print("drained: the worker has stopped", file=sys.stderr)
     return 0
 
@@ -1014,7 +1012,7 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
     )
     sp.add_argument("--drain-file", type=Path, metavar="PATH",
                     help="when this file appears (georeg drain), finish the running tasks, "
-                         "remove it and stop")  # fmt: skip
+                         "rename it to <file>.done and stop")  # fmt: skip
     sp.set_defaults(fn=cmd_worker)
 
     sp = sub.add_parser("drain", help="ask a worker to finish its tasks and stop (before "
