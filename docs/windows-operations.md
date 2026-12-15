@@ -85,13 +85,16 @@ Add-MpPreference -ExclusionProcess "C:\Program Files\georeg\pgsql\bin\postgres.e
 Keep scanning the input shares, where images arrive from outside, and
 `C:\Program Files\georeg` itself.
 
-Or let the MSI add them, for this machine's folders and `postgres.exe` (not the shares):
+Or let the MSI add them, for this machine's own folders and, on a coordinator,
+`postgres.exe` (not the shares):
 
 ```powershell
 msiexec /i georeg.msi /qn ... AVEXCLUSIONS=1
 ```
 
-An upgrade keeps the choice; `AVEXCLUSIONS=0` removes them, and so does uninstalling. If
+An upgrade keeps `AVEXCLUSIONS=1`; `AVEXCLUSIONS=0` removes them once (it is not kept,
+so exclusions you add by hand later stay), and so does uninstalling, or an install that
+fails and rolls back. If
 Defender is not there, or the site's policy does not let local settings change it, the
 install goes on and its log says the exclusions were not added. Check with
 `Get-MpPreference | Select-Object ExclusionPath, ExclusionProcess`.

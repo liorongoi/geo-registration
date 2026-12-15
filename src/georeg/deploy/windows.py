@@ -443,26 +443,39 @@ def _firewall(options: Options, run: Run) -> None:
              f"remoteip={','.join(options.proxies)}"])  # fmt: skip
 
 
-def defender_exclusions(layout: Layout) -> tuple[list[Path], list[Path]]:
+def defender_exclusions(layout: Layout, role: str | None) -> tuple[list[Path], list[Path]]:
     """The folders and processes the Windows operations guide recommends excluding from
-    on-access scanning on this machine: its data folders and the database process. The
-    shares are the site's to decide (inputs arrive from outside: keep scanning them)."""
-    folders = [layout.pgdata, layout.numba, layout.cache]
-    return folders, [layout.home / "pgsql" / "bin" / "postgres.exe"]
+    on-access scanning for ``role`` (None: both, to remove whatever was added): the data
+    folders and, on a coordinator, the database process. The shares are the site's to
+    decide (inputs arrive from outside: keep scanning them)."""
+    folders, processes = [layout.numba], []
+    if role != "worker":
+        folders.append(layout.pgdata)
+        processes.append(layout.home / "pgsql" / "bin" / "postgres.exe")
+    if role != "coordinator":
+        folders.append(layout.cache)
+    return folders, processes
 
 
-def defender(layout: Layout, *, add: bool, run: Run | None = None) -> None:
+def defender(layout: Layout, role: str | None, *, add: bool, run: Run | None = None) -> None:
     """Adds (or removes) :func:`defender_exclusions` to Microsoft Defender's own settings
     on this machine, through PowerShell's Add-MpPreference (Remove-MpPreference). The
     site's policy (Group Policy, Intune) still wins; with no Defender the command fails."""
-    folders, processes = defender_exclusions(layout)
-
-    def quoted(paths: list[Path]) -> str:
-        return ",".join("'" + str(p).replace("'", "''") + "'" for p in paths)
-
+    folders, processes = defender_exclusions(layout, role)
     verb = "Add-MpPreference" if add else "Remove-MpPreference"
-    command = f"{verb} -ExclusionPath {quoted(folders)} -ExclusionProcess {quoted(processes)}"
+    command = f"{verb} -ExclusionPath {_ps_list(folders)}"
+    if processes:
+        command += f" -ExclusionProcess {_ps_list(processes)}"
     (run or _run)([str(_powershell()), "-NoProfile", "-NonInteractive", "-Command", command])
+
+
+#: The characters PowerShell reads as a single quote (doubled inside a quoted string).
+_PS_QUOTES: Final = re.compile("['\u2018\u2019\u201a\u201b]")
+
+
+def _ps_list(paths: list[Path]) -> str:
+    """``paths`` as a PowerShell list of verbatim strings."""
+    return ",".join("'" + _PS_QUOTES.sub(lambda m: m[0] * 2, str(p)) + "'" for p in paths)
 
 
 def _powershell() -> Path:

@@ -1605,7 +1605,7 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
     checks = one(args.checks).lower() or "stop"
     if checks not in ("stop", "warn"):
         raise ValueError(f"CHECKS is warn (install even when a check fails), got {checks!r}")
-    av = one(args.av_exclusions)
+    av = args.av_exclusions.strip()  # "none" is no choice here: 0 says remove
     if av not in ("", "0", "1"):
         raise ValueError(f"AVEXCLUSIONS is 1 (add) or 0 (remove), got {av!r}")
     layout = Layout(args.home, args.data)
@@ -1620,19 +1620,19 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
     for written in setup(layout, options):
         print(f"wrote {written}")
     if av:
-        _defender(layout, add=av == "1")
+        _defender(layout, options.role, add=av == "1")
     # Kept once the data folder is closed (setup), for the administrator to read again.
     (layout.logs / "install-check.txt").write_text(summary(found) + "\n", encoding="utf-8")
     return 0
 
 
-def _defender(layout: Any, *, add: bool) -> bool:
+def _defender(layout: Any, role: str | None, *, add: bool) -> bool:
     """The Defender exclusions added or removed; a failure (no Defender, or the site's
     policy forbids it) is a warning: the site's antivirus is the site's to manage."""
     from georeg.deploy.windows import defender  # noqa: PLC0415
 
     try:
-        defender(layout, add=add)
+        defender(layout, role, add=add)
     except (OSError, subprocess.CalledProcessError) as exc:
         print(f"warning: the Defender exclusions were not {'added' if add else 'removed'} "
               f"({exc}); see the Windows operations guide", file=sys.stderr)  # fmt: skip
@@ -1644,7 +1644,7 @@ def _defender(layout: Any, *, add: bool) -> bool:
 def cmd_defender_exclusions(args: argparse.Namespace) -> int:
     from georeg.deploy.windows import Layout  # noqa: PLC0415
 
-    return 0 if _defender(Layout(args.home, args.data), add=False) else 1
+    return 0 if _defender(Layout(args.home, args.data), None, add=False) else 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -49,8 +49,9 @@
   alone may read is checked as this computer's account.
 
   AVEXCLUSIONS=1 adds the Microsoft Defender exclusions the Windows operations guide
-  recommends (this machine's data folders and postgres.exe, not the shares); 0 removes
-  them; by default Defender is left as it is. Uninstalling removes the ones it added.
+  recommends (this machine's data folders and a coordinator's postgres.exe, not the
+  shares), and an upgrade keeps it; 0 removes them once; by default Defender is left as
+  it is. Uninstalling removes the ones it added.
   The site's antivirus policy (Group Policy, Intune) still decides.
 
   With no SERVICEACCOUNT the services run as Network Service. The account's password
@@ -106,7 +107,7 @@
     <SetProperty Id="TRUSTEDPROXY" Action="RestoreTRUSTEDPROXY" Value="[SAVED_TRUSTEDPROXY]" After="AppSearch" Sequence="both" Condition="NOT TRUSTEDPROXY AND SAVED_TRUSTEDPROXY" />
     <SetProperty Id="COORDINATOR" Action="RestoreCOORDINATOR" Value="[SAVED_COORDINATOR]" After="AppSearch" Sequence="both" Condition="NOT COORDINATOR AND SAVED_COORDINATOR" />
     <SetProperty Id="CACHEGB" Action="RestoreCACHEGB" Value="[SAVED_CACHEGB]" After="AppSearch" Sequence="both" Condition="NOT CACHEGB AND SAVED_CACHEGB" />
-    <SetProperty Id="AVEXCLUSIONS" Action="RestoreAVEXCLUSIONS" Value="[SAVED_AVEXCLUSIONS]" After="AppSearch" Sequence="both" Condition="NOT AVEXCLUSIONS AND SAVED_AVEXCLUSIONS" />
+    <SetProperty Id="AVEXCLUSIONS" Action="RestoreAVEXCLUSIONS" Value="[SAVED_AVEXCLUSIONS]" After="AppSearch" Sequence="both" Condition="NOT AVEXCLUSIONS AND SAVED_AVEXCLUSIONS=&quot;1&quot;" />
     <!-- Then the defaults. -->
     <SetProperty Id="ROLE" Action="DefaultROLE" Value="coordinator" Before="LaunchConditions" Sequence="both" Condition="NOT ROLE" />
     <SetProperty Id="SERVICEACCOUNT" Action="DefaultSERVICEACCOUNT" Value="NT AUTHORITY\NetworkService" Before="LaunchConditions" Sequence="both" Condition="NOT SERVICEACCOUNT" />
@@ -219,12 +220,20 @@
                  Value="&quot;[System64Folder]netsh.exe&quot; advfirewall firewall delete rule &quot;name=georeg coordinator (from the site's NGINX)&quot;" />
     <CustomAction Id="GeoregFirewallRemove" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
                   Execute="deferred" Impersonate="no" Return="ignore" />
-    <!-- Uninstalled with AVEXCLUSIONS=1: the Defender exclusions it added go too. -->
+    <!-- Uninstalled with AVEXCLUSIONS=1, or a first install with it rolled back: the
+         Defender exclusions it added go too. Only 1 is kept for an upgrade, so 0 does
+         not remove, at each upgrade, exclusions an administrator added since. -->
     <SetProperty Id="GeoregDefenderRemove" Sequence="execute" Before="GeoregDefenderRemove"
                  Value="&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli defender-exclusions --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot;" />
     <CustomAction Id="GeoregDefenderRemove" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
                   Execute="deferred" Impersonate="no" Return="ignore" />
+    <SetProperty Id="GeoregDefenderRollback" Sequence="execute" Before="GeoregDefenderRollback"
+                 Value="&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli defender-exclusions --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot;" />
+    <CustomAction Id="GeoregDefenderRollback" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
     <InstallExecuteSequence>
+      <Custom Action="GeoregDefenderRollback" Before="GeoregSetup"
+              Condition="NOT REMOVE AND AVEXCLUSIONS=&quot;1&quot; AND NOT SAVED_AVEXCLUSIONS=&quot;1&quot;" />
       <Custom Action="GeoregSetup" After="InstallFiles" Condition="NOT REMOVE" />
       <Custom Action="GeoregFirewallRemove" Before="RemoveFiles"
               Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />

@@ -464,10 +464,10 @@ def test_the_msi_removes_the_rule_setup_adds() -> None:
 def test_defender_exclusions_are_this_machines_folders(tmp_path: Path) -> None:
     from georeg.deploy.windows import defender  # noqa: PLC0415
 
-    layout = Layout(tmp_path / "Program Files" / "geo'reg", tmp_path / "data")
+    layout = Layout(tmp_path / "Program Files" / "geo'reg\u2019s", tmp_path / "data")
     ran: list[list[str]] = []
-    defender(layout, add=True, run=lambda argv: ran.append(list(argv)))
-    defender(layout, add=False, run=lambda argv: ran.append(list(argv)))
+    defender(layout, None, add=True, run=lambda argv: ran.append(list(argv)))
+    defender(layout, None, add=False, run=lambda argv: ran.append(list(argv)))
     (add, remove) = ran
     assert add[0].endswith("powershell.exe")
     assert add[1:4] == ["-NoProfile", "-NonInteractive", "-Command"]
@@ -475,7 +475,7 @@ def test_defender_exclusions_are_this_machines_folders(tmp_path: Path) -> None:
     assert remove[4].startswith("Remove-MpPreference -ExclusionPath ")
     for folder in (layout.pgdata, layout.numba, layout.cache):
         assert f"'{folder}'" in add[4]
-    assert "geo''reg" in add[4]  # a quote in a path stays in the string
+    assert "geo''reg\u2019\u2019s" in add[4]  # a quote in a path stays in the string
     assert "-ExclusionProcess '" in add[4]
     assert "postgres.exe'" in add[4]
 
@@ -493,7 +493,7 @@ def test_av_exclusions_are_added_only_when_asked(
     calls: list[bool] = []
     monkeypatch.setattr("georeg.deploy.windows.setup", fake)
     monkeypatch.setattr("georeg.deploy.windows.defender",
-                        lambda layout, *, add, run=None: calls.append(add))  # fmt: skip
+                        lambda layout, role, *, add, run=None: calls.append(add))  # fmt: skip
     argv = ["setup-windows", "--home", "h", "--data", str(tmp_path / "d"), "--no-basemap",
             "--checks", "warn", "--av-exclusions", given]  # fmt: skip
     assert cli.main(argv) == 0
@@ -507,7 +507,7 @@ def test_no_defender_is_a_warning(
 
     from georeg import cli  # noqa: PLC0415
 
-    def fail(layout: Layout, *, add: bool, run: object = None) -> None:
+    def fail(layout: Layout, role: str | None, *, add: bool, run: object = None) -> None:
         raise subprocess.CalledProcessError(1, "powershell.exe")
 
     monkeypatch.setattr("georeg.deploy.windows.defender", fail)
@@ -519,5 +519,17 @@ def test_av_exclusions_is_1_or_0() -> None:
     from georeg import cli  # noqa: PLC0415
 
     with pytest.raises(ValueError, match="AVEXCLUSIONS is 1"):
-        cli.cmd_setup_windows(build_parser().parse_args(
-            ["setup-windows", "--home", "h", "--data", "d", "--av-exclusions", "yes"]))  # fmt: skip
+        argv = ["setup-windows", "--home", "h", "--data", "d", "--av-exclusions", "none"]
+        cli.cmd_setup_windows(build_parser().parse_args(argv))
+
+
+def test_a_worker_excludes_no_database() -> None:
+    from georeg.deploy.windows import defender_exclusions  # noqa: PLC0415
+
+    layout = Layout(Path("h"), Path("d"))
+    folders, processes = defender_exclusions(layout, "worker")
+    assert (folders, processes) == ([layout.numba, layout.cache], [])
+    folders, processes = defender_exclusions(layout, "coordinator")
+    assert layout.cache not in folders
+    assert layout.pgdata in folders
+    assert processes
