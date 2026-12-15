@@ -30,6 +30,7 @@ from georeg.jobs import (
     Worker,
 )
 from georeg.jobs import remote as remote_module
+from georeg.jobs.cache import FetchedRoots
 from georeg.jobs.remote import (
     RemoteAuditLog,
     RemoteError,
@@ -121,9 +122,9 @@ def test_a_failure_is_reported_and_audited_by_the_coordinator(site: Site) -> Non
     def match(ctx: TaskContext) -> None:
         raise RuntimeError("out of film")
 
-    Worker(remote, "vm-01/gpu", GPU, {"match": match}, audit=RemoteAuditLog(remote)).run_once()
+    Worker(remote, "vm-01/gpu1", GPU, {"match": match}, audit=RemoteAuditLog(remote)).run_once()
     [entry] = [e for e in site.audit.entries() if e.action == "task.failed"]
-    assert entry.actor == "worker/gpu"
+    assert entry.actor == "worker/gpu"  # which of the machine's GPUs is not its concern
     assert entry.detail["machine"] == "vm-01"
     assert "out of film" in str(entry.detail["error"])
     again = remote.claim("vm-01/gpu", GPU)  # tried again
@@ -221,6 +222,7 @@ def test_a_malformed_request_is_refused_and_never_fails_an_image(site: Site) -> 
 @pytest.mark.parametrize(
     ("entry", "message"),
     [({"actor": "dana", "action": "task.failed"}, "worker/gpu or worker/cpu"),
+     ({"actor": "worker/gpu1", "action": "task.failed"}, "worker/gpu or worker/cpu"),
      ({"actor": "worker/gpu", "action": "worker.token.removed"}, "does not record"),
      ({"actor": "worker/gpu", "action": "task.failed", "subject": "x"}, "JSON objects"),
      ({"actor": "worker/gpu", "action": "task.failed", "duration_ms": "1"}, "milliseconds")],
@@ -351,8 +353,9 @@ def test_the_command_line_serves_workers_and_runs_one_remotely(
         started: dict[str, object] = {}
 
         def start(queue: object, roots: object, resources: object, name: str,
-                  audit: object) -> tuple[threading.Event, list[threading.Thread]]:  # fmt: skip
-            started.update(queue=queue, name=name, audit=audit)
+                  audit: object, *, send: object) -> tuple[threading.Event,
+                                                           list[threading.Thread]]:  # fmt: skip
+            started.update(queue=queue, roots=roots, name=name, audit=audit, send=send)
             return threading.Event(), []
 
         monkeypatch.setattr(cli, "_start_workers", start)
@@ -364,6 +367,14 @@ def test_the_command_line_serves_workers_and_runs_one_remotely(
         assert isinstance(started["audit"], RemoteAuditLog)
         queue.submit(JobSpec("dana", (ImageSpec("a", (StageSpec("x", CPU),)),)))
         assert remote.claim("vm-09/cpu", CPU) is not None  # through the served port
+        # A machine that cannot see the share: the coordinator's files, through a cache.
+        assert cli.main(["worker", "--coordinator", f"http://127.0.0.1:{port}",
+                         "--token-file", str(tmp_path / "token"), "--name", "vm-09",
+                         "--resource", "cpu", "--cache", str(tmp_path / "cache"),
+                         "--cache-gb", "2"]) == 0  # fmt: skip
+        fetched = started["roots"]
+        assert isinstance(fetched, FetchedRoots)
+        assert fetched.cache.limit == 2 * 2**30
 
     capture: dict[str, int] = {}
     real = remote_module.serve_workers
@@ -382,6 +393,11 @@ def test_the_command_line_serves_workers_and_runs_one_remotely(
     ("argv", "message"),
     [(["worker", "--coordinator", "https://c", "--dsn", "u@h:1/d"], "not both"),
      (["worker", "--coordinator", "https://c"], "--token-file"),
+     (["worker", "--dsn", "u@h:1/d", "--cache", "c"], "--cache is for"),
+     (["worker", "--coordinator", "https://c", "--root", f"a={Path(__file__).parent}",
+       "--cache", "c"],
+      "--cache is for"),
+     (["worker", "--coordinator", "https://c", "--cache", "c"], "--cache-gb"),
      (["serve", "--worker-port", "0", "--worker-tls-cert", "c.pem"], "go together")],
 )  # fmt: skip
 def test_command_line_refusals(
@@ -392,3 +408,23 @@ def test_command_line_refusals(
     monkeypatch.setattr(cli, "_local_resources", lambda: [CPU])
     assert cli.main(argv) == 1
     assert message in capsys.readouterr().err
+
+
+def test_a_cache_holds_some_bytes(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["worker", "--cache-gb", "0"])
+    assert "above 0" in capsys.readouterr().err
+
+
+def test_a_worker_goes_on_to_the_next_coordinator_it_can_reach(site: Site) -> None:
+    site.job()
+    secret, _ = site.tokens.issue("vm-01", "root")
+    gone = "http://127.0.0.1:1"  # nothing listens there
+    remote = RemoteQueue([gone, site.url], secret)
+    assert remote.claim("vm-01/gpu", GPU) is not None
+    assert remote._at == 1  # and stays with the one it reached
+    remote.close()
+    with pytest.raises(ConnectionError, match="cannot be reached"):
+        RemoteQueue([gone], secret).claim("vm-01/gpu", GPU)
+    with pytest.raises(ValueError, match="at least one"):
+        RemoteQueue([], secret)

@@ -338,3 +338,15 @@ def test_follow_notes_ended_jobs(tmp_path: Path) -> None:
     done = h.store.product(p.id)
     assert done is not None
     assert done.job_state == "done"
+
+
+def test_a_coordinator_that_stops_leading_takes_no_more_files(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    _image(h.base / "incoming" / "a.tif")
+    assert h.scan() == []
+    h.service._stop.set()  # stepped down mid-round: the next leader takes the file
+    assert h.scan() == []
+    assert h.submitted == []
+    h.service.start(every_s=3600)  # leads again: a fresh start, so it scans again
+    assert [p.path for p in h.scan()] == ["data:incoming/a.tif"]
+    h.service.stop()

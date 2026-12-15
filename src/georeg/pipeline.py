@@ -20,10 +20,13 @@ import dataclasses
 import functools
 import hashlib
 import itertools
+import logging
 import math
 import os
+import re
 import warnings
 import zipfile
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
@@ -89,6 +92,8 @@ from georeg.qa.verify import (
     verifier_family,
     verify,
 )
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +200,15 @@ class TiePoints:
             return self
         return TiePoints(*(np.concatenate([getattr(self, f.name), getattr(other, f.name)])
                            for f in fields(self)))  # fmt: skip
+
+    @classmethod
+    def joined(cls, parts: Sequence[TiePoints]) -> TiePoints:
+        """``parts`` in order. Empty parts are left out (their float64 zeros would widen
+        the scores' type); one part left is returned as it is, with no copy."""
+        kept = [p for p in parts if p.count]
+        if len(kept) <= 1:
+            return kept[0] if kept else cls.empty()
+        return cls(*(np.concatenate([getattr(p, f.name) for p in kept]) for f in fields(cls)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -394,6 +408,16 @@ def _tiles(width: int, height: int, size: int, overlap: int = 0) -> list[_Tile]:
     ]
 
 
+def _batch[T](items: Sequence[T], batch: tuple[int, int]) -> Sequence[T]:
+    """Part ``i`` of ``n`` of ``items`` (``batch`` is ``(i, n)``): contiguous and nearly
+    equal, so parts 0 to n - 1 joined in order are ``items`` in order."""
+    i, n = batch
+    if not 0 <= i < n:
+        raise ValueError(f"tile batch {i} of {n}: needs 0 <= batch < count")
+    k = len(items)
+    return items[i * k // n : (i + 1) * k // n]
+
+
 def sample_at(a: F64, x: F64, y: F64) -> F64:
     """Bilinear sample of ``a`` at pixel-centre coordinates (x, y)."""
     h, w = a.shape
@@ -508,6 +532,11 @@ def corrected_rpc(model: RpcModel, result: RegisterResult) -> FoldedRpc | None:
     return fold_bias(adjusted, frame=a.frame, origin=(a.crop[0], a.crop[1]))
 
 
+#: Tiles the CPU prepares ahead of the GPU's matching (:func:`_ahead`): two absorb a slow
+#: tile on either side; each holds a few tens of MB at 1024 px.
+PREFETCH_TILES: Final = 2
+
+
 @dataclass(frozen=True, slots=True)
 class TileMatch[R]:
     """The matches of one tile that it owns, from :func:`match_tiles`."""
@@ -532,10 +561,15 @@ def match_tiles[R](  # noqa: PLR0917 (the pipeline's inputs)
     params: RegisterParams,
     reference: Callable[[TargetGrid], tuple[F32, F32, R] | None],
     band: Band = 1,
+    batch: tuple[int, int] = (0, 1),
 ) -> Iterator[TileMatch[R]]:
     """Orthorectify ``band`` of the image onto each tile of ``grid``, harmonise it with the
     tile's reference and match them. ``reference(tile)`` gives the reference's values,
-    their weight and anything to keep with them, or None to skip the tile."""
+    their weight and anything to keep with them, or None to skip the tile. ``batch``,
+    ``(i, n)``: only the tiles of part ``i`` of ``n`` (:func:`_batch`). When the route
+    matches on the GPU, :data:`PREFETCH_TILES` tiles are prepared ahead on the CPU
+    (:func:`_ahead`); on the CPU route they would only compete with the matcher for the
+    cores."""
 
     def prepare(t: _Tile) -> tuple[_Tile, TargetGrid, OrthoResult, F32, F32, F32, F32, R] | None:
         tile = grid.window(t.window)
@@ -547,8 +581,8 @@ def match_tiles[R](  # noqa: PLR0917 (the pipeline's inputs)
         e, o = harmonise(eo.values, values, ew, weight)
         return t, tile, eo, e, o, ew, weight, kept
 
-    tiles = _tiles(grid.width, grid.height, params.tile_px, params.tile_overlap_px)
-    for p in _ahead(prepare, tiles, route.matches_on_gpu):
+    tiles = _batch(_tiles(grid.width, grid.height, params.tile_px, params.tile_overlap_px), batch)
+    for p in _ahead(prepare, tiles, PREFETCH_TILES if route.matches_on_gpu else 0):
         if p is None:
             continue
         t, tile, eo, e, o, ew, weight, kept = p
@@ -558,22 +592,27 @@ def match_tiles[R](  # noqa: PLR0917 (the pipeline's inputs)
             yield TileMatch(tile, eo, kept, m.eo_xy[own], m.ref_xy[own], m.score[own])
 
 
-def _ahead[T, U](f: Callable[[T], U], items: Sequence[T], overlap: bool) -> Iterator[U]:
-    """``f`` of each item in order. With ``overlap``, one thread computes the next item's
-    while the caller works on this one: the CPU prepares the next tile while the GPU
-    matches this one. Within one call only that thread calls ``f``."""
-    if not overlap or len(items) < 2:
+def _ahead[T, U](f: Callable[[T], U], items: Sequence[T], depth: int) -> Iterator[U]:
+    """``f`` of each item in order. With ``depth`` above 0, a thread computes up to
+    ``depth`` items ahead of the one the caller works on: the CPU prepares the next tiles
+    while the GPU matches this one, so a slow tile on either side does not leave the other
+    waiting. Only that thread calls ``f``: in order, one at a time (an image is read by one
+    thread). The items it holds bound the memory: a few tens of MB a 1024 px tile."""
+    if depth < 1 or len(items) < 2:
         yield from map(f, items)
         return
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="georeg-tile") as pool:
-        nxt = pool.submit(f, items[0])
+        ahead = deque(pool.submit(f, item) for item in items[:depth])
         try:
-            for item in items[1:]:
-                cur, nxt = nxt.result(), pool.submit(f, item)
+            for item in items[depth:]:
+                cur = ahead.popleft().result()
+                ahead.append(pool.submit(f, item))
                 yield cur
-            yield nxt.result()
+            while ahead:
+                yield ahead.popleft().result()
         finally:
-            nxt.cancel()
+            for fut in ahead:
+                fut.cancel()
 
 
 def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
@@ -584,9 +623,11 @@ def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
     grid: TargetGrid,
     route: JobRoute,
     params: RegisterParams,
+    batch: tuple[int, int] = (0, 1),
 ) -> TiePoints:
     """Orthorectify the image (``params.band``, band 1 if None), harmonise and match every
-    tile of ``grid``; return the tie points."""
+    tile of ``grid`` (of tile batch ``batch``, ``(i, n)``: see :func:`match_batch`); return
+    the tie points."""
 
     def orthophoto(tile: TargetGrid) -> tuple[F32, F32, None]:
         rt = read_reference(ref, tile)
@@ -594,7 +635,7 @@ def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
 
     band = 1 if params.band is None else params.band
     parts: list[tuple[F64, ...]] = []
-    for m in match_tiles(src, model, heights, grid, route, params, orthophoto, band):
+    for m in match_tiles(src, model, heights, grid, route, params, orthophoto, band, batch):
         tt = m.tile.transform
         (ex, ey), (rx, ry) = m.eo_xy.T, m.ref_xy.T
         line, samp = sample_at(m.eo.line, ex, ey), sample_at(m.eo.samp, ex, ey)
@@ -685,7 +726,8 @@ def register(
     :mod:`georeg.aoi`); the grade then rests on the check inside it.
     ``ties``: a folder that keeps the image's tie points per matcher, so another area of
     the same image (scope aoi-focus matches the whole image for each) reads them instead
-    of matching again. Keep one per image, orthophoto, heights and parameters.
+    of matching again, and where :func:`match_batch` keeps an image's tile batches. Keep
+    one per image, orthophoto, heights and parameters.
     Paths may be strings, for GDAL virtual paths such as ``/vsimem/`` (a ``Path`` would
     turn their slashes into backslashes on Windows).
     """
@@ -924,7 +966,8 @@ def _register_with(
             if ties is None or scope is RpcScope.AOI:
                 tp = collect()
             else:
-                tp = _kept_ties(ties, job, _ties_key(ortho, model, heights, params), collect)
+                key = _ties_key(ortho, model, heights, params)
+                tp = _kept_ties(ties, job, key, collect)
         tp = _in_aoi(tp, ar, scope)
         regular = run.regular_blocks()
         # Check blocks: the image's, and for an AOI denser ones over it; scope aoi has
@@ -961,12 +1004,12 @@ _TIES_FORMAT: Final = 1
 
 def _ties_key(ortho: str | Path, model: RpcModel, heights: HeightService, p: RegisterParams) -> str:
     """What kept tie points were matched from, for a caller that reuses a folder by
-    mistake: the orthophoto file (path, size, time), the RPC, the heights' grid and the
-    parameters. (The job layer keeps one folder per image of a job.)"""
+    mistake: the orthophoto file (name, size, time: not its folder, since machines mount
+    a share at different paths), the RPC, the heights' grid and the parameters. (The job
+    layer keeps one folder per image of a job.)"""
     g = heights.grid
-    h = hashlib.sha256(
-        repr((_TIES_FORMAT, str(ortho), model, p, g.values.shape, g.transform)).encode()
-    )
+    name = os.path.basename(str(ortho))
+    h = hashlib.sha256(repr((_TIES_FORMAT, name, model, p, g.values.shape, g.transform)).encode())
     with contextlib.suppress(OSError):  # a GDAL virtual path has no stat
         st = os.stat(ortho)
         h.update(f"{st.st_size} {st.st_mtime_ns}".encode())
@@ -979,16 +1022,87 @@ def _kept_ties(
     """The tie points kept in ``folder`` for this route, matcher and ``key``; else
     ``collect()``, kept there. Two areas of an image that run at once both match and the
     last write stays: the same points either way."""
-    path = folder / f"ties-{job.route.value}-{job.matcher}.npz"
-    with contextlib.suppress(OSError, KeyError, ValueError, zipfile.BadZipFile):
-        z = load_columns(path)  # missing, damaged, another version's or other inputs': match
+    path = _ties_path(folder, job)
+    if (tp := _read_ties(path, key)) is not None:
+        return tp
+    if (tp := _joined_batches(folder, job, key)) is None:
+        tp = collect()
+    _write_ties(path, key, tp)
+    return tp
+
+
+def _ties_path(folder: Path, job: JobRoute, batch: tuple[int, int] | None = None) -> Path:
+    """The file of a route's and matcher's kept tie points, or of one tile batch's."""
+    part = "" if batch is None else f".{batch[0]}of{batch[1]}"
+    return folder / f"ties-{job.route.value}-{job.matcher}{part}.npz"
+
+
+def _read_ties(path: Path, key: str) -> TiePoints | None:
+    """The tie points kept at ``path`` for ``key``; None if missing, damaged, another
+    version's or other inputs'."""
+    with contextlib.suppress(OSError, KeyError, ValueError, TypeError, zipfile.BadZipFile):
+        z = load_columns(path)
         if str(z.pop("key")) == key:
             return TiePoints(**z)
-    tp = collect()
-    folder.mkdir(parents=True, exist_ok=True)
+    return None
+
+
+def _write_ties(path: Path, key: str, tp: TiePoints) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     columns = {"key": np.array(key)} | {f.name: getattr(tp, f.name) for f in fields(TiePoints)}
     atomic_write(path, lambda p: save_columns(p, columns))
-    return tp
+
+
+def _joined_batches(folder: Path, job: JobRoute, key: str) -> TiePoints | None:
+    """Every tile batch's tie points for this route and ``key``, joined in tile order: the
+    tie points one run over every tile finds (:func:`match_batch`). None unless every
+    batch of one split is kept (and then says so, if any batch is)."""
+    stem = _ties_path(folder, job).stem
+    counts = {int(m.group(1)) for f in folder.glob(f"{stem}.*of*.npz")
+              if (m := re.fullmatch(r".*of([0-9]{1,4})", f.stem))}  # fmt: skip
+    for n in sorted(counts):
+        parts: list[TiePoints] = []
+        for i in range(n):  # stops at the first batch missing
+            if (tp := _read_ties(_ties_path(folder, job, (i, n)), key)) is None:
+                break
+            parts.append(tp)
+        else:
+            return TiePoints.joined(parts)
+    if counts:
+        _log.warning("%s: the tile batches kept are incomplete or from other inputs; "
+                     "matching every tile again", stem)  # fmt: skip
+    return None
+
+
+def match_batch(  # noqa: PLR0917 (the pipeline's inputs)
+    image: str | Path,
+    ortho: str | Path,
+    heights: HeightService,
+    model: RpcModel,
+    folder: Path,
+    batch: tuple[int, int],
+    *,
+    params: RegisterParams = RegisterParams(),
+    device: ComputeDevice | None = None,
+    route: str | None = None,
+    matcher: str | None = None,
+) -> int:
+    """Match tile batch ``batch``, ``(i, n)``, of ``image`` against ``ortho`` on the route
+    :func:`register` takes first, and keep its tie points in ``folder``; returns how many.
+    Once every batch of ``n`` is kept, :func:`register` given ``ties=folder`` joins them
+    instead of matching: the same tie points, so the same fit, as one run over every tile
+    (Phase 5: one image's tiles on several workers). Not for the AOI scopes."""
+    if params.scope is not RpcScope.IMAGE:
+        raise ValueError("tile batches are for whole images: an AOI is matched in one task")
+    job = choose_route(device or select_device(), route, matcher)
+    with open_image(image) as src, rasterio.open(ortho) as ref:
+        params = dataclasses.replace(params, band=image_band(src.count, read_metadata(src),
+                                                             params.band))  # fmt: skip
+        grid = footprint_grid(src, model, ref, model.height_off)
+        tp = collect_tie_points(src, model, heights, ref, grid, job, params, batch)
+    key = _ties_key(ortho, model, heights, params)
+    _write_ties(_ties_path(folder, job, batch), key, tp)
+    return tp.count
 
 
 def _in_aoi(tp: TiePoints, ar: AoiRaster | None, scope: RpcScope) -> TiePoints:

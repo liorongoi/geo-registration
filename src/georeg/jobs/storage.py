@@ -13,8 +13,10 @@ refused.
 
 from __future__ import annotations
 
+import contextlib
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Final
 
@@ -57,6 +59,18 @@ def split(stored: str) -> tuple[str, str]:
     if not sep or not ROOT_NAME.fullmatch(root):
         raise StorageError(f"expected root:path with a lower-case root name, got {stored!r}")
     return root, "/".join(_parts(rel))
+
+
+def parent(stored: str) -> tuple[str, str]:
+    """``stored``'s root and the folder that holds it under the root (empty at the top)."""
+    root, rel = split(stored)
+    return root, rel.rpartition("/")[0]
+
+
+def join(root: str, folder: str, name: str) -> str:
+    """The stored path of ``name`` in ``folder`` of ``root`` (``folder`` empty at the top),
+    checked."""
+    return normalize(f"{root}:{folder}/{name}" if folder else f"{root}:{name}")
 
 
 def normalize(stored: str) -> str:
@@ -109,6 +123,22 @@ class StorageRoots:
         root, rel = split(stored)
         # split refused every part that could leave the root ("..", a drive, a root).
         return self.folder(root).joinpath(*rel.split("/"))
+
+    def task(
+        self, job_id: str, folder: str, pull: Sequence[str] = ()
+    ) -> AbstractContextManager[None]:
+        """Around a task of ``job_id``, whose job folder is ``folder`` and which reads the
+        files ``pull`` names in it: nothing to do where the roots are this machine's own
+        folders (:class:`georeg.jobs.cache.FetchedRoots` fetches and sends them back)."""
+        return contextlib.nullcontext()
+
+    def exists(self, stored: str) -> bool:
+        """Whether the file or folder ``stored`` is there, as every machine sees it."""
+        return self.resolve(stored).exists()
+
+    def send(self, path: Path) -> None:
+        """Make the file ``path``, written in a task's job folder, seen by every machine
+        now: it already is, on a share."""
 
     def store(self, path: str | Path) -> str:
         """The stored form of ``path``, under the root that holds it most closely."""

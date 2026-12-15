@@ -4,6 +4,7 @@ small output helpers the command line and the job workers share."""
 from __future__ import annotations
 
 import math
+import os
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -233,8 +234,9 @@ def load_columns(path: Path) -> dict[str, NDArray[Any]]:
         return {k: z[k] for k in z.files}
 
 
-def atomic_write[T](path: Path, write: Callable[[Path], T]) -> T:
-    """Write through a temporary file, then rename: never a half-written output."""
+def atomic_write[T](path: Path, write: Callable[[Path], T], *, durable: bool = False) -> T:
+    """Write through a temporary file, then rename: never a half-written output. With
+    ``durable``, the file and the rename are on disk when it returns (a crash keeps it)."""
     # A name of its own: a stale try of the same task may be writing the same file.
     tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:12]}.tmp")
     try:
@@ -242,5 +244,17 @@ def atomic_write[T](path: Path, write: Callable[[Path], T]) -> T:
     except BaseException:
         tmp.unlink(missing_ok=True)  # an image copy can be large
         raise
+    if durable:
+        _fsync(tmp, os.O_RDWR if os.name == "nt" else os.O_RDONLY)
     tmp.replace(path)
+    if durable and os.name != "nt":  # Windows syncs a rename with its folder's entry
+        _fsync(path.parent, os.O_RDONLY)
     return result
+
+
+def _fsync(path: Path, flags: int) -> None:
+    fd = os.open(path, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)

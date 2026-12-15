@@ -60,7 +60,7 @@ def test_anything_else_is_no_token(store: WorkerTokenStore, secret: str | None) 
     assert WorkerTokens(store).check(secret) is None
 
 
-@pytest.mark.parametrize("machine", ["", "a/b", "-x", "x" * 64, "a b", "é"])
+@pytest.mark.parametrize("machine", ["", "a/b", "-x", "x" * 129, "a b", "é", "host1\n"])
 def test_a_machine_name_is_checked(store: WorkerTokenStore, machine: str) -> None:
     with pytest.raises(ValueError, match="machine"):
         WorkerTokens(store).issue(machine, "root")
