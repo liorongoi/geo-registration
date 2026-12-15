@@ -188,14 +188,28 @@ def _write_outputs(
     return entry
 
 
-def _connect(args: argparse.Namespace) -> Callable[[], Any]:
+def _connect(args: argparse.Namespace, timeout: float | None = None) -> Callable[[], Any]:
     """Connections to the database ``--dsn`` names (password from ``--password-file``,
-    else ``PGPASSWORD``)."""
+    else ``PGPASSWORD``); a call waits ``timeout`` seconds at most (None: no limit)."""
     from georeg.jobs.postgres import connect_from_dsn, read_password  # noqa: PLC0415
 
+    password: str | None
     if args.password_file is not None:
-        return connect_from_dsn(args.dsn, read_password(args.password_file))
-    return connect_from_dsn(args.dsn, os.environ.get("PGPASSWORD"))
+        password = read_password(args.password_file)
+    else:
+        password = os.environ.get("PGPASSWORD")
+    return connect_from_dsn(args.dsn, password, timeout=timeout)
+
+
+def _lead(args: argparse.Namespace) -> Callable[..., Any] | None:
+    """Several coordinators on one database: the one holding the leader's lock runs the
+    site's background work (Phase 5); None without a database (this one leads)."""
+    if not args.dsn:
+        return None
+    from georeg.coordinator.leader import TIMEOUT_S, Leadership  # noqa: PLC0415
+
+    connect = _connect(args, timeout=TIMEOUT_S)
+    return lambda leads, follows: Leadership(connect, args.schema, leads, follows)
 
 
 def _pg_store[T](args: argparse.Namespace, store: Callable[..., T], what: str) -> T:
@@ -523,7 +537,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
               downloads=None if args.downloads is None else DownloadsFolder(
                   args.downloads, int(args.download_max_gb * 2**30)),
               worker_tokens=worker_tokens, nodes=nodes,
-              match_batches=args.match_batches)  # fmt: skip
+              match_batches=args.match_batches, lead=_lead(args))  # fmt: skip
     finally:
         if rpc is not None:
             rpc.stop(grace=5.0)
@@ -766,9 +780,10 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
     _queue_args(sp, dsn_required=False,
                 dsn_help="the PostgreSQL queue (password from PGPASSWORD), on the "
                          "coordinator's own machine; others use --coordinator")  # fmt: skip
-    sp.add_argument("--coordinator", metavar="URL",
+    sp.add_argument("--coordinator", metavar="URL", action="append",
                     help="the coordinator's address, https://host[:port] (through the "
-                         "site's NGINX): the queue over gRPC, with no database login")  # fmt: skip
+                         "site's NGINX): the queue over gRPC, with no database login; "
+                         "repeat for a site's standby coordinators, tried in turn")  # fmt: skip
     sp.add_argument("--token-file", type=Path, metavar="PATH",
                     help="with --coordinator: the worker token an administrator issued for "
                          "this machine, on the file's first line")  # fmt: skip

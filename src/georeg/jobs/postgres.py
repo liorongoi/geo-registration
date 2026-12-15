@@ -1087,18 +1087,19 @@ def read_password(path: Path) -> str:
 
 
 def connect_from_dsn(
-    dsn: str, password: str | None = None
+    dsn: str, password: str | None = None, *, timeout: float | None = None
 ) -> Callable[[], pg8000.native.Connection]:
     """A ``connect`` for :class:`PostgresOrchestrator` from ``user@host:port/database``.
     The password, if the server asks for one, is passed apart (the CLI reads ``PGPASSWORD``)
-    so it never sits in a command line or a log."""
+    so it never sits in a command line or a log. ``timeout``: the most a call waits on the
+    server, in seconds (None: no limit)."""
     user, sep, rest = dsn.partition("@")
     hostport, sep2, database = rest.partition("/")
     host, sep3, port = hostport.rpartition(":")
     if not (sep and sep2 and sep3 and user and host and database and port.isdigit()):
         raise ValueError(f"expected user@host:port/database, got {dsn!r}")
     return lambda: pg8000.native.Connection(
-        user, host=host, port=int(port), database=database, password=password
+        user, host=host, port=int(port), database=database, password=password, timeout=timeout
     )
 
 
