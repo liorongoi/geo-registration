@@ -58,7 +58,7 @@ def submit(client: TestClient, **kw: Any) -> str:
 
 
 def test_health(client: TestClient) -> None:
-    assert client.get("/health").json() == {"status": "ok"}
+    assert client.get("/health").json() == {"status": "ok", "role": "leader"}
 
 
 def test_submit_then_read_the_job(client: TestClient) -> None:
