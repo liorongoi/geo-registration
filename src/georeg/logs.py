@@ -79,7 +79,10 @@ def configure(fmt: str, level: int = logging.INFO, event_source: str | None = No
     if source and sys.platform == "win32":  # pragma: no cover (the MSI job runs it)
         from georeg.eventlog import EventLogHandler  # noqa: PLC0415
 
-        logging.getLogger().addHandler(EventLogHandler(source))
+        try:
+            logging.getLogger().addHandler(EventLogHandler(source))
+        except OSError as exc:  # the service runs on, its log files still written
+            logging.getLogger(__name__).warning("no Event Log: %s", exc)
 
 
 __all__ = ["FORMATS", "JsonFormatter", "configure", "current_task", "in_task"]

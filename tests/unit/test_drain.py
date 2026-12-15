@@ -37,7 +37,20 @@ def test_a_drain_file_stops_the_workers_after_their_tasks(tmp_path: Path) -> Non
     threading.Timer(0.1, drain.touch).start()
     run_until_stopped(stop, threads, drain, poll_s=0.02)
     assert sorted(finished) == ["task 0", "task 1"]
-    assert not drain.exists()  # georeg drain's sign that it is done
+    assert not drain.exists()
+    assert (tmp_path / "drain.done").exists()  # georeg drain's sign that it is done
+
+
+def test_a_drain_asked_while_the_worker_was_down_is_answered_at_once(tmp_path: Path) -> None:
+    """Asked as the service restarts or the machine boots: the worker that starts stops,
+    never leaving georeg drain to think a running worker drained."""
+    stop = threading.Event()
+    threads, finished = _workers(stop, 1)
+    drain = tmp_path / "drain"
+    drain.touch()
+    run_until_stopped(stop, threads, drain, poll_s=0.02)
+    assert finished == ["task 0"]
+    assert (tmp_path / "drain.done").exists()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM is POSIX's")
@@ -73,16 +86,18 @@ def test_georeg_drain_waits_for_the_worker(
 ) -> None:
     drain = tmp_path / "drain"
 
-    def worker() -> None:  # sees the file, finishes, removes it
+    def worker() -> None:  # sees the file, finishes, answers
         while not drain.exists():
             time.sleep(0.01)
         time.sleep(0.05)
-        drain.unlink()
+        drain.replace(tmp_path / "drain.done")
 
+    (tmp_path / "drain.done").touch()  # the last drain's answer is not this one's
     threading.Thread(target=worker, daemon=True).start()
     assert main(["drain", str(drain), "--timeout", "5"]) == 0
     assert "drained" in capsys.readouterr().err
-    # no worker answering: it says so, and the request stays for the worker to find
+    # no worker answering (one that just started deleted nothing): it says so, and the
+    # request stays for the worker to find
     assert main(["drain", str(drain), "--timeout", "0.05"]) == 2
     assert "still draining" in capsys.readouterr().err
     assert drain.exists()

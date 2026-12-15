@@ -731,8 +731,8 @@ def cmd_worker(args: argparse.Namespace) -> int:
 
         queue, audit = _queue(args), _pg_store(args, PostgresAuditLog, "audit log")
         send = _pg_store(args, PostgresNodeStore, "worker machines").report
-    if args.drain_file is not None:
-        args.drain_file.unlink(missing_ok=True)  # a drain asked before this start is done
+    if args.drain_file is not None:  # the last drain's answer, read by now
+        drained(args.drain_file).unlink(missing_ok=True)
     stop, threads = _start_workers(queue, roots, resources, args.name, audit, send=send)
     print(f"worker {args.name}: running {', '.join(resources)} tasks; Ctrl+C stops",
           file=sys.stderr)  # fmt: skip
@@ -746,8 +746,9 @@ def cmd_worker(args: argparse.Namespace) -> int:
 def run_until_stopped(stop: threading.Event, threads: Sequence[threading.Thread],
                       drain_file: Path | None = None, poll_s: float = 1.0) -> None:  # fmt: skip
     """Waits for the worker threads. Ctrl+C, SIGTERM (as a service manager or Kubernetes
-    stops it) or ``drain_file`` appearing (``georeg drain``) stops them after their running
-    tasks; the drain file is then removed, telling ``georeg drain`` it is done."""
+    stops it) or ``drain_file`` (``georeg drain``; at once if it is there already) stops
+    them after their running tasks; the drain file then becomes :func:`drained`, telling
+    ``georeg drain`` it is done (and the next start that it was answered)."""
     term = threading.Event()  # a flag, not an exception: nothing is cut short mid-step
     restore = None
     if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
@@ -767,16 +768,24 @@ def run_until_stopped(stop: threading.Event, threads: Sequence[threading.Thread]
             t.join()
         if restore is not None:
             signal.signal(signal.SIGTERM, restore)
-    if drain_file is not None:
-        drain_file.unlink(missing_ok=True)
+    if drain_file is not None and drain_file.exists():
+        drain_file.replace(drained(drain_file))
+
+
+def drained(drain_file: Path) -> Path:
+    """Where a worker answers ``drain_file``: it renames the request so once drained."""
+    return drain_file.with_name(drain_file.name + ".done")
 
 
 def cmd_drain(args: argparse.Namespace) -> int:
     """``georeg drain``: asks the worker to finish its running tasks and stop, and waits
-    until it has (0), or ``--timeout`` passes (2: it is still draining)."""
+    until it has (0), or ``--timeout`` passes (2: it is still draining). A request the
+    worker has not answered stays: a worker that starts later stops at once."""
+    done = drained(args.file)
+    done.unlink(missing_ok=True)
     args.file.touch()
     deadline = time.monotonic() + args.timeout
-    while args.file.exists():
+    while not done.exists():
         if time.monotonic() >= deadline:
             print(f"still draining after {args.timeout:g} s: its tasks are running; wait, "
                   f"or stop the service (they then go back to the queue)",

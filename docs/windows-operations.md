@@ -22,8 +22,12 @@ run after `--timeout` seconds, it returns 2. You can then wait longer, or stop t
 service; its tasks then go back to the queue.
 
 Once the worker is drained, the `georeg-worker` service is stopped. Let Windows Update
-install and reboot. The service starts again at boot, and the new start clears the drain
-request. If no reboot was needed, run `Start-Service georeg-worker`.
+install and reboot. The service starts again at boot and works as before. If no reboot
+was needed, run `Start-Service georeg-worker`.
+
+A drain asked while the service is restarting or stopped waits for it: the worker that
+starts next stops at once, and the command returns then. To cancel a request no worker
+has answered, delete `C:\ProgramData\georeg\control\drain`.
 
 To make this part of the site's maintenance window, run the same command from the task
 or script that starts the window (Task Scheduler, or SCCM/Intune's pre-deployment step).
