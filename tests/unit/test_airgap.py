@@ -148,13 +148,14 @@ def test_a_build_kit_holds_what_the_images_build_fetches(tmp_path: Path) -> None
 
     written = airgap.buildkit(out, run)
     names = {p.relative_to(out).as_posix() for p in written}
-    assert {"georeg.bundle", "base-images.txt", "SHA256SUMS"} <= names
+    assert {"georeg.bundle", "base-images.txt", "offline.env", "SHA256SUMS"} <= names
     downloads = [argv for argv in ran if "download" in argv]
-    assert len(downloads) == 2  # the locked wheels, and the build tools
-    for argv in downloads:
-        assert "--require-hashes" in argv
-        assert "--only-binary=:all:" in argv
-        assert argv[argv.index("-d") + 1] == str(out / "wheels")
+    (download,) = downloads  # the locked wheels, and the build tools
+    assert download.count("-r") == 2
+    assert "--require-hashes" in download
+    assert "--only-binary=:all:" in download
+    assert download[download.index("-d") + 1] == str(out / "wheels")
+    assert "UV_NO_INDEX=1" in (out / "offline.env").read_text()
     (npm,) = [argv for argv in ran if argv[0] == "npm"]
     assert npm[npm.index("--cache") + 1] == str(out / "npm-cache")
     assert {"--os=linux", "--cpu=x64", "--libc=glibc"} <= set(npm)  # the image's packages
@@ -173,6 +174,7 @@ def test_every_download_in_the_image_build_takes_the_kit_when_given() -> None:
     assert len(reaching) >= 5
     for step in reaching:
         assert "from=offline" in step.splitlines()[0], step.splitlines()[0]
+        assert "/offline/offline.env" in step
     assert airgap.base_images() == ["python:3.12-slim-bookworm", "node:22-bookworm-slim"]
 
 

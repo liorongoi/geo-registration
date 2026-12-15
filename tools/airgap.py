@@ -45,6 +45,14 @@ CONTAINERFILE = REPO / "packaging" / "container" / "Containerfile"
 BUILD_REQUIREMENTS = REPO / "packaging" / "container" / "build-requirements.txt"
 WEIGHTS = REPO / "src" / "georeg" / "matching" / "weights.toml"
 WEB = REPO / "web"
+#: What the image's build sources from the kit (mounted at /offline): no index for pip, uv
+#: or npm, only the kit's files (hashes still checked).
+OFFLINE_ENV = """\
+export GEOREG_OFFLINE=1
+export PIP_NO_INDEX=1 PIP_FIND_LINKS=/offline/wheels
+export UV_NO_INDEX=1 UV_FIND_LINKS=/offline/wheels
+export npm_config_offline=true npm_config_cache=/offline/npm-cache
+"""
 #: What the kit's packages are made from: they must be the commit's.
 KIT_INPUTS = (REPO / "uv.lock", BUILD_REQUIREMENTS, WEB / "package-lock.json", WEIGHTS,
               CONTAINERFILE)  # fmt: skip
@@ -235,14 +243,15 @@ def buildkit(out: Path, run: Run = _run) -> list[Path]:
                             "commit, and its packages must be that commit's")  # fmt: skip
     out.mkdir(parents=True)
     run(["git", "bundle", "create", str(out / "georeg.bundle"), "HEAD"], REPO)
-    requirements = out / "requirements.txt"
-    run(["uv", "export", "--frozen", "--no-dev", "--no-emit-project", "--quiet",
-         "--format", "requirements-txt", "-o", str(requirements)], REPO)  # fmt: skip
-    for listed in (requirements, BUILD_REQUIREMENTS):
-        run(["uv", "tool", "run", "--python", "3.12", "pip", "download", "--quiet", "--no-deps",
-             "--require-hashes", "--only-binary=:all:", *WHEEL_TARGET,
-             "-r", str(listed), "-d", str(out / "wheels")], None)  # fmt: skip
-    with tempfile.TemporaryDirectory() as tmp:  # npm ci fills the cache; its tree is dropped
+    with tempfile.TemporaryDirectory() as tmp:
+        requirements = Path(tmp) / "requirements.txt"  # the image's build exports its own
+        run(["uv", "export", "--frozen", "--no-dev", "--no-emit-project", "--quiet",
+             "--format", "requirements-txt", "-o", str(requirements)], REPO)  # fmt: skip
+        run(["uv", "tool", "run", "--python", "3.12", "pip", "download", "--quiet",
+             "--no-deps", "--require-hashes", "--only-binary=:all:", *WHEEL_TARGET,
+             "-r", str(requirements), "-r", str(BUILD_REQUIREMENTS),
+             "-d", str(out / "wheels")], None)  # fmt: skip
+        # npm ci fills the cache; the tree it installs is dropped
         for name in ("package.json", "package-lock.json"):
             shutil.copyfile(WEB / name, Path(tmp) / name)
         run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund",
@@ -251,6 +260,7 @@ def buildkit(out: Path, run: Run = _run) -> list[Path]:
     run([sys.executable, "-m", "georeg.data.cli", "fetch", str(WEIGHTS),
          "--root", str(out / "data")], REPO)  # fmt: skip
     (out / "base-images.txt").write_text("\n".join(base_images()) + "\n")
+    (out / "offline.env").write_text(OFFLINE_ENV)
     return _with_sums(out)
 
 
@@ -308,8 +318,10 @@ def main(argv: list[str] | None = None) -> int:
                              sort_keys=False), end="")  # fmt: skip
     elif args.command in ("bundle", "buildkit"):
         try:
-            written = (bundle(args.out, args.georeg_registry, args.ocp, listed)
-                       if args.command == "bundle" else buildkit(args.out))  # fmt: skip
+            if args.command == "bundle":
+                written = bundle(args.out, args.georeg_registry, args.ocp, listed)
+            else:
+                written = buildkit(args.out)
         except FileExistsError:
             parser.error(f"{args.out} exists: give a new folder")
         except BuildKitError as exc:
