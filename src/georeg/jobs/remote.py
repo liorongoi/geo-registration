@@ -76,6 +76,7 @@ from georeg.jobs.orchestrator import (
 )
 from georeg.jobs.storage import StorageRoots, normalize, parent
 from georeg.jobs.transfer import FileInfo, under
+from georeg.textfile import first_line
 
 log = logging.getLogger(__name__)
 
@@ -503,7 +504,7 @@ def serve_workers(
 # ----------------------------------------------------------------------------- client
 
 
-def _target(url: str) -> tuple[str, bool]:
+def coordinator_target(url: str) -> tuple[str, bool]:
     """``host:port`` and whether to use TLS, for a coordinator address: ``https://host``
     (port 443 unless given), or ``http://host:port`` for this machine only."""
     parts = urlsplit(url)
@@ -547,7 +548,7 @@ class _Endpoint:
     """One coordinator's channel and the calls on it."""
 
     def __init__(self, url: str, ca: bytes | None) -> None:
-        target, tls = _target(url)
+        target, tls = coordinator_target(url)
         self.url = url
         if tls:
             creds = grpc.ssl_channel_credentials(root_certificates=ca or system_cas())
@@ -787,13 +788,11 @@ def _error(exc: grpc.RpcError) -> Exception:
 
 
 def read_token(path: Path) -> str:
-    """The worker token on ``path``'s first line."""
-    lines = path.read_text(encoding="utf-8").splitlines()
-    token = lines[0].strip() if lines else ""
-    if not token:
+    """The worker token on ``path``'s first line (saved by Notepad or PowerShell too)."""
+    if not (token := first_line(path)):
         raise ValueError(f"{path} holds no worker token")
     return token
 
 
 __all__ = ["SERVICE", "RemoteAuditLog", "RemoteError", "RemoteQueue", "WorkerService",
-           "read_token", "serve_workers"]  # fmt: skip
+           "coordinator_target", "read_token", "serve_workers"]  # fmt: skip

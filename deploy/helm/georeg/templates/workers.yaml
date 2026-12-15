@@ -30,7 +30,9 @@ metadata:
     georeg.io/pool: {{ $pool }}
 spec:
   serviceName: {{ $.Release.Name }}-worker-{{ $pool }}
+  {{- if not $.Values.autoscaling.enabled }}
   replicas: {{ $w.replicas }}
+  {{- end }}
   # Workers are alike: start and stop them all at once.
   podManagementPolicy: Parallel
   selector:

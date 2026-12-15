@@ -9,8 +9,19 @@
     msiexec /i georeg.msi /qn ROOTS="work=\\server\share\work;dem=D:\dem"
             SERVICEACCOUNT=EXAMPLE\svc-georeg SERVICEPASSWORD=...
 
-  or on a processing node, with the coordinator's secrets\db.txt copied to a folder only
-  administrators can read:
+  or on a processing node that reaches the coordinator through the site's NGINX (an
+  OpenShift site's too, ADR 0018), with the worker token an administrator issued for this
+  machine (POST /admin/worker-tokens) copied to a folder only administrators can read:
+
+    msiexec /i georeg.msi /qn ROLE=worker COORDINATOR=https://georeg.example.org
+            WORKERTOKENFILE=C:\Users\admin\token.txt ROOTS="work=\\server\share\work"
+
+  CAFILE names the site's CA certificate when Windows does not trust it; with no ROOTS
+  (the share is out of reach) the worker fetches its inputs into a cache of CACHEGB GB.
+  A worker moving from DSN to COORDINATOR gives DSN=none (and back, COORDINATOR=none).
+
+  or against the coordinator's database, with the coordinator's secrets\db.txt copied to
+  a folder only administrators can read:
 
     msiexec /i georeg.msi /qn ROLE=worker DSN=georeg@coordinator:55433/postgres
             DBPASSWORDFILE=C:\Users\admin\db.txt ...
@@ -53,6 +64,10 @@
     <Property Id="ADCONFIG" Secure="yes" />
     <Property Id="PUBLICHOST" Secure="yes" />
     <Property Id="TRUSTEDPROXY" Secure="yes" />
+    <Property Id="COORDINATOR" Secure="yes" />
+    <Property Id="WORKERTOKENFILE" Secure="yes" />
+    <Property Id="CAFILE" Secure="yes" />
+    <Property Id="CACHEGB" Secure="yes" />
     <!-- The last install's choices, used where this one gives none. -->
     <Property Id="SAVED_ROLE"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Role" Type="raw" /></Property>
     <Property Id="SAVED_ACCOUNT"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="ServiceAccount" Type="raw" /></Property>
@@ -62,6 +77,8 @@
     <Property Id="SAVED_DSN"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Dsn" Type="raw" /></Property>
     <Property Id="SAVED_PUBLICHOST"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="PublicHost" Type="raw" /></Property>
     <Property Id="SAVED_TRUSTEDPROXY"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="TrustedProxy" Type="raw" /></Property>
+    <Property Id="SAVED_COORDINATOR"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Coordinator" Type="raw" /></Property>
+    <Property Id="SAVED_CACHEGB"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="CacheGb" Type="raw" /></Property>
     <SetProperty Id="ROLE" Action="RestoreROLE" Value="[SAVED_ROLE]" After="AppSearch" Sequence="both" Condition="NOT ROLE AND SAVED_ROLE" />
     <SetProperty Id="SERVICEACCOUNT" Action="RestoreSERVICEACCOUNT" Value="[SAVED_ACCOUNT]" After="AppSearch" Sequence="both" Condition="NOT SERVICEACCOUNT AND SAVED_ACCOUNT" />
     <SetProperty Id="ROOTS" Action="RestoreROOTS" Value="[SAVED_ROOTS]" After="AppSearch" Sequence="both" Condition="NOT ROOTS AND SAVED_ROOTS" />
@@ -70,6 +87,8 @@
     <SetProperty Id="DSN" Action="RestoreDSN" Value="[SAVED_DSN]" After="AppSearch" Sequence="both" Condition="NOT DSN AND SAVED_DSN" />
     <SetProperty Id="PUBLICHOST" Action="RestorePUBLICHOST" Value="[SAVED_PUBLICHOST]" After="AppSearch" Sequence="both" Condition="NOT PUBLICHOST AND SAVED_PUBLICHOST" />
     <SetProperty Id="TRUSTEDPROXY" Action="RestoreTRUSTEDPROXY" Value="[SAVED_TRUSTEDPROXY]" After="AppSearch" Sequence="both" Condition="NOT TRUSTEDPROXY AND SAVED_TRUSTEDPROXY" />
+    <SetProperty Id="COORDINATOR" Action="RestoreCOORDINATOR" Value="[SAVED_COORDINATOR]" After="AppSearch" Sequence="both" Condition="NOT COORDINATOR AND SAVED_COORDINATOR" />
+    <SetProperty Id="CACHEGB" Action="RestoreCACHEGB" Value="[SAVED_CACHEGB]" After="AppSearch" Sequence="both" Condition="NOT CACHEGB AND SAVED_CACHEGB" />
     <!-- Then the defaults. -->
     <SetProperty Id="ROLE" Action="DefaultROLE" Value="coordinator" Before="LaunchConditions" Sequence="both" Condition="NOT ROLE" />
     <SetProperty Id="SERVICEACCOUNT" Action="DefaultSERVICEACCOUNT" Value="NT AUTHORITY\NetworkService" Before="LaunchConditions" Sequence="both" Condition="NOT SERVICEACCOUNT" />
@@ -78,8 +97,8 @@
 
     <Launch Condition="ROLE = &quot;coordinator&quot; OR ROLE = &quot;worker&quot;"
             Message="ROLE must be coordinator or worker." />
-    <Launch Condition="Installed OR ROLE = &quot;coordinator&quot; OR DSN"
-            Message="A worker needs DSN, the coordinator's database (user@host:port/database)." />
+    <Launch Condition="Installed OR ROLE = &quot;coordinator&quot; OR DSN OR COORDINATOR"
+            Message="A worker needs COORDINATOR (https:// through the site's NGINX) or DSN (the coordinator's database, user@host:port/database)." />
     <Launch Condition="Installed OR SERVICEPASSWORD OR SERVICEACCOUNT ~&lt;&lt; &quot;NT AUTHORITY\&quot; OR SERVICEACCOUNT ~= &quot;LocalSystem&quot;"
             Message="SERVICEACCOUNT needs SERVICEPASSWORD (an upgrade too: the services are registered again)." />
 
@@ -150,6 +169,8 @@
         <RegistryValue Name="Dsn" Type="string" Value="[DSN]" />
         <RegistryValue Name="PublicHost" Type="string" Value="[PUBLICHOST]" />
         <RegistryValue Name="TrustedProxy" Type="string" Value="[TRUSTEDPROXY]" />
+        <RegistryValue Name="Coordinator" Type="string" Value="[COORDINATOR]" />
+        <RegistryValue Name="CacheGb" Type="string" Value="[CACHEGB]" />
       </RegistryKey>
     </Component>
 
@@ -167,7 +188,7 @@
          in a backslash before its closing quote (";" or " " follows, which the step
          ignores), so a root such as D:\dem\ cannot swallow the arguments after it. -->
     <SetProperty Id="GeoregSetup" Sequence="execute" Before="GeoregSetup"
-                 Value="&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli setup-windows --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot; --role [ROLE] --account &quot;[SERVICEACCOUNT]&quot; --port [PORT] --pg-port [PGPORT] --dsn &quot;[DSN] &quot; --roots &quot;[ROOTS];&quot; --password-source &quot;[DBPASSWORDFILE] &quot; --ad-config &quot;[ADCONFIG] &quot; --public-hosts &quot;[PUBLICHOST];&quot; --trusted-proxies &quot;[TRUSTEDPROXY];&quot;" />
+                 Value="&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli setup-windows --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot; --role [ROLE] --account &quot;[SERVICEACCOUNT]&quot; --port [PORT] --pg-port [PGPORT] --dsn &quot;[DSN] &quot; --roots &quot;[ROOTS];&quot; --password-source &quot;[DBPASSWORDFILE] &quot; --ad-config &quot;[ADCONFIG] &quot; --public-hosts &quot;[PUBLICHOST];&quot; --trusted-proxies &quot;[TRUSTEDPROXY];&quot; --coordinators &quot;[COORDINATOR];&quot; --token-source &quot;[WORKERTOKENFILE] &quot; --ca-source &quot;[CAFILE] &quot; --cache-gb &quot;[CACHEGB] &quot;" />
     <CustomAction Id="GeoregSetup" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
                   Execute="deferred" Impersonate="no" Return="check" />
     <!-- Uninstalled: the firewall rule for the site's NGINX goes too (none: nothing). -->

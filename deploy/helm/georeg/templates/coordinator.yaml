@@ -17,6 +17,14 @@
 {{- if not (has .Values.expose (list "ingress" "route")) }}
 {{- fail (printf "expose is ingress (NGINX) or route (OpenShift), not %q" (toString .Values.expose)) }}
 {{- end }}
+{{- if .Values.autoscaling.enabled }}
+{{- if not .Values.metrics.enabled }}
+{{- fail "autoscaling needs metrics.enabled: KEDA scales the workers on the coordinators' queue depth" }}
+{{- end }}
+{{- if not (.Capabilities.APIVersions.Has "keda.sh/v1alpha1/ScaledObject") }}
+{{- fail "autoscaling needs KEDA in the cluster (OpenShift's Custom Metrics Autoscaler operator)" }}
+{{- end }}
+{{- end }}
 {{- if not .Values.roots }}
 {{- fail "roots is required: the storage roots missions name files under" }}
 {{- end }}

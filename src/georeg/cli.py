@@ -1229,6 +1229,21 @@ def _setup_windows_parser(sub: Any) -> None:
                     help="coordinator: the site's names, separated by ';'")  # fmt: skip
     sp.add_argument("--trusted-proxies", default="",
                     help="coordinator: its NGINX servers, separated by ';'")  # fmt: skip
+    sp.add_argument("--coordinators", default="",
+                    help="worker: the coordinator's https:// addresses through the site's "
+                         "NGINX, separated by ';' (instead of --dsn)")  # fmt: skip
+    sp.add_argument(
+        "--token-source",
+        default="",
+        help="worker with --coordinators: where its worker token was copied",
+    )
+    sp.add_argument("--ca-source", default="",
+                    help="worker with --coordinators: the site's CA certificate")  # fmt: skip
+    sp.add_argument(
+        "--cache-gb",
+        default="",
+        help="worker with --coordinators and no roots: its cache's size in GB",
+    )
     sp.set_defaults(fn=cmd_setup_windows)
 
 
@@ -1244,12 +1259,18 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
     def path(text: str) -> Path | None:
         return Path(text.strip()) if text.strip() else None
 
+    def one(text: str) -> str:  # "none" clears the last install's choice, as listed() does
+        return "" if text.strip().lower() == "none" else text.strip()
+
     options = Options(role=args.role, account=args.account.strip() or DEFAULT_ACCOUNT,
                       port=args.port, pg_port=args.pg_port, roots=listed(args.roots),
-                      dsn=args.dsn.strip(), basemap=not args.no_basemap,
+                      dsn=one(args.dsn), basemap=not args.no_basemap,
                       password_source=path(args.password_source),
                       ad_config=path(args.ad_config), public_hosts=listed(args.public_hosts),
-                      proxies=listed(args.trusted_proxies))  # fmt: skip
+                      proxies=listed(args.trusted_proxies),
+                      coordinators=listed(args.coordinators),
+                      token_source=path(args.token_source), ca_source=path(args.ca_source),
+                      cache_gb=float(gb) if (gb := one(args.cache_gb)) else None)  # fmt: skip
     for written in setup(Layout(args.home, args.data), options):
         print(f"wrote {written}")
     return 0
