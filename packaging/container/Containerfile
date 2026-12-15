@@ -1,0 +1,89 @@
+# georeg's container images (ADR 0015): the coordinator and the workers, from one build.
+#
+#   docker build -f packaging/container/Containerfile --target coordinator -t georeg-coordinator .
+#   docker build -f packaging/container/Containerfile --target worker -t georeg-worker .
+#
+# One worker image serves GPU and CPU nodes: the locked PyTorch carries its own CUDA
+# libraries, so a GPU node needs only its NVIDIA driver and container toolkit
+# (NVIDIA_VISIBLE_DEVICES selects the GPUs). Everything is installed at build time from
+# uv.lock (hashes checked) and weights.toml (SHA-256 checked): a running image downloads
+# nothing, as air-gapped sites need. Images run as any user ID in group 0, as OpenShift's
+# restricted policy gives them.
+#
+# A build behind a site proxy that inspects TLS: pass its CA as a build secret
+# (--secret id=ca,src=ca.pem) and the proxy as build arguments (HTTPS_PROXY); neither is
+# kept in the image.
+
+ARG PYTHON_IMAGE=python:3.12-slim-bookworm
+ARG NODE_IMAGE=node:22-bookworm-slim
+ARG UV_VERSION=0.11.32
+
+# ---------------------------------------------------------------- the web app
+FROM ${NODE_IMAGE} AS web
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN --mount=type=secret,id=ca,required=false \
+    if [ -f /run/secrets/ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/ca; fi \
+ && npm ci --no-audit --no-fund
+COPY web/ ./
+RUN mkdir -p ../src/georeg/coordinator && npm run build
+
+# ---------------------------------------------------------------- the Python install
+FROM ${PYTHON_IMAGE} AS build
+ARG UV_VERSION
+# The site CA, when given, for pip, uv and the weights' download (see the top).
+ENV CA_SECRET=/run/secrets/ca
+RUN --mount=type=secret,id=ca,required=false \
+    if [ -f "$CA_SECRET" ]; then export PIP_CERT="$CA_SECRET"; fi \
+ && pip install --no-cache-dir --root-user-action=ignore "uv==${UV_VERSION}"
+ENV UV_PYTHON_DOWNLOADS=never UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
+WORKDIR /src
+COPY pyproject.toml uv.lock README.md ./
+RUN --mount=type=secret,id=ca,required=false \
+    if [ -f "$CA_SECRET" ]; then export SSL_CERT_FILE="$CA_SECRET"; fi \
+ && uv venv /opt/georeg \
+ && uv export --frozen --no-dev --no-emit-project --format requirements-txt -o /tmp/req.txt \
+ && uv pip install --python /opt/georeg/bin/python --require-hashes --no-deps -r /tmp/req.txt
+COPY src/ src/
+COPY --from=web /src/src/georeg/coordinator/static/ src/georeg/coordinator/static/
+RUN --mount=type=secret,id=ca,required=false \
+    if [ -f "$CA_SECRET" ]; then export SSL_CERT_FILE="$CA_SECRET" REQUESTS_CA_BUNDLE="$CA_SECRET"; fi \
+ && uv build --wheel --out-dir /tmp/wheel \
+ && uv pip install --python /opt/georeg/bin/python --no-deps /tmp/wheel/*.whl \
+ && /opt/georeg/bin/georeg-data fetch src/georeg/matching/weights.toml --root /opt/georeg-data \
+ && rm -f /opt/georeg/.lock && chmod -R o-w /opt/georeg /opt/georeg-data
+
+# ---------------------------------------------------------------- the runtime base
+FROM ${PYTHON_IMAGE} AS runtime
+# GDAL's wheels need expat from the system; nothing else comes from apt.
+RUN apt-get update && apt-get install -y --no-install-recommends libexpat1 \
+ && rm -rf /var/lib/apt/lists/*
+# Group 0 owns what a random user must write (OpenShift: any UID, GID 0); nothing is
+# world-writable. HOME and the caches are under /var/lib/georeg.
+RUN mkdir -p /var/lib/georeg/numba /var/lib/georeg/home \
+ && chgrp -R 0 /var/lib/georeg && chmod -R g=u,o-rwx /var/lib/georeg
+COPY --from=build /opt/georeg /opt/georeg
+COPY --from=build /opt/georeg-data /opt/georeg-data
+ENV PATH=/opt/georeg/bin:$PATH \
+    HOME=/var/lib/georeg/home \
+    NUMBA_CACHE_DIR=/var/lib/georeg/numba \
+    GEOREG_WEIGHTS=/opt/georeg-data \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+USER 1001:0
+WORKDIR /var/lib/georeg
+
+# ---------------------------------------------------------------- the coordinator
+FROM runtime AS coordinator
+LABEL org.opencontainers.image.title="georeg coordinator"
+EXPOSE 8000 50051
+# No default arguments: `georeg serve` listens beyond the pod only with sign-in on and
+# --trusted-proxy naming the ingress, so the deployment (the Helm chart) gives them.
+ENTRYPOINT ["georeg", "serve"]
+
+# ---------------------------------------------------------------- the workers
+FROM runtime AS worker
+LABEL org.opencontainers.image.title="georeg worker"
+# The NVIDIA container toolkit reads these on a GPU node; a CPU node ignores them.
+ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
+ENTRYPOINT ["georeg", "worker"]

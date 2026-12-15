@@ -1,0 +1,10 @@
+# Only what the image build reads (packaging/container/Containerfile).
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+!web/
+web/node_modules/
+src/georeg/coordinator/static/
+**/__pycache__/
