@@ -1,6 +1,6 @@
 # 15. Container images: one build, a coordinator and a worker, any user in group 0
 
-Date: 2026-12-15 · Status: proposed
+Date: 2026-12-15 · Status: accepted
 
 ## Context
 
@@ -45,7 +45,7 @@ in CI on every PR. Sites are air-gapped: an image must download nothing when it 
 - Debian packages and the base image move with their tags; pinning the base by digest is
   left to the air-gapped bundle (row 11), which lists every image it mirrors.
 
-## Open questions for Lior
+## Questions for Lior, settled
 
 - Is a separate, smaller CPU-only worker image (PyTorch CPU wheels, a second lock) worth
   its upkeep for the CPU node pool?
@@ -53,3 +53,5 @@ in CI on every PR. Sites are air-gapped: an image must download nothing when it 
 Settled: each site's deploy pipeline sets the registry and tag (Lior, 15 Dec): the
 chart's `image.registry` is required, `image.tag` defaults to the chart's appVersion
 (`deploy/argocd/README.md`).
+
+Settled (Lior, 15 Dec, "keep all"): one worker image for GPU and CPU nodes; no separate CPU-only image.

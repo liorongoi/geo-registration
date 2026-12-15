@@ -92,7 +92,7 @@ random names, so a pod could no longer hold a token of its own.
   (UTF-16), as the database password file already did. The decoding is shared
   (`georeg.textfile.first_line`).
 
-## Open questions for Lior
+## Questions for Lior, settled
 
 - Where `gpu-preferred` tasks count. The chart decides from whether it has a GPU pool,
   but the scheduler decides at run time: such a task goes to a CPU worker while no GPU
@@ -104,3 +104,5 @@ random names, so a pod could no longer hold a token of its own.
   CPU pool?
 - `tasksPerPod` (2 for GPU, 4 for CPU), `maxReplicas` 4 and the 10-minute cooldown are
   defaults, to be measured on the site's machines.
+
+Settled (Lior, 15 Dec, "keep all"): `gpu-preferred` tasks count toward the GPU pool where there is one; `tasksPerPod` 2 and 4, `maxReplicas` 4 and the 10-minute cooldown stay as the defaults.
