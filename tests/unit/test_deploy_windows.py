@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -253,7 +254,7 @@ def test_the_cli_passes_a_remote_workers_choices(monkeypatch: pytest.MonkeyPatch
     )  # fmt: skip
     seen: list[Options] = []
 
-    def fake(layout: Layout, options: Options) -> list[Path]:
+    def fake(layout: Layout, options: Options, **kw: object) -> list[Path]:
         seen.append(options)
         return []
 
@@ -377,6 +378,53 @@ def test_a_closed_data_folder_is_checked_only_at_the_top(layout: Layout) -> None
     setup(layout, Options(), again, _refuse, foreign)
     assert seen[1] == [layout.data, layout.data / ".closed"]
     assert not any("/reset" in c or "/setowner" in c for c in again.calls)
+
+
+def test_the_service_is_checked_before_it_is_written(layout: Layout) -> None:
+    seen: list[list[str]] = []
+    copied = layout.data.parent / "db.txt"
+    copied.parent.mkdir(parents=True)
+    copied.write_text("s3cret\n")
+    options = Options(role="worker", dsn="georeg@coordinator:55433/postgres", account=ACCOUNT,
+                      password_source=copied, roots=("work=C:\\work",))  # fmt: skip
+    setup(layout, options, Recorder(), lambda _: None, lambda paths, account: [],
+          check=seen.append)  # fmt: skip
+    assert seen == [["worker", "--dsn", "georeg@coordinator:55433/postgres", "--password-file",
+                     str(layout.password_file), "--root", "work=C:\\work"]]  # fmt: skip
+
+    def refuse(argv: list[str]) -> None:
+        raise ValueError("the install checks failed")
+
+    (layout.services / "georeg-worker.xml").unlink()
+    with pytest.raises(ValueError, match="checks failed"):
+        setup(layout, options, Recorder(), lambda _: None, lambda paths, account: [],
+              check=refuse)  # fmt: skip
+    assert not (layout.services / "georeg-worker.xml").exists()
+
+
+@pytest.mark.parametrize(("checks", "code"), [("", 1), ("warn ", 0)])
+def test_failed_install_checks_stop_the_install_unless_told(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    checks: str, code: int,
+) -> None:  # fmt: skip
+    from georeg import cli  # noqa: PLC0415
+
+    def fake(layout: Layout, options: Options, **kw: Any) -> list[Path]:
+        layout.logs.mkdir(parents=True)
+        kw["check"](["serve", "--root", f"work={tmp_path / 'not-mounted'}"])
+        return []
+
+    monkeypatch.setattr("georeg.deploy.windows.setup", fake)
+    data = tmp_path / "data"
+    assert cli.main(["setup-windows", "--home", "h", "--data", str(data),
+                     "--checks", checks]) == code  # fmt: skip
+    out, err = capsys.readouterr()
+    assert "FAIL  share work" in out
+    assert "FAIL  share work" in (data / "logs" / "install-check.txt").read_text()
+    assert ("CHECKS=warn" in err) is (code == 1)
+    with pytest.raises(ValueError, match="CHECKS is warn"):
+        cli.cmd_setup_windows(build_parser().parse_args(
+            ["setup-windows", "--home", "h", "--data", "d", "--checks", "skip"]))  # fmt: skip
 
 
 def test_none_clears_a_choice_the_last_install_made() -> None:

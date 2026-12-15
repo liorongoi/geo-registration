@@ -254,12 +254,15 @@ Foreign = Callable[[list[Path], str], list[Path]]
 
 def setup(layout: Layout, options: Options, run: Run | None = None,
           grant: Callable[[str], None] | None = None,
-          foreign: Foreign | None = None) -> list[Path]:  # fmt: skip
+          foreign: Foreign | None = None, *,
+          check: Callable[[list[str]], None] | None = None) -> list[Path]:  # fmt: skip
     """Prepares this machine for the services the MSI registers; returns the files
     written. ``run`` runs a command (``subprocess.run(check=True)`` by default); ``grant``
     gives an account the right to log on as a service (the Windows LSA by default);
     ``foreign`` picks, from the paths given, those owned by anyone but SYSTEM,
-    Administrators and the account (read from Windows by default)."""
+    Administrators and the account (read from Windows by default); ``check`` is given the
+    service's command line before it is written (the install checks), and raises to stop
+    the install."""
     run = run or _run
     account = local_account(options.account)
     # Any user may create folders in ProgramData, so a data folder this step has not
@@ -312,6 +315,8 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
         service, depends = WORKER, None
     for r in options.roots:
         argv += ["--root", r]
+    if check is not None:
+        check(argv)
     layout.services.mkdir(exist_ok=True)  # the MSI's, with its WinSW copies
     xml = layout.services / f"{service}.xml"
     text = service_xml(layout, service, argv, depends)

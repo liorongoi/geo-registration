@@ -1,0 +1,77 @@
+# Which georeg package to install: the one-page decision guide
+
+The runbook starts here (plan, Phase 6; SRS NFR-OPS-012). Answer three questions, install
+what they point to, and let the install checks tell you whether it is ready.
+
+## 1. Where does the coordinator run?
+
+```
+Does the site run OpenShift, and will its DevOps team host georeg there?
+├── yes → the Helm chart (deploy/helm/georeg), through the site's Argo CD.
+│         The coordinators, the database and the worker pools all run in the cluster.
+└── no  → Is the coordinator's machine Windows or Linux?
+          ├── Windows → the MSI, ROLE=coordinator (PostgreSQL comes with it)
+          └── Linux   → the containers (georeg-coordinator, with a PostgreSQL or
+                        Patroni cluster of the site's own)
+```
+
+There is one coordinator per site, with standbys if you want them (ADR 0013).
+
+## 2. Which machines process images?
+
+Each machine that processes images is a **worker**. A machine can be both: a coordinator
+that also processes (one workstation, a small site) runs its workers in the same service.
+
+| The machine                    | Install                                                    |
+|--------------------------------|------------------------------------------------------------|
+| The coordinator itself         | nothing more: the MSI's coordinator and `georeg serve --workers auto` run workers too |
+| A Windows machine              | the MSI, `ROLE=worker COORDINATOR=https://<georeg's host>` |
+| A Linux machine                | the `georeg-worker` container, `--coordinator https://<georeg's host>` |
+| OpenShift nodes                | nothing: the chart's GPU and CPU pools (`workers.gpu`, `workers.cpu`) |
+
+A worker outside the coordinator's machine needs:
+
+- **the coordinator's address**: the `https://` name users open georeg at, through the
+  site's NGINX (which must pass gRPC for that name);
+- **its worker token**: an administrator issues one per machine, named for the machine
+  (`POST /admin/worker-tokens`);
+- **the site's CA certificate**, if the machine does not trust it already;
+- **the shares** (`ROOTS`), or, where the machine cannot see them, a cache size
+  (`CACHEGB`): it then fetches its inputs from the coordinator.
+
+## 3. GPU or CPU?
+
+A machine with an NVIDIA GPU runs GPU and CPU tasks; one without runs CPU tasks. A GPU
+needs only its NVIDIA driver (in a container, the NVIDIA container toolkit too): the
+CUDA libraries come with georeg.
+
+## The install checks
+
+Each package checks, before it finishes, what the service it set up will use:
+
+| Check            | What fails it                                                   |
+|------------------|-----------------------------------------------------------------|
+| The coordinator  | a malformed or unknown address; nothing answering; a certificate the machine does not trust; a server there that is not georeg; NGINX not passing gRPC; a token refused or issued for another machine |
+| The GPU          | an NVIDIA GPU that CUDA cannot use (no driver, or one too old); GPU tasks asked for with no GPU |
+| Each share       | a folder that is missing, not mounted, not readable, or does not answer in 10 s |
+| AD (coordinator) | settings that cannot be used; the directory out of reach over LDAPS; its certificate not trusted |
+
+Each failure says what to do. Where they run:
+
+- **MSI**: at the end of the install. A failed check stops it (the reasons are in the MSI
+  log and in `<data>\logs\install-check.txt`); `CHECKS=warn` installs anyway. They run as
+  SYSTEM, so a share only the service account may read is checked as the computer's
+  account.
+- **Helm chart**: each worker pod's `check` init container, before the worker starts.
+  `oc logs <pod> -c check` shows the findings; `workers.checkAtStart: false` turns it off.
+- **Containers, or by hand**: give `georeg check` the service's own command and arguments:
+
+  ```
+  podman run --rm --entrypoint georeg <registry>/georeg/georeg-worker:<version> \
+      check worker --coordinator https://<georeg's host> --token-file /run/secrets/token \
+      --root inputs=/mnt/inputs
+  georeg check serve --root inputs=/mnt/inputs --ad-config ad.json
+  ```
+
+  It exits 0 when every check passed and 2 when one failed (`--json` for the findings as
+  JSON).
