@@ -62,7 +62,7 @@ def test_without_basemaps_nothing_comes_from_the_internet(built: Path) -> None:
     page = client.get("/app/")
     assert "http" not in page.headers["content-security-policy"]
     assert page.headers["referrer-policy"] == "no-referrer"
-    assert client.get("/web-config").json() == {"basemaps": []}
+    assert client.get("/web-config").json() == {"basemaps": [], "marking": None}
 
 
 def test_the_basemaps_are_offered_with_their_attribution() -> None:

@@ -52,11 +52,11 @@ import httpcore2
 import httpx2
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr, field_validator
 
+from georeg.connectors.inside import address_of
 from georeg.connectors.library import HIDDEN
 from georeg.connectors.vault import Vault
 from georeg.coordinator.browse import inside
 from georeg.coordinator.mcp_jobs import FETCHED, unit_results
-from georeg.coordinator.mcp_server import address_of
 from georeg.jobs.mission import Mission
 from georeg.jobs.model import ImageState, JobStatus
 from georeg.jobs.orchestrator import Orchestrator, UnknownJobError

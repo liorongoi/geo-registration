@@ -18,7 +18,7 @@ or in the system's settings, :mod:`georeg.settings`).
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -182,11 +182,12 @@ def write_ortho(
     nodata: float | None = None,
     layout: OrthoFormat = "COG",
     progress: Callable[[float], None] | None = None,
+    tags: Mapping[str, str] | None = None,
 ) -> OrthoOutput:
     """Orthorectify every band of ``image`` with ``model`` and ``heights`` into ``out``, in
     ``crs``: a COG, or a tiled or striped GeoTIFF with no overviews (``layout``); ``work``
     holds the intermediate tiled GeoTIFF. Pixels the image does not cover are masked, or
-    given the value ``nodata`` if one is set."""
+    given the value ``nodata`` if one is set. ``tags`` go in the file's metadata."""
     target = target_crs(crs)
     tmp = work / f"{out.stem}.ortho.tif"
     try:
@@ -215,6 +216,8 @@ def write_ortho(
                 rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True),
                 rasterio.open(tmp, "w", **profile) as dst,
             ):
+                if tags:
+                    dst.update_tags(**tags)
                 for i, win in enumerate(blocks):
                     covered += _block(src, model, heights, grid.window(win), dst, win, nodata)
                     if progress is not None:

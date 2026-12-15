@@ -14,6 +14,7 @@ Values a product does not give are None: nothing is inferred from the sensor's t
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import warnings
@@ -29,6 +30,9 @@ from rasterio.errors import NotGeoreferencedWarning
 from rasterio.io import DatasetReader
 
 from georeg.geometry.ortho import Band
+
+#: A downloaded product's licence tag (georeg.connectors.image_search.LICENCE_FILE).
+LICENCE_FILE: Final = "georeg-licence.json"
 
 #: WorldView band orders by the ``.IMD`` ``bandId`` ("Multi" has 4 or 8 bands), as the
 #: files store them: "P" panchromatic, "C" coastal, "Y" yellow, "RE" red edge.
@@ -61,6 +65,11 @@ class SensorMetadata:
     #: The colour of each band in file order ("P", "R", "G", "B", "N", ...; "A" alpha),
     #: if known.
     bands: tuple[str, ...] | None = None
+    #: The supplier's order ID, when its metadata names one (FR-SRC-004).
+    order_id: str | None = None
+    #: The provider and licence a downloaded product's licence file names (FR-SRC-004).
+    provider: str | None = None
+    licence: str | None = None
 
     @property
     def view_angle(self) -> tuple[float, str] | None:
@@ -98,6 +107,7 @@ def _worldview(imd: dict[str, str], count: int) -> SensorMetadata:
         sun_elevation_deg=get("meanSunEl"),
         gsd_m=get("meanCollectedGSD"),
         bands=next((b for b in orders if len(b) == count), None),  # one that fits the file
+        order_id=imd.get("productOrderId", "").strip().strip('"') or None,
     )
 
 
@@ -244,8 +254,25 @@ def read_metadata(src: DatasetReader) -> SensorMetadata:
     rgb = len(set(colours) & {"R", "G", "B"}) == 3
     grey = "A" in colours and [c for c in colours if c != "A"] == ["P"]
     bands = found.bands if found.bands is not None or not (rgb or grey) else colours
+    tag = _licence_file(Path(src.name))
     return replace(found, satellite=imagery.get("SATELLITEID", found.satellite),
-                   acquired=acquired or found.acquired, bands=bands)  # fmt: skip
+                   acquired=acquired or found.acquired, bands=bands,
+                   order_id=found.order_id or tag.get("order_id"),
+                   provider=tag.get("provider"), licence=tag.get("licence"))  # fmt: skip
+
+
+def _licence_file(image: Path) -> dict[str, str]:
+    """The licence tag of a product the app downloaded (``georeg-licence.json`` beside
+    the image, :mod:`georeg.connectors.image_search`): provider, licence and order ID,
+    the ones it gives as text. Empty when there is none or it does not read."""
+    try:
+        tag = json.loads((image.parent / LICENCE_FILE).read_text(encoding="utf-8")[:100_000])
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(tag, dict):
+        return {}
+    return {k: v.strip() for k in ("provider", "licence", "order_id")
+            if isinstance(v := tag.get(k), str) and v.strip()}  # fmt: skip
 
 
 class BandError(ValueError):

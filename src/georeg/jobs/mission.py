@@ -30,10 +30,20 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Final, Literal, NamedTuple, Self
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 
 from georeg.jobs.model import MAX_IMAGES, ImageSpec, JobSpec, Resource, StageSpec
 from georeg.jobs.storage import normalize
@@ -79,6 +89,40 @@ class MissionModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+#: A licence field: one line of printable text.
+LicenceText = Annotated[str, Field(min_length=1, max_length=200, pattern=r"^[^\x00-\x1f\x7f]+$")]
+
+_LICENCE_TEXT: TypeAdapter[str] = TypeAdapter(LicenceText)
+
+
+class Licence(MissionModel):
+    """An image's licence tag (FR-SRC-004): recorded and shown in every output and
+    report, never enforced. A field left out is taken from the supplier's metadata where
+    it has one (the order ID of a Maxar ``.IMD``)."""
+
+    provider: LicenceText | None = None
+    licence: LicenceText | None = None
+    order_id: LicenceText | None = None
+
+
+def licence_tag(given: Licence | None, supplier: Mapping[str, Any]) -> dict[str, str | None] | None:
+    """An image's licence tag as outputs carry it: each field as given, else as the
+    supplier's files state it (``supplier``: the sensor metadata, with ``provider``,
+    ``licence`` and ``order_id``); None when nothing is known."""
+    tag = (given or Licence()).model_dump()
+    tag = {k: v or _licence_text(supplier.get(k)) for k, v in tag.items()}
+    return tag if any(tag.values()) else None
+
+
+def _licence_text(value: object) -> str | None:
+    """``value`` when it is a licence field as :class:`Licence` takes one (one line, at
+    most 200 characters), else None: a supplier's file is not trusted to be."""
+    try:
+        return _LICENCE_TEXT.validate_python(value) if isinstance(value, str) else None
+    except ValidationError:
+        return None
+
+
 class MissionImage(MissionModel):
     """One image of the mission."""
 
@@ -92,6 +136,8 @@ class MissionImage(MissionModel):
     vendor_ce90_m: PositiveM | None = None
     #: An EROS C image (graded F: not registered).
     eros_c: bool = False
+    #: Its licence tag, if any.
+    licence: Licence | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -200,7 +246,13 @@ class Mission(MissionModel):
     #: other alone, with the vendor's accuracy as the block's anchor; each is graded C at
     #: best and marked as not checked against an orthophoto (Lior, 12 Dec).
     ortho: StoredPath | None
-    dem: Annotated[tuple[StoredPath, ...], Field(min_length=1, max_length=MAX_DEM_TILES)]
+    #: A saved map-service connection to fetch the orthophoto from, instead of naming a
+    #: file: the coordinator fetches the images' area when the mission is submitted and
+    #: sets ``ortho`` to it (Lior, 14 Dec).
+    ortho_connection: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")] | None = None
+    #: The DEM tiles. Left out (empty), the coordinator takes them, and their geoid, from
+    #: the height share over the images (serve --height); a job is never queued without.
+    dem: Annotated[tuple[StoredPath, ...], Field(max_length=MAX_DEM_TILES)] = ()
     #: The geoid grid, when the DEM's heights are above the geoid.
     geoid: StoredPath | None = None
     #: The output folder; each job writes under ``<output>/<job id>/<image>/``.
@@ -223,6 +275,9 @@ class Mission(MissionModel):
     gcps: GcpInput | None = None
     #: Areas of interest, if not the whole images.
     aoi: MissionAoi | None = None
+    #: The classification marking of every output (restricted mode, NFR-SEC-005): set by
+    #: the coordinator from its deployment, whatever the request says.
+    marking: LicenceText | None = None
 
     _by_name: dict[str, Unit] = PrivateAttr(default_factory=dict)
 
@@ -234,10 +289,10 @@ class Mission(MissionModel):
         units = self._units()
         if self.aoi is not None:  # first: its orthophoto rule is the one that applies
             self._check_aoi(self.aoi, units)
-        if self.ortho is None and not (len(self.images) > 1 and self.adjustment != "image"):
+        if not self.has_ortho and not (len(self.images) > 1 and self.adjustment != "image"):
             raise ValueError("a mission without an orthophoto needs two or more images, "
                              "adjusted jointly")  # fmt: skip
-        if self.ortho is None and self.gcps is not None:
+        if not self.has_ortho and self.gcps is not None:
             raise ValueError("GCPs need an orthophoto for now: give one, or leave the GCPs "
                              "out")  # fmt: skip
         self._by_name = {u.name: u for u in units}
@@ -247,7 +302,7 @@ class Mission(MissionModel):
         if (size := sum(a._bytes for a in aoi.areas)) > MAX_AREAS_BYTES:
             raise ValueError(f"the areas' geometry is {size} bytes, over {MAX_AREAS_BYTES}")
         _unique_ignoring_case([a.name for a in aoi.areas], "area")
-        if self.ortho is None:
+        if not self.has_ortho:
             raise ValueError("an AOI mission needs an orthophoto")
         if self.adjustment == "joint":
             raise ValueError("an AOI mission adjusts each image on its own: leave adjustment "
@@ -306,6 +361,12 @@ class Mission(MissionModel):
         return ce90
 
     @property
+    def has_ortho(self) -> bool:
+        """Whether the mission has an orthophoto: a file, or one to fetch from a saved
+        connection."""
+        return self.ortho is not None or self.ortho_connection is not None
+
+    @property
     def joint(self) -> bool:
         """Whether the images are adjusted together."""
         default = "joint" if len(self.images) > 1 and self.aoi is None else "image"
@@ -313,6 +374,10 @@ class Mission(MissionModel):
 
     def job_spec(self) -> JobSpec:
         """The queue's job for this mission, carrying the mission as its payload."""
+        if not self.dem:  # the coordinator fills them from the height share first
+            raise ValueError("the mission names no DEM tiles")
+        if self.ortho is None and self.ortho_connection is not None:  # nor fetched it
+            raise ValueError("the mission's orthophoto is not fetched yet")
         where = _WHERE.get(self.route, Resource.GPU_PREFERRED)
         stages: tuple[StageSpec, ...]
         if self.joint:

@@ -19,6 +19,7 @@ from pydantic import ValidationError
 from rasterio.crs import CRS
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.transform import from_origin
+from tests.unit.test_restricted import pages_marked
 
 from georeg import cli
 from georeg.audit import AuditLog, FileAuditLog, MemoryAuditLog
@@ -207,7 +208,6 @@ def test_a_mission_becomes_a_job() -> None:
         ({"target_ce90_m": 2}, "greater than or equal"),
         ({"target_ce90_m": 11}, "less than or equal"),
         ({"ortho": "refs:../x.tif"}, "'..' parts"),
-        ({"dem": []}, "at least 1"),
         ({"route": "tpu"}, "route"),
         ({"adjustment": "bundle"}, "adjustment"),
         ({"matcher": "Robust Matcher"}, "pattern"),
@@ -218,6 +218,12 @@ def test_a_mission_becomes_a_job() -> None:
 def test_missions_are_checked(change: dict[str, Any], error: str) -> None:
     with pytest.raises(ValidationError, match=error):
         Mission.model_validate(_mission(**change))
+
+
+def test_a_mission_is_queued_only_with_dem_tiles() -> None:
+    # Left out, the coordinator takes them from the height share (test_mission_heights).
+    with pytest.raises(ValueError, match="no DEM tiles"):
+        Mission.model_validate(_mission(dem=[])).job_spec()
 
 
 # --------------------------------------------------------------- running a mission
@@ -353,6 +359,7 @@ def test_a_mission_runs_end_to_end(roots: StorageRoots, share: Path, tmp_path: P
     assert qa["job"]["image"] == "inputs:eo.tif"
     assert qa["job"]["owner"] == "ana"
     assert qa["job"]["engine"].startswith("georeg ")
+    assert qa["job"]["licence"] is None  # none given, none in the supplier's files
     _assert_corrected(out / "eo" / "eo.RPB", share)
     # An .RPB sidecar: written once, under the supplier's name, as both.
     side = json.loads((out / "side" / "side_qa.json").read_text())
@@ -724,10 +731,18 @@ def test_an_orthorectified_copy(roots: StorageRoots, share: Path) -> None:
     and the DEM, at the image's own resolution unless the mission sets one; a COG in the
     CRS the user picked (SRS FR-CRS-003)."""
     q = MemoryOrchestrator()
-    job_id = _submit(q, roots, images=EO_ONLY, ortho_export={"crs": "EPSG:32636"})
+    licence = {"provider": "Example Imaging", "licence": "internal use", "order_id": "PO-7"}
+    images = ({"path": "inputs:eo.tif", "licence": licence},)
+    job_id = _submit(q, roots, images=images, ortho_export={"crs": "EPSG:32636"},
+                     marking="TEST MARKING")  # fmt: skip
     _run(q, MissionTasks(q, roots))
     folder = roots.resolve("outputs:runs") / job_id / "eo"
     qa = json.loads((folder / "eo_qa.json").read_text())
+    assert qa["job"]["licence"] == licence  # FR-SRC-004: carried to every output
+    assert qa["job"]["marking"] == "TEST MARKING"  # NFR-SEC-005: the restricted mode's
+    marks, pages = pages_marked(folder / "eo_report.pdf", "TEST MARKING")
+    assert pages > 1
+    assert marks == 2 * pages  # at the top and bottom of every page
     got = qa["ortho_out"]
     assert got["path"] == f"outputs:runs/{job_id}/eo/eo_ortho.tif"
     assert (got["crs"], got["format"], got["resampling"]) == ("EPSG:32636", "COG", "cubic")
@@ -735,11 +750,16 @@ def test_an_orthorectified_copy(roots: StorageRoots, share: Path) -> None:
     assert got["coverage"] > 0.5
     with rasterio.open(folder / "eo_ortho.tif") as dst:
         assert dst.tags(ns="IMAGE_STRUCTURE")["LAYOUT"] == "COG"
+        assert dst.tags()["GEOREG_LICENCE_ORDER_ID"] == "PO-7"
+        assert dst.tags()["GEOREG_MARKING"] == "TEST MARKING"
         assert dst.crs == CRS.from_epsg(32636)
         assert dst.res == pytest.approx(got["resolution"])
         assert (dst.count, dst.dtypes[0]) == (1, "float32")
         with rasterio.open(share / "refs" / "ortho.tif") as ref:
             mine, truth = _on_reference(dst, ref), ref.read(1)
+    with rasterio.open(folder / "eo.tif") as copy:  # the image copy carrying the RPC
+        assert copy.tags()["GEOREG_MARKING"] == "TEST MARKING"
+        assert copy.tags()["GEOREG_LICENCE_PROVIDER"] == "Example Imaging"
     # Made with the corrected RPC, it lies on the reference; the vendor's is 3 m off.
     ok = np.isfinite(mine) & np.isfinite(truth)
     assert ok.mean() > 0.3
@@ -777,10 +797,10 @@ def test_extra_outputs_that_fail_leave_the_rest(
     files and the QA JSON are still written."""
     real = registration._write
 
-    def no_copy(model: RpcModel, image: Path, fmt: RpcFormat, out: Path) -> float:
+    def no_copy(model: RpcModel, image: Path, fmt: RpcFormat, tags: Any, out: Path) -> float:
         if fmt is RpcFormat.GEOTIFF:
             raise RpcFormatError("eo.tif: not a GeoTIFF")
-        return real(model, image, fmt, out)
+        return real(model, image, fmt, tags, out)
 
     def no_ortho(*a: Any, **kw: Any) -> Any:
         raise ValueError("an orthophoto of 9 x 9 pixels is too large")
@@ -1275,8 +1295,13 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
         mcp_allow: object = (),
         deliveries: object = None,
         mcc_allow: object = (),
+        reference_cache: object = None,
+        restricted: object = None,
+        downloads: object = None,
     ) -> None:
         seen["settings"] = settings
+        seen["reference_cache"] = reference_cache
+        seen["restricted"] = restricted
         seen["roots"] = roots
         # This test's workers only: an earlier test's (and their heartbeats) may still run
         seen["threads"] = [t.name for t in set(threading.enumerate()) - before
@@ -1285,8 +1310,11 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
     before = set(threading.enumerate())
     monkeypatch.setattr("georeg.coordinator.api.serve", fake_serve)
     monkeypatch.setattr("socket.gethostname", lambda: "node1")
-    assert cli.main(["serve", "--root", f"inputs={tmp_path}", "--workers", "gpu,cpu"]) == 0
+    assert cli.main(["serve", "--root", f"inputs={tmp_path}", "--workers", "gpu,cpu",
+                     "--reference-cache", "inputs:refs"]) == 0  # fmt: skip
     assert seen["roots"].names == ("inputs",)
+    assert seen["reference_cache"] == "inputs:refs"
+    assert seen["restricted"] is None
     assert isinstance(seen["settings"], MemorySettings)  # no database: in memory
     assert sorted(seen["threads"]) == ["node1/cpu", "node1/gpu"]
 

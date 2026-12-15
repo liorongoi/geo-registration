@@ -14,7 +14,7 @@ for an air-gapped site, and then the app loads nothing from the internet.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final, TypedDict
+from typing import Any, Final, TypedDict
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI
@@ -85,14 +85,17 @@ class _Secured:
         await self.app(scope, receive, headed)
 
 
-def mount_web(app: FastAPI, folder: Path = STATIC, *, basemaps: bool = True) -> None:
+def mount_web(
+    app: FastAPI, folder: Path = STATIC, *, basemaps: bool = True, marking: str | None = None
+) -> None:
     """Serve the built app in ``folder`` under ``/app/``, and lead ``/`` there; the map
     offers the online :data:`BASEMAPS` unless ``basemaps`` is false."""
     offered = BASEMAPS if basemaps else ()
 
     @app.get("/web-config", include_in_schema=False)
-    def config() -> dict[str, list[Basemap]]:
-        return {"basemaps": list(offered)}
+    def config() -> dict[str, Any]:
+        # marking: the restricted mode's classification, for a banner on every page
+        return {"basemaps": list(offered), "marking": marking}
 
     @app.get("/", include_in_schema=False)
     def home() -> RedirectResponse:

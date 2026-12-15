@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Path, Request, status
 
 from georeg.audit import AuditLog
 from georeg.connectors.http import Connection, ConnectorError, ServiceClient, redact
+from georeg.connectors.inside import Networks, transport
 from georeg.connectors.library import (
     ConnectionStore,
     Kept,
@@ -34,11 +35,11 @@ from georeg.connectors.vault import Vault, VaultError
 ConnectionId = Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")]
 
 
-def check_result(saved: SavedConnection) -> dict[str, Any]:
+def check_result(saved: SavedConnection, site: Networks | None = None) -> dict[str, Any]:
     """The connection test as JSON: timings and the first tile, or the reason it failed
-    in plain words (FR-CON-005)."""
+    in plain words (FR-CON-005); the service only on ``site``, when given."""
     try:
-        p = probe(saved.source, saved.test_point)
+        p = probe(saved.source, saved.test_point, site=site)
     except ConnectorError as e:
         return {"ok": False, "error": str(e)}
     return {
@@ -75,8 +76,10 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
     admin_only: Callable[[Request], None],
     is_admin: Callable[[Request], bool],
     actor: Callable[[Request], str],
+    site: Networks | None = None,
 ) -> None:
-    """Add the connection routes to ``app``."""
+    """Add the connection routes to ``app``; services reached only on ``site``, when
+    given (restricted mode)."""
 
     def kept(cid: str) -> Kept:
         if (k := store.get(cid)) is None:
@@ -110,7 +113,7 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
         cid, by = new_id(), actor(request)
         stored(lambda: store.add(seal(body, vault, cid), by, cid))
         log.record(by, "connection.add", subject={"connection_id": cid}, detail=_describe(body))
-        return {**public_view(kept(cid)), "test": check_result(body)}
+        return {**public_view(kept(cid)), "test": check_result(body, site)}
 
     @app.get("/connections/{cid}")
     def connection_get(cid: ConnectionId, request: Request) -> dict[str, Any]:
@@ -134,14 +137,15 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
         by = actor(request)
         stored_conn = k.body["source"]["connection"]
-        before = Connection.model_validate({"url": stored_conn["url"]})
+        signed = stored_conn.get("signed_origins", ())
+        before = Connection.model_validate({"url": stored_conn["url"], "signed_origins": signed})
         other = not same_service(new.source.connection, before)
         stored(lambda: store.change(cid, seal(new, vault, cid), by, reset_terms=other))
         log.record(by, "connection.change", subject={"connection_id": cid},
                    detail=_describe(new) | {"terms_reset": other})  # fmt: skip
         # Tested again only when the service or layer changed (not for a new name).
         tested = old is None or new.source != old.source
-        return {**public_view(kept(cid)), "test": check_result(new) if tested else None}
+        return {**public_view(kept(cid)), "test": check_result(new, site) if tested else None}
 
     @app.delete("/connections/{cid}", status_code=status.HTTP_204_NO_CONTENT)
     def connection_remove(cid: ConnectionId, request: Request) -> None:
@@ -165,7 +169,7 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
     def connection_test(cid: ConnectionId, request: Request) -> dict[str, Any]:
         admin_only(request)
         saved = opened(kept(cid))
-        result = check_result(saved)
+        result = check_result(saved, site)
         log.record(actor(request), "connection.test", "ok" if result["ok"] else "failed",
                    subject={"connection_id": cid})  # fmt: skip
         return result
@@ -176,7 +180,8 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
         admin_only(request)
         saved = opened(kept(cid))
         try:
-            with ServiceClient(saved.source.connection, retries=0) as client:
+            conn = saved.source.connection
+            with ServiceClient(conn, retries=0, transport=transport(conn, site)) as client:
                 return describe_service(client, saved.source.layer)
         except ConnectorError as e:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(e)) from e

@@ -30,6 +30,7 @@ from pydantic import AnyHttpUrl, Field, SecretStr
 
 from georeg.connectors.http import (
     SECRET_FIELDS,
+    ApiKeyGrantAuth,
     BasicAuth,
     ClientCredentialsAuth,
     Connection,
@@ -148,11 +149,16 @@ def merge_hidden(new: SavedConnection, old: SavedConnection) -> SavedConnection:
             auth = auth.model_copy(update={"password": before.auth.password})
         case TokenAuth(), TokenAuth() if auth.token.get_secret_value() == HIDDEN:
             auth = auth.model_copy(update={"token": before.auth.token})
-        case ClientCredentialsAuth(), ClientCredentialsAuth() if (
-            auth.client_secret.get_secret_value() == HIDDEN
-            and (auth.token_url, auth.client_id) == (before.auth.token_url, before.auth.client_id)
-        ):
-            auth = auth.model_copy(update={"client_secret": before.auth.client_secret})
+        case (ClientCredentialsAuth() | ApiKeyGrantAuth() as grant,
+              ClientCredentialsAuth() | ApiKeyGrantAuth() as was) if (
+            type(grant) is type(was)
+            and (grant.token_url, grant.client_id) == (was.token_url, was.client_id)
+        ):  # fmt: skip
+            kept = auth_secrets(was)
+            hidden = {
+                k: kept[k] for k, v in auth_secrets(grant).items() if v.get_secret_value() == HIDDEN
+            }
+            auth = grant.model_copy(update=hidden)
         case _:
             pass
     if _hidden_in(auth_secrets(auth).values()):
@@ -171,9 +177,14 @@ def has_hidden(conn: Connection) -> bool:
 
 
 def same_service(a: Connection, b: Connection) -> bool:
-    """Whether two connections reach the same service (scheme, host and port): the rule
-    for keeping stored secrets and the terms acknowledgement across a change."""
-    return origin(str(a.url)) == origin(str(b.url))
+    """Whether two connections reach the same service (scheme, host and port, and the
+    same other origins signed in to): the rule for keeping stored secrets and the terms
+    acknowledgement across a change."""
+
+    def where(c: Connection) -> tuple[object, frozenset[object]]:
+        return origin(str(c.url)), frozenset(origin(str(u)) for u in c.signed_origins)
+
+    return where(a) == where(b)
 
 
 def public_view(kept: Kept) -> dict[str, Any]:

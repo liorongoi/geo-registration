@@ -46,6 +46,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 import georeg
 from georeg.audit import AuditLog, Outcome
+from georeg.connectors.inside import address_of
 from georeg.coordinator.auth import User
 from georeg.coordinator.mcp_jobs import (
     READ_ONLY,
@@ -136,6 +137,8 @@ class RpcUsed(BaseModel):
     exported_at: str | None = None
     provisional: bool = False
     grade: str | None = None
+    #: The image's licence tag (provider, licence, order_id), when one is recorded.
+    licence: dict[str, str | None] | None = None
     #: The area the corrected RPC is valid for (its name and GeoJSON), None for the whole
     #: image.
     area: str | None = None
@@ -227,10 +230,10 @@ def _refined_from(job: str, unit_name: str, mission: Mission, s: Sources) -> tup
         size = (src.height, src.width)
     model = read_rpc_file(resolve(rpb))
     offset = (float(crop.get("row0", 0)), float(crop.get("col0", 0)))
-    area = unit.area
+    area, job_of = unit.area, qa.get("job") or {}
     return Camera(model, size, offset), RpcUsed(
         kind="refined", job=job, unit=unit_name,
-        exported_at=(qa.get("job") or {}).get("exported_at"),
+        exported_at=job_of.get("exported_at"), licence=job_of.get("licence"),
         provisional=qa.get("provisional") is True, grade=grade,
         area=None if area is None else area.name,
         area_geometry=None if area is None else area.geometry,
@@ -449,17 +452,6 @@ def build_server(s: Sources, log: AuditLog, jobs: JobSources | None = None) -> M
     if jobs is not None:
         add_job_tools(server, jobs)
     return server
-
-
-def address_of(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    """The IP address ``text`` names (an IPv4-mapped IPv6 one as IPv4), else None."""
-    try:
-        address = ipaddress.ip_address(text.strip().strip("[]"))
-    except ValueError:
-        return None
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-        return address.ipv4_mapped
-    return address
 
 
 class _Gate:
