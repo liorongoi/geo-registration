@@ -1,6 +1,6 @@
 # 10. Tile batches any worker runs, and an image's tasks kept to one machine
 
-Date: 2026-12-15 · Status: proposed
+Date: 2026-12-15 · Status: accepted
 
 ## Context
 
@@ -46,3 +46,5 @@ worker.
   that are not split carry no new field.
 - The orchestrator contract tests hold the rule for memory, PostgreSQL and the gRPC
   service; `jobs.claim_complete_machines` times the claims of 8 machines.
+
+Settled (Lior, 15 Dec, "keep all"): a tile batch running 3 times its stage's median is run again on another machine.

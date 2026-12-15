@@ -1,6 +1,6 @@
 # 17. Metrics, logs and dashboards, all on the site
 
-Date: 2026-12-15 · Status: proposed
+Date: 2026-12-15 · Status: accepted
 
 ## Context
 
@@ -66,7 +66,9 @@ cluster's own monitoring scrapes the metrics (SRS NFR-REL-002, NFR-EFF-009, NFR-
   fetched in this environment); its queries are checked against the metrics georeg
   exports.
 
-## Open questions for Lior
+## Questions for Lior, settled
 
 - The alert thresholds (a machine silent 10 minutes, a job queued an hour, 20 GB of disk)
   are first guesses.
+
+Settled (Lior, 15 Dec, "keep all"): the alert thresholds stay as they are (no metrics 5 minutes, a machine silent 10 minutes, a job queued an hour, under 20 GB free).

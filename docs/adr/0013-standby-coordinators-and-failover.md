@@ -1,6 +1,6 @@
 # 13. Standby coordinators, and failover of the coordinator and its database
 
-Date: 2026-12-15 · Status: proposed
+Date: 2026-12-15 · Status: accepted
 
 ## Context
 

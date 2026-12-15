@@ -1,6 +1,6 @@
 # 19. The air-gapped bundle
 
-Date: 2026-12-15 · Status: proposed
+Date: 2026-12-15 · Status: accepted
 
 ## Context
 
@@ -66,11 +66,7 @@ images.
 - oc-mirror has not run here. Mirroring into OpenShift Local is a gate item for Lior's
   hardware.
 
-## Open questions for Lior
-
-- Where CI should push georeg's images for the bundle to take them from (the registry's
-  name, already open from ADR 0015). Until then, `--georeg-registry` names the site's
-  mirror registry.
+## Questions for Lior, settled
 
 Settled: sites run OpenShift 4.18 or later (Lior, 10 Dec, implementation plan), so the
 bundle is made with `--ocp 4.18` or the site's newer version, which names the catalogs.

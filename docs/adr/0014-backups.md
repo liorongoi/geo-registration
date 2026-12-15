@@ -1,6 +1,6 @@
 # 14. Backups: base backups and an archived WAL on the share
 
-Date: 2026-12-15 · Status: proposed
+Date: 2026-12-15 · Status: accepted
 
 ## Context
 
@@ -56,7 +56,7 @@ seals saved connections, the AD settings and the local administrator's password 
   PostgreSQL of its own. A job submitted after the base backup comes back from the archived
   WAL.
 
-## Open for Lior
+## Questions for Lior, settled
 
 - **The secret key with the backups?** Kept beside them (`--file`), a restore brings
   back working saved connections, but whoever can read the backup folder can then unseal
@@ -64,6 +64,8 @@ seals saved connections, the AD settings and the local administrator's password 
   by the site's own means and a restore needs both. The templates leave it out until you
   choose.
 - **The backup folder's place and the 14 days** are the plan's defaults (question 4).
+
+Settled (Lior, 15 Dec, "keep all"): the key stays apart from the backups, backed up by the site's own means; the backups go to the folder on the share and are kept 14 days.
 
 ## Consequences
 
