@@ -18,7 +18,9 @@
 
   CAFILE names the site's CA certificate when Windows does not trust it; with no ROOTS
   (the share is out of reach) the worker fetches its inputs into a cache of CACHEGB GB.
-  A worker moving from DSN to COORDINATOR gives DSN=none (and back, COORDINATOR=none).
+  "none" clears a choice the last install made: a worker moving from DSN to COORDINATOR
+  gives DSN=none (and back, COORDINATOR=none), one that now sees the share CACHEGB=none,
+  and CAFILE=none goes back to Windows' own trust store.
 
   or against the coordinator's database, with the coordinator's secrets\db.txt copied to
   a folder only administrators can read:
@@ -97,7 +99,7 @@
 
     <Launch Condition="ROLE = &quot;coordinator&quot; OR ROLE = &quot;worker&quot;"
             Message="ROLE must be coordinator or worker." />
-    <Launch Condition="Installed OR ROLE = &quot;coordinator&quot; OR DSN OR COORDINATOR"
+    <Launch Condition="Installed OR ROLE = &quot;coordinator&quot; OR (DSN AND DSN ~&lt;&gt; &quot;none&quot;) OR (COORDINATOR AND COORDINATOR ~&lt;&gt; &quot;none&quot;)"
             Message="A worker needs COORDINATOR (https:// through the site's NGINX) or DSN (the coordinator's database, user@host:port/database)." />
     <Launch Condition="Installed OR SERVICEPASSWORD OR SERVICEACCOUNT ~&lt;&lt; &quot;NT AUTHORITY\&quot; OR SERVICEACCOUNT ~= &quot;LocalSystem&quot;"
             Message="SERVICEACCOUNT needs SERVICEPASSWORD (an upgrade too: the services are registered again)." />

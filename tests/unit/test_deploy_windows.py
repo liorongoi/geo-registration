@@ -211,17 +211,33 @@ def test_a_worker_reaches_the_coordinator_through_the_sites_nginx(layout: Layout
     # Run again with nothing given: the token and the CA copied before are kept.
     (xml,) = _setup(layout, options, Recorder(), lambda _: None)
     assert "--ca-file" in _arguments(xml)
+    # CAFILE=none: back to Windows' own trust store.
+    (xml,) = _setup(layout, replace(options, ca_source="none"), Recorder(), lambda _: None)
+    assert "--ca-file" not in _arguments(xml)
+    assert not layout.ca_file.exists()
+
+
+def test_a_file_that_is_not_a_pem_certificate_is_refused_as_the_ca(layout: Layout) -> None:
+    layout.worker_token.parent.mkdir(parents=True)
+    layout.worker_token.write_text("tok\n")
+    wrong = layout.data.parent / "ca.cer"
+    wrong.write_bytes(b"0\x82\x03\x08")  # DER
+    options = Options(role="worker", account=ACCOUNT, roots=("work=C:\\w",), ca_source=wrong,
+                      coordinators=("https://georeg.example.test",))  # fmt: skip
+    with pytest.raises(ValueError, match="no PEM certificate"):
+        _setup(layout, options, Recorder(), lambda _: None)
+    assert not layout.ca_file.exists()
 
 
 def test_a_worker_without_the_share_keeps_a_cache(layout: Layout) -> None:
     layout.worker_token.parent.mkdir(parents=True)
     layout.worker_token.write_text("tok\n")
-    options = Options(role="worker", account=ACCOUNT, cache_gb=50.0,
+    options = Options(role="worker", account=ACCOUNT, cache_gb=2**-10,
                       coordinators=("https://georeg.example.test",))  # fmt: skip
     run = Recorder()
     (xml,) = _setup(layout, options, run, lambda _: None)
     args = _arguments(xml).replace('"', "")
-    assert f"--cache {layout.cache} --cache-gb 50" in args
+    assert f"--cache {layout.cache} --cache-gb 0.0009765625" in args  # every digit kept
     assert "--ca-file" not in args
     assert "--root" not in args
     assert layout.cache.is_dir()
@@ -233,7 +249,7 @@ def test_the_cli_passes_a_remote_workers_choices(monkeypatch: pytest.MonkeyPatch
     args = build_parser().parse_args(
         ["setup-windows", "--home", "h", "--data", "d", "--role", "worker", "--dsn", "none ",
          "--coordinators", "https://a.example.test;https://b.example.test;",
-         "--token-source", "t.txt ", "--ca-source", " ", "--cache-gb", "20 "]
+         "--token-source", "t.txt ", "--ca-source", "None ", "--cache-gb", "20 "]
     )  # fmt: skip
     seen: list[Options] = []
 
@@ -245,7 +261,7 @@ def test_the_cli_passes_a_remote_workers_choices(monkeypatch: pytest.MonkeyPatch
     assert args.fn(args) == 0
     (options,) = seen
     assert options.coordinators == ("https://a.example.test", "https://b.example.test")
-    assert (options.dsn, options.token_source, options.ca_source) == ("", Path("t.txt"), None)
+    assert (options.dsn, options.token_source, options.ca_source) == ("", Path("t.txt"), "none")
     assert options.cache_gb == 20.0
 
 
@@ -264,7 +280,7 @@ def test_the_cli_passes_a_remote_workers_choices(monkeypatch: pytest.MonkeyPatch
         ({"role": "worker", "coordinators": ("https://g.example.test",)}, "needs it"),
         (
             {"role": "worker", "coordinators": ("https://g.example.test",), "cache_gb": 0.0},
-            "above 0",
+            "1 MB at least",
         ),
         ({"role": "worker", "dsn": "u@h:1/d", "cache_gb": 10.0}, "CACHEGB is for"),
         ({"roots": ("work",)}, "name=folder"),

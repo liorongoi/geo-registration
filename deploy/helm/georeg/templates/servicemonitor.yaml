@@ -1,4 +1,4 @@
-{{- if and .Values.metrics.enabled .Values.metrics.serviceMonitor (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/ServiceMonitor") }}
+{{- if include "georeg.serviceMonitor" . }}
 {{- /* The coordinators' metrics for the Prometheus operator: OpenShift's user-workload
      monitoring scrapes them (ADR 0017). */}}
 apiVersion: monitoring.coreos.com/v1

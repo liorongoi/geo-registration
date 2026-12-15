@@ -1238,7 +1238,8 @@ def _setup_windows_parser(sub: Any) -> None:
         help="worker with --coordinators: where its worker token was copied",
     )
     sp.add_argument("--ca-source", default="",
-                    help="worker with --coordinators: the site's CA certificate")  # fmt: skip
+                    help="worker with --coordinators: the site's CA certificate (none: "
+                         "forget the one given before)")  # fmt: skip
     sp.add_argument(
         "--cache-gb",
         default="",
@@ -1250,17 +1251,16 @@ def _setup_windows_parser(sub: Any) -> None:
 def cmd_setup_windows(args: argparse.Namespace) -> int:
     from georeg.deploy.windows import (  # noqa: PLC0415
         DEFAULT_ACCOUNT,
+        FORGET,
         Layout,
         Options,
         listed,
+        one,
         setup,
     )
 
     def path(text: str) -> Path | None:
         return Path(text.strip()) if text.strip() else None
-
-    def one(text: str) -> str:  # "none" clears the last install's choice, as listed() does
-        return "" if text.strip().lower() == "none" else text.strip()
 
     options = Options(role=args.role, account=args.account.strip() or DEFAULT_ACCOUNT,
                       port=args.port, pg_port=args.pg_port, roots=listed(args.roots),
@@ -1269,7 +1269,9 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
                       ad_config=path(args.ad_config), public_hosts=listed(args.public_hosts),
                       proxies=listed(args.trusted_proxies),
                       coordinators=listed(args.coordinators),
-                      token_source=path(args.token_source), ca_source=path(args.ca_source),
+                      token_source=path(args.token_source),
+                      ca_source=FORGET if args.ca_source.strip().lower() == FORGET
+                      else path(args.ca_source),
                       cache_gb=float(gb) if (gb := one(args.cache_gb)) else None)  # fmt: skip
     for written in setup(Layout(args.home, args.data), options):
         print(f"wrote {written}")

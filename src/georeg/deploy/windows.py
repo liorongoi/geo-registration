@@ -39,7 +39,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from html import escape  # XML-safe: & < > " ' (writing only; nothing is parsed)
 from pathlib import Path, PureWindowsPath
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from georeg.connectors.vault import load_or_create_key
 from georeg.jobs.postgres import connect_from_dsn, read_password
@@ -57,6 +57,9 @@ DB_NAME: Final = "postgres"
 PG_HOST: Final = "127.0.0.1"
 DEFAULT_PG_PORT: Final = 55433
 DEFAULT_ACCOUNT: Final = r"NT AUTHORITY\NetworkService"
+#: What a PEM certificate file holds.
+_PEM_CERT: Final = b"-----BEGIN CERTIFICATE-----"
+
 #: The Windows firewall rule that lets the named NGINX servers reach the coordinator.
 FIREWALL_RULE: Final = "georeg coordinator (from the site's NGINX)"
 #: A host name users reach the site by.
@@ -178,7 +181,8 @@ class Options:
     #: Remote worker only: where the token file and the site's CA were copied (an
     #: admin-only place); copied into the closed secrets folder. None: already there.
     token_source: Path | None = None
-    ca_source: Path | None = None
+    #: FORGET (CAFILE=none): drop the CA copied before, for the machine's trust store.
+    ca_source: Path | Literal["none"] | None = None
     cache_gb: float | None = None
 
     def __post_init__(self) -> None:
@@ -207,15 +211,15 @@ class Options:
 
     def _check_worker(self) -> None:
         """A worker's way to the queue: the coordinator's database or its address."""
-        if self.role == "worker":
-            if bool(self.dsn) == bool(self.coordinators):
-                raise ValueError("a worker needs COORDINATOR (through the site's NGINX) or "
-                                 "DSN (the coordinator's database), one of them")  # fmt: skip
-            if self.dsn:
-                connect_from_dsn(self.dsn)  # checks its form; connects to nothing
-        elif self.coordinators:
-            raise ValueError("COORDINATOR is for a worker")
-        if self.coordinators:
+        if self.role != "worker":
+            if self.coordinators:
+                raise ValueError("COORDINATOR is for a worker")
+        elif bool(self.dsn) == bool(self.coordinators):
+            raise ValueError("a worker needs COORDINATOR (through the site's NGINX) or "
+                             "DSN (the coordinator's database), one of them")  # fmt: skip
+        elif self.dsn:
+            connect_from_dsn(self.dsn)  # checks its form; connects to nothing
+        else:
             from georeg.jobs.remote import coordinator_target  # noqa: PLC0415 (gRPC)
 
             for url in self.coordinators:
@@ -224,13 +228,23 @@ class Options:
             raise ValueError("CACHEGB is for a worker that reaches a COORDINATOR and sees no "
                              "share (no ROOTS), and such a worker needs it")  # fmt: skip
         if self.cache_gb is not None and not 2**-10 <= self.cache_gb < 1e6:
-            raise ValueError(f"CACHEGB is a size in GB above 0, got {self.cache_gb}")
+            raise ValueError(f"CACHEGB is a size in GB, 1 MB at least, got {self.cache_gb}")
+
+
+#: The installer's word for "clear the choice the last install made".
+FORGET: Final = "none"
+
+
+def one(text: str) -> str:
+    """One installer value, "" for ``none`` (see :func:`listed`)."""
+    value = text.strip()
+    return "" if value.lower() == FORGET else value
 
 
 def listed(text: str) -> tuple[str, ...]:
     """The installer's ``;``-separated items; ``none`` clears a choice the last install
     made (the MSI keeps a property's last value when it is given none)."""
-    if text.strip(" ;").lower() == "none":
+    if text.strip(" ;").lower() == FORGET:
         return ()
     return tuple(r.strip() for r in text.split(";") if r.strip())
 
@@ -292,10 +306,10 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
         argv += [*sign_in, "--dsn", dsn, "--password-file", str(layout.password_file)]
         _firewall(options, run)
         service, depends = COORDINATOR, POSTGRES
-    elif options.coordinators:
-        argv, service, depends = _remote_worker(layout, options, account, run), WORKER, None
     else:
-        argv, service, depends = _database_worker(layout, options), WORKER, None
+        argv = (_remote_worker(layout, options, account, run) if options.coordinators
+                else _database_worker(layout, options))  # fmt: skip
+        service, depends = WORKER, None
     for r in options.roots:
         argv += ["--root", r]
     layout.services.mkdir(exist_ok=True)  # the MSI's, with its WinSW copies
@@ -322,16 +336,23 @@ def _remote_worker(layout: Layout, options: Options, account: str, run: Run) -> 
     closed secrets folder and checked, and with no share, a cache of its own."""
     from georeg.jobs.remote import read_token  # noqa: PLC0415 (gRPC)
 
-    if options.token_source:  # written again as plain UTF-8, whatever Notepad saved
+    if options.token_source:  # checked, and written again as plain UTF-8
         token = read_token(options.token_source)
         atomic_write(layout.worker_token, lambda p: p.write_text(token + "\n", encoding="utf-8"))
-    if not layout.worker_token.exists():
+    elif layout.worker_token.exists():  # an earlier install's
+        read_token(layout.worker_token)
+    else:
         raise ValueError("give the worker token an administrator issued for this machine "
                          "(WORKERTOKENFILE)")  # fmt: skip
-    read_token(layout.worker_token)
-    if options.ca_source:
-        given = options.ca_source
-        atomic_write(layout.ca_file, lambda p: shutil.copyfile(given, p))
+    if options.ca_source == FORGET:
+        layout.ca_file.unlink(missing_ok=True)
+    elif options.ca_source:
+        pem = options.ca_source.read_bytes()
+        if _PEM_CERT not in pem:
+            raise ValueError(f"{options.ca_source} holds no PEM certificate "
+                             f"({_PEM_CERT.decode()}): give the site's CA as a PEM file "
+                             "(CAFILE)")  # fmt: skip
+        atomic_write(layout.ca_file, lambda p: p.write_bytes(pem))
     argv = ["worker"]
     for url in options.coordinators:
         argv += ["--coordinator", url]
@@ -341,7 +362,7 @@ def _remote_worker(layout: Layout, options: Options, account: str, run: Run) -> 
     if options.cache_gb is not None:
         layout.cache.mkdir(exist_ok=True)
         _restrict(layout.cache, account, run, write=True)
-        argv += ["--cache", str(layout.cache), "--cache-gb", f"{options.cache_gb:g}"]
+        argv += ["--cache", str(layout.cache), "--cache-gb", str(options.cache_gb)]
     return argv
 
 

@@ -28,12 +28,18 @@ RESTRICTED_VOLUMES = {"configMap", "downwardAPI", "emptyDir", "ephemeral",
                       "persistentVolumeClaim", "projected", "secret"}  # fmt: skip
 
 
-def _render(values: str, *sets: str) -> subprocess.CompletedProcess[str]:
+#: The cluster's APIs beyond Kubernetes' own: the Prometheus operator's and KEDA's.
+APIS = ("monitoring.coreos.com/v1/ServiceMonitor", "keda.sh/v1alpha1/ScaledObject")
+
+
+def _render(
+    values: str, *sets: str, apis: tuple[str, ...] = APIS
+) -> subprocess.CompletedProcess[str]:
     assert HELM is not None
     command = [HELM, "template", "georeg", str(CHART), "-n", "georeg", "--kube-version", "1.30.0",
-               "--api-versions", "monitoring.coreos.com/v1/ServiceMonitor",
-               "--api-versions", "keda.sh/v1alpha1/ScaledObject",
                "-f", str(CHART / "ci" / values)]  # fmt: skip
+    for api in apis:
+        command += ["--api-versions", api]
     for s in sets:  # a --set, or other arguments as given ("-f", "file")
         command += ["--set", s] if "=" in s else [s]
     return subprocess.run(command, capture_output=True, text=True, check=False)  # noqa: S603
@@ -187,6 +193,7 @@ def test_an_openshift_site_without_nginx_uses_routes_and_the_coordinators_own_tl
         ("route-values.yaml", ["metrics.allow=null"], "metrics.allow is required"),
         ("route-values.yaml", ["metrics.allow={}"], 'metrics.allow: "" is not an address'),
         ("route-values.yaml", ["metrics.enabled=false"], "autoscaling needs metrics.enabled"),
+        ("route-values.yaml", ["metrics.serviceMonitor=false"], "metrics.serviceMonitor"),
         ("route-values.yaml", ["autoscaling.cpu.minReplicas=7"], "minReplicas <= maxReplicas"),
         ("route-values.yaml", ["autoscaling.cpu.maxReplicas=0"], "maxReplicas >= 1"),
         ("route-values.yaml", ["autoscaling.cpu.tasksPerPod=0"], "tasksPerPod must be 1"),
@@ -234,7 +241,8 @@ def test_a_sites_own_annotations_win_and_a_proxy_on_another_port_is_reached() ->
 
 def test_keda_scales_each_pool_on_its_own_queue_down_to_no_pods() -> None:
     docs = render("route-values.yaml", "workers.gpu.enabled=true")
-    for pool, most, per_pod in (("cpu", 6, "4"), ("gpu", 4, "2")):
+    for pool, most, per_pod, counted in (("cpu", 6, "4", "cpu"),
+                                         ("gpu", 4, "2", "gpu|gpu-preferred")):  # fmt: skip
         scaled = kind(docs, "ScaledObject", f"georeg-worker-{pool}")["spec"]
         assert scaled["scaleTargetRef"] == {"apiVersion": "apps/v1", "kind": "StatefulSet",
                                             "name": f"georeg-worker-{pool}"}  # fmt: skip
@@ -242,10 +250,10 @@ def test_keda_scales_each_pool_on_its_own_queue_down_to_no_pods() -> None:
         (trigger,) = scaled["triggers"]
         meta = trigger["metadata"]
         assert meta["namespace"] == "georeg"  # Thanos' tenancy port needs it
-        # Each coordinator reports the same counts: the highest of each state, summed.
+        # Each coordinator reports the same counts: the highest of each series, summed.
         assert meta["query"] == (
-            f'sum(max by (state) (georeg_tasks{{namespace="georeg",job="georeg-coordinator",'
-            f'resource="{pool}"}}))'
+            f'sum(max by (state, resource) (georeg_tasks{{namespace="georeg",'
+            f'job="georeg-coordinator",resource=~"{counted}"}}))'
         )
         assert (meta["threshold"], meta["activationThreshold"]) == (per_pod, "0")
         assert meta["authModes"] == "bearer"
@@ -262,15 +270,23 @@ def test_keda_scales_each_pool_on_its_own_queue_down_to_no_pods() -> None:
         "automountServiceAccountToken"] is False  # fmt: skip
 
 
+def test_without_gpu_workers_the_cpu_pool_scales_for_gpu_preferred_tasks() -> None:
+    (trigger,) = kind(render("route-values.yaml"), "ScaledObject", "georeg-worker-cpu")[
+        "spec"]["triggers"]  # fmt: skip
+    assert 'resource=~"cpu|gpu-preferred"' in trigger["metadata"]["query"]
+
+
 def test_keda_can_read_a_prometheus_of_the_sites_own() -> None:
     docs = render("route-values.yaml", "autoscaling.prometheus.authentication=none")
     (trigger,) = kind(docs, "ScaledObject", "georeg-worker-cpu")["spec"]["triggers"]
     assert "authModes" not in trigger["metadata"]
     assert "authenticationRef" not in trigger
     assert not [d for d in docs if d["kind"] in {"TriggerAuthentication", "ServiceAccount"}]
-    docs = render("route-values.yaml", "autoscaling.prometheus.authentication=site-thanos")
+    docs = render("route-values.yaml", "autoscaling.prometheus.authentication=site-thanos",
+                  "autoscaling.prometheus.authModes=basic")  # fmt: skip
     (trigger,) = kind(docs, "ScaledObject", "georeg-worker-cpu")["spec"]["triggers"]
     assert trigger["authenticationRef"] == {"name": "site-thanos"}
+    assert trigger["metadata"]["authModes"] == "basic"
     assert not [d for d in docs if d["kind"] == "TriggerAuthentication"]
 
 
@@ -281,9 +297,6 @@ def test_without_keda_the_workers_keep_their_replicas() -> None:
 
 
 def test_scaling_where_the_cluster_has_no_keda_is_refused() -> None:
-    assert HELM is not None
-    command = [HELM, "template", "georeg", str(CHART), "-n", "georeg", "--kube-version", "1.30.0",
-               "-f", str(CHART / "ci" / "route-values.yaml")]  # fmt: skip
-    done = subprocess.run(command, capture_output=True, text=True, check=False)  # noqa: S603
+    done = _render("route-values.yaml", apis=APIS[:1])
     assert done.returncode != 0
     assert "autoscaling needs KEDA" in done.stderr

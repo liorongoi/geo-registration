@@ -23,10 +23,12 @@ random names, so a pod could no longer hold a token of its own.
 
 - **KEDA scales each worker pool on its own queue.** With `autoscaling.enabled`, the chart
   makes one `ScaledObject` for each worker StatefulSet.
-  - The trigger is Prometheus: `sum(max by (state) (georeg_tasks{namespace, job,
-    resource}))`, the ready and leased tasks of running jobs for that pool's resource.
-    Every coordinator reports the same counts from the one database, so the query takes
-    the highest report of each state and then adds the states.
+  - The trigger is Prometheus: `sum(max by (state, resource) (georeg_tasks{namespace,
+    job, resource=~...}))`, the ready and leased tasks of running jobs that the pool will
+    run. The GPU pool counts `gpu` and `gpu-preferred`. The CPU pool counts `cpu`, and
+    `gpu-preferred` too when the chart has no GPU pool, since those tasks then go to CPU
+    workers. Every coordinator reports the same counts from the one database, so the
+    query takes the highest report of each series and then adds them.
   - `tasksPerPod` tasks go to each pod. Pools go down to `minReplicas` (0 by default)
     `cooldownSeconds` after their queue is empty, and come back on the first task
     (activation above 0).
@@ -39,17 +41,25 @@ random names, so a pod could no longer hold a token of its own.
   - a Role that may read pods and pod metrics in this namespace only;
   - the `TriggerAuthentication` with the bearer token and CA.
 
-  `none` or the name of a site's own `TriggerAuthentication` replaces them.
-- **The chart refuses scaling it cannot do.** Autoscaling without the metrics, or on a
-  cluster without KEDA's API, fails at install with a message that names what is missing.
-  It is not left silently at one pod.
+  `none`, or the name of a site's own `TriggerAuthentication` with its `authModes`
+  (bearer, basic or tls), replaces them.
+- **The chart refuses scaling it cannot do.** Autoscaling fails at install, with a
+  message that names what is missing, in these cases:
+  - the metrics are off;
+  - there is no ServiceMonitor, or the cluster lacks the Prometheus operator's API, which
+    gives the query its `job` label;
+  - the cluster lacks KEDA's API.
+
+  The pools are not left at zero with nobody told.
 - **Tokens for every pod scaling can reach.** NOTES lists the pod names up to
   `maxReplicas`, since a pod without a token cannot join (ADR 0016).
 - **Windows workers through NGINX.** The MSI's worker role takes `COORDINATOR` (the
   site's `https://` address, several separated by `;` for standbys), `WORKERTOKENFILE`
   (the token an administrator issued for the machine), and optionally `CAFILE`.
-  - Set-up copies the token, rewritten as plain UTF-8 whatever Notepad or PowerShell
-    saved, and the CA into the closed secrets folder, then checks them. The service runs
+  - Set-up copies the token and the CA into the closed secrets folder. The token is
+    rewritten as plain UTF-8 whatever Notepad or PowerShell saved, and the CA must be PEM.
+    `none` clears a choice the last install made (`CAFILE=none` goes back to Windows'
+    trust store). The service runs
     `georeg worker --coordinator ... --token-file ...` with no database login.
   - Without `ROOTS`, the worker keeps a cache of `CACHEGB` GB in the data folder
     (ADR 0011).
@@ -63,6 +73,9 @@ random names, so a pod could no longer hold a token of its own.
 - Scaling down removes the highest-numbered pod. A pod in the middle of a tile batch hands
   its lease back when stopped (the pod has 120 s to stop), and another worker runs the
   task again. This costs at most one batch's time, never a result.
+- Turning scaling on for pools that are already running drops each StatefulSet's
+  `replicas`, which Kubernetes then resets to 1 until KEDA acts (one polling interval).
+  The pods stopped hand their tasks back, as above.
 - A pool at zero waits up to one polling interval (30 s) plus a pod's start for its first
   task.
 - The query, the tenancy port and the Role follow Red Hat's documentation but have not
@@ -78,5 +91,13 @@ random names, so a pod could no longer hold a token of its own.
   Kueue (built here); (b) worker Deployments under Kueue's GPU quota with one token per
   pool, which needs a coordinator change; (c) one Kueue Job per georeg job, which needs a
   new orchestrator.
+- Where `gpu-preferred` tasks count. The chart decides from whether it has a GPU pool,
+  but the scheduler decides at run time: such a task goes to a CPU worker while no GPU
+  worker is on line. Two cases go wrong. If the GPU pool's pods cannot be placed (no free
+  GPU node), those tasks wait, while the CPU pool stays at zero. If the GPU workers are
+  outside the cluster (Windows), the CPU pool scales up for nothing. The deeper fix is
+  for the coordinator to report each pool's demand by the scheduler's own rule. Should a
+  `gpu-preferred` task with no GPU worker on line count toward both pools, or only the
+  CPU pool?
 - `tasksPerPod` (2 for GPU, 4 for CPU), `maxReplicas` 4 and the 10-minute cooldown are
   defaults, to be measured on the site's machines.
