@@ -9,7 +9,7 @@ are never logged.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -191,29 +191,48 @@ class StacClient:
 
     def search(self, query: SearchQuery, *, max_items: int | None = None) -> Iterator[StacItem]:
         """Yield items page by page, following ``next`` links."""
-        url = urljoin(self.root_url, "search")
-        method, body = "POST", query.body()
-        yielded = 0
-        seen_pages: set[str] = set()
-        while True:
-            resp = self._request(method, url, body if method == "POST" else None)
+
+        def send(method: str, url: str, body: dict[str, Any] | None) -> Any:
+            resp = self._request(method, url, body)
             if resp.status_code >= 400:
                 # Do not echo response bodies: they can reflect credentials or tokens.
                 raise StacError(f"STAC search failed: HTTP {resp.status_code} from {url}")
-            page = resp.json()
-            for feature in page.get("features", []):
-                yield StacItem.from_json(feature, base_url=self.root_url)
-                yielded += 1
-                if max_items is not None and yielded >= max_items:
-                    return
-            nxt = next((ln for ln in page.get("links", []) if ln.get("rel") == "next"), None)
-            if nxt is None:
+            return resp.json()
+
+        return search_pages(send, self.root_url, query.body(), max_items=max_items)
+
+
+def search_pages(
+    send: Callable[[str, str, dict[str, Any] | None], Any],
+    root_url: str,
+    body: dict[str, Any],
+    *,
+    max_items: int | None = None,
+) -> Iterator[StacItem]:
+    """The items of a STAC API search, page by page: ``POST {root_url}search`` with
+    ``body``, then each ``next`` link. ``send(method, url, body)`` makes a request and
+    returns its parsed JSON page (``body`` is None for a GET)."""
+    url = urljoin(root_url, "search")
+    method = "POST"
+    yielded = 0
+    seen_pages: set[str] = set()
+    while True:
+        page = send(method, url, body if method == "POST" else None)
+        if not isinstance(page, dict):
+            raise StacError("STAC search answered something that is not a page of items")
+        for feature in page.get("features", []):
+            yield StacItem.from_json(feature, base_url=root_url)
+            yielded += 1
+            if max_items is not None and yielded >= max_items:
                 return
-            url = urljoin(url, nxt["href"])
-            key = f"{url}|{nxt.get('body')}"
-            if key in seen_pages:
-                raise StacError("STAC paging loop detected")
-            seen_pages.add(key)
-            method = str(nxt.get("method", "GET")).upper()
-            if method == "POST":
-                body = {**body, **nxt["body"]} if nxt.get("merge") else nxt.get("body", body)
+        nxt = next((ln for ln in page.get("links", []) if ln.get("rel") == "next"), None)
+        if nxt is None:
+            return
+        url = urljoin(url, nxt["href"])
+        key = f"{url}|{nxt.get('body')}"
+        if key in seen_pages:
+            raise StacError("STAC paging loop detected")
+        seen_pages.add(key)
+        method = str(nxt.get("method", "GET")).upper()
+        if method == "POST":
+            body = {**body, **nxt["body"]} if nxt.get("merge") else nxt.get("body", body)

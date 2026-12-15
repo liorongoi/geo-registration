@@ -78,7 +78,7 @@ def _kinds(names: list[str]) -> dict[str, Kind]:
     return kinds
 
 
-def _inside(path: Path, base: Path) -> bool:
+def inside(path: Path, base: Path) -> bool:
     try:
         return path.resolve().is_relative_to(base)
     except (OSError, RuntimeError):  # RuntimeError: a link loop, on Python 3.12
@@ -92,7 +92,7 @@ def list_folder(roots: StorageRoots, root: str, rel: str = "") -> Listing:
     folder = roots.folder(root) if not rel else roots.resolve(f"{root}:{rel}")
     rel = split(f"{root}:{rel}")[1] if rel else ""
     base = roots.folder(root).resolve()
-    if not folder.is_dir() or not _inside(folder, base):
+    if not folder.is_dir() or not inside(folder, base):
         raise FileNotFoundError(f"no folder {root}:{rel}")
     # Every name is read and sorted before the cut (Lior, 14 Dec 2026), so a big folder
     # shows the same first entries each time; only those kept are looked at further (a
@@ -108,7 +108,7 @@ def list_folder(roots: StorageRoots, root: str, rel: str = "") -> Listing:
             stored = prefix + e.name
             if normalize(stored) != stored:  # a name a stored path cannot carry
                 continue  # (such as a\b on Linux, stored as a/b): not offered
-            if e.is_symlink() and not _inside(Path(e.path), base):
+            if e.is_symlink() and not inside(Path(e.path), base):
                 continue
             if e.is_dir():
                 dirs.append(e)

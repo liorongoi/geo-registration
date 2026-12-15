@@ -40,7 +40,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi import Path as PathParam
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import Field
+from pydantic import Field, TypeAdapter
 from rasterio.errors import RasterioError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
@@ -48,15 +48,27 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from georeg.aoi_library import Aoi, AoiLibrary, MemoryAoiLibrary
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
+from georeg.connectors.inside import Networks, networks
 from georeg.connectors.library import ConnectionStore, MemoryConnectionStore
 from georeg.connectors.vault import Vault
 from georeg.coordinator import chips, gcp_files, review
 from georeg.coordinator.auth import COOKIE, MAX_S, Sessions, Throttle, User
 from georeg.coordinator.browse import list_folder
-from georeg.coordinator.connections import mount_connections
+from georeg.coordinator.connections import mount_connections, user_view
+from georeg.coordinator.delivery import DeliveryService, DeliveryStore, MemoryDeliveryStore
+from georeg.coordinator.delivery_api import mount_delivery
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
+from georeg.coordinator.image_search import DownloadsFolder, mount_image_search
+from georeg.coordinator.mcp_jobs import JobSources, RefusedError
 from georeg.coordinator.mcp_server import PATH as MCP_PATH
 from georeg.coordinator.mcp_server import Sources, build_server, mount_mcp, mount_tokens
+from georeg.coordinator.references import (
+    Bounds,
+    Fetched,
+    OrthoRefusedError,
+    References,
+    images_bounds,
+)
 from georeg.coordinator.tokens import McpToken, MemoryTokenStore, Tokens, TokenStore
 from georeg.coordinator.watch_api import mount_watch
 from georeg.coordinator.web import mount_web
@@ -74,8 +86,10 @@ from georeg.jobs.mission import (
     IMAGE_NAME_PATTERN,
     MAX_DEM_TILES,
     NAME_PATTERN,
+    LicenceText,
     Mission,
     MissionModel,
+    Unit,
 )
 from georeg.jobs.model import (
     JOB_ACTIVE,
@@ -94,7 +108,7 @@ from georeg.jobs.orchestrator import JobStateError, Orchestrator, UnknownJobErro
 from georeg.jobs.storage import MAX_STORED, StorageError, StorageRoots, split
 from georeg.qa import pdf
 from georeg.settings import ChangedBy, MemorySettings, Settings, SettingsStore
-from georeg.transforms import HeightShare
+from georeg.transforms import HeightShare, TransformError
 from georeg.watch import MemoryWatchStore, WatchService, WatchStore
 
 #: Host names a request may carry (TrustedHostMiddleware compares them without the port).
@@ -513,6 +527,56 @@ class _AuditRefusals:
                 )  # fmt: skip
 
 
+@dataclass(frozen=True, slots=True)
+class Restricted:
+    """The restricted security mode (NFR-SEC-005): ``marking`` on every output and page,
+    every data read in the audit log, and map services only on the ``site`` networks (no
+    outbound connections)."""
+
+    marking: str
+    site: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        TypeAdapter(LicenceText).validate_python(self.marking)  # one line of text
+        self.networks()  # ValueError names a wrong network
+
+    def networks(self) -> Networks:
+        return networks(self.site)
+
+
+class _AuditReads:
+    """Restricted mode: records every request that reads data and succeeds (a full audit
+    trail of data access): who, the route, and the path and query it asked for. The web
+    app's own files and the sign-in routes are not data; MCP calls are each audited by
+    the MCP server. A plain ASGI layer, as :class:`_AuditRefusals`."""
+
+    def __init__(self, app: ASGIApp, log: AuditLog) -> None:
+        self.app, self.log = app, log
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] not in ("GET", "HEAD"):
+            await self.app(scope, receive, send)
+            return
+        code = 500
+
+        async def note(message: Message) -> None:
+            nonlocal code
+            if message["type"] == "http.response.start":
+                code = message["status"]
+            await send(message)
+
+        await self.app(scope, receive, note)
+        path = str(scope.get("path", ""))
+        if code >= 400 or path == "/" or path.startswith(_OPEN):  # not data
+            return
+        user = (scope.get("state") or {}).get("user")
+        query = bytes(scope.get("query_string", b"")).decode("latin-1")[:2000]
+        await run_in_threadpool(
+            self.log.record, ANYONE if user is None else user.name, "data.read",
+            subject={"route": _route(scope)}, detail={"path": path[:1000], "query": query},
+        )  # fmt: skip
+
+
 def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     orchestrator: Orchestrator,
     roots: StorageRoots | None = None,
@@ -528,6 +592,11 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     tokens: TokenStore | None = None,
     heights: HeightShare | None = None,
     mcp_allow: tuple[str, ...] = (),
+    deliveries: DeliveryStore | None = None,
+    mcc_allow: tuple[str, ...] = (),
+    reference_cache: str | None = None,
+    restricted: Restricted | None = None,
+    downloads: DownloadsFolder | None = None,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
@@ -539,7 +608,13 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     scanned by ``app.state.watch`` once it is started (:func:`serve` starts it);
     ``tokens``, agents' MCP tokens (None: in memory); ``heights``, the height share the
     MCP point transforms read the terrain from (None: heights only from the caller);
-    ``mcp_allow``, the networks agents may reach ``/mcp`` from (this machine always)."""
+    ``mcp_allow``, the networks agents may reach ``/mcp`` from (this machine always);
+    ``deliveries``, the MCP client mode's targets and transfers (None: in memory), sent by
+    ``app.state.delivery`` once it is started, to targets on the ``mcc_allow`` networks
+    only (none: client mode off); ``reference_cache``, the stored folder that orthophotos
+    fetched from saved connections go in (None: missions cannot name a connection);
+    ``restricted``, the restricted security mode (None: the standard mode); ``downloads``,
+    where held products found by image search are downloaded (None: search only)."""
     roots = roots or StorageRoots()
     store: SettingsStore = settings or MemorySettings()
     gcps: GcpLibrary = library or MemoryGcpLibrary()
@@ -553,6 +628,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(hosts))
     if access is not None and access.proxies:
         app.add_middleware(_FromProxies, proxies=access.proxies)
+    if restricted is not None:  # outside the sign-in, which names the user
+        app.add_middleware(_AuditReads, log=log)
     app.add_middleware(_AuditRefusals, log=log)  # outermost: it sees the others' refusals
 
     @app.exception_handler(UnknownJobError)
@@ -691,8 +768,63 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                    detail={"images": [i.name for i in job.images]})  # fmt: skip
         return {"job_id": job_id}
 
+    share = heights or HeightShare(None, roots, None)
+    links, vault = connections or (MemoryConnectionStore(), Vault.ephemeral())
+    site = None if restricted is None else restricted.networks()  # map services: only there
+    refs = References(links, vault, roots, reference_cache, site=site)
+
+    def with_heights(mission: Mission, bounds: Callable[[], Bounds]) -> Mission:
+        """``mission`` with DEM tiles and their geoid from the height share over its
+        images (``bounds``), when it names none (FR-DEM: the share is the site's
+        terrain)."""
+        if mission.dem:
+            return mission
+        if mission.geoid is not None:
+            raise MissionRefusedError("a geoid is named without DEM tiles: name both, or "
+                                      "neither to take them from the height share")  # fmt: skip
+        try:
+            tiles, geoid = share.mission_dem(bounds())
+        except TransformError as exc:
+            raise MissionRefusedError(str(exc)) from None
+        if len(tiles) > MAX_DEM_TILES:
+            raise MissionRefusedError(f"the height share has {len(tiles)} tiles over the "
+                                      f"images, more than a mission takes ({MAX_DEM_TILES}): "
+                                      "name the DEM tiles")  # fmt: skip
+        return mission.model_copy(update={"dem": tiles, "geoid": geoid})
+
+    def with_reference(
+        mission: Mission, bounds: Callable[[], Bounds]
+    ) -> tuple[Mission, Fetched | None]:
+        """``mission`` with its orthophoto fetched from the saved connection it names, if
+        it names one (FR-CON-001: at submission, on the coordinator; Lior, 14 Dec)."""
+        if (cid := mission.ortho_connection) is None:
+            return mission, None
+        if mission.ortho is not None:
+            raise MissionRefusedError("name an orthophoto file or a saved connection, not "
+                                      "both")  # fmt: skip
+        got = refs.fetch(cid, mission.images, bounds())
+        r = got.reference
+        log.record(mission.owner, "reference.fetch", subject={"connection": cid},
+                   detail={"path": got.stored, "cached": r.cached, "level": r.level,
+                           "pieces": r.pieces, "missing": r.missing,
+                           "kept": not got.once})  # fmt: skip
+        return mission.model_copy(update={"ortho": got.stored}), got
+
     def queue_mission(mission: Mission) -> str:
         """Check ``mission``'s files and limits, queue it and log it; returns its job id."""
+        mission = mission.model_copy(update={"marking": restricted and restricted.marking})
+        if not mission.dem or mission.ortho_connection:  # the images are read for them:
+            images = mission.model_copy(update={"dem": (), "geoid": None, "ortho": None,
+                                                "gcps": None})  # fmt: skip
+            if problems := missing_files(images, roots):  # a missing image, said so first
+                raise MissionRefusedError(problems[:50])
+
+        bounds = functools.cache(lambda: images_bounds(mission.images, roots))  # read once
+        try:
+            mission = with_heights(mission, bounds)
+            mission, fetched = with_reference(mission, bounds)
+        except (OrthoRefusedError, StorageError) as exc:
+            raise MissionRefusedError(str(exc)) from None
         if problems := missing_files(mission, roots):
             raise MissionRefusedError(problems[:50])
         try:
@@ -700,6 +832,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         except ValueError as exc:  # the model's rules (limits)
             raise MissionRefusedError(str(exc)) from exc
         job_id = orchestrator.submit(spec)
+        if fetched is not None:
+            refs.claim(fetched, job_id)
         log.record(mission.owner, "mission.submit", subject={"job_id": job_id},
                    detail={"images": [i.name for i in mission.images],
                            "adjustment": mission.adjustment,
@@ -797,6 +931,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         mine(request, job_id)
         orchestrator.delete(job_id)
         log.record(actor(request), "job.delete", subject={"job_id": job_id})
+        # An orthophoto its connection's terms let no one keep goes with its job.
+        refs.sweep(lambda j: ended(j) == "gone")
 
     # The settings screen (Phase 3): the values now and their defaults; a change, noted
     # with who made it (anyone on this machine until sign-in, then administrators only).
@@ -947,6 +1083,28 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 f"{unit}'s results cannot be read") from exc  # fmt: skip
 
+    def make_report(job: JobStatus, mission: Mission, found: Unit) -> tuple[Path, bytes]:
+        """One finished image's PDF report and its bytes: ``<image>_report.pdf`` beside its
+        QA JSON, made now when the run did not make it or its QA JSON is newer. ValueError
+        when the image has no results yet."""
+        unit = found.name
+        qa = roots.resolve(mission.output) / job.job_id / unit / f"{unit}_qa.json"
+        if not qa.is_file():
+            raise ValueError("it has no results yet")
+        path = pdf.report_path(qa)
+        # Made again while the job still runs, so its log is the latest, and once more
+        # if it was made before the log's end (the copy the run wrote); kept after.
+        ended = job.state in {JobState.DONE, JobState.STOPPED}
+        current = (ended and path.is_file()
+                   and path.stat().st_mtime_ns >= qa.stat().st_mtime_ns)  # fmt: skip
+        data = path.read_bytes() if current else b""
+        if not current or pdf.logged(data) != len(job.events):
+            path = pdf.write_report(qa, roots.resolve, supplier_rpc=found.image.rpc,
+                                    area=None if found.area is None else found.area.geometry,
+                                    events=job.events)  # fmt: skip
+            data = path.read_bytes()
+        return path, data
+
     @app.get("/jobs/{job_id}/report")
     def job_report(
         job_id: str, unit: Annotated[str, Query(max_length=300)], request: Request
@@ -965,21 +1123,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             raise HTTPException(status.HTTP_404_NOT_FOUND,
                                 f"the job has no image {unit}") from None  # fmt: skip
         try:
-            qa = roots.resolve(mission.output) / job_id / unit / f"{unit}_qa.json"
-            if not qa.is_file():
-                raise ValueError("it has no results yet")
-            path = pdf.report_path(qa)
-            # Made again while the job still runs, so its log is the latest, and once more
-            # if it was made before the log's end (the copy the run wrote); kept after.
-            ended = job.state in {JobState.DONE, JobState.STOPPED}
-            current = (ended and path.is_file()
-                       and path.stat().st_mtime_ns >= qa.stat().st_mtime_ns)  # fmt: skip
-            data = path.read_bytes() if current else b""
-            if not current or pdf.logged(data) != len(job.events):
-                path = pdf.write_report(qa, roots.resolve, supplier_rpc=found.image.rpc,
-                                        area=None if found.area is None else found.area.geometry,
-                                        events=job.events)  # fmt: skip
-                data = path.read_bytes()
+            path, data = make_report(job, mission, found)
         except (StorageError, ValueError, KeyError, UnicodeDecodeError) as exc:
             readable = isinstance(exc, ValueError) and not isinstance(exc, StorageError)
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -1018,9 +1162,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         readable(request, path)
         return _tile(_read_file(roots, path, review.geo_tile, z, x, y))
 
-    links, vault = connections or (MemoryConnectionStore(), Vault.ephemeral())
     mount_connections(app, links, vault, log, admin_only=admin_only,
-                      is_admin=lambda r: sees_all(user_of(r)), actor=actor)  # fmt: skip
+                      is_admin=lambda r: sees_all(user_of(r)), actor=actor,
+                      site=site)  # fmt: skip
 
     # Watch folders (SRS 4.1): deliveries picked up from folders on the shares.
     def ended(job_id: str) -> str | None:
@@ -1048,6 +1192,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         return None if sees_all(user) else (user.name if user else ANYONE)
 
     mount_watch(app, watcher, log, owner_of=owner_of, actor=actor, readable=readable)
+
+    # Image search (FR-SRC-001 to 004): STAC catalogues searched, held products downloaded.
+    mount_image_search(app, refs, log, roots=roots, downloads=downloads, site=site,
+                       actor=actor, owner_of=owner_of)  # fmt: skip
 
     # The AOI library (FR-AOI-013): areas of interest saved for anyone to pick again.
 
@@ -1169,23 +1317,54 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     # The same rules as the API's own (mine, readable), for the token's user.
 
-    def sees_job(token: McpToken, job_id: str) -> bool:
-        if sees_all(token.user):
-            return True
-        try:
-            return orchestrator.status(job_id).owner == token.owner
-        except UnknownJobError:
-            return False
+    def sees_job(token: McpToken, job: JobStatus) -> bool:
+        return sees_all(token.user) or job.owner == token.owner
 
     def token_reads(token: McpToken, path: str) -> bool:
         return sees_all(token.user) or foreign(token.owner, path) is None
 
-    sources = Sources(orchestrator, roots, heights or HeightShare(None, roots, None),
+    sources = Sources(orchestrator, roots, share,
                       sees_job=sees_job, may_read=token_reads)  # fmt: skip
-    mount_mcp(app, build_server(sources, log), issued, allow=mcp_allow,
+
+    def mcp_submit(mission: Mission) -> str:
+        """Queue an agent's mission as a watch folder's is: never on another user's
+        results (its owner, the token's user, reads only their own)."""
+        try:
+            return queue_watched(mission)
+        except MissionRefusedError as exc:
+            raise RefusedError(str(exc)) from None
+
+    def report_file(job: JobStatus, unit: str) -> tuple[Path, bytes]:
+        """One finished image's PDF report, as the app's own report link makes it: where
+        it is kept, and its bytes."""
+        try:
+            mission = Mission.model_validate_json(orchestrator.payload(job.job_id))
+            found = mission.unit(unit)
+        except ValueError:
+            raise RefusedError("the job is not a mission: it has no report") from None
+        except KeyError:
+            raise RefusedError(f"the job has no image {unit}") from None
+        try:
+            return make_report(job, mission, found)
+        except (StorageError, ValueError, KeyError, UnicodeDecodeError, OSError) as exc:
+            readable = isinstance(exc, ValueError) and not isinstance(exc, StorageError)
+            raise RefusedError(f"{unit}: {exc}" if readable  # OSError names our folders
+                               else f"{unit}'s report cannot be made") from None  # fmt: skip
+
+    job_sources = JobSources(orchestrator, roots, sees_job=sees_job, may_read=token_reads,
+                             submit=mcp_submit, report=lambda j, u: report_file(j, u)[1],
+                             connections=lambda: [user_view(k) for k in links.all()])  # fmt: skip
+    mount_mcp(app, build_server(sources, log, job_sources), issued, allow=mcp_allow,
               proxies=access.proxies if access else ())  # fmt: skip
 
-    mount_web(app, basemaps=basemaps)
+    # MCP client mode (SRS 11.1): results sent to MCP servers on the site's network.
+    sender = DeliveryService(deliveries or MemoryDeliveryStore(), vault, orchestrator, roots,
+                             mcc_allow, report=report_file, record=log.record)  # fmt: skip
+    app.state.delivery = sender
+    mount_delivery(app, sender, log, owner_of=owner_of, actor=actor, mine=mine)
+
+    mount_web(app, basemaps=basemaps and restricted is None,
+              marking=None if restricted is None else restricted.marking)  # fmt: skip
     return app
 
 
@@ -1294,6 +1473,11 @@ def serve(
     tokens: TokenStore | None = None,
     heights: HeightShare | None = None,
     mcp_allow: tuple[str, ...] = (),
+    deliveries: DeliveryStore | None = None,
+    mcc_allow: tuple[str, ...] = (),
+    reference_cache: str | None = None,
+    restricted: Restricted | None = None,
+    downloads: DownloadsFolder | None = None,
 ) -> None:
     """Run the API until interrupted: on this machine only unless sign-in is on and the
     NGINX in front is named."""
@@ -1303,9 +1487,13 @@ def serve(
     app = create_app(orchestrator, roots, settings, library=library, audit=audit,
                      basemaps=basemaps, aois=aois, access=access,
                      connections=connections, watch=watch, tokens=tokens, heights=heights,
-                     mcp_allow=mcp_allow)  # fmt: skip
+                     mcp_allow=mcp_allow, deliveries=deliveries, mcc_allow=mcc_allow,
+                     reference_cache=reference_cache, restricted=restricted,
+                     downloads=downloads)  # fmt: skip
     app.state.watch.start()  # scans the watch folders that are due
+    app.state.delivery.start()  # sends results to MCP targets, when client mode is on
     try:
         uvicorn.run(app, host=host, port=port, log_level="info")
     finally:
         app.state.watch.stop()
+        app.state.delivery.stop()
