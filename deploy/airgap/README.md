@@ -44,7 +44,7 @@ and Alloy with `--disable-reporting`, so neither reaches for the internet.
 
 ## In CI
 
-`python tools/airgap.py check` holds every listed image to a digest. It renders the chart
-for each CI site with every optional part on and fails if the chart runs an image the
-bundle does not carry. It also fails if a shipped file names a host outside the site or
-any object storage.
+The `chart` job runs `python tools/airgap.py check`. It holds every listed image to a
+digest, and renders the chart for each CI site (between them, every optional part is on).
+It fails if the chart runs an image the bundle does not carry, or if the rendered chart or
+an observability file names a host outside the site or any object storage.

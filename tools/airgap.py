@@ -8,23 +8,19 @@ Usage::
     python tools/airgap.py bundle OUT --georeg-registry R --ocp 4.18
     python tools/airgap.py check                              # CI: the list and the chart
 
-``bundle`` writes the packaged chart, the image list, oc-mirror's ImageSetConfiguration,
-the observability files and SHA256SUMS into OUT. The images themselves are then mirrored
-to disk with ``oc-mirror -c OUT/imageset-config.yaml file://OUT/mirror --v2`` (or copied
-one by one from the image list with ``skopeo copy --all``) and from disk into the site's
-registry; see deploy/airgap/README.md.
+How the bundle is mirrored and installed: deploy/airgap/README.md.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import re
 import shutil
 import subprocess
 import sys
 import tomllib
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -35,14 +31,31 @@ CHART = REPO / "deploy" / "helm" / "georeg"
 LIST = REPO / "deploy" / "airgap" / "images.toml"
 OBSERVABILITY = REPO / "deploy" / "observability"
 
-#: georeg's own images, built by the CI job "images" (packaging/container/Containerfile).
-OWN = ("georeg-coordinator", "georeg-worker")
-
 #: A third-party image as the bundle needs it: a registry host, a tag and a digest.
 PINNED = re.compile(r"^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?/[a-z0-9._/-]+:[\w.-]+@sha256:[0-9a-f]{64}$")
 
-#: The cluster APIs the chart may use, so a render shows every image it can name.
+#: The cluster APIs the chart may use, so a render shows every image it can name (the
+#: chart tests render with the same).
 APIS = ("monitoring.coreos.com/v1/ServiceMonitor", "keda.sh/v1alpha1/ScaledObject")
+
+#: The registry the check renders the chart with, standing for the site's mirror.
+SITE_REGISTRY = "registry.site.example/georeg"
+
+#: The hosts a file may name: the site's own (the examples a site replaces), the
+#: cluster's services, this machine, and template placeholders.
+LOCAL_HOST = re.compile(
+    r"^([<{%].*|.*\.site\.example|.*\.svc\.cluster\.local|localhost|127\.0\.0\.1)$"
+)
+
+#: Object storage, which no site has (Lior, 14 Dec): S3 and its look-alikes, Google's
+#: and Azure's.
+OBJECT_STORAGE = re.compile(
+    r"\b(s3|amazonaws|minio|gcs|googleapis|azure|blob\.core\.windows\.net)\b", re.I
+)
+
+#: Comments, which may say what is not there ("no S3"): lines or line ends after #, ; or
+#: //. The chart is checked rendered, where Helm's own comments are gone.
+COMMENT = re.compile(r"^\s*(#|;|//).*$|\s#\s.*$", re.M)
 
 
 def load(path: Path = LIST) -> dict[str, Any]:
@@ -50,31 +63,21 @@ def load(path: Path = LIST) -> dict[str, Any]:
         return tomllib.load(f)
 
 
-def app_version() -> str:
-    match = re.search(r'^appVersion:\s*"?([^"\s]+)"?', (CHART / "Chart.yaml").read_text(), re.M)
-    if not match:
-        raise ValueError("Chart.yaml has no appVersion")
-    return match.group(1)
+def images(registry: str, listed: dict[str, Any]) -> list[str]:
+    """Every image a site mirrors: georeg's own (named and tagged as the chart names
+    them) from ``registry``, then the listed ones."""
+    values = yaml.safe_load((CHART / "values.yaml").read_text())["image"]
+    tag = values["tag"] or yaml.safe_load((CHART / "Chart.yaml").read_text())["appVersion"]
+    own = [f"{registry.rstrip('/')}/{values[role]}:{tag}" for role in ("coordinator", "worker")]
+    return own + [entry["ref"] for entry in listed.get("image", [])]
 
 
-def own_images(registry: str, tag: str | None = None) -> list[str]:
-    tag = tag or app_version()
-    return [f"{registry.rstrip('/')}/{name}:{tag}" for name in OWN]
-
-
-def images(registry: str, listed: dict[str, Any] | None = None) -> list[str]:
-    """Every image a site mirrors: georeg's own from ``registry``, then the listed ones."""
-    listed = listed if listed is not None else load()
-    return own_images(registry) + [entry["ref"] for entry in listed.get("image", [])]
-
-
-def imageset(registry: str, ocp: str, chart: Path | None = None,
-             listed: dict[str, Any] | None = None) -> dict[str, Any]:  # fmt: skip
+def imageset(registry: str, ocp: str, listed: dict[str, Any],
+             chart: Path | None = None) -> dict[str, Any]:  # fmt: skip
     """oc-mirror's ImageSetConfiguration (v2): the images, the operators from the cluster
     version's catalogs, and the packaged chart."""
     if not re.fullmatch(r"4\.\d+", ocp):
         raise ValueError(f"--ocp is OpenShift's version, as 4.18, got {ocp!r}")
-    listed = listed if listed is not None else load()
     catalogs: dict[str, list[dict[str, str]]] = {}
     for op in listed.get("operator", []):
         catalogs.setdefault(op["catalog"], []).append({"name": op["package"]})
@@ -89,14 +92,18 @@ def imageset(registry: str, ocp: str, chart: Path | None = None,
             "mirror": mirror}  # fmt: skip
 
 
-def rendered_images(values: Path, helm: str = "helm") -> set[str]:
-    """The images the chart names for a site's values, every optional part on."""
-    command = [helm, "template", "georeg", str(CHART), "-n", "georeg",
+def render(values: Path) -> str:
+    """The chart for a site's values, as the mirror's registry would serve it."""
+    command = ["helm", "template", "georeg", str(CHART), "-n", "georeg",
                "--kube-version", "1.30.0", "-f", str(values),
-               "--set", "image.registry=registry.site.example/georeg"]  # fmt: skip
+               "--set", f"image.registry={SITE_REGISTRY}"]  # fmt: skip
     for api in APIS:
         command += ["--api-versions", api]
-    out = subprocess.run(command, capture_output=True, text=True, check=True).stdout
+    return subprocess.run(command, capture_output=True, text=True, check=True).stdout
+
+
+def named_images(rendered: str) -> set[str]:
+    """Every ``image`` and ``imageName`` in rendered manifests."""
     found: set[str] = set()
 
     def walk(node: object) -> None:
@@ -109,66 +116,47 @@ def rendered_images(values: Path, helm: str = "helm") -> set[str]:
             for item in node:
                 walk(item)
 
-    for doc in yaml.safe_load_all(out):
+    for doc in yaml.safe_load_all(rendered):
         walk(doc)
     return found
 
 
-#: The hosts a shipped file may name: the site's own (the examples a site replaces), the
-#: cluster's services, this machine, and placeholders.
-LOCAL_HOST = re.compile(
-    r"^([<{%].*|.*\.site\.example|.*\.svc\.cluster\.local|localhost|127\.0\.0\.1)$"
-)
-
-#: Object storage, which no site has (Lior, 14 Dec): S3 and its look-alikes, Google's
-#: and Azure's.
-OBJECT_STORAGE = re.compile(
-    r"\b(s3|amazonaws|minio|gcs|googleapis|azure|blob\.core\.windows\.net)\b", re.I
-)
-
-#: Comments, which may say what is not there ("no S3"): Helm's {{/* */}} blocks, and lines
-#: or line ends after #, ; or //.
-COMMENT = re.compile(r"\{\{-?\s*/\*(?s:.*?)\*/\s*-?\}\}|^\s*(#|;|//).*$|\s#\s.*$", re.M)
+def outside(name: object, text: str) -> list[str]:
+    """Every place ``text`` points at the internet or at object storage."""
+    text = COMMENT.sub("", text)
+    found = [f"{name}: names {host}, outside the site"
+             for host in re.findall(r"\b[a-z][a-z0-9+.-]*://([^/:'\"\s)]+)", text)
+             if not LOCAL_HOST.match(host)]  # fmt: skip
+    return found + [f"{name}: names {m.group(0)}, object storage"
+                    for m in OBJECT_STORAGE.finditer(text)]  # fmt: skip
 
 
-def outside(paths: list[Path]) -> list[str]:
-    """Every place a shipped file points at the internet or at object storage."""
-    found = []
-    for path in paths:
-        text = COMMENT.sub("", path.read_text(encoding="utf-8"))
-        name = path.relative_to(REPO) if path.is_relative_to(REPO) else path
-        found += [f"{name}: names {host}, outside the site"
-                  for host in re.findall(r"\b[a-z][a-z0-9+.-]*://([^/:'\"\s)]+)", text)
-                  if not LOCAL_HOST.match(host)]  # fmt: skip
-        found += [f"{name}: names {m.group(0)}, object storage"
-                  for m in OBJECT_STORAGE.finditer(text)]  # fmt: skip
+def list_problems(listed: dict[str, Any]) -> list[str]:
+    """What keeps the list from naming exactly one pinned copy of each image."""
+    entries = listed.get("image", [])
+    found = [f"{e.get('name', '?')}: {e.get('ref')!r} is not registry/name:tag@sha256:…"
+             for e in entries if not PINNED.match(str(e.get("ref", "")))]  # fmt: skip
+    repositories = [_repository(str(e.get("ref", ""))) for e in entries]
+    for what, values in (("name", [e.get("name") for e in entries]), ("image", repositories)):
+        found += [f"{v}: {what} listed twice" for v, n in sorted(Counter(values).items()) if n > 1]
+    found += [f"an operator needs a package and a catalog: {op}"
+              for op in listed.get("operator", [])
+              if not (op.get("package") and op.get("catalog"))]  # fmt: skip
     return found
 
 
-def shipped() -> list[Path]:
-    """The files the bundle carries as they are: the observability files and the chart."""
-    return sorted(p for root in (OBSERVABILITY, CHART) for p in root.rglob("*")
-                  if p.is_file() and p.suffix != ".tgz")  # fmt: skip
-
-
-def problems(listed: dict[str, Any], sites: list[Path], helm: str = "helm") -> list[str]:
-    """What keeps the bundle from being complete and exact (CI's check)."""
-    found = [f"{entry.get('name', '?')}: {entry.get('ref')!r} is not registry/name:tag@sha256:…"
-             for entry in listed.get("image", [])
-             if not PINNED.match(str(entry.get("ref", "")))]  # fmt: skip
-    entries = listed.get("image", [])
-    repositories = [_repository(str(e.get("ref", ""))) for e in entries]
-    for what, values in (("name", [e.get("name") for e in entries]), ("image", repositories)):
-        twice = sorted({v for v in values if values.count(v) > 1})
-        found += [f"{v}: {what} listed twice" for v in twice]
-    for op in listed.get("operator", []):
-        if not (op.get("package") and op.get("catalog")):
-            found.append(f"an operator needs a package and a catalog: {op}")
-    found += outside(shipped())
-    carried = set(images("registry.site.example/georeg", listed))
+def problems(listed: dict[str, Any], sites: list[Path]) -> list[str]:
+    """What keeps the bundle from being complete and exact (CI's check): the list, the
+    chart rendered for each site (its images, its addresses), the observability files."""
+    found = list_problems(listed)
+    carried = set(images(SITE_REGISTRY, listed))
     for site in sites:
-        for image in sorted(rendered_images(site, helm) - carried):
-            found.append(f"{site.name}: the chart runs {image}, which the bundle does not carry")
+        rendered = render(site)
+        found += [f"{site.name}: the chart runs {image}, which the bundle does not carry"
+                  for image in sorted(named_images(rendered) - carried)]  # fmt: skip
+        found += outside(f"the chart for {site.name}", rendered)
+    for path in sorted(p for p in OBSERVABILITY.rglob("*") if p.is_file()):
+        found += outside(path.relative_to(REPO), path.read_text(encoding="utf-8"))
     return found
 
 
@@ -178,27 +166,23 @@ def _repository(ref: str) -> str:
     return f"{head}/{name.split(':')[0]}"
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def bundle(out: Path, registry: str, ocp: str, helm: str = "helm") -> list[Path]:
-    """The bundle's files in ``out`` (made, and empty), with SHA256SUMS last."""
+def bundle(out: Path, registry: str, ocp: str, listed: dict[str, Any]) -> list[Path]:
+    """The bundle's files in ``out`` (a new folder), with SHA256SUMS last."""
     out.mkdir(parents=True)
-    subprocess.run([helm, "package", str(CHART), "-d", str(out)], check=True,
+    subprocess.run(["helm", "package", str(CHART), "-d", str(out)], check=True,
                    capture_output=True)  # fmt: skip
     (chart,) = out.glob("georeg-*.tgz")
-    (out / "images.txt").write_text("\n".join(images(registry)) + "\n")
-    # oc-mirror reads YAML, of which JSON is a part.
-    config = imageset(registry, ocp, Path(chart.name))
-    (out / "imageset-config.yaml").write_text(json.dumps(config, indent=2) + "\n")
+    (out / "images.txt").write_text("\n".join(images(registry, listed)) + "\n")
+    config = imageset(registry, ocp, listed, Path(chart.name))
+    (out / "imageset-config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
     shutil.copytree(OBSERVABILITY, out / "observability")
     files = sorted(p for p in out.rglob("*") if p.is_file())
-    sums = "".join(f"{_sha256(p)}  {p.relative_to(out).as_posix()}\n" for p in files)
+    sums = ""
+    for p in files:
+        with p.open("rb") as f:
+            sums += (
+                f"{hashlib.file_digest(f, 'sha256').hexdigest()}  {p.relative_to(out).as_posix()}\n"
+            )
     (out / "SHA256SUMS").write_text(sums)
     return [*files, out / "SHA256SUMS"]
 
@@ -206,44 +190,43 @@ def bundle(out: Path, registry: str, ocp: str, helm: str = "helm") -> list[Path]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("images", "imageset", "bundle"):
-        sp = sub.add_parser(name)
-        if name == "bundle":
-            sp.add_argument("out", type=Path, help="a new folder for the bundle")
-        sp.add_argument(
-            "--georeg-registry",
-            required=True,
-            help="where CI pushed georeg's images, as registry.example/georeg",
-        )
-        if name != "images":
-            sp.add_argument("--ocp", required=True, help="the cluster's OpenShift version, 4.18")
-        if name == "imageset":
-            sp.add_argument("--chart", type=Path, help="the packaged chart to carry too")
-    sub.add_parser(
-        "check",
-        help="CI: every image pinned, the chart runs only those, and "
-        "no shipped file points at the internet or at object storage",
+    registry = argparse.ArgumentParser(add_help=False)
+    registry.add_argument(
+        "--georeg-registry",
+        required=True,
+        help="where CI pushed georeg's images, as registry.example/georeg",
     )
+    ocp = argparse.ArgumentParser(add_help=False)
+    ocp.add_argument("--ocp", required=True, help="the cluster's OpenShift version, as 4.18")
+    sub.add_parser("images", parents=[registry])
+    sp = sub.add_parser("imageset", parents=[registry, ocp])
+    sp.add_argument("--chart", type=Path, help="the packaged chart to carry too")
+    sp = sub.add_parser("bundle", parents=[registry, ocp])
+    sp.add_argument("out", type=Path, help="a new folder for the bundle")
+    sub.add_parser("check", help="CI: every image pinned, the chart runs only those, and "
+                   "nothing shipped points at the internet or at object storage")  # fmt: skip
     args = parser.parse_args(argv)
+    listed = load()
     if args.command == "images":
-        print("\n".join(images(args.georeg_registry)))
+        print("\n".join(images(args.georeg_registry, listed)))
     elif args.command == "imageset":
-        print(json.dumps(imageset(args.georeg_registry, args.ocp, args.chart), indent=2))
+        print(yaml.safe_dump(imageset(args.georeg_registry, args.ocp, listed, args.chart),
+                             sort_keys=False), end="")  # fmt: skip
     elif args.command == "bundle":
-        if args.out.exists():
+        try:
+            written = bundle(args.out, args.georeg_registry, args.ocp, listed)
+        except FileExistsError:
             parser.error(f"{args.out} exists: give a new folder")
-        for path in bundle(args.out, args.georeg_registry, args.ocp):
+        for path in written:
             print(f"wrote {path}")
     else:
-        found = problems(load(), sorted((CHART / "ci").glob("*.yaml")))
+        found = problems(listed, sorted((CHART / "ci").glob("*.yaml")))
         for line in found:
             print(line, file=sys.stderr)
         if found:
             return 1
-        print(
-            "every image is pinned, the chart runs only those, and nothing shipped points "
-            "outside the site"
-        )
+        print("every image is pinned, the chart runs only those, and nothing shipped points "
+              "outside the site")  # fmt: skip
     return 0
 
 

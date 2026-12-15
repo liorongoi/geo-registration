@@ -36,18 +36,20 @@ images.
     oc-mirror, or with `skopeo copy` where there is no OpenShift. The tool does not pull
     them: it stays a small, offline step whose output can be reviewed before anything is
     downloaded.
-- **The check in CI** (`airgap` job, `tools/airgap.py check`) fails in these cases:
+- **The check in CI** (the `chart` job runs `tools/airgap.py check`) fails in these cases:
   - a listed image is not pinned, or is listed twice;
   - an operator lacks its catalog;
-  - the chart, rendered for each CI site with every optional part on, runs an image the
-    bundle does not carry;
-  - a shipped file names a host outside the site in any `scheme://` address (only
+  - the chart, rendered for each CI site (between them, every optional part is on), runs
+    an image the bundle does not carry;
+  - the rendered chart or an observability file names a host outside the site in any `scheme://` address (only
     `*.site.example` examples, `*.svc.cluster.local`, localhost and placeholders pass);
   - a shipped file names any object storage (S3, MinIO, Google's, Azure's).
 
-  Comments are not counted, since they may say what is not there ("no S3"). The rendered
+  Comments are not counted, since they may say what is not there ("no S3"); the chart is
+  checked rendered, so its values are filled in and Helm's comments gone. The rendered
   chart is read as YAML, so every `image` and `imageName` is found however it is
-  written.
+  written. georeg's own image names and tag are read from the chart's values and
+  `appVersion`, as the chart names them.
 - **Grafana off the internet.** `observability/grafana/grafana.ini` turns off Grafana's
   update checks, usage reports, news feed, external snapshots, Gravatar avatars and the
   plugin signing key fetched from grafana.com. The README starts

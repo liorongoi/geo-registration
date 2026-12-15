@@ -158,9 +158,11 @@ jobs:
           enable-cache: true
       - run: uv sync
       - name: Lint and render the chart for an NGINX site and an OpenShift Route site
-        run: uv run pytest tests/unit/test_helm_chart.py
+        run: uv run pytest tests/unit/test_helm_chart.py tests/unit/test_airgap.py
         env:
           GEOREG_CHART_TESTS: "1"
+      - name: The air-gapped bundle (every image pinned and carried, nothing outside the site)
+        run: uv run python tools/airgap.py check
       - name: Check the rendered resources against Kubernetes' schemas
         run: |
           mkdir -p rendered
@@ -175,25 +177,6 @@ jobs:
             -schema-location default \
             -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
             -skip Route /rendered
-
-  airgap:
-    name: Air-gapped bundle (pinned images, nothing outside the site)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v6
-      - uses: azure/setup-helm@v5
-        with:
-          version: v3.19.0
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-      - run: uv sync
-      - run: uv run python tools/airgap.py check
-      - name: Build a bundle and check its sums
-        run: |
-          uv run python tools/airgap.py bundle bundle --georeg-registry registry.site.example/georeg --ocp 4.18
-          cd bundle && sha256sum -c SHA256SUMS
 
   images:
     name: Container images (random non-root user)
