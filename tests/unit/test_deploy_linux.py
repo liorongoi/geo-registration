@@ -151,7 +151,8 @@ def test_a_workers_answers_are_checked(given: Path, kw: dict[str, object], match
         ({"public_hosts": ("a b",)}, "host name"),
         ({"coordinators": ("https://g.example",)}, "for a worker"),
         ({"cache_gb": 4.0}, "sees no share"),
-        ({"port": 0}, "between 1 and 65535"),
+        ({"port": 0}, "between 1024 and 65535"),
+        ({"port": 443}, "between 1024 and 65535"),  # rootless: no privileged port
     ],
 )
 def test_a_coordinators_answers_are_checked(given: Path, kw: dict[str, object], match: str) -> None:
@@ -176,7 +177,7 @@ def test_a_worker_through_nginx(given: Path, layout: Layout) -> None:
     assert "Network=host" in text
     assert "Restart=always" in text
     # the checks ran first, in the worker's image, with the same arguments and devices
-    check, reload, restart = run.argv
+    check, linger, reload, restart = run.argv
     exec_args = text.split("Exec=")[1].splitlines()[0].split()
     assert check[:2] == ["podman", "run"]
     assert check[-len(exec_args) - 5 :] == [
@@ -184,16 +185,19 @@ def test_a_worker_through_nginx(given: Path, layout: Layout) -> None:
         *exec_args]  # fmt: skip
     assert check[check.index("--device") + 1] == "nvidia.com/gpu=all"
     assert f"{layout.secrets}:/run/georeg/secrets:ro,Z" not in check  # the staged ones
-    assert reload == ["systemctl", "daemon-reload"]
-    assert restart == ["systemctl", "restart", "georeg-worker.service"]
+    assert "--userns" in check
+    assert check[check.index("--userns") + 1] == "keep-id:uid=1001,gid=0"
+    assert "UserNS=keep-id:uid=1001,gid=0" in text  # the containers' user is the account
+    assert "WantedBy=default.target" in text
+    assert linger == ["loginctl", "enable-linger"]  # started at boot, logged in or not
+    assert reload == ["systemctl", "--user", "daemon-reload"]
+    assert restart == ["systemctl", "--user", "restart", "georeg-worker.service"]
     # the secrets: copied, as the services read them, and only they
     assert sorted(p.name for p in layout.secrets.iterdir()) == ["ca.pem", "worker-token"]
     assert (layout.secrets / "worker-token").read_text() == "tok-0123456789abcdef\n"
-    # root's, readable by group 0 (the containers' group), nothing given to host UID 1001
-    assert oct(layout.secrets.stat().st_mode & 0o777) == "0o550"
-    assert oct((layout.secrets / "ca.pem").stat().st_mode & 0o777) == "0o440"
-    owners = {p.stat().st_uid for p in [layout.secrets, *layout.secrets.iterdir()]}
-    assert 1001 not in owners
+    # the account's alone
+    assert oct(layout.secrets.stat().st_mode & 0o777) == "0o700"
+    assert oct((layout.secrets / "ca.pem").stat().st_mode & 0o777) == "0o600"
     assert "checks passed" in layout.check_report.read_text()
     assert not list(layout.etc.glob(".secrets-*"))
 
@@ -269,7 +273,7 @@ def test_a_role_given_up_is_stopped(given: Path, layout: Layout) -> None:
     linux.setup(worker(given), layout, run=Recorder(), gpus=0)
     run = Recorder()
     linux.setup(coordinator(given), layout, run=run)
-    assert ["systemctl", "stop", "georeg-worker.service"] in run.argv
+    assert ["systemctl", "--user", "stop", "georeg-worker.service"] in run.argv
     assert sorted(p.name for p in layout.units.iterdir()) == ["georeg-coordinator.container"]
 
 
@@ -477,6 +481,9 @@ def test_main(
         return [Path("/etc/containers/systemd/georeg-worker.container")]
 
     monkeypatch.setattr(linux, "setup", setup)
+    monkeypatch.setattr(linux.Layout, "home", classmethod(lambda cls: Layout(
+        given / "etc", given / "units", given / "cache")))  # fmt: skip
+    monkeypatch.setattr(linux.os, "geteuid", lambda: 1000)
     argv = ["--yes", "--role", "worker", "--image-registry", REGISTRY, "--version", "1",
             "--coordinator", "https://g.example", "--token-file", str(given / "token.txt"),
             "--root", "inputs=/srv/inputs", "--checks", "warn"]  # fmt: skip
@@ -485,6 +492,22 @@ def test_main(
     assert "wrote /etc/containers" in capsys.readouterr().out
     assert linux.main(["--yes", "--role", "worker", "--root", "bad"]) == 2
     assert "name=/folder" in capsys.readouterr().err
+    monkeypatch.setattr(linux.os, "geteuid", lambda: 0)
+    assert linux.main(argv) == 2
+    assert "not root" in capsys.readouterr().err
+
+
+def test_the_layout_is_the_accounts_home(tmp_path: Path) -> None:
+    layout = Layout.home(tmp_path)
+    assert layout.units == tmp_path / ".config/containers/systemd"  # rootless Quadlet's
+    assert layout.secrets == tmp_path / ".config/georeg/secrets"
+    assert Layout.home().etc == Path.home() / ".config/georeg"
+
+
+def test_lingering_refused_is_reported(given: Path, layout: Layout) -> None:
+    with pytest.raises(RuntimeError, match="enable-linger <this account>"):
+        linux.setup(worker(given), layout, gpus=0,
+                    run=lambda argv: 1 if argv[0] == "loginctl" else 0)  # fmt: skip
 
 
 def test_georeg_setup_linux_is_the_same_command(monkeypatch: pytest.MonkeyPatch) -> None:

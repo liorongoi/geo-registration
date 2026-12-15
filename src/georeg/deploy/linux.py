@@ -1,9 +1,14 @@
 """The Linux package's set-up: georeg's containers as Podman Quadlet services (NFR-OPS-012).
 
 A Linux site runs the two images the air-gapped bundle carries (``georeg-coordinator``,
-``georeg-worker``) under Podman, each as a systemd service from a Quadlet unit in
-``/etc/containers/systemd``. This step asks the machine's role (coordinator, worker, or
-both), the questions that role needs, then:
+``georeg-worker``) under rootless Podman, as a site service account (``georeg``, say):
+each is a systemd user service from a Quadlet unit in ``~/.config/containers/systemd``,
+started at boot (lingering). No step needs root, and it refuses to run as root. The
+containers' user (1001) is that account (``--userns keep-id``), so the secrets, the cache
+and the shares are simply the account's own, and no host UID 1001 plays any part.
+
+This step asks the machine's role (coordinator, worker, or both), the questions that role
+needs, then:
 
 1. copies the secrets it was given (the database password, the AD settings and their CA,
    a worker's token and the site's CA) into a staging folder, with the coordinator's
@@ -11,11 +16,12 @@ both), the questions that role needs, then:
 2. runs the install checks (``georeg check``) in the service's own image, with the
    service's own mounts, devices and arguments, so they test what the service will use;
 3. only when they pass (or ``--checks warn``): puts the secrets in place, writes the unit,
-   reloads systemd and (re)starts the service. A failed check changes nothing.
+   turns lingering on, reloads systemd and (re)starts the service. A failed check changes
+   nothing.
 
 It needs only the host's ``python3`` (3.9 or later) and Podman (4.5 or later), so the
-bundle carries this file as ``georeg-setup-linux.py``: ``sudo python3
-georeg-setup-linux.py`` asks its questions,
+bundle carries this file as ``georeg-setup-linux.py``: ``python3
+georeg-setup-linux.py``, as the service account, asks its questions,
 ``--help`` lists them as flags. Run again, it keeps the secrets it is not given and
 rewrites the units, so an upgrade (a new ``--version``) is the same command.
 
@@ -54,14 +60,12 @@ ROOT_NAME: Final = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 #: A host name users reach the site by.
 _HOST_NAME: Final = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 _PEM_CERT: Final = b"-----BEGIN CERTIFICATE-----"
-# The images run as USER 1001:0 (packaging/container/Containerfile), and Podman here maps
-# no user namespace, so the containers read what is the host's group 0 (root's, with no
-# members on a normal host). Host UID 1001 may be a person's login: nothing is given to it.
-#: The secrets: root's, readable by group 0 (the containers).
-SECRET_MODE: Final = 0o440
-SECRETS_MODE: Final = 0o550
-#: What the containers write (a worker's cache; the secrets while admin-password runs).
-SHARED_MODE: Final = 0o770
+#: The images' user, USER 1001:0 (packaging/container/Containerfile), mapped to the
+#: service account and its group: the containers read and write what the account does.
+USERNS: Final = "keep-id:uid=1001,gid=0"
+#: The secrets: the service account's alone.
+SECRET_MODE: Final = 0o600
+SECRETS_MODE: Final = 0o700
 
 COORDINATOR: Final = "georeg-coordinator"
 WORKER: Final = "georeg-worker"
@@ -74,7 +78,7 @@ IN_CACHE: Final = PurePosixPath("/var/lib/georeg/cache")
 #: CDI specifications the NVIDIA container toolkit writes (nvidia-ctk cdi generate).
 CDI_SPECS: Final = (Path("/etc/cdi/nvidia.yaml"), Path("/var/run/cdi/nvidia.yaml"))
 GPU_DEVICE: Final = "nvidia.com/gpu=all"
-#: The secrets' file names, in /etc/georeg/secrets and IN_SECRETS alike.
+#: The secrets' file names, in ~/.config/georeg/secrets and IN_SECRETS alike.
 DB_PASSWORD: Final = "db-password"  # noqa: S105 (a file's name)
 SECRET_KEY: Final = "connections.key"  # noqa: S105 (a file's name)
 AD_CONFIG: Final = "ad.json"
@@ -86,11 +90,18 @@ SITE_CA: Final = "ca.pem"
 
 @dataclass(frozen=True)  # no slots: RHEL 9's python3 is 3.9
 class Layout:
-    """Where things go on the host."""
+    """Where things go, in the service account's home: ``etc`` (the secrets, the check's
+    outcome), ``units`` (where rootless Quadlet reads them), ``cache``."""
 
-    etc: Path = Path("/etc/georeg")
-    units: Path = Path("/etc/containers/systemd")
-    cache: Path = Path("/var/lib/georeg/cache")
+    etc: Path
+    units: Path
+    cache: Path
+
+    @classmethod
+    def home(cls, home: Path | None = None) -> Layout:
+        home = Path.home() if home is None else home
+        return cls(home / ".config" / "georeg", home / ".config" / "containers" / "systemd",
+                   home / ".local" / "share" / "georeg" / "cache")  # fmt: skip
 
     @property
     def secrets(self) -> Path:
@@ -151,8 +162,8 @@ class Options:
         if self.dsn and self.password_source is None:
             raise ValueError("--dsn needs --password-file: the database user's password")
         for port in (self.port, self.worker_port):
-            if not 0 < port < 65536:
-                raise ValueError("ports must be between 1 and 65535")
+            if not 1024 <= port < 65536:  # rootless: no privileged ports
+                raise ValueError("ports must be between 1024 and 65535")
         if self.role == "worker":
             self._check_worker()
         else:
@@ -260,7 +271,8 @@ class Service:
     def settings(self) -> list[tuple[str, str, str]]:
         """Its container's settings, each as a Quadlet key, the ``podman run`` flag that
         says the same, and a value: the unit and its install check share them."""
-        found = [("Network", "--network", "host"),
+        found = [("UserNS", "--userns", USERNS),
+                 ("Network", "--network", "host"),
                  ("ReadOnly", "--read-only", ""),  # /tmp a tmpfs, the state its own volume
                  ("NoNewPrivileges", "--security-opt", "no-new-privileges"),
                  ("DropCapability", "--cap-drop", "all"),
@@ -294,7 +306,7 @@ class Service:
             "TimeoutStopSec=150",
             "",
             "[Install]",
-            "WantedBy=multi-user.target",
+            "WantedBy=default.target",
             "",
         ]
         return "\n".join(lines)
@@ -406,7 +418,7 @@ def use_gpu(options: Options, gpus: int, specs: Iterable[Path] = CDI_SPECS) -> b
 def stage_secrets(options: Options, layout: Layout) -> Path:
     """A new folder beside the secrets: the ones kept from before, with those given
     copied over them (each checked), and the coordinator's key made if there is none."""
-    layout.etc.mkdir(parents=True, exist_ok=True, mode=0o755)
+    layout.etc.mkdir(parents=True, exist_ok=True, mode=SECRETS_MODE)
     old = layout.old_secrets
     if old.is_dir() and not layout.secrets.exists():  # a run stopped while swapping them
         old.rename(layout.secrets)
@@ -494,13 +506,6 @@ def _pem(path: Path) -> bytes:
     return pem
 
 
-def _root_owned(path: Path) -> None:
-    """``path``, made by a container (user 1001), given to root (as root only: a test
-    cannot), keeping group 0."""
-    if os.geteuid() == 0:
-        os.chown(path, 0, 0)
-
-
 def put_in_place(staging: Path, layout: Layout) -> None:
     """The staged secrets become the secrets, the old ones removed."""
     old = layout.old_secrets
@@ -515,6 +520,10 @@ def put_in_place(staging: Path, layout: Layout) -> None:
 
 
 Run = Callable[[Sequence[str]], int]
+
+
+#: The account's own systemd (its user services).
+SYSTEMCTL: Final = ("systemctl", "--user")
 
 
 def _run(argv: Sequence[str]) -> int:
@@ -535,8 +544,7 @@ def setup(options: Options, layout: Layout, *, checks: str = "stop", run: Run = 
         if options.set_admin_password:
             _admin_password(options, staging, run)
         if options.cache_gb is not None:  # the checks mount it too
-            layout.cache.mkdir(parents=True, exist_ok=True)
-            os.chmod(layout.cache, SHARED_MODE)
+            layout.cache.mkdir(parents=True, exist_ok=True, mode=SECRETS_MODE)
         checked = service(options, staging, layout, gpu)
         out(f"checking {checked.name} in {checked.image} ...")
         failed = run(checked.check_argv()) != 0
@@ -552,7 +560,7 @@ def setup(options: Options, layout: Layout, *, checks: str = "stop", run: Run = 
     other = WORKER if mine.name == COORDINATOR else COORDINATOR
     stale = layout.units / f"{other}.container"
     if stale.exists():  # a role given up
-        run(["systemctl", "stop", f"{other}.service"])
+        run([*SYSTEMCTL, "stop", f"{other}.service"])
         stale.unlink()
     layout.units.mkdir(parents=True, exist_ok=True)
     unit = layout.units / f"{mine.name}.container"
@@ -561,24 +569,27 @@ def setup(options: Options, layout: Layout, *, checks: str = "stop", run: Run = 
     tmp.replace(unit)
     note = "with failed checks (--checks warn)" if failed else "checks passed"
     layout.check_report.write_text(f"{mine.name}: {note}\n", "utf-8")
-    for argv in (["systemctl", "daemon-reload"], ["systemctl", "restart", f"{mine.name}.service"]):
+    if run(["loginctl", "enable-linger"]) != 0:  # the services start at boot, logged in or not
+        raise RuntimeError(
+            "loginctl enable-linger failed: ask an administrator to run "
+            "loginctl enable-linger <this account>, then run this again"
+        )
+    for argv in ([*SYSTEMCTL, "daemon-reload"], [*SYSTEMCTL, "restart", f"{mine.name}.service"]):
         if run(argv) != 0:
-            raise RuntimeError(f"{' '.join(argv)} failed: see journalctl -xe")
+            raise RuntimeError(f"{' '.join(argv)} failed: see journalctl --user -xe (log in "
+                               "as the account itself, as over SSH or machinectl shell, so "
+                               "systemctl --user reaches its session)")  # fmt: skip
     return [unit]
 
 
 def _admin_password(options: Options, staging: Path, run: Run) -> None:
     """The local administrator's password, asked by ``georeg admin-password`` in the
     coordinator's image, its hash written with the staged secrets."""
-    os.chmod(staging, SHARED_MODE)  # the container writes it there, as group 0
-    argv = ["podman", "run", "--rm", "-it", "--network", "none", "--volume",
+    argv = ["podman", "run", "--rm", "-it", "--network", "none", "--userns", USERNS, "--volume",
             f"{staging}:{IN_SECRETS}:Z", "--entrypoint", "georeg",
             options.image(COORDINATOR), "admin-password", str(IN_SECRETS / ADMIN_HASH)]  # fmt: skip
-    code = run(argv)
-    os.chmod(staging, SECRETS_MODE)
-    if code != 0 or not (staging / ADMIN_HASH).exists():
+    if run(argv) != 0 or not (staging / ADMIN_HASH).exists():
         raise RuntimeError("georeg admin-password failed (above); nothing was changed")
-    _root_owned(staging / ADMIN_HASH)
     os.chmod(staging / ADMIN_HASH, SECRET_MODE)
 
 
@@ -718,7 +729,10 @@ def main(argv: Sequence[str] | None = None, ask: Ask = input) -> int:
 def run_setup(a: argparse.Namespace, ask: Ask = input) -> int:
     """The set-up, from its parsed flags; 2 when it stops."""
     try:
-        layout = Layout()
+        if os.geteuid() == 0:
+            raise ValueError("run this as the site's service account (georeg, say), not "
+                             "root: the containers run rootless, as that account")  # fmt: skip
+        layout = Layout.home()
         if not a.yes:
             kept = [p.name for p in layout.secrets.iterdir()] if layout.secrets.is_dir() else []
             a = interview(ask, a, kept)
@@ -728,7 +742,10 @@ def run_setup(a: argparse.Namespace, ask: Ask = input) -> int:
     except (ValueError, OSError, RuntimeError) as exc:
         print(f"georeg-setup-linux: {exc}", file=sys.stderr)
         return 2
-    print("done: systemctl status georeg-* and journalctl -u georeg-* show the services")
+    print(
+        "done: systemctl --user status 'georeg-*' and journalctl --user -u 'georeg-*' "
+        "show the services"
+    )
     return 0
 
 

@@ -79,7 +79,7 @@ Each failure says what to do. Where they run:
   `oc logs <pod> -c check` shows the findings; `workers.checkAtStart: false` turns it off.
 - **Linux containers**: `georeg-setup-linux.py` runs them in the service's own image, with
   its mounts and GPUs, before it changes anything; `--checks warn` installs anyway. The
-  outcome is kept in `/etc/georeg/install-check.txt`.
+  outcome is kept in the account's `~/.config/georeg/install-check.txt`; it runs rootless, as a site service account.
 - **By hand**: give `georeg check` the service's own command and arguments:
 
   ```
