@@ -236,7 +236,7 @@ def _sign_in(client: TestClient, name: str) -> None:
 
 
 NEW = {"name": "Ortho", "test_point": [35.2, 31.8],
-       "source": {"connection": {"url": "https://u:secret-pw@wmts.test/geo?key=abc"},
+       "source": {"connection": {"url": "https://u:secret-pw@wmts.test/geo?key=zzkeyzz"},
                   "layer": {"kind": "wmts", "layer": "ortho",
                             "tile_matrix_set": "geo"}}}  # fmt: skip
 
@@ -259,7 +259,7 @@ def test_admin_saves_tests_changes_and_removes_a_connection(
     assert not made["terms_acknowledged"]
     for body in (r.text, client.get(f"/connections/{cid}").text, client.get("/connections").text):
         assert "secret-pw" not in body
-        assert "abc" not in body
+        assert "zzkeyzz" not in body
 
     # Change the name only, sending the hidden secrets back: they are kept.
     view = client.get(f"/connections/{cid}").json()
@@ -269,7 +269,7 @@ def test_admin_saves_tests_changes_and_removes_a_connection(
     assert r.status_code == 200, r.text
     source = probes[-1][0]
     assert source.connection.auth.password.get_secret_value() == "secret-pw"
-    assert source.connection.add_ons == {"key": "abc"}
+    assert source.connection.add_ons == {"key": "zzkeyzz"}
 
     r = client.post(f"/connections/{cid}/acknowledge-terms")
     assert r.json()["terms_acknowledged_by"] == "root"
@@ -294,7 +294,7 @@ def test_admin_saves_tests_changes_and_removes_a_connection(
               "connection.test", "connection.remove"):  # fmt: skip
         assert a in actions
     assert "secret-pw" not in str(log.entries())
-    assert "abc" not in str([e.detail for e in log.entries()])
+    assert "zzkeyzz" not in str([e.detail for e in log.entries()])
 
 
 def test_users_see_names_only_and_cannot_change(

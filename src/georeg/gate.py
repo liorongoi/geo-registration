@@ -242,6 +242,21 @@ def http(url: str) -> Api:
     return call
 
 
+def retrying(api: Api, poll_s: float, sleep: Callable[[float], None] = time.sleep) -> Api:
+    """``api``, a call that cannot reach the coordinator (an OSError) tried again a poll
+    later, up to :data:`MAX_FAILED_POLLS` times in a row."""
+
+    def call(*args: Any) -> Any:
+        for _ in range(MAX_FAILED_POLLS):
+            try:
+                return api(*args)
+            except OSError:  # unreachable for a moment
+                sleep(poll_s)
+        return api(*args)
+
+    return call
+
+
 def follow(
     api: Api,
     mission: dict[str, Any],
@@ -260,17 +275,9 @@ def follow(
     t0 = clock()
     job_id: str = api("/missions", mission)["job_id"]
     timeline: dict[str, dict[str, float]] = {}
-    failed = 0
+    get = retrying(api, poll_s, sleep)
     while True:
-        try:
-            job: dict[str, Any] = api(f"/jobs/{job_id}")
-        except OSError:  # unreachable for a moment: try again, up to a point
-            failed += 1
-            if failed > MAX_FAILED_POLLS:
-                raise
-            sleep(poll_s)
-            continue
-        failed = 0
+        job: dict[str, Any] = get(f"/jobs/{job_id}")
         now = round(clock() - t0, 1)
         for image in job["images"]:
             name = image["name"]
@@ -369,10 +376,20 @@ def _error_p90(true: RpcModel, corrected: RpcModel) -> float:
     where ``true`` and ``corrected`` put the same ground points (at :data:`HEIGHT_M`)."""
     n = 2.0 * true.line_scale
     t = np.linspace(0.02 * n, 0.98 * n, 21)
-    line, samp = (a.ravel() for a in np.meshgrid(t, t, indexing="ij"))
-    g = true.image_to_ground(line, samp, np.full(line.size, HEIGHT_M))
-    cl, cs = corrected.ground_to_image(g.lon, g.lat, np.full(line.size, HEIGHT_M))
-    return float(np.percentile(np.hypot(cl - line, cs - samp), 90))
+    return float(np.percentile(apart_px(true, corrected, t, t, HEIGHT_M), 90))
+
+
+def apart_px(
+    one: RpcModel, other: RpcModel, lines: np.ndarray, samps: np.ndarray, height: float
+) -> np.ndarray:
+    """Over the grid of ``lines`` by ``samps`` of ``one``'s image at ``height``, the
+    distance in pixels between where ``one`` and ``other`` put the same ground point."""
+    line, samp = (a.ravel() for a in np.meshgrid(lines, samps, indexing="ij"))
+    h = np.full(line.size, height)
+    g = one.image_to_ground(line, samp, h)
+    cl, cs = other.ground_to_image(g.lon, g.lat, h)
+    distance: np.ndarray = np.hypot(cl - line, cs - samp)
+    return distance
 
 
 def summary(report: dict[str, Any]) -> str:
