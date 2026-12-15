@@ -18,6 +18,7 @@ uv run pytest                 # unit tests
 ```
 
 Installing at a site: start with the one-page [decision guide](docs/decision-guide.md).
+Running Windows machines (updates, the Event Log, antivirus): [Windows operations](docs/windows-operations.md).
 
 ## Web app
 

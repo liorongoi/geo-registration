@@ -209,6 +209,12 @@ def test_a_worker_reaches_the_coordinator_through_the_sites_nginx(layout: Layout
     for absent in ("--dsn", "--password-file", "--cache"):
         assert absent not in args
     assert "--root" in args
+    # georeg drain asks it to finish its tasks first (an update, a reboot): the account
+    # may remove the file, and its warnings go to the Event Log too
+    assert f"--drain-file {layout.drain_file}" in args.replace('"', "")
+    assert layout.drain_file.parent.is_dir()
+    assert any(str(layout.drain_file.parent) in c and "/grant:r" in c for c in run.calls)
+    assert 'name="GEOREG_EVENT_LOG" value="georeg"' in xml.read_text()
     assert not layout.password_file.exists()
     # Run again with nothing given: the token and the CA copied before are kept.
     (xml,) = _setup(layout, options, Recorder(), lambda _: None)
