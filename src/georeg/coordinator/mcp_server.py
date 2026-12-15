@@ -46,6 +46,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 import georeg
 from georeg.audit import AuditLog, Outcome
+from georeg.connectors.inside import address_of
 from georeg.coordinator.auth import User
 from georeg.coordinator.mcp_jobs import (
     READ_ONLY,
@@ -136,6 +137,8 @@ class RpcUsed(BaseModel):
     exported_at: str | None = None
     provisional: bool = False
     grade: str | None = None
+    #: The image's licence tag (provider, licence, order_id), when one is recorded.
+    licence: dict[str, str | None] | None = None
     #: The area the corrected RPC is valid for (its name and GeoJSON), None for the whole
     #: image.
     area: str | None = None
@@ -227,10 +230,10 @@ def _refined_from(job: str, unit_name: str, mission: Mission, s: Sources) -> tup
         size = (src.height, src.width)
     model = read_rpc_file(resolve(rpb))
     offset = (float(crop.get("row0", 0)), float(crop.get("col0", 0)))
-    area = unit.area
+    area, job_of = unit.area, qa.get("job") or {}
     return Camera(model, size, offset), RpcUsed(
         kind="refined", job=job, unit=unit_name,
-        exported_at=(qa.get("job") or {}).get("exported_at"),
+        exported_at=job_of.get("exported_at"), licence=job_of.get("licence"),
         provisional=qa.get("provisional") is True, grade=grade,
         area=None if area is None else area.name,
         area_geometry=None if area is None else area.geometry,
@@ -461,16 +464,6 @@ class _Gate:
         self.allow = [ipaddress.ip_network(a, strict=False) for a in allow]
         self.proxies = [ipaddress.ip_network(p, strict=False) for p in proxies]
 
-    @staticmethod
-    def _address(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-        try:
-            address = ipaddress.ip_address(text.strip())
-        except ValueError:
-            return None
-        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-            return address.ipv4_mapped
-        return address
-
     def allowed(self, scope: Scope) -> bool:
         """Whether the caller may connect: this machine itself, or an address in the
         allow-list. From one of the site's NGINX servers or from this machine (an NGINX
@@ -478,13 +471,13 @@ class _Gate:
         X-Forwarded-For), and only the allow-list admits it: a forwarded loopback
         address is a claim, not this machine."""
         peer = scope.get("client")
-        address = None if peer is None else self._address(peer[0])
+        address = None if peer is None else address_of(peer[0])
         if address is None:
             return False
         if address.is_loopback or any(address in p for p in self.proxies):
             forwarded = Headers(scope=scope).get("x-forwarded-for")
             if forwarded:
-                caller = self._address(forwarded.split(",")[-1])
+                caller = address_of(forwarded.split(",")[-1])
                 return caller is not None and any(caller in n for n in self.allow)
         return address.is_loopback or any(address in n for n in self.allow)
 

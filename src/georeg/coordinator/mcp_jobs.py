@@ -282,7 +282,7 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
             except StorageError:
                 raise RefusedError("the job's output folder cannot be read") from None
             return {"job_id": job.job_id, "state": str(job.state),
-                    "images": [_unit_results(output, u.name, s.roots)
+                    "images": [unit_results(output, u.name, s.roots)
                                for u in mission.units()]}  # fmt: skip
 
         return refusing(run)
@@ -342,7 +342,7 @@ def _resource(uri: str, mime: str, data: bytes) -> EmbeddedResource:
         uri=uri, mime_type=mime, text=data.decode("utf-8", "replace")))  # fmt: skip
 
 
-def _unit_results(output: Path, unit: str, roots: StorageRoots) -> dict[str, Any]:
+def unit_results(output: Path, unit: str, roots: StorageRoots) -> dict[str, Any]:
     """One image's results in the job's output folder ``output``."""
     folder = output / unit
     qa_path = folder / f"{unit}_qa.json"
@@ -364,10 +364,22 @@ def _unit_results(output: Path, unit: str, roots: StorageRoots) -> dict[str, Any
     for name, entry in found.items():
         if isinstance(entry, dict) and entry.get("path"):
             files[name] = entry["path"]
+    job = qa.get("job") or {}
     return {"unit": unit, "results": True, "report": True,
             "provisional": qa.get("provisional") is True, "grade": grade,
-            "ce90_m": qa.get("ce90_m"), "files": files}  # fmt: skip
+            "ce90_m": qa.get("ce90_m"), "files": files,
+            "exported_at": job.get("exported_at"), "licence": job.get("licence")}  # fmt: skip
 
 
-__all__ = ["FETCHED", "MAX_FETCH", "READ_ONLY", "SCOPE_USER", "JobSources", "RefusedError",
-           "add_job_tools", "refusing", "token_of"]  # fmt: skip
+__all__ = [
+    "FETCHED",
+    "MAX_FETCH",
+    "READ_ONLY",
+    "SCOPE_USER",
+    "JobSources",
+    "RefusedError",
+    "add_job_tools",
+    "refusing",
+    "token_of",
+    "unit_results",
+]  # fmt: skip

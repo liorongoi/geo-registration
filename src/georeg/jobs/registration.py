@@ -37,7 +37,7 @@ import shutil
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
@@ -71,6 +71,7 @@ from georeg.jobs.mission import (
     MissionArea,
     MissionImage,
     OrthoExport,
+    licence_tag,
 )
 from georeg.jobs.model import MAX_OPTIONS, PROVISIONAL, Ask, Lease, Resource
 from georeg.jobs.orchestrator import Orchestrator
@@ -216,8 +217,10 @@ def _worse(joint: RegisterResult, own: dict[str, Any]) -> bool:
     return joint.grade.grade > Grade[own["grade"]]
 
 
-def _write(model: RpcModel, image: Path, fmt: RpcFormat, out: Path) -> float:
-    return write_rpc(model, out, image, fmt)
+def _write(
+    model: RpcModel, image: Path, fmt: RpcFormat, tags: Mapping[str, str], out: Path
+) -> float:
+    return write_rpc(model, out, image, fmt, tags)
 
 
 class MissionTasks:
@@ -564,7 +567,7 @@ class MissionTasks:
                 ctx.check()
                 out["rpc_out"] = self._write_rpcs(ctx, m.unit(lease.image).image, lease.image,
                                                   model, early, copy_image=False)  # fmt: skip
-            out["job"] = self._provenance(lease, m)
+            out["job"] = self._provenance(lease, m, out)
             qa = early / f"{lease.image}_qa.json"
             atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
         except (OSError, ValueError, PermanentTaskError) as exc:
@@ -575,8 +578,9 @@ class MissionTasks:
                           detail={"grade": out.get("grade"), "rpc": out["rpc_out"] is not None,
                                   "ortho": False, "provisional": True})  # fmt: skip
 
-    def _provenance(self, lease: Lease, m: Mission) -> dict[str, Any]:
-        """The QA JSON's ``job`` entry: where the export came from."""
+    def _provenance(self, lease: Lease, m: Mission, out: dict[str, Any]) -> dict[str, Any]:
+        """The QA JSON's ``job`` entry: where the export came from, and the image's
+        licence tag."""
         unit = m.unit(lease.image)
         return {
             "job_id": lease.job_id,
@@ -588,6 +592,8 @@ class MissionTasks:
             "geoid": m.geoid,
             "engine": f"georeg {georeg.__version__}",
             "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "licence": _licence(m, lease.image, out),
+            "marking": m.marking,
         }
 
     def export(self, ctx: TaskContext) -> None:
@@ -607,6 +613,7 @@ class MissionTasks:
         corrected = work / "corrected_rpc.txt"
         ctx.report(0.0, "writing the corrected RPC and the QA report")
         out["rpc_out"] = out["ortho_out"] = None
+        tags = _output_tags(m, lease.image, out)
         if corrected.exists():  # graded A to C (D and F are not exported: FR-OUT-010)
             model = read_rpc_text(corrected)
             source = self.roots.resolve(img.path)
@@ -615,16 +622,17 @@ class MissionTasks:
                 # An area of the whole image (aoi-focus): the RPC files only, not a copy of
                 # the whole image for every area.
                 out["rpc_out"] = self._write_rpcs(ctx, img, lease.image, model, folder,
-                                                  copy_image=m.aoi is None)  # fmt: skip
+                                                  copy_image=m.aoi is None,
+                                                  tags=tags)  # fmt: skip
             else:  # scope aoi: the RPC is the area's clip's (pixel (0, 0) at its corner)
                 out["rpc_out"] = self._write_clip(ctx, source, lease.image, model, folder,
-                                                  crop)  # fmt: skip
+                                                  crop, tags)  # fmt: skip
                 source = self.roots.resolve(out["rpc_out"]["clip"]["path"])
             if (spec := m.ortho_export) is not None:
                 out["ortho_out"] = self._write_ortho(ctx, m, source, lease.image, spec=spec,
                                                      model=model, folder=folder,
-                                                     work=work)  # fmt: skip
-        out["job"] = self._provenance(lease, m)
+                                                     work=work, tags=tags)  # fmt: skip
+        out["job"] = self._provenance(lease, m, out)
         # The audit log's head, kept outside it: a log later cut short or written again
         # no longer holds it (Lior, 13 Dec).
         if (head := self.audit.anchor(f"job {lease.job_id} {lease.image}")) is not None:
@@ -675,6 +683,7 @@ class MissionTasks:
         folder: Path,
         *,
         copy_image: bool = True,
+        tags: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Write the corrected RPC in the supplier's format and as ``<name>.RPB`` (and, if
         ``copy_image``, an image copy carrying it, when it came inside the image); the QA
@@ -703,7 +712,7 @@ class MissionTasks:
             try:
                 check_image_copy(fmt, image)  # the headers, before a large copy
                 out = folder / f"{name}{image.suffix}"
-                written["image"] = self._written(out, model, image, fmt)
+                written["image"] = self._written(out, model, image, fmt, tags)
             except RpcFormatError as exc:
                 written["image"] = {"error": str(exc)}
         return written
@@ -716,13 +725,14 @@ class MissionTasks:
         model: RpcModel,
         folder: Path,
         crop: dict[str, int],
+        tags: Mapping[str, str],
     ) -> dict[str, Any]:
         """Write ``<name>.tif``, the area's clip of ``image`` carrying its corrected RPC
         ``model``, and ``<name>.RPB`` beside it; the QA JSON's ``rpc_out`` entry."""
         ctx.report(0.05, "clipping the image to the area")
         clip = folder / f"{name}.tif"
         window = (crop["row0"], crop["col0"], crop["rows"], crop["cols"])
-        atomic_write(clip, lambda p: write_crop(image, p, window, model))
+        atomic_write(clip, lambda p: write_crop(image, p, window, model, tags=tags))
         rpb = self._written(folder / f"{name}.RPB", model, clip, RpcFormat.RPB)
         return {
             "clip": {"path": self.roots.store(clip), "crop": crop},
@@ -731,9 +741,11 @@ class MissionTasks:
             "image": None,
         }
 
-    def _written(self, out: Path, model: RpcModel, image: Path, fmt: RpcFormat) -> dict[str, Any]:
-        """Write ``model`` to ``out`` as ``fmt``; its entry in the QA JSON."""
-        error = atomic_write(out, functools.partial(_write, model, image, fmt))
+    def _written(self, out: Path, model: RpcModel, image: Path, fmt: RpcFormat,
+                 tags: Mapping[str, str] | None = None) -> dict[str, Any]:  # fmt: skip
+        """Write ``model`` to ``out`` as ``fmt`` (``tags`` in a GeoTIFF copy); its entry
+        in the QA JSON."""
+        error = atomic_write(out, functools.partial(_write, model, image, fmt, tags or {}))
         return {"path": self.roots.store(out), "format": str(fmt), "format_error_px": error}
 
     def _write_ortho(
@@ -747,6 +759,7 @@ class MissionTasks:
         model: RpcModel,
         folder: Path,
         work: Path,
+        tags: Mapping[str, str],
     ) -> dict[str, Any]:
         """Write ``<name>_ortho.tif``, ``image`` orthorectified with its corrected RPC
         ``model``; the QA JSON's ``ortho_out`` entry."""
@@ -765,7 +778,7 @@ class MissionTasks:
         def write(path: Path) -> OrthoOutput:
             return write_ortho(image, model, heights, path, crs=spec.crs, pixel_m=spec.pixel_m,
                                work=work, nodata=nodata, layout=layout,
-                               progress=progress)  # fmt: skip
+                               progress=progress, tags=tags)  # fmt: skip
 
         try:
             made = atomic_write(out, write)
@@ -777,3 +790,19 @@ class MissionTasks:
                 "coverage": made.coverage, "resampling": "cubic",
                 "outside": "mask" if nodata is None else "nodata", "nodata": nodata,
                 "format": layout}  # fmt: skip
+
+
+def _licence(m: Mission, image: str, out: dict[str, Any]) -> dict[str, str | None] | None:
+    """``image``'s licence tag: the mission's, with what the register stage read from the
+    supplier's files where the mission gave none (FR-SRC-004)."""
+    return licence_tag(m.unit(image).image.licence, out.get("sensor") or {})
+
+
+def _output_tags(m: Mission, image: str, out: dict[str, Any]) -> dict[str, str]:
+    """The metadata tags of ``image``'s GeoTIFF outputs: its licence tag and the
+    deployment's marking."""
+    tags = {f"GEOREG_LICENCE_{k.upper()}": v
+            for k, v in (_licence(m, image, out) or {}).items() if v}  # fmt: skip
+    if m.marking:
+        tags["GEOREG_MARKING"] = m.marking
+    return tags

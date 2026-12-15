@@ -21,6 +21,7 @@ interface Props {
   aoi: { name: string; polygons: Polygons } | undefined; // the picked AOI
   setDraft: (update: (d: Draft) => Draft) => void;
   onSubmitted: (jobId: string) => void;
+  onFind?: () => void; // opens image search
 }
 
 function Step(props: {
@@ -84,7 +85,7 @@ function keepFolder(p: Purpose, folder: string) {
   localStorage.setItem(FOLDER_KEY, folder);
 }
 
-export function MissionForm({ area, points, draft: d, aoi, setDraft, onSubmitted }: Props) {
+export function MissionForm({ area, points, draft: d, aoi, setDraft, onSubmitted, onFind }: Props) {
   const [browsing, setBrowsing] = useState<Purpose | null>(null);
   const [state, setState] = useState<
     { s: "idle" } | { s: "sending" } | { s: "sent" } | { s: "refused"; why: string[] }
@@ -150,6 +151,11 @@ export function MissionForm({ area, points, draft: d, aoi, setDraft, onSubmitted
                   onClick={() => set({ images: [] })}
                 >
                   {t("images.clear")}
+                </button>
+              )}
+              {onFind && (
+                <button type="button" className="btn quiet small" onClick={onFind}>
+                  {t("images.find")}
                 </button>
               )}
               <button type="button" className="btn small" onClick={() => setBrowsing("images")}>

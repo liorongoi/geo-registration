@@ -32,7 +32,8 @@ import xml.etree.ElementTree as ET
 import xml.parsers.expat  # nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
 from collections.abc import Callable, Generator, Mapping
 from email.utils import parsedate_to_datetime
-from typing import Annotated, Final, Literal
+from pathlib import Path
+from typing import Annotated, BinaryIO, Final, Literal
 from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit, urlunsplit
 
 import httpx
@@ -84,7 +85,20 @@ class ClientCredentialsAuth(_Model):
     scope: str | None = None
 
 
-Auth = Annotated[BasicAuth | TokenAuth | ClientCredentialsAuth, Field(discriminator="kind")]
+class ApiKeyGrantAuth(_Model):
+    """An API key exchanged for a short-lived bearer token (Airbus OneAtlas: a Keycloak
+    ``grant_type=api_key`` request with ``apikey`` and ``client_id``); the token is
+    renewed :data:`TOKEN_MARGIN_S` before it expires."""
+
+    kind: Literal["api_key_grant"] = "api_key_grant"
+    token_url: AnyHttpUrl
+    client_id: str = Field(default="IDP", min_length=1)
+    api_key: SecretStr
+
+
+Auth = Annotated[
+    BasicAuth | TokenAuth | ClientCredentialsAuth | ApiKeyGrantAuth, Field(discriminator="kind")
+]
 
 
 class Connection(_Model):
@@ -97,6 +111,10 @@ class Connection(_Model):
     #: Requests in flight at once; providers' rate limits are often per second.
     concurrency: int = Field(default=8, ge=1, le=64)
     timeout_s: float = Field(default=60.0, gt=0, le=600)
+    #: The provider's other origins that also get the credentials and add-ons (Airbus
+    #: OneAtlas signs in once for its search, data and download hosts). Each is named by
+    #: an administrator; any other origin gets neither.
+    signed_origins: tuple[AnyHttpUrl, ...] = Field(default=(), max_length=10)
 
     @model_validator(mode="before")
     @classmethod
@@ -165,9 +183,9 @@ class _BearerFlow(httpx.Auth):
 
 
 class _ClientCredentials:
-    """Thread-safe token cache for :class:`ClientCredentialsAuth`."""
+    """Thread-safe token cache for :class:`ClientCredentialsAuth` and :class:`ApiKeyGrantAuth`."""
 
-    def __init__(self, spec: ClientCredentialsAuth, http: httpx.Client) -> None:
+    def __init__(self, spec: ClientCredentialsAuth | ApiKeyGrantAuth, http: httpx.Client) -> None:
         self._spec, self._http = spec, http
         self._lock = threading.Lock()
         self._token: str | None = None
@@ -181,21 +199,22 @@ class _ClientCredentials:
 
     def _fetch(self) -> tuple[str, float]:
         s = self._spec
-        form = {"grant_type": "client_credentials"} | ({"scope": s.scope} if s.scope else {})
+        basic: httpx.Auth | httpx._client.UseClientDefault = httpx.USE_CLIENT_DEFAULT
+        if isinstance(s, ApiKeyGrantAuth):
+            form = {"grant_type": "api_key", "apikey": s.api_key.get_secret_value(),
+                    "client_id": s.client_id}  # fmt: skip
+        else:
+            form = {"grant_type": "client_credentials"} | ({"scope": s.scope} if s.scope else {})
+            basic = httpx.BasicAuth(s.client_id, s.client_secret.get_secret_value())
         try:
-            r = self._http.post(
-                str(s.token_url),
-                data=form,
-                auth=(s.client_id, s.client_secret.get_secret_value()),
-                follow_redirects=False,
-            )
+            r = self._http.post(str(s.token_url), data=form, auth=basic, follow_redirects=False)
         except httpx.HTTPError as e:
             raise ConnectorError(
                 f"token service {redact(s.token_url)}: {type(e).__name__}"
             ) from None
         if r.status_code != 200:
             raise ConnectorError(
-                f"token service {redact(s.token_url)} refused the client ID and secret "
+                f"token service {redact(s.token_url)} refused the credentials "
                 f"(HTTP {r.status_code})"
             )
         try:
@@ -220,10 +239,11 @@ class ServiceClient:
     ) -> None:
         self.connection = connection
         self._retries = retries
-        self._origin = origin(str(connection.url))
+        self._origins = {origin(str(u)) for u in (connection.url, *connection.signed_origins)}
         self._sleep = sleep
         self._http = httpx.Client(
             transport=transport,
+            trust_env=transport is None,  # a transport given (site-only): no env proxy
             follow_redirects=True,
             max_redirects=5,
             timeout=httpx.Timeout(connection.timeout_s, connect=min(connection.timeout_s, 30)),
@@ -245,7 +265,7 @@ class ServiceClient:
             case TokenAuth():
                 key = auth.token.get_secret_value()
                 return _BearerFlow(lambda _renew: key)
-            case ClientCredentialsAuth():
+            case ClientCredentialsAuth() | ApiKeyGrantAuth():
                 return _BearerFlow(_ClientCredentials(auth, self._http))
 
     def __enter__(self) -> ServiceClient:
@@ -257,9 +277,14 @@ class ServiceClient:
     def close(self) -> None:
         self._http.close()
 
+    @property
+    def base(self) -> str:
+        """The connection's URL ending in ``/``, which relative paths are joined to."""
+        return str(self.connection.url).rstrip("/") + "/"
+
     def own(self, url: str | httpx.URL) -> bool:
         """Whether ``url`` is on the connection's own origin (so gets its credentials)."""
-        return origin(url) == self._origin
+        return origin(url) in self._origins
 
     def get(
         self, url: str, params: Mapping[str, str | int | float] | None = None
@@ -269,16 +294,29 @@ class ServiceClient:
         override it, and an add-on never overrides either (OGC keys are compared without
         case). Retries 429, 503 and dropped connections. Raises :class:`ConnectorError`
         for any other status but 200 and 404 (a missing tile)."""
-        own = self.own(url)
-        query = _merge_query(
-            dict(httpx.URL(url).params), {k: str(v) for k, v in (params or {}).items()}
-        )
-        if own:
-            query = _merge_query(self.connection.add_ons, query)
+        return self._send("GET", url, params, None)
+
+    def post_json(self, url: str, body: Mapping[str, object]) -> object:
+        """POST ``body`` as JSON (a STAC search) and parse the JSON answer, with the
+        connection's add-ons and credentials as :meth:`get` adds them; the same retries.
+        ConnectorError for any status but 200."""
+        r = self._send("POST", url, None, body)
+        if r.status_code != 200:
+            raise ConnectorError(f"{redact(url)}: {_status_words(r.status_code)}")
+        return _json(r, url)
+
+    def _send(
+        self,
+        method: str,
+        url: str,
+        params: Mapping[str, str | int | float] | None,
+        body: Mapping[str, object] | None,
+    ) -> httpx.Response:
+        query, auth = self._prepare(url, params)
         where = redact(url)
         for attempt in range(self._retries + 1):
             try:
-                r = self._http.get(url, params=query or None, auth=self._auth if own else None)
+                r = self._http.request(method, url, params=query or None, json=body, auth=auth)
             except httpx.RequestError as e:
                 if attempt == self._retries or isinstance(e, httpx.TooManyRedirects):
                     raise ConnectorError(f"{where}: {_plain(e)}") from None
@@ -299,6 +337,65 @@ class ServiceClient:
             raise ConnectorError(f"{where}: {_status_words(r.status_code)}")
         raise AssertionError("unreachable")  # pragma: no cover
 
+    def _prepare(
+        self, url: str, params: Mapping[str, str | int | float] | None
+    ) -> tuple[dict[str, str], httpx.Auth | None]:
+        """The query of a request to ``url`` (its own, then ``params`` over it) and its
+        credentials: the connection's add-ons and sign-in only on its own origin."""
+        query = _merge_query(
+            dict(httpx.URL(url).params), {k: str(v) for k, v in (params or {}).items()}
+        )
+        if not self.own(url):
+            return query, None
+        return _merge_query(self.connection.add_ons, query), self._auth
+
+    def stream(
+        self,
+        url: str,
+        sink: BinaryIO,
+        max_bytes: int,
+        *,
+        types: tuple[str, ...] = (),
+        progress: Callable[[int], None] | None = None,
+    ) -> str:
+        """Write the body of ``url`` to ``sink`` as it arrives (credentials only on the
+        connection's own origin); its media type. ConnectorError on any status but 200,
+        a media type not in ``types`` (when given; before any of the body is read), or a
+        body past ``max_bytes``. ``progress(bytes so far)`` after each piece."""
+        query, auth = self._prepare(url, None)
+        where, written = redact(url), 0
+        try:
+            with self._http.stream("GET", url, params=query or None, auth=auth) as r:
+                self._note_quota(r)
+                if r.status_code != 200:
+                    raise ConnectorError(f"{where}: {_status_words(r.status_code)}")
+                media: str = r.headers.get("content-type", "").split(";")[0].strip().lower()
+                if types and media not in types:
+                    raise ConnectorError(f"{where}: not {' or '.join(types)}")
+                for chunk in r.iter_bytes(1 << 20):
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise ConnectorError(f"{where}: past the size limit")
+                    sink.write(chunk)
+                    if progress is not None:
+                        progress(written)
+        except httpx.RequestError as e:
+            raise ConnectorError(f"{where}: {_plain(e)}") from None
+        return media
+
+    def download(
+        self, url: str, out: Path, max_bytes: int, progress: Callable[[int], None] | None = None
+    ) -> int:
+        """:meth:`stream` into the file ``out``; the bytes written. ``out`` is removed when
+        it fails."""
+        try:
+            with out.open("wb") as f:
+                self.stream(url, f, max_bytes, progress=progress)
+                return f.tell()
+        except BaseException:
+            out.unlink(missing_ok=True)
+            raise
+
     def get_xml(
         self, url: str, params: Mapping[str, str | int | float] | None = None
     ) -> ET.Element:
@@ -306,13 +403,7 @@ class ServiceClient:
         return parse_xml(self._get_document(url, params).content, redact(url))
 
     def get_json(self, url: str, params: Mapping[str, str | int | float] | None = None) -> object:
-        r = self._get_document(url, params)
-        if len(r.content) > MAX_DOCUMENT_BYTES:
-            raise ConnectorError(f"{redact(url)}: the answer is too large")
-        try:
-            return r.json()
-        except ValueError:
-            raise ConnectorError(f"{redact(url)}: the answer is not JSON") from None
+        return _json(self._get_document(url, params), url)
 
     def _get_document(
         self, url: str, params: Mapping[str, str | int | float] | None
@@ -337,6 +428,15 @@ class ServiceClient:
                 return
 
 
+def _json(r: httpx.Response, url: str) -> object:
+    if len(r.content) > MAX_DOCUMENT_BYTES:
+        raise ConnectorError(f"{redact(url)}: the answer is too large")
+    try:
+        return r.json()
+    except ValueError:
+        raise ConnectorError(f"{redact(url)}: the answer is not JSON") from None
+
+
 def _merge_query(base: Mapping[str, str], over: Mapping[str, str]) -> dict[str, str]:
     """``base`` with ``over`` on top; a key of ``base`` that ``over`` has in any case is
     dropped, since OGC services read parameter names without case."""
@@ -345,7 +445,7 @@ def _merge_query(base: Mapping[str, str], over: Mapping[str, str]) -> dict[str, 
 
 
 #: The fields of a sign-in that hold a secret.
-SECRET_FIELDS: Final = ("password", "token", "client_secret")
+SECRET_FIELDS: Final = ("password", "token", "client_secret", "api_key")
 
 
 def auth_secrets(auth: object) -> dict[str, SecretStr]:
