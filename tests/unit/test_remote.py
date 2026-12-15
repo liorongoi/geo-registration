@@ -124,7 +124,7 @@ def test_a_failure_is_reported_and_audited_by_the_coordinator(site: Site) -> Non
 
     Worker(remote, "vm-01/gpu1", GPU, {"match": match}, audit=RemoteAuditLog(remote)).run_once()
     [entry] = [e for e in site.audit.entries() if e.action == "task.failed"]
-    assert entry.actor == "worker/gpu1"  # one worker per GPU of a machine with several
+    assert entry.actor == "worker/gpu"  # which of the machine's GPUs is not its concern
     assert entry.detail["machine"] == "vm-01"
     assert "out of film" in str(entry.detail["error"])
     again = remote.claim("vm-01/gpu", GPU)  # tried again
@@ -221,8 +221,8 @@ def test_a_malformed_request_is_refused_and_never_fails_an_image(site: Site) -> 
 
 @pytest.mark.parametrize(
     ("entry", "message"),
-    [({"actor": "dana", "action": "task.failed"}, "worker/gpuN or worker/cpu"),
-     ({"actor": "worker/gpu123", "action": "task.failed"}, "worker/gpuN or worker/cpu"),
+    [({"actor": "dana", "action": "task.failed"}, "worker/gpu or worker/cpu"),
+     ({"actor": "worker/gpu1", "action": "task.failed"}, "worker/gpu or worker/cpu"),
      ({"actor": "worker/gpu", "action": "worker.token.removed"}, "does not record"),
      ({"actor": "worker/gpu", "action": "task.failed", "subject": "x"}, "JSON objects"),
      ({"actor": "worker/gpu", "action": "task.failed", "duration_ms": "1"}, "milliseconds")],

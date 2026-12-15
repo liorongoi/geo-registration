@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -171,31 +172,36 @@ def test_a_task_runs_on_its_workers_device() -> None:
 
 @pytest.mark.parametrize(
     ("gpus", "slots"),
-    [(0, [(GPU, "gpu", None, None), (CPU, "cpu", None, None)]),
-     (1, [(GPU, "gpu", None, 0), (CPU, "cpu", None, None)]),
-     (3, [(GPU, "gpu0", "cuda:0", 0), (GPU, "gpu1", "cuda:1", 1), (GPU, "gpu2", "cuda:2", 2),
-          (CPU, "cpu", None, None)])],
+    [(0, [(GPU, "gpu", None), (CPU, "cpu", None)]),
+     (1, [(GPU, "gpu", 0), (CPU, "cpu", None)]),
+     (3, [(GPU, "gpu0", 0), (GPU, "gpu1", 1), (GPU, "gpu2", 2), (CPU, "cpu", None)])],
 )  # fmt: skip
 def test_a_machine_runs_a_gpu_worker_per_gpu(
     monkeypatch: pytest.MonkeyPatch, gpus: int, slots: list[object]
 ) -> None:
     monkeypatch.setattr(device_module, "cuda_count", lambda: gpus)
+    monkeypatch.delenv("GEOREG_DEVICE", raising=False)
     assert cli._slots([GPU, CPU]) == slots
-    assert cli._slots([CPU]) == [(CPU, "cpu", None, None)]
+    assert cli._slots([CPU]) == [(CPU, "cpu", None)]
 
 
 @pytest.mark.parametrize(
     ("chosen", "slots"),
-    [("cuda:2", [(GPU, "gpu", None, 2)]), ("cuda", [(GPU, "gpu", None, 0)]),
-     ("cpu", [(GPU, "gpu", None, None)]), ("auto", None)],
+    [("cuda:2", [(GPU, "gpu", 2)]), ("cuda", [(GPU, "gpu", 0)]), ("cpu", [(GPU, "gpu", None)]),
+     ("auto", [(GPU, "gpu0", 0), (GPU, "gpu1", 1), (GPU, "gpu2", 2)])],
 )  # fmt: skip
 def test_georeg_device_names_the_one_gpu_to_use(
-    monkeypatch: pytest.MonkeyPatch, chosen: str, slots: list[object] | None
+    monkeypatch: pytest.MonkeyPatch, chosen: str, slots: list[object]
 ) -> None:
+    import torch  # noqa: PLC0415
+
     monkeypatch.setattr(device_module, "cuda_count", lambda: 3)
     monkeypatch.setenv("GEOREG_DEVICE", chosen)
-    got = cli._slots([GPU])
-    assert got == slots if slots is not None else [s[1] for s in got] == ["gpu0", "gpu1", "gpu2"]
+    if chosen != "auto":  # what select_device makes of it, on a machine with 3 GPUs
+        named = torch.device("cuda:0" if chosen == "cuda" else chosen)
+        monkeypatch.setattr(device_module, "select_device",
+                            lambda: SimpleNamespace(torch_device=named))  # fmt: skip
+    assert cli._slots([GPU]) == slots
 
 
 def test_the_workers_of_a_machine_with_two_gpus(monkeypatch: pytest.MonkeyPatch) -> None:

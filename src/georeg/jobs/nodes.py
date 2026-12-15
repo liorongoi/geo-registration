@@ -333,8 +333,17 @@ def rss_mb() -> int | None:
 def trim() -> None:
     """Give the C allocator's free memory back to the system (glibc), so that the resident
     size counts memory in use, not memory kept after a task; nothing elsewhere."""
-    with contextlib.suppress(OSError, AttributeError):
-        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    if (libc := _libc()) is not None:
+        libc.malloc_trim(0)
+
+
+@functools.cache
+def _libc() -> Any:
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        return libc if hasattr(libc, "malloc_trim") else None
+    except OSError:
+        return None
 
 
 def device_used_mb(index: int) -> tuple[int, int] | None:
@@ -348,10 +357,11 @@ def device_used_mb(index: int) -> tuple[int, int] | None:
     try:
         if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
             return None
-        if torch.cuda.memory_reserved(index) == 0:  # not used here yet
+        reserved = torch.cuda.memory_reserved(index)
+        if reserved == 0:  # not used here yet
             return None
         free, total = torch.cuda.mem_get_info(index)
-        cached = torch.cuda.memory_reserved(index) - torch.cuda.memory_allocated(index)
+        cached = reserved - torch.cuda.memory_allocated(index)
     except Exception:  # a broken driver must not stop the worker
         log.warning("GPU memory cannot be read", exc_info=True)
         return None
@@ -386,6 +396,7 @@ class Headroom:
         self._busy, self._budget, self._device = busy, budget_mb, device
         self._ram_free, self._gpu_used = ram_free, gpu_used
         self._ram, self._rss, self._gpu, self._trim = ram, rss, gpu, trim
+        self._trimmed = False
 
     def __call__(self) -> str:
         if not self._busy():
@@ -393,7 +404,7 @@ class Headroom:
         total, available = self._ram()
         if total and available is not None and available < self._ram_free * total:
             return f"the machine has {available} MiB of {total} MiB RAM available"
-        if self._budget and (used := self._over_budget()) is not None:
+        if self._budget and (used := self._over_budget(self._budget)) is not None:
             return f"this worker uses {used} MiB of its {self._budget} MiB budget"
         if self._device is not None and (g := self._gpu(self._device)) is not None:
             total, used = g
@@ -401,15 +412,19 @@ class Headroom:
                 return f"GPU {self._device} has {used} MiB of {total} MiB in use"
         return ""
 
-    def _over_budget(self) -> int | None:
-        """The process's resident size if over its share of the budget, after the C
-        allocator gave back what it kept from earlier tasks; None if under."""
-        limit = (1 - self._ram_free) * (self._budget or 0)
+    def _over_budget(self, budget: int) -> int | None:
+        """The process's resident size if over its share of ``budget``; None if under.
+        The first time over, the C allocator gives back what it kept from earlier tasks
+        before the size counts (once a hold: trimming walks the whole heap)."""
+        limit = (1 - self._ram_free) * budget
         used = self._rss()
         if used is None or used <= limit:
+            self._trimmed = False
             return None
-        self._trim()
-        used = self._rss()
+        if not self._trimmed:
+            self._trimmed = True
+            self._trim()
+            used = self._rss()
         return None if used is None or used <= limit else used
 
 

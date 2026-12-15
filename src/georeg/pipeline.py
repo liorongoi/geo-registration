@@ -23,12 +23,12 @@ import itertools
 import logging
 import math
 import os
-import queue
 import re
-import threading
 import warnings
 import zipfile
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Final
@@ -562,16 +562,14 @@ def match_tiles[R](  # noqa: PLR0917 (the pipeline's inputs)
     reference: Callable[[TargetGrid], tuple[F32, F32, R] | None],
     band: Band = 1,
     batch: tuple[int, int] = (0, 1),
-    prefetch: int | None = None,
 ) -> Iterator[TileMatch[R]]:
     """Orthorectify ``band`` of the image onto each tile of ``grid``, harmonise it with the
     tile's reference and match them. ``reference(tile)`` gives the reference's values,
     their weight and anything to keep with them, or None to skip the tile. ``batch``,
     ``(i, n)``: only the tiles of part ``i`` of ``n`` (:func:`_batch`). When the route
-    matches on the GPU, ``prefetch`` tiles (default :data:`PREFETCH_TILES`) are prepared
-    ahead on the CPU (:func:`_ahead`); on the CPU route they would only compete with the
-    matcher for the cores."""
-    prefetch = PREFETCH_TILES if prefetch is None else prefetch
+    matches on the GPU, :data:`PREFETCH_TILES` tiles are prepared ahead on the CPU
+    (:func:`_ahead`); on the CPU route they would only compete with the matcher for the
+    cores."""
 
     def prepare(t: _Tile) -> tuple[_Tile, TargetGrid, OrthoResult, F32, F32, F32, F32, R] | None:
         tile = grid.window(t.window)
@@ -584,7 +582,7 @@ def match_tiles[R](  # noqa: PLR0917 (the pipeline's inputs)
         return t, tile, eo, e, o, ew, weight, kept
 
     tiles = _batch(_tiles(grid.width, grid.height, params.tile_px, params.tile_overlap_px), batch)
-    for p in _ahead(prepare, tiles, prefetch if route.matches_on_gpu else 0):
+    for p in _ahead(prepare, tiles, PREFETCH_TILES if route.matches_on_gpu else 0):
         if p is None:
             continue
         t, tile, eo, e, o, ew, weight, kept = p
@@ -603,35 +601,18 @@ def _ahead[T, U](f: Callable[[T], U], items: Sequence[T], depth: int) -> Iterato
     if depth < 1 or len(items) < 2:
         yield from map(f, items)
         return
-    done: queue.SimpleQueue[tuple[bool, U | BaseException]] = queue.SimpleQueue()
-    room = threading.Semaphore(depth)
-    stop = threading.Event()
-
-    def produce() -> None:
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="georeg-tile") as pool:
+        ahead = deque(pool.submit(f, item) for item in items[:depth])
         try:
-            for item in items:
-                while not room.acquire(timeout=0.1):
-                    if stop.is_set():
-                        return
-                if stop.is_set():
-                    return
-                done.put((True, f(item)))
-        except BaseException as exc:  # handed to the caller, raised there
-            done.put((False, exc))
-
-    thread = threading.Thread(target=produce, name="georeg-tile", daemon=True)
-    thread.start()
-    try:
-        for _ in items:
-            ok, value = done.get()
-            if not ok:
-                assert isinstance(value, BaseException)  # noqa: S101 (put so above)
-                raise value
-            room.release()
-            yield value  # type: ignore[misc]  # a U, when ok
-    finally:
-        stop.set()
-        thread.join()
+            for item in items[depth:]:
+                cur = ahead.popleft().result()
+                ahead.append(pool.submit(f, item))
+                yield cur
+            while ahead:
+                yield ahead.popleft().result()
+        finally:
+            for fut in ahead:
+                fut.cancel()
 
 
 def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)

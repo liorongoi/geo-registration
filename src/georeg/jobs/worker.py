@@ -21,11 +21,13 @@ machine (:mod:`georeg.jobs.remote`).
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import threading
 import time
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from functools import partial
 
@@ -117,8 +119,8 @@ class Worker:
         audit: AuditLog | None = None,
         speeds: Speeds | None = None,
         device: str | None = None,
-        hold: Callable[[], str] | None = None,
-        gate: threading.Lock | None = None,
+        hold: Callable[[], str] = lambda: "",
+        gate: AbstractContextManager[object] | None = None,
     ) -> None:
         if not name:
             raise ValueError("a worker needs a name")
@@ -134,7 +136,7 @@ class Worker:
         self.speeds = speeds or Speeds()
         self.device = device
         self._hold = hold
-        self._gate = gate or threading.Lock()
+        self._gate = gate or contextlib.nullcontext()
         self._busy = False
         self._held = ""  # the reason last logged, so that a long hold is logged once
         self._started = 0.0  # when the running task started (monotonic)
@@ -253,7 +255,7 @@ class Worker:
     def _holds_back(self) -> bool:
         """Whether to take no task now; a hold's start and end are logged once each."""
         try:
-            held = self._hold() if self._hold is not None else ""
+            held = self._hold()
         except Exception:  # a check that cannot be made holds nothing back
             log.warning("worker %s: its memory cannot be checked", self.name, exc_info=True)
             held = ""

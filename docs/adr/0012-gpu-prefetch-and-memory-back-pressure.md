@@ -15,9 +15,8 @@ one-thread executor. A machine ran one GPU worker whatever its GPU count, on the
 
 ## Decision
 
-- **Prefetch depth.** Tile preparation runs on one producer thread per matcher, up to
-  `PREFETCH_TILES = 2` tiles ahead of the GPU, through a bounded queue: at most 2 prepared
-  tiles wait in memory, so the memory a matcher takes is the GPU's tile and 2 more.
+- **Prefetch depth.** Tile preparation runs on one thread per matcher, up to
+  `PREFETCH_TILES = 2` tiles ahead of the GPU: at most 2 prepared tiles wait in memory, so the memory a matcher takes is the GPU's tile and 2 more.
   Errors in preparation come out at the tile they belong to, and the producer stops when
   the matcher stops early. On a load where preparation and matching take about as long,
   but either can be slow for a tile (cloud, steep terrain), depth 2 is 13% faster than 1
@@ -27,9 +26,8 @@ one-thread executor. A machine ran one GPU worker whatever its GPU count, on the
   named `<machine>/gpu0`, `<machine>/gpu1`, ..., each pinned to its GPU (`cuda:N`, passed to
   every task it runs). A machine with one GPU keeps `<machine>/gpu`. `CUDA_VISIBLE_DEVICES`
   decides which GPUs count; `GEOREG_DEVICE=cuda:N` still keeps the machine to that one
-  GPU. The audit log names them `worker/gpu0`, and so on, so coordinators are upgraded
-  before the workers of machines with several GPUs (an older coordinator refuses those
-  names in the log).
+  GPU. The audit log names each `worker/gpu`, as before (which GPU is not the log's
+  concern), so coordinators and workers of either version keep working together.
 - **No shared node prefetch pool.** Each GPU worker has its own producer thread rather than
   one pool for the machine. The preparation kernels (Numba, OpenCV, PyTorch on the CPU)
   already use every core the worker may use, so a pool of several threads would only
@@ -37,8 +35,8 @@ one-thread executor. A machine ran one GPU worker whatever its GPU count, on the
   waiting tiles bounded per GPU. This departs from the plan's wording, not its aim.
 - **Back-pressure.** Before each claim a worker checks its machine (`Headroom`): it holds
   back while the machine has less than 10% of its RAM available, while the worker process
-  uses more than 90% of its RAM budget (`GEOREG_MEMORY_MB` or the cgroup; measured after
-  the C allocator gives back what it kept from earlier tasks), or while its GPU
+  uses more than 90% of its RAM budget (`GEOREG_MEMORY_MB` or the cgroup; the first time
+  over, the C allocator gives back what it kept from earlier tasks before the size counts), or while its GPU
   has more than 90% of its memory in use (not counting memory PyTorch keeps cached but
   free, which it reuses first). A held worker claims nothing and tries again at its next
   poll; the hold's start and end are logged once. A machine's workers check one at a time,

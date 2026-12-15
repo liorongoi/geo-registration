@@ -98,7 +98,7 @@ _KIND: Final = "georeg-error"
 _FILE: Final = "georeg-file-bin"
 #: How many jobs' areas the service remembers (read from their payloads).
 _JOB_AREAS: Final = 256
-_ACTOR = re.compile(r"worker/(gpu\d{0,2}|cpu)")
+_ACTOR = re.compile(r"worker/(gpu|cpu)")
 
 
 class RemoteError(JobError):
@@ -249,9 +249,7 @@ class WorkerService:
     def record(self, machine: str, r: Mapping[str, Any]) -> object:
         actor, action = str(r["actor"]), str(r["action"])
         if not _ACTOR.fullmatch(actor):
-            raise _MalformedError(
-                f"a worker records as worker/gpu, worker/gpuN or worker/cpu, not {actor!r}"
-            )
+            raise _MalformedError(f"a worker records as worker/gpu or worker/cpu, not {actor!r}")
         if action not in WORKER_ACTIONS:
             raise _MalformedError(f"a worker does not record {action!r}")
         subject, detail, ms = r.get("subject") or {}, r.get("detail") or {}, r.get("duration_ms")
