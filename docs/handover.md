@@ -59,5 +59,6 @@ pack needs no internet.
 
 [phase6-gate.md](phase6-gate.md) says how to run the Phase 6 gate on the site's own
 hardware. Each step prints a report, and the site's numbers from those runs are the
-acceptance record. The drills in the install guides (failover, restore) and in
+acceptance record. [pilot.md](pilot.md) is the pilot's runbook, step by step, with the
+sign-off table. The drills in the install guides (failover, restore) and in
 [migration.md](migration.md) (both ways) go with them.
