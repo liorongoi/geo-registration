@@ -1035,6 +1035,7 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
     sp.set_defaults(fn=cmd_audit_verify)
 
     _setup_windows_parser(sub)
+    _setup_linux_parser(sub)
     _check_parser(sub)
     _gate_parsers(sub)
     _soak_parsers(sub)
@@ -1387,6 +1388,18 @@ def cmd_gate_run(args: argparse.Namespace) -> int:
     else:
         print(text)
     return 0 if report["passed"] else 2
+
+
+def _setup_linux_parser(sub: Any) -> None:
+    """``georeg setup-linux``: the Linux package's set-up (:mod:`georeg.deploy.linux`, the
+    bundle's stdlib-only ``georeg-setup-linux.py``), with the same flags."""
+    from georeg.deploy import linux  # noqa: PLC0415
+
+    sp = sub.add_parser("setup-linux", description=linux.DESCRIPTION,
+                        help="set up georeg's containers on this Linux machine (Podman "
+                             "Quadlet services)")  # fmt: skip
+    linux.add_arguments(sp)
+    sp.set_defaults(fn=linux.run_setup)
 
 
 def _soak_parsers(sub: Any) -> None:
