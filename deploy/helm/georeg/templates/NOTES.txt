@@ -1,0 +1,12 @@
+georeg {{ .Chart.AppVersion }} is installed in {{ .Release.Namespace }}.
+
+  Web app:  https://{{ .Values.host }}
+  Workers:  {{ if .Values.route.enabled }}https://{{ .Values.route.grpcHost }}{{ else }}https://{{ .Values.host }}{{ end }} (gRPC)
+
+Check it through the proxy:  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+
+Each worker pod needs a token under its own name in the Secret {{ .Values.workers.tokensSecret }}
+{{- range $pool := list "gpu" "cpu" }}{{ $w := index $.Values.workers $pool }}{{ if $w.enabled }}
+  {{ $pool }}: {{ range $i := until (int $w.replicas) }}{{ $.Release.Name }}-worker-{{ $pool }}-{{ $i }} {{ end }}
+{{- end }}{{ end }}
+An administrator issues them: POST /admin/worker-tokens {"machine": "<pod name>"}.

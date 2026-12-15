@@ -1,0 +1,170 @@
+{{- if not (or .Values.signIn.adConfigSecret .Values.signIn.adminPasswordSecret) }}
+{{- fail "signIn: give adConfigSecret, adminPasswordSecret or both (the coordinator listens beyond its pod only with sign-in on)" }}
+{{- end }}
+{{- if not .Values.trustedProxies }}
+{{- fail "trustedProxies is required: the addresses the proxy in front connects from" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-coordinator
+  labels:
+    {{- include "georeg.labels" . | nindent 4 }}
+    app.kubernetes.io/component: coordinator
+spec:
+  replicas: {{ .Values.coordinator.replicas }}
+  selector:
+    matchLabels:
+      {{- include "georeg.selector" . | nindent 6 }}
+      app.kubernetes.io/component: coordinator
+  template:
+    metadata:
+      labels:
+        {{- include "georeg.labels" . | nindent 8 }}
+        app.kubernetes.io/component: coordinator
+    spec:
+      securityContext:
+        {{- include "georeg.podSecurity" . | nindent 8 }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      containers:
+        - name: coordinator
+          image: {{ include "georeg.image" (list $ "coordinator") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8000"
+            - --public-host
+            - {{ required "host is required" .Values.host | quote }}
+            {{- range .Values.trustedProxies }}
+            - --trusted-proxy
+            - {{ . | quote }}
+            {{- end }}
+            - --dsn
+            - {{ include "georeg.dsn" . | quote }}
+            - --password-file
+            - /var/run/georeg/db/password
+            - --schema
+            - {{ .Values.database.schema | quote }}
+            - --secret-key-file
+            - /var/run/georeg/secret-key/secret.key
+            {{- if .Values.signIn.adConfigSecret }}
+            - --ad-config
+            - /var/run/georeg/ad/ad.json
+            {{- end }}
+            {{- if .Values.signIn.adminPasswordSecret }}
+            - --admin-password-file
+            - /var/run/georeg/admin/admin-password
+            {{- end }}
+            - --worker-port
+            - "50051"
+            {{- if .Values.route.enabled }}
+            - --worker-tls-cert
+            - /var/run/georeg/tls/tls.crt
+            - --worker-tls-key
+            - /var/run/georeg/tls/tls.key
+            {{- end }}
+            {{- if .Values.coordinator.noBasemap }}
+            - --no-basemap
+            {{- end }}
+            {{- include "georeg.rootArgs" . | trim | nindent 12 }}
+            {{- range .Values.coordinator.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          ports:
+            - {name: http, containerPort: 8000}
+            - {name: grpc, containerPort: 50051}
+          startupProbe:
+            {{- include "georeg.healthProbe" . | nindent 12 }}
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            {{- include "georeg.healthProbe" . | nindent 12 }}
+            periodSeconds: 30
+            failureThreshold: 3
+          readinessProbe:
+            {{- include "georeg.healthProbe" . | nindent 12 }}
+            periodSeconds: 10
+          securityContext:
+            {{- include "georeg.containerSecurity" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.coordinator.resources | nindent 12 }}
+          volumeMounts:
+            {{- include "georeg.scratchMounts" . | nindent 12 }}
+            - {name: db, mountPath: /var/run/georeg/db, readOnly: true}
+            - {name: secret-key, mountPath: /var/run/georeg/secret-key, readOnly: true}
+            {{- if .Values.signIn.adConfigSecret }}
+            - {name: ad, mountPath: /var/run/georeg/ad, readOnly: true}
+            {{- end }}
+            {{- if .Values.signIn.adminPasswordSecret }}
+            - {name: admin, mountPath: /var/run/georeg/admin, readOnly: true}
+            {{- end }}
+            {{- if .Values.route.enabled }}
+            - {name: tls, mountPath: /var/run/georeg/tls, readOnly: true}
+            {{- end }}
+            {{- include "georeg.rootMounts" . | trim | nindent 12 }}
+      volumes:
+        {{- include "georeg.scratchVolumes" . | nindent 8 }}
+        - name: db
+          secret:
+            secretName: {{ include "georeg.dbPasswordSecret" . }}
+            items: [{key: password, path: password}]
+            defaultMode: 0444
+        - name: secret-key
+          secret:
+            secretName: {{ required "secretKeySecret is required" .Values.secretKeySecret }}
+            items: [{key: secret.key, path: secret.key}]
+            defaultMode: 0444
+        {{- with .Values.signIn.adConfigSecret }}
+        - name: ad
+          secret:
+            secretName: {{ . }}
+            items: [{key: ad.json, path: ad.json}]
+            defaultMode: 0444
+        {{- end }}
+        {{- with .Values.signIn.adminPasswordSecret }}
+        - name: admin
+          secret:
+            secretName: {{ . }}
+            items: [{key: admin-password, path: admin-password}]
+            defaultMode: 0444
+        {{- end }}
+        {{- if .Values.route.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ required "tls.secretName is required" .Values.tls.secretName }}
+            defaultMode: 0444
+        {{- end }}
+        {{- include "georeg.rootVolumes" . | trim | nindent 8 }}
+      {{- with .Values.coordinator.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.coordinator.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.coordinator.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-coordinator
+  labels:
+    {{- include "georeg.labels" . | nindent 4 }}
+    app.kubernetes.io/component: coordinator
+spec:
+  selector:
+    {{- include "georeg.selector" . | nindent 4 }}
+    app.kubernetes.io/component: coordinator
+  ports:
+    - {name: http, port: 8000, targetPort: http}
+    - {name: grpc, port: 50051, targetPort: grpc}

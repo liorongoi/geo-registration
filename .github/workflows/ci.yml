@@ -144,6 +144,34 @@ jobs:
         env:
           GEOREG_WEIGHTS: ~/georeg-weights
 
+  chart:
+    name: Helm chart (lint, tests, Kubernetes schemas)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync
+      - name: Lint and render the chart for an NGINX site and an OpenShift Route site
+        run: uv run pytest -p no:randomly tests/unit/test_helm_chart.py
+      - name: Check the rendered resources against Kubernetes' schemas
+        run: |
+          mkdir -p rendered
+          for site in deploy/helm/georeg/ci/*.yaml; do
+            helm template georeg deploy/helm/georeg -n georeg --kube-version 1.30.0 -f "$site" \
+              > "rendered/$(basename "$site")"
+          done
+          docker run --rm -v "$PWD/rendered:/rendered:ro" ghcr.io/yannh/kubeconform:v0.8.0 \
+            -summary -strict -kubernetes-version 1.30.0 \
+            -schema-location default \
+            -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+            -skip Route /rendered
+
   images:
     name: Container images (random non-root user)
     # NFR-OPS-010: both images build and run as OpenShift's restricted policy runs them.

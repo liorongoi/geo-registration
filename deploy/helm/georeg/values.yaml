@@ -1,0 +1,147 @@
+# georeg's Helm chart (ADR 0016). Install into a namespace you name:
+#   helm install georeg deploy/helm/georeg -n <namespace> -f site-values.yaml
+# Every value marked "required" has no default: the chart refuses to render without it.
+# Nothing here points at the internet or at object storage (air-gapped sites, no S3).
+
+image:
+  # The site's mirror registry (the air-gapped bundle lists the images), as
+  # registry.site.example:5000/georeg. Empty: the names below as they are.
+  registry: ""
+  coordinator: georeg-coordinator
+  worker: georeg-worker
+  # Empty: the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+# Required: the host name users and remote workers reach georeg by, through the site's
+# NGINX (the TLS certificate's name).
+host: ""
+
+tls:
+  # Required: the site's certificate for `host`, a kubernetes.io/tls Secret.
+  secretName: ""
+  # The site's CA (a Secret with ca.crt), when the workers' trust store does not hold it,
+  # as on an air-gapped site with its own CA.
+  caSecretName: ""
+
+# Required: the addresses or networks (10.128.0.0/14) the proxy in front connects from:
+# the NGINX controller's pods, or the OpenShift router's with the Route. The coordinator
+# refuses every other address, so nobody goes round the proxy; the network policy below
+# keeps other pods out as well.
+trustedProxies: []
+
+ingress:
+  enabled: true
+  className: nginx
+  # The namespace the NGINX controller runs in, for the network policy.
+  controllerNamespace: ingress-nginx
+  # Uploads (mission images and GCP files) can be large; 0 means no limit.
+  maxBodySize: "0"
+  # Long jobs stream progress over WebSockets and server-sent events for hours.
+  timeoutSeconds: 86400
+  annotations: {}
+
+# OpenShift's Route, only where the site has no NGINX Ingress: one edge Route for the web
+# app and the API, and a passthrough Route for the workers' gRPC on its own host, where the
+# coordinator serves TLS itself with tls.secretName.
+route:
+  enabled: false
+  # Required with the Route: the host remote workers reach the gRPC port by.
+  grpcHost: ""
+
+signIn:
+  # Sign-in is required to listen beyond the pod. One or both:
+  # A Secret whose key ad.json holds the AD settings (georeg.coordinator.ldap).
+  adConfigSecret: ""
+  # A Secret whose key admin-password holds the hash `georeg admin-password` wrote.
+  adminPasswordSecret: ""
+
+# Required: a Secret whose key secret.key holds the key that seals saved map-service
+# passwords (64 hex digits: python3 -c "import secrets; print(secrets.token_hex(32))").
+# Every coordinator shares it; keep a copy outside the cluster and its backups.
+secretKeySecret: ""
+
+coordinator:
+  # Every coordinator serves; one leads the watch and delivery loops, the others take over
+  # within seconds (ADR 0013).
+  replicas: 2
+  # The map uses no online basemap (air-gapped).
+  noBasemap: true
+  # More `georeg serve` arguments, as ["--match-batches", "4"].
+  extraArgs: []
+  resources:
+    requests: {cpu: "1", memory: 4Gi}
+    limits: {memory: 8Gi}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+database:
+  schema: georeg
+  # PostgreSQL inside the cluster, run by the CloudNativePG operator (installed beforehand,
+  # from the air-gapped bundle): the plan's default (question 1).
+  cloudnativepg:
+    enabled: true
+    instances: 3
+    # Empty: the operator's default PostgreSQL image (mirrored with the bundle).
+    imageName: ""
+    storage:
+      size: 50Gi
+      storageClass: ""
+    # Backups as volume snapshots (no object storage). Needs a CSI driver with snapshots.
+    snapshots:
+      enabled: false
+      className: ""
+      schedule: "0 30 1 * * *"
+  # A PostgreSQL outside the cluster (the Linux Patroni cluster, ADR 0013), when
+  # cloudnativepg is off.
+  external:
+    host: ""
+    port: 5432
+    name: georeg
+    user: georeg
+    # A Secret whose key password holds the user's password.
+    passwordSecret: ""
+
+# Storage roots missions name files under (`--root NAME=FOLDER`), mounted the same in the
+# coordinators and the workers at /mnt/NAME. Each is an existing claim, as an NFS share's
+# PersistentVolume (ReadWriteMany); OpenShift's restricted policy allows no NFS mount in
+# the pod itself.
+#   - {name: inputs, claimName: georeg-inputs}
+#   - {name: height, claimName: georeg-height, readOnly: true}
+roots: []
+
+workers:
+  # A Secret holding one worker token per worker pod, under the pod's name
+  # (<release>-worker-gpu-0 ...): an administrator issues each (POST /admin/worker-tokens).
+  tokensSecret: ""
+  # With no roots (no shared storage), workers fetch inputs from the coordinator into
+  # a cache this large, per pod (ADR 0011). Required then.
+  cacheGB: 0
+  gpu:
+    enabled: true
+    replicas: 1
+    # GPUs per pod: each gets one worker per GPU (ADR 0012).
+    gpus: 1
+    resources:
+      requests: {cpu: "4", memory: 16Gi}
+      limits: {memory: 32Gi}
+    nodeSelector: {}
+    tolerations:
+      - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+    affinity: {}
+  cpu:
+    enabled: true
+    replicas: 2
+    resources:
+      requests: {cpu: "8", memory: 16Gi}
+      limits: {memory: 32Gi}
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+
+networkPolicy:
+  # Only the NGINX controller reaches the coordinators' web port; workers reach it through
+  # NGINX too.
+  enabled: true

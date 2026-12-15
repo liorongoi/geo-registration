@@ -1,0 +1,44 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- /* Only the proxy reaches the coordinators: the NGINX controller's namespace (or the
+     OpenShift router's, through the host network) on the web and gRPC ports. */}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-coordinator
+  labels:
+    {{- include "georeg.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "georeg.selector" . | nindent 6 }}
+      app.kubernetes.io/component: coordinator
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        {{- if .Values.route.enabled }}
+        - namespaceSelector:
+            matchLabels:
+              policy-group.network.openshift.io/ingress: ""
+        {{- else }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.ingress.controllerNamespace }}
+        {{- end }}
+      ports:
+        - {port: 8000}
+        - {port: 50051}
+---
+# Workers serve nothing.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-workers
+  labels:
+    {{- include "georeg.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app.kubernetes.io/instance, operator: In, values: [{{ .Release.Name | quote }}]}
+      - {key: app.kubernetes.io/component, operator: In, values: [worker-gpu, worker-cpu]}
+  policyTypes: [Ingress]
+{{- end }}

@@ -1,0 +1,135 @@
+{{- /* One StatefulSet per pool: a worker's pod name is its machine name, which its token
+     names (ADR 0016). Workers reach the coordinators through the site's NGINX, as remote
+     workers do, with a token and no database login. */ -}}
+{{- range $pool := list "gpu" "cpu" }}
+{{- $w := index $.Values.workers $pool }}
+{{- if $w.enabled }}
+{{- if and (not $.Values.roots) (not $.Values.workers.cacheGB) }}
+{{- fail "workers.cacheGB is required when there are no roots (the workers fetch inputs into a cache)" }}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $.Release.Name }}-worker-{{ $pool }}
+  labels:
+    {{- include "georeg.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: worker-{{ $pool }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "georeg.selector" $ | nindent 4 }}
+    app.kubernetes.io/component: worker-{{ $pool }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $.Release.Name }}-worker-{{ $pool }}
+  labels:
+    {{- include "georeg.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: worker-{{ $pool }}
+spec:
+  serviceName: {{ $.Release.Name }}-worker-{{ $pool }}
+  replicas: {{ $w.replicas }}
+  # Workers are alike: start and stop them all at once.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "georeg.selector" $ | nindent 6 }}
+      app.kubernetes.io/component: worker-{{ $pool }}
+  template:
+    metadata:
+      labels:
+        {{- include "georeg.labels" $ | nindent 8 }}
+        app.kubernetes.io/component: worker-{{ $pool }}
+    spec:
+      securityContext:
+        {{- include "georeg.podSecurity" $ | nindent 8 }}
+      {{- with $.Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      # A worker hands back its tasks' leases when stopped; a long tile batch is let finish.
+      terminationGracePeriodSeconds: 120
+      containers:
+        - name: worker
+          image: {{ include "georeg.image" (list $ "worker") }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef: {fieldPath: metadata.name}
+          args:
+            - --coordinator
+            - {{ printf "https://%s" (ternary $.Values.route.grpcHost $.Values.host $.Values.route.enabled) | quote }}
+            - --token-file
+            - /var/run/georeg/tokens/$(POD_NAME)
+            - --name
+            - $(POD_NAME)
+            - --resource
+            - {{ $pool }}
+            {{- if $.Values.tls.caSecretName }}
+            - --ca-file
+            - /var/run/georeg/ca/ca.crt
+            {{- end }}
+            {{- if $.Values.roots }}
+            {{- include "georeg.rootArgs" $ | trim | nindent 12 }}
+            {{- else }}
+            - --cache
+            - /var/cache/georeg
+            - --cache-gb
+            - {{ $.Values.workers.cacheGB | quote }}
+            {{- end }}
+          securityContext:
+            {{- include "georeg.containerSecurity" $ | nindent 12 }}
+          resources:
+            {{- $res := deepCopy $w.resources }}
+            {{- if eq $pool "gpu" }}
+            {{- $_ := set $res "limits" (merge (dict "nvidia.com/gpu" $w.gpus) ($res.limits | default dict)) }}
+            {{- end }}
+            {{- toYaml $res | nindent 12 }}
+          volumeMounts:
+            {{- include "georeg.scratchMounts" $ | nindent 12 }}
+            - {name: tokens, mountPath: /var/run/georeg/tokens, readOnly: true}
+            {{- if $.Values.tls.caSecretName }}
+            - {name: ca, mountPath: /var/run/georeg/ca, readOnly: true}
+            {{- end }}
+            {{- if $.Values.roots }}
+            {{- include "georeg.rootMounts" $ | trim | nindent 12 }}
+            {{- else }}
+            - {name: cache, mountPath: /var/cache/georeg}
+            {{- end }}
+      volumes:
+        {{- include "georeg.scratchVolumes" $ | nindent 8 }}
+        - name: tokens
+          secret:
+            secretName: {{ required "workers.tokensSecret is required" $.Values.workers.tokensSecret }}
+            defaultMode: 0444
+        {{- with $.Values.tls.caSecretName }}
+        - name: ca
+          secret:
+            secretName: {{ . }}
+            items: [{key: ca.crt, path: ca.crt}]
+        {{- end }}
+        {{- if $.Values.roots }}
+        {{- include "georeg.rootVolumes" $ | trim | nindent 8 }}
+        {{- else }}
+        - name: cache
+          emptyDir:
+            sizeLimit: {{ printf "%dGi" (int (ceil (mulf $.Values.workers.cacheGB 1.1))) }}
+        {{- end }}
+      {{- with $w.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $w.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $w.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
+{{- end }}
