@@ -128,6 +128,15 @@ def test_a_bundle_holds_the_chart_the_lists_and_their_sums(tmp_path: Path) -> No
         airgap.bundle(out, "registry.site.example/georeg", "4.18", airgap.load())
 
 
+@pytest.fixture
+def kit_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Linux x86-64 machine whose kit inputs are committed."""
+    monkeypatch.setattr(airgap.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(airgap.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(airgap, "_changed", lambda paths: [])
+
+
+@pytest.mark.usefixtures("kit_machine")
 def test_a_build_kit_holds_what_the_images_build_fetches(tmp_path: Path) -> None:
     out = tmp_path / "kit"
     ran: list[list[str]] = []
@@ -148,6 +157,7 @@ def test_a_build_kit_holds_what_the_images_build_fetches(tmp_path: Path) -> None
         assert argv[argv.index("-d") + 1] == str(out / "wheels")
     (npm,) = [argv for argv in ran if argv[0] == "npm"]
     assert npm[npm.index("--cache") + 1] == str(out / "npm-cache")
+    assert {"--os=linux", "--cpu=x64", "--libc=glibc"} <= set(npm)  # the image's packages
     (fetch,) = [argv for argv in ran if "fetch" in argv]
     assert fetch[fetch.index("--root") + 1] == str(out / "data")
     assert airgap.base_images() == (out / "base-images.txt").read_text().split()
@@ -164,3 +174,20 @@ def test_every_download_in_the_image_build_takes_the_kit_when_given() -> None:
     for step in reaching:
         assert "from=offline" in step.splitlines()[0], step.splitlines()[0]
     assert airgap.base_images() == ["python:3.12-slim-bookworm", "node:22-bookworm-slim"]
+
+
+@pytest.mark.usefixtures("kit_machine")
+def test_a_kit_is_made_where_the_images_are_built_and_from_the_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def run(argv: list[str], cwd: Path | None) -> None:
+        raise AssertionError("nothing runs")
+
+    monkeypatch.setattr(airgap.platform, "machine", lambda: "arm64")
+    with pytest.raises(airgap.BuildKitError, match="Linux x86-64"):
+        airgap.buildkit(tmp_path / "kit", run)
+    monkeypatch.setattr(airgap.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(airgap, "_changed", lambda paths: ["uv.lock"])
+    with pytest.raises(airgap.BuildKitError, match=r"commit uv\.lock first"):
+        airgap.buildkit(tmp_path / "kit", run)
+    assert not (tmp_path / "kit").exists()

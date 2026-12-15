@@ -228,7 +228,7 @@ jobs:
 
   offline-build:
     name: Air-gapped image build (the build kit, no network)
-    # A site's own CI has no internet (Lior's Jenkins): the build kit must carry everything
+    # A site's own CI may have no internet: the build kit must carry everything
     # the images' build fetches. The kit is made here, then the coordinator image (the
     # same dependencies and weights as the worker's) is built with no network at all.
     runs-on: ubuntu-latest

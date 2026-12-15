@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import platform
 import re
 import shutil
 import subprocess
@@ -23,7 +24,7 @@ import sys
 import tempfile
 import tomllib
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,9 @@ CONTAINERFILE = REPO / "packaging" / "container" / "Containerfile"
 BUILD_REQUIREMENTS = REPO / "packaging" / "container" / "build-requirements.txt"
 WEIGHTS = REPO / "src" / "georeg" / "matching" / "weights.toml"
 WEB = REPO / "web"
+#: What the kit's packages are made from: they must be the commit's.
+KIT_INPUTS = (REPO / "uv.lock", BUILD_REQUIREMENTS, WEB / "package-lock.json", WEIGHTS,
+              CONTAINERFILE)  # fmt: skip
 #: The machine the kit's wheels are for: the images' base, Debian 12 (glibc 2.36, so every
 #: manylinux up to 2.36: pip takes only the platforms named), CPython 3.12, x86-64.
 WHEEL_TARGET = (
@@ -223,24 +227,42 @@ def buildkit(out: Path, run: Run = _run) -> list[Path]:
     source at this commit (a git bundle) and the base images to mirror; SHA256SUMS last.
     Every file is checked again where it is used: the wheels against uv.lock's hashes,
     the packages against package-lock.json's, the weights against weights.toml's."""
+    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        raise BuildKitError("make the build kit on Linux x86-64, as the images are built: "
+                            "pip and npm pick packages for the machine they run on")  # fmt: skip
+    if changed := _changed(KIT_INPUTS):
+        raise BuildKitError(f"commit {', '.join(changed)} first: the kit's source is the "
+                            "commit, and its packages must be that commit's")  # fmt: skip
     out.mkdir(parents=True)
     run(["git", "bundle", "create", str(out / "georeg.bundle"), "HEAD"], REPO)
     requirements = out / "requirements.txt"
     run(["uv", "export", "--frozen", "--no-dev", "--no-emit-project", "--quiet",
          "--format", "requirements-txt", "-o", str(requirements)], REPO)  # fmt: skip
     for listed in (requirements, BUILD_REQUIREMENTS):
-        run(["uv", "tool", "run", "pip", "download", "--quiet", "--no-deps",
+        run(["uv", "tool", "run", "--python", "3.12", "pip", "download", "--quiet", "--no-deps",
              "--require-hashes", "--only-binary=:all:", *WHEEL_TARGET,
              "-r", str(listed), "-d", str(out / "wheels")], None)  # fmt: skip
     with tempfile.TemporaryDirectory() as tmp:  # npm ci fills the cache; its tree is dropped
         for name in ("package.json", "package-lock.json"):
             shutil.copyfile(WEB / name, Path(tmp) / name)
         run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund",
+             "--os=linux", "--cpu=x64", "--libc=glibc",
              "--cache", str(out / "npm-cache")], Path(tmp))  # fmt: skip
     run([sys.executable, "-m", "georeg.data.cli", "fetch", str(WEIGHTS),
          "--root", str(out / "data")], REPO)  # fmt: skip
     (out / "base-images.txt").write_text("\n".join(base_images()) + "\n")
     return _with_sums(out)
+
+
+class BuildKitError(RuntimeError):
+    """A build kit that cannot be made here or now; says why."""
+
+
+def _changed(paths: Sequence[Path]) -> list[str]:
+    """Those of ``paths`` that differ from the commit (git status)."""
+    found = subprocess.run(["git", "status", "--porcelain", "--", *map(str, paths)],
+                           check=True, capture_output=True, text=True, cwd=REPO)  # fmt: skip
+    return [line[3:] for line in found.stdout.splitlines()]
 
 
 def _with_sums(out: Path) -> list[Path]:
@@ -290,6 +312,8 @@ def main(argv: list[str] | None = None) -> int:
                        if args.command == "bundle" else buildkit(args.out))  # fmt: skip
         except FileExistsError:
             parser.error(f"{args.out} exists: give a new folder")
+        except BuildKitError as exc:
+            parser.error(str(exc))
         for path in written:
             print(f"wrote {path}")
     else:

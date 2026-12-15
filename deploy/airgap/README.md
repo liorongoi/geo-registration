@@ -44,9 +44,10 @@ and Alloy with `--disable-reporting`, so neither reaches for the internet.
 
 ## Building the images inside (the site's own CI)
 
-A site whose CI builds georeg itself (Jenkins, then GitLab, Argo CD and OpenShift) has no
-internet either. The build kit carries what the images' build fetches. Make it on a
-connected machine, from the commit to build:
+A site whose own CI builds georeg has no internet either. The build kit carries what the
+images' build fetches. Make it on a connected Linux x86-64 machine (the packages are
+picked for the images' platform), from the commit to build, with uv.lock, the web app's
+package-lock.json and weights.toml committed:
 
 ```sh
 uv sync --frozen
@@ -73,7 +74,10 @@ podman build --build-context offline=buildkit/ \
   -f packaging/container/Containerfile --target worker -t registry.site.example/georeg/georeg-worker:TAG .
 ```
 
-The same for `--target coordinator`. With the kit, pip, uv and npm use no index, and each
+The same for `--target coordinator`. An air-gapped build has no apt, so the images get
+the base image's Debian packages as they were mirrored: mirror the base images when you
+make the kit, not from an old copy, and scan the built images (Trivy, with its database
+carried in) as CI scans its own. With the kit, pip, uv and npm use no index, and each
 package is still checked against its hash; the weights are checked against their
 checksums; nothing is fetched. Push both images to the registry the chart's
 `image.registry` names. A kit is for one commit: make a new one when uv.lock,
