@@ -1,0 +1,18 @@
+# Prometheus for a georeg site (ADR 0017): scrapes every coordinator's metrics.
+# Run with its data on local disk: prometheus --config.file=prometheus.yml
+#   --storage.tsdb.path=/var/lib/prometheus --storage.tsdb.retention.time=31d
+global:
+  scrape_interval: 15s
+  evaluation_interval: 30s
+
+rule_files:
+  - georeg-alerts.yml
+
+scrape_configs:
+  - job_name: georeg
+    # Each coordinator's --metrics-port. Every coordinator shows the same queue; the
+    # dashboards take the maximum across them.
+    static_configs:
+      - targets:
+          - coordinator-1.site.example:9464
+          - coordinator-2.site.example:9464

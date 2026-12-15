@@ -16,3 +16,4 @@ workers:
   gpu:
     replicas: 2
     resources: {limits: {memory: 64Gi, nvidia.com/gpu: 2}}
+metrics: {allow: [10.128.0.0/14]}

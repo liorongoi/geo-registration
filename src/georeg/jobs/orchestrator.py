@@ -35,7 +35,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from georeg.jobs.model import Ask, JobSpec, JobStatus, Lease, Question, Resource
+from georeg.jobs.model import Ask, JobSpec, JobStatus, Lease, Question, QueueStats, Resource
 
 
 class JobError(Exception):
@@ -173,4 +173,9 @@ class Orchestrator(Protocol):
 
     def jobs(self) -> list[JobStatus]:
         """Every job, in submission order."""
+        ...
+
+    def queue_stats(self) -> QueueStats:
+        """Counts of jobs by state and of ready and leased tasks by resource, and the
+        oldest queued job's submission: one read, for a metrics scrape."""
         ...

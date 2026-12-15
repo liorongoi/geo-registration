@@ -14,7 +14,7 @@ import statistics
 import threading
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -35,6 +35,7 @@ from georeg.jobs.model import (
     Lease,
     Question,
     QuestionState,
+    QueueStats,
     Resource,
     TaskState,
     check_worker_resource,
@@ -648,6 +649,15 @@ class MemoryOrchestrator:
             positions = {j.id: n for n, j in enumerate(self._active)}
             return [self._status(j, positions)
                     for j in sorted(self._jobs.values(), key=lambda j: j.order)]  # fmt: skip
+
+    def queue_stats(self) -> QueueStats:
+        with self._lock:
+            jobs = Counter(j.state.value for j in self._jobs.values())
+            tasks = Counter((t.state.value, image.spec.stages[t.stage].resource.value)
+                            for _, image, t in self._tasks.values()
+                            if t.state in (TaskState.READY, TaskState.LEASED))  # fmt: skip
+            waiting = [j.submitted_at for j in self._active if j.state is JobState.QUEUED]
+            return QueueStats(dict(jobs), dict(tasks), min(waiting, default=None))
 
     def _status(self, job: _Job, positions: dict[str, int] | None = None) -> JobStatus:
         if positions is None:

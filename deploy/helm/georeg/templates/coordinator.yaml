@@ -74,6 +74,14 @@ spec:
             - --worker-tls-key
             - /var/run/georeg/tls/tls.key
             {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - --metrics-port
+            - "9464"
+            {{- range (required "metrics.allow is required with the metrics: the networks Prometheus scrapes from" .Values.metrics.allow) }}
+            - --metrics-allow
+            - {{ . | quote }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.coordinator.noBasemap }}
             - --no-basemap
             {{- end }}
@@ -81,9 +89,12 @@ spec:
             {{- range .Values.coordinator.extraArgs }}
             - {{ . | quote }}
             {{- end }}
+          env:
+            - {name: GEOREG_LOG_FORMAT, value: json}
           ports:
             - {name: http, containerPort: 8000}
             - {name: grpc, containerPort: 50051}
+            - {name: metrics, containerPort: 9464}
           startupProbe:
             {{- include "georeg.healthProbe" . | nindent 12 }}
             periodSeconds: 5
@@ -162,3 +173,4 @@ spec:
   ports:
     - {name: http, port: 8000, targetPort: http}
     - {name: grpc, port: 50051, targetPort: grpc}
+    - {name: metrics, port: 9464, targetPort: metrics}

@@ -1,0 +1,41 @@
+# georeg's alert rules (ADR 0017). Thresholds are first guesses, to be tuned on the site.
+groups:
+  - name: georeg
+    rules:
+      - alert: GeoregNoMetrics
+        expr: absent(up{job="georeg"} == 1)
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: No coordinator has answered a scrape for 5 minutes.
+
+      - alert: GeoregMachineSilent
+        expr: max by (machine) (georeg_node_up) == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Worker machine {{ $labels.machine }} has not reported for 10 minutes."
+
+      - alert: GeoregQueueWaiting
+        expr: max(georeg_queue_wait_seconds) > 3600
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: A queued job has waited more than an hour for a place.
+
+      - alert: GeoregGpuWorkWithoutGpuWorkers
+        expr: >-
+          max(georeg_tasks{state="ready",resource="gpu"}) > 0
+          and on() (sum(max by (machine, resource, state)
+          (georeg_node_workers{resource="gpu"})) or on() vector(0)) == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: GPU tasks are waiting and no GPU worker is on line.
+
+      - alert: GeoregDiskLow
+        expr: max by (machine, root) (georeg_node_disk_free_bytes) < 20 * 1024 * 1024 * 1024
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.machine }} has under 20 GB free under {{ $labels.root }}."

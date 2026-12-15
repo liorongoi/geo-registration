@@ -36,6 +36,7 @@ from georeg.audit import AuditLog, NullAuditLog, worker_actor
 from georeg.jobs.model import Ask, Lease, Resource, check_worker_resource
 from georeg.jobs.nodes import MAX_TEXT, Speeds, WorkerState
 from georeg.jobs.orchestrator import LeaseLostError, WorkerQueue
+from georeg.logs import in_task
 
 log = logging.getLogger(__name__)
 
@@ -222,7 +223,8 @@ class Worker:
         retry = True  # whether the queue tries the task again
         asked: str | None = None  # the key of a question the handler asked
         try:
-            handler(ctx)
+            with in_task(lease.job_id, lease.image, lease.kind):
+                handler(ctx)
             outcome = self.orchestrator.complete
             self.speeds.add(lease.kind, time.monotonic() - self._started)
         except NeedsAnswerError as exc:  # not a failure: the image waits for the user

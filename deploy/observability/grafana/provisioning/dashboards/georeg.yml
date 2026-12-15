@@ -1,0 +1,9 @@
+# Grafana loads georeg's dashboards from this folder (ADR 0017).
+apiVersion: 1
+providers:
+  - name: georeg
+    folder: georeg
+    type: file
+    disableDeletion: true
+    options:
+      path: /etc/grafana/dashboards/georeg

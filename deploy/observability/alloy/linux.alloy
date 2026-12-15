@@ -1,0 +1,28 @@
+// Grafana Alloy on a georeg Linux host (ADR 0017): the georeg services' journal into Loki.
+// The services run georeg with --log-format json (GEOREG_LOG_FORMAT=json).
+
+loki.source.journal "georeg" {
+  matches    = "_SYSTEMD_UNIT=georeg-coordinator.service _SYSTEMD_UNIT=georeg-worker.service _SYSTEMD_UNIT=georeg-backup.service"
+  labels     = { host = constants.hostname, source = "georeg" }
+  forward_to = [loki.process.georeg.receiver]
+}
+
+loki.process "georeg" {
+  // georeg's JSON line: its level and its task's job become labels, the rest stays fields.
+  stage.json {
+    expressions = { level = "level", job_id = "job_id", task = "task" }
+  }
+  stage.labels {
+    values = { level = "", task = "" }
+  }
+  stage.structured_metadata {
+    values = { job_id = "" }
+  }
+  forward_to = [loki.write.site.receiver]
+}
+
+loki.write "site" {
+  endpoint {
+    url = "http://loki.site.example:3100/loki/api/v1/push"
+  }
+}

@@ -46,6 +46,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from georeg import logs
 from georeg.aoi_library import Aoi, AoiLibrary, MemoryAoiLibrary
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
 from georeg.connectors.inside import Networks, networks
@@ -1543,6 +1544,11 @@ def serve(
     app.state.leader = (lead or AlwaysLeads)(leads, follows)
     app.state.leader.start()
     try:
-        uvicorn.run(app, host=host, port=port, log_level="info")
+        # With JSON logs the server keeps no log settings of its own: its lines go to the
+        # process's JSON handler (georeg.logs).
+        if logs.current() == "json":
+            uvicorn.run(app, host=host, port=port, log_level="info", log_config=None)
+        else:
+            uvicorn.run(app, host=host, port=port, log_level="info")
     finally:
         app.state.leader.stop()

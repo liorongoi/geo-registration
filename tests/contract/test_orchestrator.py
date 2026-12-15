@@ -457,6 +457,29 @@ def test_only_max_admitted_jobs_run(make: Factory, clock: Clock) -> None:
     assert third.job_id == ids[2]
 
 
+def test_the_queue_counts_what_waits_and_what_runs(make: Factory, clock: Clock) -> None:
+    """The metrics' and the autoscaler's view (plan, Phase 5): jobs by state, ready and
+    leased tasks by resource, and how long the oldest queued job has waited."""
+    q = make(max_admitted=1, clock=clock)
+    assert q.queue_stats().tasks == {}
+    assert q.queue_stats().oldest_queued_at is None
+    first = q.submit(job(scene("a", tiles=3)))
+    second = q.submit(job(image("b", ("ingest", CPU, 1))))
+    stats = q.queue_stats()
+    assert stats.jobs == {"running": 1, "queued": 1}
+    # Each image's first stage is ready, admitted or not: the work waiting for workers.
+    assert stats.tasks == {("ready", "cpu"): 2}
+    assert stats.oldest_queued_at == q.status(second).submitted_at
+    q.complete(take(q, "c1", CPU))  # ingest done: three tile batches ready
+    take(q, "g1", GPU)
+    assert q.queue_stats().tasks == {("ready", "gpu"): 2, ("leased", "gpu"): 1, ("ready", "cpu"): 1}
+    q.stop(first)
+    stats = q.queue_stats()
+    assert stats.jobs == {"stopped": 1, "running": 1}
+    assert stats.oldest_queued_at is None
+    assert stats.tasks == {("ready", "cpu"): 1}
+
+
 def test_a_job_waiting_only_on_answers_frees_its_slot(make: Factory, clock: Clock) -> None:
     """Lior, 13 Dec: a job whose every image left asks the user gives its slot to the next
     job; once answered it carries on at once."""

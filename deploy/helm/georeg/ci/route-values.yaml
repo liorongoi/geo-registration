@@ -16,3 +16,4 @@ workers:
   tokensSecret: georeg-worker-tokens
   cacheGB: 200
   gpu: {enabled: false}
+metrics: {allow: [10.128.0.0/14]}

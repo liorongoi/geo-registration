@@ -124,6 +124,12 @@ def test_an_nginx_site_sends_users_and_workers_through_its_ingress() -> None:
     assert flag(serve, "--dsn") == "georeg@georeg-db-rw:5432/georeg"
     assert "--worker-tls-cert" not in serve  # NGINX ends TLS
     assert {"--root", "inputs=/mnt/inputs", "height=/mnt/height"} <= set(serve)
+    assert flag(serve, "--metrics-allow") == "10.128.0.0/14"
+    monitor = kind(docs, "ServiceMonitor", "georeg-coordinator")
+    assert monitor["spec"]["endpoints"][0]["port"] == "metrics"
+    for name, k in (("georeg-coordinator", "Deployment"), ("georeg-worker-gpu", "StatefulSet")):
+        env = {e["name"]: e.get("value") for e in container(docs, k, name)["env"]}
+        assert env["GEOREG_LOG_FORMAT"] == "json"
 
     gpu = args(docs, "StatefulSet", "georeg-worker-gpu")
     assert flag(gpu, "--coordinator") == "https://georeg.site.example"
@@ -176,6 +182,7 @@ def test_an_openshift_site_without_nginx_uses_routes_and_the_coordinators_own_tl
         ("ingress-values.yaml", ["trustedProxies[0]=proxy.site.example"], "not an address"),
         ("route-values.yaml", ["database.external.host="], "database.external.host"),
         ("route-values.yaml", ["route.grpcHost="], "route.grpcHost is required"),
+        ("route-values.yaml", ["metrics.allow=null"], "metrics.allow is required"),
     ],
 )
 def test_a_missing_site_setting_is_named(values: str, sets: list[str], message: str) -> None:

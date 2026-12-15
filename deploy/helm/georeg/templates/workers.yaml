@@ -53,6 +53,7 @@ spec:
           image: {{ include "georeg.image" (list $ "worker") }}
           imagePullPolicy: {{ $.Values.image.pullPolicy }}
           env:
+            - {name: GEOREG_LOG_FORMAT, value: json}
             - name: POD_NAME
               valueFrom:
                 fieldRef: {fieldPath: metadata.name}
