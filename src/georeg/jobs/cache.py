@@ -34,6 +34,7 @@ import sqlite3
 import threading
 import time
 import uuid
+import weakref
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -100,6 +101,7 @@ class FileCache:
         self.base.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(folder / "index.sqlite3", check_same_thread=False,
                                    isolation_level=None)  # fmt: skip
+        weakref.finalize(self, self._db.close)  # closed when the cache goes, if not before
         # A use noted on every cache hit: no wait for the disk (the index is checked
         # against the files on start).
         self._db.execute("PRAGMA journal_mode=WAL")
