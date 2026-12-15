@@ -108,7 +108,7 @@ class FileCache:
         self._db.execute("PRAGMA synchronous=OFF")
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, "
-            "mtime_ns INTEGER NOT NULL, used REAL NOT NULL)"
+            "mtime_ns INTEGER NOT NULL, used REAL NOT NULL, local_ns INTEGER NOT NULL)"
         )
         self._lock = threading.Lock()
         self._fetching: dict[str, threading.Lock] = {}
@@ -125,7 +125,8 @@ class FileCache:
         """Forget what is no longer on disk as indexed, and remove what the index does not
         hold (a fetch cut short, a file of an earlier version)."""
         kept: set[Path] = set()
-        for stored, size, mtime in self._db.execute("SELECT path, size, mtime_ns FROM files"):
+        # The copy's own time, as this disk keeps it (NTFS to 100 ns, not the source's ns).
+        for stored, size, mtime in self._db.execute("SELECT path, size, local_ns FROM files"):
             p = self.path(stored)
             try:
                 st = p.stat()
@@ -167,11 +168,14 @@ class FileCache:
                 if row != (info.size, info.mtime_ns) or not dest.is_file():
                     self._make_room(info.size)
                     fetch(dest)
+                local = dest.stat().st_mtime_ns
                 with self._lock:
-                    self._db.execute("INSERT INTO files VALUES (?, ?, ?, ?) ON CONFLICT (path) "
+                    self._db.execute("INSERT INTO files VALUES (?, ?, ?, ?, ?) ON CONFLICT (path) "
                                      "DO UPDATE SET size = excluded.size, mtime_ns = "
-                                     "excluded.mtime_ns, used = excluded.used",
-                                     (stored, info.size, info.mtime_ns, time.time()))  # fmt: skip
+                                     "excluded.mtime_ns, used = excluded.used, "
+                                     "local_ns = excluded.local_ns",
+                                     (stored, info.size, info.mtime_ns, time.time(),
+                                      local))  # fmt: skip
                 return dest
         except BaseException:
             self.unpin(stored)
