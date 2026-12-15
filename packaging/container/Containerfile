@@ -13,28 +13,48 @@
 # A build behind a site proxy that inspects TLS: pass its CA as a build secret
 # (--secret id=ca,src=ca.pem) and the proxy as build arguments (HTTPS_PROXY); neither is
 # kept in the image.
+#
+# An air-gapped build (a site's own CI, with no internet): give the build kit that
+# `python tools/airgap.py buildkit` made on a connected machine as the "offline" build
+# context, and the base images from the site's registry (deploy/airgap/README.md):
+#
+#   podman build --build-context offline=buildkit/ \
+#     --build-arg PYTHON_IMAGE=registry.site.example/library/python:3.12-slim-bookworm \
+#     --build-arg NODE_IMAGE=registry.site.example/library/node:22-bookworm-slim \
+#     -f packaging/container/Containerfile --target worker -t georeg-worker .
+#
+# Its wheels, npm cache and weights then stand for the internet, with the same hashes and
+# checksums checked; the base images' packages are taken as mirrored (no apt).
 
 ARG PYTHON_IMAGE=python:3.12-slim-bookworm
 ARG NODE_IMAGE=node:22-bookworm-slim
+
+# Empty unless the build is given the build kit as this context (see above).
+FROM scratch AS offline
 
 # ---------------------------------------------------------------- the web app
 FROM ${NODE_IMAGE} AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
-RUN --mount=type=secret,id=ca,required=false \
+RUN --mount=type=secret,id=ca,required=false --mount=type=bind,from=offline,target=/offline \
     if [ -f /run/secrets/ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/ca; fi \
- && npm ci --no-audit --no-fund
+ && if [ -d /offline/npm-cache ]; then \
+      cp -r /offline/npm-cache /tmp/npm-cache && npm ci --offline --cache /tmp/npm-cache \
+        --no-audit --no-fund && rm -rf /tmp/npm-cache; \
+    else npm ci --no-audit --no-fund; fi
 COPY web/ ./
 RUN mkdir -p ../src/georeg/coordinator && npm run build
 
 # ---------------------------------------------------------------- the Python install
 # Every RUN that downloads starts with the same line: the site CA, when given, for pip, uv,
-# npm and the weights' download (see the top).
+# npm and the weights' download (see the top). With the build kit, pip and uv take its
+# wheels and no index.
 FROM ${PYTHON_IMAGE} AS deps
 # The build tools, hashed like everything else: uv, and hatchling to build georeg's wheel.
 COPY packaging/container/build-requirements.txt /tmp/
-RUN --mount=type=secret,id=ca,required=false \
+RUN --mount=type=secret,id=ca,required=false --mount=type=bind,from=offline,target=/offline \
     if [ -f /run/secrets/ca ]; then export PIP_CERT=/run/secrets/ca SSL_CERT_FILE=/run/secrets/ca REQUESTS_CA_BUNDLE=/run/secrets/ca; fi \
+ && if [ -d /offline/wheels ]; then export PIP_NO_INDEX=1 PIP_FIND_LINKS=/offline/wheels; fi \
  && pip install --no-cache-dir --root-user-action=ignore --require-hashes \
       -r /tmp/build-requirements.txt
 ENV UV_PYTHON_DOWNLOADS=never UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
@@ -42,8 +62,9 @@ WORKDIR /src
 COPY pyproject.toml uv.lock README.md ./
 # The locked dependencies alone: this layer changes only with uv.lock. Nothing in it is
 # left writable by others (uv's own .lock file is).
-RUN --mount=type=secret,id=ca,required=false \
+RUN --mount=type=secret,id=ca,required=false --mount=type=bind,from=offline,target=/offline \
     if [ -f /run/secrets/ca ]; then export PIP_CERT=/run/secrets/ca SSL_CERT_FILE=/run/secrets/ca REQUESTS_CA_BUNDLE=/run/secrets/ca; fi \
+ && if [ -d /offline/wheels ]; then export UV_OFFLINE=1 UV_NO_INDEX=1 UV_FIND_LINKS=/offline/wheels; fi \
  && uv venv /opt/georeg \
  && uv export --frozen --no-dev --no-emit-project --format requirements-txt -o /tmp/req.txt \
  && uv pip install --python /opt/georeg/bin/python --require-hashes --no-deps -r /tmp/req.txt \
@@ -53,9 +74,11 @@ FROM deps AS build
 COPY src/ src/
 COPY --from=web /src/src/georeg/coordinator/static/ src/georeg/coordinator/static/
 # georeg itself goes under /opt/app, laid out as the venv is, so the runtime adds it to the
-# dependencies as a small layer of its own; then the matcher weights.
-RUN --mount=type=secret,id=ca,required=false \
+# dependencies as a small layer of its own; then the matcher weights (the build kit's, when
+# given: the fetch checks each against its checksum and downloads none of them).
+RUN --mount=type=secret,id=ca,required=false --mount=type=bind,from=offline,target=/offline \
     if [ -f /run/secrets/ca ]; then export PIP_CERT=/run/secrets/ca SSL_CERT_FILE=/run/secrets/ca REQUESTS_CA_BUNDLE=/run/secrets/ca; fi \
+ && if [ -d /offline/data ]; then mkdir -p /opt/georeg-data && cp -r /offline/data/. /opt/georeg-data/; fi \
  && umask 022 \
  && uv build --wheel --no-build-isolation --python /usr/local/bin/python --out-dir /tmp/wheel \
  && uv pip install --python /opt/georeg/bin/python --no-deps --prefix /opt/app /tmp/wheel/*.whl \
@@ -67,9 +90,13 @@ RUN --mount=type=secret,id=ca,required=false \
 FROM ${PYTHON_IMAGE} AS runtime
 # GDAL's wheels need expat from the system; nothing else comes from apt. The upgrade takes
 # the base image's Debian security fixes that came out after it was built (Trivy, ADR 0004).
-RUN apt-get update && apt-get upgrade -y \
- && apt-get install -y --no-install-recommends libexpat1 \
- && rm -rf /var/lib/apt/lists/*
+# Air-gapped there is no apt: the base image, mirrored when the kit was made, must already
+# have expat (the official Python images do: Python's own XML parser links it).
+RUN --mount=type=bind,from=offline,target=/offline \
+    if [ -d /offline/wheels ]; then dpkg -s libexpat1 >/dev/null; else \
+      apt-get update && apt-get upgrade -y \
+      && apt-get install -y --no-install-recommends libexpat1 \
+      && rm -rf /var/lib/apt/lists/*; fi
 # Group 0 owns what a random user must write (OpenShift: any UID, GID 0); nothing is
 # world-writable. HOME and the caches are under /var/lib/georeg.
 RUN mkdir -p /var/lib/georeg/numba /var/lib/georeg/home \

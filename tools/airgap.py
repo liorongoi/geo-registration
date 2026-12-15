@@ -6,6 +6,7 @@ Usage::
     python tools/airgap.py images --georeg-registry R        # the image list, one a line
     python tools/airgap.py imageset --georeg-registry R --ocp 4.18 [--chart TGZ]
     python tools/airgap.py bundle OUT --georeg-registry R --ocp 4.18
+    python tools/airgap.py buildkit OUT                       # to build the images inside
     python tools/airgap.py check                              # CI: the list and the chart
 
 How the bundle is mirrored and installed: deploy/airgap/README.md.
@@ -19,8 +20,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +37,21 @@ OBSERVABILITY = REPO / "deploy" / "observability"
 LINUX_SETUP = REPO / "src" / "georeg" / "deploy" / "linux.py"
 #: The Linux database hosts' files (Patroni, HAProxy).
 PATRONI = REPO / "deploy" / "linux" / "patroni"
+
+#: The images' build: its Containerfile, the build tools, the matcher weights and the
+#: web app's packages (the build kit carries what each fetches).
+CONTAINERFILE = REPO / "packaging" / "container" / "Containerfile"
+BUILD_REQUIREMENTS = REPO / "packaging" / "container" / "build-requirements.txt"
+WEIGHTS = REPO / "src" / "georeg" / "matching" / "weights.toml"
+WEB = REPO / "web"
+#: The machine the kit's wheels are for: the images' base, Debian 12 (glibc 2.36, so every
+#: manylinux up to 2.36: pip takes only the platforms named), CPython 3.12, x86-64.
+WHEEL_TARGET = (
+    "--python-version", "3.12", "--implementation", "cp",
+    "--abi", "cp312", "--abi", "abi3", "--abi", "none",
+    *(arg for glibc in range(17, 37) for arg in ("--platform", f"manylinux_2_{glibc}_x86_64")),
+    "--platform", "manylinux2014_x86_64", "--platform", "linux_x86_64", "--platform", "any",
+)  # fmt: skip
 
 #: A third-party image as the bundle needs it: a registry host, a tag and a digest.
 PINNED = re.compile(r"^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?/[a-z0-9._/-]+:[\w.-]+@sha256:[0-9a-f]{64}$")
@@ -182,6 +200,51 @@ def bundle(out: Path, registry: str, ocp: str, listed: dict[str, Any]) -> list[P
     shutil.copytree(OBSERVABILITY, out / "observability")
     shutil.copytree(PATRONI, out / "linux" / "patroni")
     shutil.copyfile(LINUX_SETUP, out / "linux" / "georeg-setup-linux.py")
+    return _with_sums(out)
+
+
+Run = Callable[[list[str], Path | None], None]
+
+
+def _run(argv: list[str], cwd: Path | None) -> None:
+    subprocess.run(argv, check=True, cwd=cwd)
+
+
+def base_images(containerfile: Path = CONTAINERFILE) -> list[str]:
+    """The base images the Containerfile builds from (its ARG defaults), which a site's
+    registry must hold for a build inside."""
+    return re.findall(r"^ARG \w+_IMAGE=(\S+)$", containerfile.read_text(), re.M)
+
+
+def buildkit(out: Path, run: Run = _run) -> list[Path]:
+    """What the images' build fetches, in ``out`` (a new folder), for a build with no
+    internet (the Containerfile's "offline" context): the locked wheels and the build
+    tools for the build machine, the web app's npm cache, the matcher weights, the
+    source at this commit (a git bundle) and the base images to mirror; SHA256SUMS last.
+    Every file is checked again where it is used: the wheels against uv.lock's hashes,
+    the packages against package-lock.json's, the weights against weights.toml's."""
+    out.mkdir(parents=True)
+    run(["git", "bundle", "create", str(out / "georeg.bundle"), "HEAD"], REPO)
+    requirements = out / "requirements.txt"
+    run(["uv", "export", "--frozen", "--no-dev", "--no-emit-project", "--quiet",
+         "--format", "requirements-txt", "-o", str(requirements)], REPO)  # fmt: skip
+    for listed in (requirements, BUILD_REQUIREMENTS):
+        run(["uv", "tool", "run", "pip", "download", "--quiet", "--no-deps",
+             "--require-hashes", "--only-binary=:all:", *WHEEL_TARGET,
+             "-r", str(listed), "-d", str(out / "wheels")], None)  # fmt: skip
+    with tempfile.TemporaryDirectory() as tmp:  # npm ci fills the cache; its tree is dropped
+        for name in ("package.json", "package-lock.json"):
+            shutil.copyfile(WEB / name, Path(tmp) / name)
+        run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund",
+             "--cache", str(out / "npm-cache")], Path(tmp))  # fmt: skip
+    run([sys.executable, "-m", "georeg.data.cli", "fetch", str(WEIGHTS),
+         "--root", str(out / "data")], REPO)  # fmt: skip
+    (out / "base-images.txt").write_text("\n".join(base_images()) + "\n")
+    return _with_sums(out)
+
+
+def _with_sums(out: Path) -> list[Path]:
+    """Every file in ``out``, and SHA256SUMS of them written last (``sha256sum -c``)."""
     files = sorted(p for p in out.rglob("*") if p.is_file())
     sums = ""
     for p in files:
@@ -209,6 +272,9 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--chart", type=Path, help="the packaged chart to carry too")
     sp = sub.add_parser("bundle", parents=[registry, ocp])
     sp.add_argument("out", type=Path, help="a new folder for the bundle")
+    sp = sub.add_parser("buildkit", help="what the images' build fetches, for a build "
+                        "inside the site (its own CI, with no internet)")  # fmt: skip
+    sp.add_argument("out", type=Path, help="a new folder for the build kit")
     sub.add_parser("check", help="CI: every image pinned, the chart runs only those, and "
                    "nothing shipped points at the internet or at object storage")  # fmt: skip
     args = parser.parse_args(argv)
@@ -218,9 +284,10 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "imageset":
         print(yaml.safe_dump(imageset(args.georeg_registry, args.ocp, listed, args.chart),
                              sort_keys=False), end="")  # fmt: skip
-    elif args.command == "bundle":
+    elif args.command in ("bundle", "buildkit"):
         try:
-            written = bundle(args.out, args.georeg_registry, args.ocp, listed)
+            written = (bundle(args.out, args.georeg_registry, args.ocp, listed)
+                       if args.command == "bundle" else buildkit(args.out))  # fmt: skip
         except FileExistsError:
             parser.error(f"{args.out} exists: give a new folder")
         for path in written:

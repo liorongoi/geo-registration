@@ -42,9 +42,50 @@ helm install georeg georeg-*.tgz -n georeg -f site-values.yaml \
 Start Grafana with `observability/grafana/grafana.ini`
 and Alloy with `--disable-reporting`, so neither reaches for the internet.
 
+## Building the images inside (the site's own CI)
+
+A site whose CI builds georeg itself (Jenkins, then GitLab, Argo CD and OpenShift) has no
+internet either. The build kit carries what the images' build fetches. Make it on a
+connected machine, from the commit to build:
+
+```sh
+uv sync --frozen
+uv run python tools/airgap.py buildkit buildkit/
+```
+
+| In the kit           | What it is                                                     |
+|----------------------|----------------------------------------------------------------|
+| `georeg.bundle`      | the source at this commit (`git clone georeg.bundle`, or push it to the site's GitLab) |
+| `wheels/`            | every locked Python package, and the build tools, for the images' base (CPython 3.12, x86-64) |
+| `requirements.txt`   | the locked packages with their hashes, as uv.lock gives them |
+| `npm-cache/`         | the web app's packages, as package-lock.json gives them |
+| `data/`              | the matcher weights, as weights.toml gives them |
+| `base-images.txt`    | the base images to mirror into the site's registry (the skopeo loop above) |
+| `SHA256SUMS`         | `sha256sum -c SHA256SUMS` checks the kit arrived whole |
+
+Inside, give the kit to the build as its `offline` context, and the base images from the
+site's registry (Podman 4.3 or later, Buildah, or Docker with BuildKit):
+
+```sh
+podman build --build-context offline=buildkit/ \
+  --build-arg PYTHON_IMAGE=registry.site.example/library/python:3.12-slim-bookworm \
+  --build-arg NODE_IMAGE=registry.site.example/library/node:22-bookworm-slim \
+  -f packaging/container/Containerfile --target worker -t registry.site.example/georeg/georeg-worker:TAG .
+```
+
+The same for `--target coordinator`. With the kit, pip, uv and npm use no index, and each
+package is still checked against its hash; the weights are checked against their
+checksums; nothing is fetched. Push both images to the registry the chart's
+`image.registry` names. A kit is for one commit: make a new one when uv.lock,
+package-lock.json or weights.toml change.
+
 ## In CI
 
 The `chart` job runs `python tools/airgap.py check`. It holds every listed image to a
 digest, and renders the chart for each CI site (between them, every optional part is on).
 It fails if the chart runs an image the bundle does not carry, or if the rendered chart or
 an observability file names a host outside the site or any object storage.
+
+The `offline-build` job makes a build kit and builds the coordinator image from it with
+no network at all (`docker buildx build --network=none`), so a kit that misses anything
+fails there first.
