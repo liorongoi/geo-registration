@@ -23,11 +23,12 @@ import itertools
 import logging
 import math
 import os
+import queue
 import re
+import threading
 import warnings
 import zipfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Final
@@ -531,6 +532,11 @@ def corrected_rpc(model: RpcModel, result: RegisterResult) -> FoldedRpc | None:
     return fold_bias(adjusted, frame=a.frame, origin=(a.crop[0], a.crop[1]))
 
 
+#: Tiles the CPU prepares ahead of the GPU's matching (:func:`_ahead`): two absorb a slow
+#: tile on either side; each holds a few tens of MB at 1024 px.
+PREFETCH_TILES: Final = 2
+
+
 @dataclass(frozen=True, slots=True)
 class TileMatch[R]:
     """The matches of one tile that it owns, from :func:`match_tiles`."""
@@ -556,11 +562,16 @@ def match_tiles[R](  # noqa: PLR0917 (the pipeline's inputs)
     reference: Callable[[TargetGrid], tuple[F32, F32, R] | None],
     band: Band = 1,
     batch: tuple[int, int] = (0, 1),
+    prefetch: int | None = None,
 ) -> Iterator[TileMatch[R]]:
     """Orthorectify ``band`` of the image onto each tile of ``grid``, harmonise it with the
     tile's reference and match them. ``reference(tile)`` gives the reference's values,
     their weight and anything to keep with them, or None to skip the tile. ``batch``,
-    ``(i, n)``: only the tiles of part ``i`` of ``n`` (:func:`_batch`)."""
+    ``(i, n)``: only the tiles of part ``i`` of ``n`` (:func:`_batch`). When the route
+    matches on the GPU, ``prefetch`` tiles (default :data:`PREFETCH_TILES`) are prepared
+    ahead on the CPU (:func:`_ahead`); on the CPU route they would only compete with the
+    matcher for the cores."""
+    prefetch = PREFETCH_TILES if prefetch is None else prefetch
 
     def prepare(t: _Tile) -> tuple[_Tile, TargetGrid, OrthoResult, F32, F32, F32, F32, R] | None:
         tile = grid.window(t.window)
@@ -573,7 +584,7 @@ def match_tiles[R](  # noqa: PLR0917 (the pipeline's inputs)
         return t, tile, eo, e, o, ew, weight, kept
 
     tiles = _batch(_tiles(grid.width, grid.height, params.tile_px, params.tile_overlap_px), batch)
-    for p in _ahead(prepare, tiles, route.matches_on_gpu):
+    for p in _ahead(prepare, tiles, prefetch if route.matches_on_gpu else 0):
         if p is None:
             continue
         t, tile, eo, e, o, ew, weight, kept = p
@@ -583,22 +594,44 @@ def match_tiles[R](  # noqa: PLR0917 (the pipeline's inputs)
             yield TileMatch(tile, eo, kept, m.eo_xy[own], m.ref_xy[own], m.score[own])
 
 
-def _ahead[T, U](f: Callable[[T], U], items: Sequence[T], overlap: bool) -> Iterator[U]:
-    """``f`` of each item in order. With ``overlap``, one thread computes the next item's
-    while the caller works on this one: the CPU prepares the next tile while the GPU
-    matches this one. Within one call only that thread calls ``f``."""
-    if not overlap or len(items) < 2:
+def _ahead[T, U](f: Callable[[T], U], items: Sequence[T], depth: int) -> Iterator[U]:
+    """``f`` of each item in order. With ``depth`` above 0, a thread computes up to
+    ``depth`` items ahead of the one the caller works on: the CPU prepares the next tiles
+    while the GPU matches this one, so a slow tile on either side does not leave the other
+    waiting. Only that thread calls ``f``: in order, one at a time (an image is read by one
+    thread). The items it holds bound the memory: a few tens of MB a 1024 px tile."""
+    if depth < 1 or len(items) < 2:
         yield from map(f, items)
         return
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="georeg-tile") as pool:
-        nxt = pool.submit(f, items[0])
+    done: queue.SimpleQueue[tuple[bool, U | BaseException]] = queue.SimpleQueue()
+    room = threading.Semaphore(depth)
+    stop = threading.Event()
+
+    def produce() -> None:
         try:
-            for item in items[1:]:
-                cur, nxt = nxt.result(), pool.submit(f, item)
-                yield cur
-            yield nxt.result()
-        finally:
-            nxt.cancel()
+            for item in items:
+                while not room.acquire(timeout=0.1):
+                    if stop.is_set():
+                        return
+                if stop.is_set():
+                    return
+                done.put((True, f(item)))
+        except BaseException as exc:  # handed to the caller, raised there
+            done.put((False, exc))
+
+    thread = threading.Thread(target=produce, name="georeg-tile", daemon=True)
+    thread.start()
+    try:
+        for _ in items:
+            ok, value = done.get()
+            if not ok:
+                assert isinstance(value, BaseException)  # noqa: S101 (put so above)
+                raise value
+            room.release()
+            yield value  # type: ignore[misc]  # a U, when ok
+    finally:
+        stop.set()
+        thread.join()
 
 
 def collect_tie_points(  # noqa: PLR0917 (the pipeline's inputs)
