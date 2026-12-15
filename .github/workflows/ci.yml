@@ -215,10 +215,12 @@ jobs:
           restore-keys: trivy-db-
       - name: Scan both images (high and critical with a fix available block)
         run: |
+          status=0
           for image in georeg-worker:ci georeg-coordinator:ci; do
             trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
-              --exit-code 1 --no-progress "$image"
+              --exit-code 1 --no-progress "$image" || status=1
           done
+          exit "$status"
       - name: Scan the Helm chart's settings, as an NGINX site renders it (high and critical block)
         run: >
           trivy config --severity HIGH,CRITICAL --exit-code 1
