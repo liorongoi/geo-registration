@@ -85,7 +85,20 @@ class ClientCredentialsAuth(_Model):
     scope: str | None = None
 
 
-Auth = Annotated[BasicAuth | TokenAuth | ClientCredentialsAuth, Field(discriminator="kind")]
+class ApiKeyGrantAuth(_Model):
+    """An API key exchanged for a short-lived bearer token (Airbus OneAtlas: a Keycloak
+    ``grant_type=api_key`` request with ``apikey`` and ``client_id``); the token is
+    renewed :data:`TOKEN_MARGIN_S` before it expires."""
+
+    kind: Literal["api_key_grant"] = "api_key_grant"
+    token_url: AnyHttpUrl
+    client_id: str = Field(default="IDP", min_length=1)
+    api_key: SecretStr
+
+
+Auth = Annotated[
+    BasicAuth | TokenAuth | ClientCredentialsAuth | ApiKeyGrantAuth, Field(discriminator="kind")
+]
 
 
 class Connection(_Model):
@@ -98,6 +111,10 @@ class Connection(_Model):
     #: Requests in flight at once; providers' rate limits are often per second.
     concurrency: int = Field(default=8, ge=1, le=64)
     timeout_s: float = Field(default=60.0, gt=0, le=600)
+    #: The provider's other origins that also get the credentials and add-ons (Airbus
+    #: OneAtlas signs in once for its search, data and download hosts). Each is named by
+    #: an administrator; any other origin gets neither.
+    signed_origins: tuple[AnyHttpUrl, ...] = Field(default=(), max_length=10)
 
     @model_validator(mode="before")
     @classmethod
@@ -166,9 +183,9 @@ class _BearerFlow(httpx.Auth):
 
 
 class _ClientCredentials:
-    """Thread-safe token cache for :class:`ClientCredentialsAuth`."""
+    """Thread-safe token cache for :class:`ClientCredentialsAuth` and :class:`ApiKeyGrantAuth`."""
 
-    def __init__(self, spec: ClientCredentialsAuth, http: httpx.Client) -> None:
+    def __init__(self, spec: ClientCredentialsAuth | ApiKeyGrantAuth, http: httpx.Client) -> None:
         self._spec, self._http = spec, http
         self._lock = threading.Lock()
         self._token: str | None = None
@@ -182,21 +199,22 @@ class _ClientCredentials:
 
     def _fetch(self) -> tuple[str, float]:
         s = self._spec
-        form = {"grant_type": "client_credentials"} | ({"scope": s.scope} if s.scope else {})
+        basic: httpx.Auth | httpx._client.UseClientDefault = httpx.USE_CLIENT_DEFAULT
+        if isinstance(s, ApiKeyGrantAuth):
+            form = {"grant_type": "api_key", "apikey": s.api_key.get_secret_value(),
+                    "client_id": s.client_id}  # fmt: skip
+        else:
+            form = {"grant_type": "client_credentials"} | ({"scope": s.scope} if s.scope else {})
+            basic = httpx.BasicAuth(s.client_id, s.client_secret.get_secret_value())
         try:
-            r = self._http.post(
-                str(s.token_url),
-                data=form,
-                auth=(s.client_id, s.client_secret.get_secret_value()),
-                follow_redirects=False,
-            )
+            r = self._http.post(str(s.token_url), data=form, auth=basic, follow_redirects=False)
         except httpx.HTTPError as e:
             raise ConnectorError(
                 f"token service {redact(s.token_url)}: {type(e).__name__}"
             ) from None
         if r.status_code != 200:
             raise ConnectorError(
-                f"token service {redact(s.token_url)} refused the client ID and secret "
+                f"token service {redact(s.token_url)} refused the credentials "
                 f"(HTTP {r.status_code})"
             )
         try:
@@ -221,7 +239,7 @@ class ServiceClient:
     ) -> None:
         self.connection = connection
         self._retries = retries
-        self._origin = origin(str(connection.url))
+        self._origins = {origin(str(u)) for u in (connection.url, *connection.signed_origins)}
         self._sleep = sleep
         self._http = httpx.Client(
             transport=transport,
@@ -247,7 +265,7 @@ class ServiceClient:
             case TokenAuth():
                 key = auth.token.get_secret_value()
                 return _BearerFlow(lambda _renew: key)
-            case ClientCredentialsAuth():
+            case ClientCredentialsAuth() | ApiKeyGrantAuth():
                 return _BearerFlow(_ClientCredentials(auth, self._http))
 
     def __enter__(self) -> ServiceClient:
@@ -266,7 +284,7 @@ class ServiceClient:
 
     def own(self, url: str | httpx.URL) -> bool:
         """Whether ``url`` is on the connection's own origin (so gets its credentials)."""
-        return origin(url) == self._origin
+        return origin(url) in self._origins
 
     def get(
         self, url: str, params: Mapping[str, str | int | float] | None = None
@@ -427,7 +445,7 @@ def _merge_query(base: Mapping[str, str], over: Mapping[str, str]) -> dict[str, 
 
 
 #: The fields of a sign-in that hold a secret.
-SECRET_FIELDS: Final = ("password", "token", "client_secret")
+SECRET_FIELDS: Final = ("password", "token", "client_secret", "api_key")
 
 
 def auth_secrets(auth: object) -> dict[str, SecretStr]:

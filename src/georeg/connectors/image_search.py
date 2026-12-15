@@ -22,6 +22,7 @@ import io
 import itertools
 import json
 import re
+import zipfile
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import date
@@ -31,8 +32,9 @@ from urllib.parse import quote, urljoin
 
 from pydantic import Field, model_validator
 
+from georeg.connectors import oneatlas
 from georeg.connectors.http import ConnectorError, ServiceClient, _Model, redact
-from georeg.connectors.reference import StacLayer
+from georeg.connectors.reference import Catalogue, OneAtlasLayer, StacLayer
 from georeg.connectors.stac import StacError, StacItem, search_pages
 from georeg.parsers.metadata import LICENCE_FILE
 
@@ -88,13 +90,17 @@ class SearchRequest(_Model):
             raise ValueError("start is after end")
         return self
 
+    def within(self, layer: Catalogue) -> None:
+        """ValueError for a collection the catalogue does not offer."""
+        mine = set(layer.collections)
+        if self.collections and mine and not set(self.collections) <= mine:
+            raise ValueError("a collection asked for is not one of this catalogue's")
+
     def body(self, layer: StacLayer) -> dict[str, Any]:
         """The STAC search body (one page); ValueError for a collection the catalogue
         does not offer."""
         body: dict[str, Any] = {"limit": PAGE}
-        mine = set(layer.collections)
-        if self.collections and mine and not set(self.collections) <= mine:
-            raise ValueError("a collection asked for is not one of this catalogue's")
+        self.within(layer)
         if wanted := self.collections or layer.collections:
             body["collections"] = list(wanted)
         if self.bbox is not None:
@@ -118,11 +124,18 @@ def _sensor(item: StacItem) -> str | None:
     return str(value) if value else None
 
 
+def _angle(item: StacItem) -> float | None:
+    """The off-nadir angle; OneAtlas gives the incidence angle instead (a little larger, so
+    a limit on it is, if anything, stricter)."""
+    angle = _number(item.properties.get("view:off_nadir"))
+    return _number(item.properties.get("view:incidence_angle")) if angle is None else angle
+
+
 def _matches(item: StacItem, req: SearchRequest, sensors: frozenset[str]) -> bool:
     cloud = _number(item.properties.get("eo:cloud_cover"))
     if req.max_cloud is not None and cloud is not None and cloud > req.max_cloud:
         return False
-    angle = _number(item.properties.get("view:off_nadir"))
+    angle = _angle(item)
     if req.max_off_nadir is not None and angle is not None and abs(angle) > req.max_off_nadir:
         return False
     if req.sensors:
@@ -175,7 +188,7 @@ def summary(item: StacItem, *, held: bool) -> dict[str, Any]:
         "footprint": item.geometry,
         "bbox": list(item.bbox) if item.bbox else None,
         "cloud_cover": _number(item.properties.get("eo:cloud_cover")),
-        "off_nadir": _number(item.properties.get("view:off_nadir")),
+        "off_nadir": _angle(item),
         "gsd": _number(item.properties.get("gsd")),
         "sensor": _sensor(item),
         "preview": _preview(item) is not None,
@@ -183,7 +196,7 @@ def summary(item: StacItem, *, held: bool) -> dict[str, Any]:
     }
 
 
-def search(client: ServiceClient, layer: StacLayer, req: SearchRequest) -> Iterator[StacItem]:
+def search(client: ServiceClient, layer: Catalogue, req: SearchRequest) -> Iterator[StacItem]:
     """The items of ``layer``'s catalogue that match ``req``, at most ``req.limit``; at
     most :data:`MAX_SCANNED` items read. ValueError for a collection the catalogue does
     not offer; ConnectorError when the catalogue fails or answers something else."""
@@ -191,21 +204,29 @@ def search(client: ServiceClient, layer: StacLayer, req: SearchRequest) -> Itera
     def send(method: str, url: str, body: dict[str, Any] | None) -> object:
         return client.post_json(url, body) if body is not None else client.get_json(url)
 
-    body, sensors = req.body(layer), frozenset(s.lower() for s in req.sensors)
+    sensors = frozenset(s.lower() for s in req.sensors)
+    pages: Iterator[StacItem]
+    if isinstance(layer, OneAtlasLayer):
+        req.within(layer)
+        pages = oneatlas.search(client, layer, req, max_items=MAX_SCANNED)
+    else:
+        pages = search_pages(send, client.base, req.body(layer), max_items=MAX_SCANNED)
     try:
-        pages = search_pages(send, client.base, body, max_items=MAX_SCANNED)
         yield from itertools.islice((i for i in pages if _matches(i, req, sensors)), req.limit)
     except (StacError, KeyError, TypeError, ValueError, AttributeError) as e:
         raise ConnectorError(f"{redact(client.connection.url)}: not a STAC search answer "
                              f"({type(e).__name__})") from None  # fmt: skip
 
 
-def item(client: ServiceClient, layer: StacLayer, collection: str, item_id: str) -> StacItem:
-    """One item of the catalogue, read again from it (never from the caller)."""
+def item(client: ServiceClient, layer: Catalogue, collection: str, item_id: str) -> StacItem:
+    """One item of the catalogue, read again from it (never from the caller); from
+    OneAtlas, a product the account's orders delivered."""
     if {collection, item_id} & {".", ".."}:  # a path step, not an ID
         raise ConnectorError("not a STAC collection or item ID")
     if layer.collections and collection not in layer.collections:
         raise ConnectorError(f"{collection} is not one of this catalogue's collections")
+    if isinstance(layer, OneAtlasLayer):
+        return oneatlas.item(client, layer, item_id)
     path = f"collections/{quote(collection, safe='')}/items/{quote(item_id, safe='')}"
     url = urljoin(client.base, path)
     try:
@@ -268,6 +289,40 @@ def _file_name(key: str, href: str, taken: set[str]) -> str:
     return base
 
 
+def unpack(archive: Path, folder: Path, max_bytes: int, taken: set[str]) -> tuple[list[str], int]:
+    """Extract the zip ``archive`` into ``folder``, keeping its folders: the files written
+    (stored-path style, ``a/b``) and their bytes. ConnectorError for a member that would
+    land outside ``folder`` (``..``, a drive, an absolute path), a hidden or link member,
+    one whose name is taken (lowercased, in ``taken``, which gains each name) or is the
+    licence file, or more than ``max_bytes`` in all."""
+    written, names = 0, []
+    with zipfile.ZipFile(archive) as z:
+        for member in z.infolist():
+            parts = [p for p in member.filename.replace("\\", "/").split("/") if p]
+            if member.filename.startswith(("/", "\\")) or any(
+                p.startswith(".") or p[-1] in " ." or ":" in p for p in parts
+            ):
+                raise ConnectorError(f"{archive.name}: {member.filename!r} is hidden or outside")
+            if member.is_dir() or not parts:
+                continue
+            if (member.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ConnectorError(f"{archive.name}: {member.filename!r} is a link")
+            name = "/".join(parts)
+            if name.lower() in taken or name.lower() == LICENCE_FILE.lower():
+                raise ConnectorError(f"{archive.name}: {member.filename!r} is there twice")
+            taken.add(name.lower())
+            out = folder.joinpath(*parts)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(member) as src, out.open("xb") as dst:
+                while chunk := src.read(1 << 20):
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise ConnectorError(f"{archive.name}: past the size limit unpacked")
+                    dst.write(chunk)
+            names.append(name)
+    return names, written
+
+
 def download(
     client: ServiceClient,
     found: StacItem,
@@ -292,8 +347,18 @@ def download(
         name = _file_name(key, href, taken)
         before = written
         tick = None if progress is None else (lambda n, b=before: progress(b + n))
-        written += client.download(href, folder / name, max_bytes - written, tick)
-        names.append(name)
+        got = client.download(href, folder / name, max_bytes - written, tick)
+        archive = "archive" in found.assets[key].roles and zipfile.is_zipfile(folder / name)
+        if archive:  # a product delivered as one archive: its files count, not the zip
+            unpacked, size = unpack(folder / name, folder, max_bytes - before, taken)
+            (folder / name).unlink()
+            names.extend(unpacked)
+            written = before + size
+            if progress is not None:
+                progress(written)
+        else:
+            names.append(name)
+            written += got
     tag = licence_of(found, catalogue) | {"item": found.id, "collection": found.collection}
     (folder / LICENCE_FILE).write_text(json.dumps(tag, indent=2), encoding="utf-8")
     return names

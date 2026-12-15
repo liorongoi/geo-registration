@@ -137,7 +137,8 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
         by = actor(request)
         stored_conn = k.body["source"]["connection"]
-        before = Connection.model_validate({"url": stored_conn["url"]})
+        signed = stored_conn.get("signed_origins", ())
+        before = Connection.model_validate({"url": stored_conn["url"], "signed_origins": signed})
         other = not same_service(new.source.connection, before)
         stored(lambda: store.change(cid, seal(new, vault, cid), by, reset_terms=other))
         log.record(by, "connection.change", subject={"connection_id": cid},
