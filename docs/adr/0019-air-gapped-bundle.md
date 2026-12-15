@@ -69,8 +69,11 @@ images.
 ## Open questions for Lior
 
 - Where CI should push georeg's images for the bundle to take them from (the registry's
-  name, already open from ADR 0015).
-- Which OpenShift version the site runs, which names the catalogs (`--ocp`).
+  name, already open from ADR 0015). Until then, `--georeg-registry` names the site's
+  mirror registry.
+
+Settled: sites run OpenShift 4.18 or later (Lior, 10 Dec, implementation plan), so the
+bundle is made with `--ocp 4.18` or the site's newer version, which names the catalogs.
 - The catalogs: CloudNativePG's package and catalog are unconfirmed. A Red Hat bug report
   (OCPBUGS-52871) shows `cloudnative-pg` subscribed from `certified-operators`, which the
   list follows. The site confirms with `oc get packagemanifests -n openshift-marketplace`.
