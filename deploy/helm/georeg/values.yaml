@@ -1,11 +1,13 @@
 # georeg's Helm chart (ADR 0016). Install into a namespace you name:
 #   helm install georeg deploy/helm/georeg -n <namespace> -f site-values.yaml
+# or let Argo CD render it from Git (deploy/argocd/README.md).
 # Every value marked "required" has no default: the chart refuses to render without it.
 # Nothing here points at the internet or at object storage (air-gapped sites, no S3).
 
 image:
-  # The site's mirror registry (the air-gapped bundle lists the images), as
-  # registry.site.example:5000/georeg. Empty: the names below as they are.
+  # Required: the registry and path the site's pipeline pushed georeg's images to, as
+  # registry.site.example:5000/georeg (its mirror registry; the air-gapped bundle lists
+  # the images). Set per site, by the deploy pipeline's values.
   registry: ""
   coordinator: georeg-coordinator
   worker: georeg-worker
@@ -149,6 +151,14 @@ workers:
     nodeSelector: {}
     tolerations: []
     affinity: {}
+
+# Optional, where the cluster already runs Kueue (Lior, 15 Dec): Kueue admits each worker
+# pool within the cluster's quota (its StatefulSet integration on). georeg still orders the
+# jobs itself. Kueue cannot scale what it admits, so not with autoscaling.
+kueue:
+  enabled: false
+  # Required with Kueue: the LocalQueue in this namespace.
+  queueName: ""
 
 # KEDA (OpenShift's Custom Metrics Autoscaler) scales each worker pool on its queue depth
 # (ADR 0018): the ready and leased tasks of running jobs for that pool's resource, read

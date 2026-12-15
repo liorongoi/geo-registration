@@ -18,11 +18,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- $root := index . 0 -}}
 {{- $name := index $root.Values.image (index . 1) -}}
 {{- $tag := $root.Values.image.tag | default $root.Chart.AppVersion -}}
-{{- if $root.Values.image.registry -}}
-{{ printf "%s/%s:%s" (trimSuffix "/" $root.Values.image.registry) $name $tag }}
-{{- else -}}
-{{ printf "%s:%s" $name $tag }}
-{{- end -}}
+{{- $registry := required "image.registry is required: the registry the site's pipeline pushed georeg's images to" $root.Values.image.registry -}}
+{{ printf "%s/%s:%s" (trimSuffix "/" $registry) $name $tag }}
 {{- end }}
 
 {{- define "georeg.dbHost" -}}
