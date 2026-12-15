@@ -179,6 +179,18 @@ def _input_errors_final(handler: Handler) -> Handler:
     return run
 
 
+def _reads(m: Mission, unit: str) -> list[str]:
+    """What a task of ``unit`` reads in its job's folder: its work folder and its image's
+    (the tile batches' tie points), or in a joint mission every image's (the block); its
+    output folder (an earlier try's, the provisional export); and the QA JSON of the
+    image's other areas (the last one out removes the tie points)."""
+    image = m.unit(unit).image.name
+    work = [_WORK] if m.joint else list(dict.fromkeys((f"{_WORK}/{unit}", f"{_WORK}/{image}")))
+    others = [f"{u.name}/{u.name}_qa.json" for u in m.units()
+              if u.image.name == image and u.name != unit]  # fmt: skip
+    return [*work, unit, *others]
+
+
 def _params(m: Mission, band: Band | None = None) -> RegisterParams:
     """The registration settings of the mission's images (and its AOI scope)."""
     target = m.target_ce90_m
@@ -239,10 +251,23 @@ class MissionTasks:
         self._lock = threading.Lock()
 
     def handlers(self) -> dict[str, Handler]:
-        return {MATCH: _input_errors_final(self.match),
-                REGISTER: _input_errors_final(self.register),
-                ADJUST: _input_errors_final(self.adjust),
-                EXPORT: _input_errors_final(self.export)}  # fmt: skip
+        return {kind: _input_errors_final(self._in_job(h))
+                for kind, h in ((MATCH, self.match), (REGISTER, self.register),
+                                (ADJUST, self.adjust), (EXPORT, self.export))}  # fmt: skip
+
+    def _in_job(self, handler: Handler) -> Handler:
+        """``handler``, run in its job's folder as the roots give it (on a machine with no
+        shared storage, a copy of the files of the job the task reads, sent back after)."""
+
+        @functools.wraps(handler)
+        def run(ctx: TaskContext) -> None:
+            lease = ctx.lease
+            m = self.mission(lease.job_id)
+            with self.roots.task(lease.job_id, f"{m.output}/{lease.job_id}",
+                                 _reads(m, lease.image)):  # fmt: skip
+                handler(ctx)
+
+        return run
 
     # ----------------------------------------------------------------------- the mission
 
@@ -281,7 +306,7 @@ class MissionTasks:
 
     def _folders(self, m: Mission, job_id: str, image: str) -> tuple[Path, Path]:
         """The image's output folder and work folder."""
-        job = self.roots.resolve(m.output) / job_id
+        job = self.roots.resolve(f"{m.output}/{job_id}")
         return job / image, job / _WORK / image
 
     def _ties(self, m: Mission, job_id: str, image: str) -> Path | None:

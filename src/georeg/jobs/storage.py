@@ -13,8 +13,10 @@ refused.
 
 from __future__ import annotations
 
+import contextlib
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Final
 
@@ -109,6 +111,14 @@ class StorageRoots:
         root, rel = split(stored)
         # split refused every part that could leave the root ("..", a drive, a root).
         return self.folder(root).joinpath(*rel.split("/"))
+
+    def task(
+        self, job_id: str, folder: str, pull: Sequence[str] = ()
+    ) -> AbstractContextManager[None]:
+        """Around a task of ``job_id``, whose job folder is ``folder`` and which reads the
+        files ``pull`` names in it: nothing to do where the roots are this machine's own
+        folders (:class:`georeg.jobs.cache.FetchedRoots` fetches and sends them back)."""
+        return contextlib.nullcontext()
 
     def store(self, path: str | Path) -> str:
         """The stored form of ``path``, under the root that holds it most closely."""

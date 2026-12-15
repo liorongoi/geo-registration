@@ -30,6 +30,7 @@ from georeg.jobs import (
     Worker,
 )
 from georeg.jobs import remote as remote_module
+from georeg.jobs.cache import FetchedRoots
 from georeg.jobs.remote import (
     RemoteAuditLog,
     RemoteError,
@@ -353,7 +354,7 @@ def test_the_command_line_serves_workers_and_runs_one_remotely(
         def start(queue: object, roots: object, resources: object, name: str,
                   audit: object, *, send: object) -> tuple[threading.Event,
                                                            list[threading.Thread]]:  # fmt: skip
-            started.update(queue=queue, name=name, audit=audit, send=send)
+            started.update(queue=queue, roots=roots, name=name, audit=audit, send=send)
             return threading.Event(), []
 
         monkeypatch.setattr(cli, "_start_workers", start)
@@ -365,6 +366,14 @@ def test_the_command_line_serves_workers_and_runs_one_remotely(
         assert isinstance(started["audit"], RemoteAuditLog)
         queue.submit(JobSpec("dana", (ImageSpec("a", (StageSpec("x", CPU),)),)))
         assert remote.claim("vm-09/cpu", CPU) is not None  # through the served port
+        # A machine that cannot see the share: the coordinator's files, through a cache.
+        assert cli.main(["worker", "--coordinator", f"http://127.0.0.1:{port}",
+                         "--token-file", str(tmp_path / "token"), "--name", "vm-09",
+                         "--resource", "cpu", "--cache", str(tmp_path / "cache"),
+                         "--cache-gb", "2"]) == 0  # fmt: skip
+        fetched = started["roots"]
+        assert isinstance(fetched, FetchedRoots)
+        assert fetched.cache.limit == 2 * 2**30
 
     capture: dict[str, int] = {}
     real = remote_module.serve_workers
@@ -383,6 +392,9 @@ def test_the_command_line_serves_workers_and_runs_one_remotely(
     ("argv", "message"),
     [(["worker", "--coordinator", "https://c", "--dsn", "u@h:1/d"], "not both"),
      (["worker", "--coordinator", "https://c"], "--token-file"),
+     (["worker", "--dsn", "u@h:1/d", "--cache", "c"], "--cache is for"),
+     (["worker", "--coordinator", "https://c", "--root", "a=/a", "--cache", "c"],
+      "--cache is for"),
      (["serve", "--worker-port", "0", "--worker-tls-cert", "c.pem"], "go together")],
 )  # fmt: skip
 def test_command_line_refusals(
@@ -393,3 +405,9 @@ def test_command_line_refusals(
     monkeypatch.setattr(cli, "_local_resources", lambda: [CPU])
     assert cli.main(argv) == 1
     assert message in capsys.readouterr().err
+
+
+def test_a_cache_holds_some_bytes(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["worker", "--cache-gb", "0"])
+    assert "above 0" in capsys.readouterr().err
