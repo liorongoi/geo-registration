@@ -40,14 +40,12 @@ CHECK_S: Final = 1.0
 #: How long the leader's check may wait for the database before it steps down.
 TIMEOUT_S: Final = 5.0
 #: The server's keepalives on the leader's session: a leader cut off is let go of after
-#: about idle + interval x count seconds.
-KEEPALIVE: Final = {"tcp_keepalives_idle": 5, "tcp_keepalives_interval": 2,
-                    "tcp_keepalives_count": 3}  # fmt: skip
+#: about idle (5 s) + interval (2 s) x count (3) seconds.
+KEEPALIVE: Final = ("SELECT set_config('tcp_keepalives_idle', '5', false), "
+                    "set_config('tcp_keepalives_interval', '2', false), "
+                    "set_config('tcp_keepalives_count', '3', false)")  # fmt: skip
 
 _TRY = "SELECT pg_try_advisory_lock(:c, hashtext(:k))"
-_HELD = ("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted "
-         "AND pid = pg_backend_pid() AND classid = :c AND objsubid = 2 "
-         "AND objid = CAST(hashtext(:k) AS oid)")  # fmt: skip
 
 
 class Leader(Protocol):
@@ -95,12 +93,9 @@ class Leadership:
         try:
             if self._conn is None:
                 self._conn = self._connect()
-                for name, value in KEEPALIVE.items():
-                    self._conn.run(f"SET {name} = {int(value)}")
-            if self._leading:
-                [[held]] = self._conn.run(_HELD, c=LOCK_CLASS, k=self._key)
-                if not held:
-                    raise ConnectionError("the leader's lock is gone")
+                self._conn.run(KEEPALIVE)
+            if self._leading:  # the lock lasts while the session does: is it alive?
+                self._conn.run("SELECT 1")
             else:
                 [[got]] = self._conn.run(_TRY, c=LOCK_CLASS, k=self._key)
                 if got:

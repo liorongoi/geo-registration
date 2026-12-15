@@ -413,3 +413,17 @@ def test_a_cache_holds_some_bytes(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         cli.main(["worker", "--cache-gb", "0"])
     assert "above 0" in capsys.readouterr().err
+
+
+def test_a_worker_goes_on_to_the_next_coordinator_it_can_reach(site: Site) -> None:
+    site.job()
+    secret, _ = site.tokens.issue("vm-01", "root")
+    gone = "http://127.0.0.1:1"  # nothing listens there
+    remote = RemoteQueue([gone, site.url], secret)
+    assert remote.claim("vm-01/gpu", GPU) is not None
+    assert remote._at == 1  # and stays with the one it reached
+    remote.close()
+    with pytest.raises(ConnectionError, match="cannot be reached"):
+        RemoteQueue([gone], secret).claim("vm-01/gpu", GPU)
+    with pytest.raises(ValueError, match="at least one"):
+        RemoteQueue([], secret)

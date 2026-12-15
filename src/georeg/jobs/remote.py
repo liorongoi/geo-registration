@@ -595,22 +595,18 @@ class RemoteQueue:
 
     def _on_any[T](self, call: Callable[[_Endpoint], T]) -> T:
         """``call`` on the coordinator in use; on the next while one cannot be reached."""
-        at = self._at
-        for k in range(len(self._endpoints)):
-            endpoint = self._endpoints[(at + k) % len(self._endpoints)]
+        n, at = len(self._endpoints), self._at
+        for i in range(at, at + n):
+            endpoint = self._endpoints[i % n]
+            self._at = i % n
             try:
-                got = call(endpoint)
+                return call(endpoint)
             except grpc.RpcError as exc:
-                last = k == len(self._endpoints) - 1
                 if exc.code() is grpc.StatusCode.DEADLINE_EXCEEDED:  # silent: move on next time
-                    self._at = (at + k + 1) % len(self._endpoints)
-                if last or exc.code() is not grpc.StatusCode.UNAVAILABLE:
+                    self._at = (i + 1) % n
+                if i == at + n - 1 or exc.code() is not grpc.StatusCode.UNAVAILABLE:
                     raise _error(exc) from None
-                log.warning("coordinator %s cannot be reached; trying %s", endpoint.url,
-                            self._endpoints[(at + k + 1) % len(self._endpoints)].url)  # fmt: skip
-                continue
-            self._at = (at + k) % len(self._endpoints)
-            return got
+                log.warning("coordinator %s cannot be reached; trying the next", endpoint.url)
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _call(self, method: str, request: Mapping[str, Any]) -> Any:

@@ -570,8 +570,8 @@ class WatchService:
                 known = self.store.known(folder.id)
             if (stored, size, mtime) in known or no_rpc.get(stored) == files:
                 continue
-            if self._stop.is_set() or not self._watching(folder):  # stopped (no longer the
-                break  # leader), or the folder paused, stopped, changed or removed meanwhile
+            if not self._watching(folder):  # paused, stopped, changed or removed meanwhile
+                break
             path = base / rel / name
             if (why := has_rpc(path)) is not None:
                 no_rpc[stored] = files  # not a product (a thumbnail), or its RPC is late
@@ -588,7 +588,10 @@ class WatchService:
         return taken
 
     def _watching(self, folder: WatchFolder) -> bool:
-        """Whether ``folder`` is still watched as it was when its scan began."""
+        """Whether ``folder`` is still watched as it was when its scan began, and by this
+        coordinator (a poller stopped, as when it no longer leads, takes nothing more)."""
+        if self._stop.is_set():
+            return False
         now = self.store.folder(folder.id)
         return now is not None and now.state == "watching" and now.spec == folder.spec
 
@@ -599,7 +602,7 @@ class WatchService:
         except OSError as exc:
             _log.warning("watch %s: cannot read %s: %s", folder.id, stored, exc)
             return None
-        if self._stop.is_set():  # stopped while hashing: the next leader takes it
+        if not self._watching(folder):  # stopped while hashing: the next leader takes it
             return None
         first = self.store.taken(digest)
         product = Product(uuid.uuid4().hex, folder.id, stored, size, mtime, digest, "ready",

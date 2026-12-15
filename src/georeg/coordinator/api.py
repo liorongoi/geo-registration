@@ -661,12 +661,13 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     # Routes are plain functions: FastAPI runs them in its thread pool, so a queue call
     # that waits on the database does not hold up the others.
 
+    app.state.leader = AlwaysLeads(lambda: None, lambda: None)  # serve() names the real one
+
     @app.get("/health")
     def health(request: Request) -> dict[str, str]:
         """Up; and whether this coordinator leads the site's background work, or stands
         by to take it over (Phase 5)."""
-        leader = getattr(request.app.state, "leader", None)
-        return {"status": "ok", "role": "standby" if leader and not leader.leading else "leader"}
+        return {"status": "ok", "role": "leader" if request.app.state.leader.leading else "standby"}
 
     # Sign-in (NFR-SEC-001). Without it every request is the machine's own user.
 
