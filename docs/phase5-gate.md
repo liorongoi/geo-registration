@@ -41,15 +41,17 @@ The step passes when every image's corrected RPC agrees between the runs to with
 
 ## 3. Scaling
 
-Run the mission with 1, 2, 4 ... workers (each `gate run` records the workers on line,
-from `/admin/nodes`), then:
+Run the mission with 1, 2, 4 ... workers (each `gate run` records the most workers on
+line, from `/admin/nodes` before and after the run), then:
 
 ```sh
 georeg gate scale one.json two.json four.json
 ```
 
 It prints images per hour, the speed-up and the efficiency against the smallest run.
-Paste the table into the Phase 5 gate review. No number is set to pass or fail.
+Every run must have passed, and all runs must use the same kinds of worker (GPU only, or
+CPU only, or both). Paste the table into the Phase 5 gate review. No number is set to pass
+or fail.
 
 ## 4. Failover drill (NFR-OPS-002, 003; ADR 0013)
 
@@ -64,11 +66,14 @@ On OpenShift, stop it with `--stop "oc delete pod -n georeg <leader pod>"`, and 
 pod's address through `oc port-forward`.
 
 The step passes when:
+- the stop command works and runs while the mission is still running (pick `--after`
+  shorter than the mission);
 - a standby takes over;
 - the mission ends done and passes the usual checks;
 - no job the site knew before the stop is lost.
 
-`takeover_s` is how long the site had no leader. ADR 0013 expects about 11 s.
+`takeover_s` is how long the site had no leader. It counts from just before the stop
+command, so the command's own time is in it. ADR 0013 expects about 11 s.
 
 ## What only the site's hardware proves
 

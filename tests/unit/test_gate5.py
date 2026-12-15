@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -194,6 +195,44 @@ def test_no_leader_after_the_stop_fails_the_drill() -> None:
                        connect=connect)  # fmt: skip
 
 
+def test_a_stop_after_the_mission_or_a_failing_stop_fails_the_drill() -> None:
+    up = {"a": True}
+
+    def connect(url: str) -> Any:
+        def call(path: str, body: dict[str, Any] | None = None) -> Any:
+            if path == "/health":
+                return {"role": "leader" if (url == "a") == up["a"] else "standby"}
+            return []
+
+        return call
+
+    def follow(api: Any, mission: dict[str, Any]) -> dict[str, Any]:
+        return {"job_id": "j", "state": "done"}  # over before the drill's stop
+
+    late = gate5.failover(["a", "b"], {}, lambda: up.update(a=False), after_s=0.0,
+                          follow=follow, connect=connect,
+                          sleep=lambda s: time.sleep(0.05 if s == 0.0 else 0))  # fmt: skip
+    assert late["failover"]["during_mission"] is False
+    assert not late["failover"]["passed"]
+
+    def broken() -> None:
+        raise OSError("systemctl: permission denied")
+
+    up["a"] = True
+    failed = gate5.failover(["a", "b"], {}, broken, after_s=0.0, follow=follow,
+                            connect=connect, sleep=lambda _: None)  # fmt: skip
+    assert failed["failover"]["stop_error"] == "OSError: systemctl: permission denied"
+    assert not failed["failover"]["passed"]
+
+
+def test_a_distance_that_is_not_a_number_fails_the_comparison(
+    made: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gate5, "_largest_px", lambda one, other: float("nan"))
+    one, other = _run(tmp_path / "a", made), _run(tmp_path / "b", made)
+    assert not gate5.compare(one, other)["passed"]
+
+
 def test_any_of_passes_over_a_coordinator_that_is_down() -> None:
     calls: list[str] = []
 
@@ -215,9 +254,9 @@ def test_any_of_passes_over_a_coordinator_that_is_down() -> None:
 
 
 def test_scaling_reports_images_per_hour_and_the_speed_up() -> None:
-    runs = [{"images": 10, "seconds": 400.0, "workers": {"gpu": 2}},
-            {"images": 10, "seconds": 1000.0, "workers": {"gpu": 1, "cpu": 0}},
-            {"images": 10, "seconds": 300.0, "workers": {"gpu": 4}}]  # fmt: skip
+    runs = [{"passed": True, "images": 10, "seconds": 400.0, "workers": {"gpu": 2}},
+            {"passed": True, "images": 10, "seconds": 1000.0, "workers": {"gpu": 1, "cpu": 0}},
+            {"passed": True, "images": 10, "seconds": 300.0, "workers": {"gpu": 4}}]  # fmt: skip
     result = gate5.scale(runs)
     assert [r["speedup"] for r in result["runs"]] == [1.0, 2.5, 3.33]
     assert [r["efficiency"] for r in result["runs"]] == [1.0, 1.25, 0.83]
@@ -230,6 +269,11 @@ def test_scaling_reports_images_per_hour_and_the_speed_up() -> None:
         gate5.scale([{"images": 1, "seconds": 1.0}])
     with pytest.raises(ValueError, match="no worker on line"):
         gate5.scale([{"images": 1, "seconds": 1.0, "workers": {}}])
+    for bad in ({"passed": False}, {"seconds": 0.0}):
+        with pytest.raises(ValueError, match="did not pass"):
+            gate5.scale([*runs, runs[0] | bad])
+    with pytest.raises(ValueError, match="kinds"):
+        gate5.scale([*runs, runs[0] | {"workers": {"gpu": 2, "cpu": 4}}])
 
 
 def test_the_workers_on_line_are_counted_by_resource() -> None:
@@ -245,7 +289,9 @@ def test_the_cli(made: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     reports = []
     for n, seconds in ((1, 100.0), (2, 60.0)):
         path = tmp_path / f"r{n}.json"
-        path.write_text(json.dumps({"images": 2, "seconds": seconds, "workers": {"gpu": n}}))
+        path.write_text(
+            json.dumps({"passed": True, "images": 2, "seconds": seconds, "workers": {"gpu": n}})
+        )
         reports.append(str(path))
     assert cli.main(["gate", "scale", *reports]) == 0
     assert cli.main(["gate", "order", str(made), "--jobs", "1"]) == 1

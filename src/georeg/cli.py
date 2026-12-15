@@ -1291,8 +1291,10 @@ def cmd_gate_run(args: argparse.Namespace) -> int:
     job = follow(api, body, poll_s=args.poll, output=output if m.joint else None)
     slack = EARLY_SLACK_S + args.poll  # an early export is seen at the next poll
     report = check(job, output, truth, m.target_ce90_m, joint=m.joint, slack_s=slack)
-    if workers is not None:  # for 'gate scale'
-        report["workers"] = workers
+    after = _workers_on_line(api)  # workers that joined while it ran count too
+    if workers is not None and after is not None:  # for 'gate scale'
+        report["workers"] = {k: max(workers.get(k, 0), after.get(k, 0))
+                             for k in sorted(workers.keys() | after.keys())}  # fmt: skip
     text = json.dumps(report, indent=1)
     if args.summary is not None:  # appended: a CI summary page gathers several steps
         with args.summary.open("a", encoding="utf-8") as f:

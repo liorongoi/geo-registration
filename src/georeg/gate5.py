@@ -17,6 +17,7 @@ how to run each on a site.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections import Counter
@@ -46,8 +47,8 @@ def order(api: Api, mission: dict[str, Any], jobs: int = ORDER_JOBS, *, poll_s: 
     """Submit ``mission`` ``jobs`` times, one after another, and follow them all to their
     end: when each was first seen started (out of the queue) and ended, by seconds from
     the first submission. The gate passes when every job is done and none started or
-    ended before a job submitted earlier, give or take one poll (they are seen a poll
-    apart at most)."""
+    ended before a job submitted earlier, give or take one poll and the longest sweep of
+    the jobs' states (two jobs' changes are seen that far apart at most)."""
     t0 = clock()
     ids = [api("/missions", mission)["job_id"] for _ in range(jobs)]
     started: dict[str, float] = {}
@@ -55,7 +56,9 @@ def order(api: Api, mission: dict[str, Any], jobs: int = ORDER_JOBS, *, poll_s: 
     states: dict[str, str] = {}
     most_running = 0
     failed = 0
+    sweep_s = 0.0
     while len(ended) < len(ids):
+        before = clock()
         try:
             seen = {job_id: api(f"/jobs/{job_id}")["state"] for job_id in ids
                     if job_id not in ended}  # fmt: skip
@@ -66,6 +69,7 @@ def order(api: Api, mission: dict[str, Any], jobs: int = ORDER_JOBS, *, poll_s: 
             sleep(poll_s)
             continue
         failed = 0
+        sweep_s = max(sweep_s, clock() - before)
         now = round(clock() - t0, 1)
         for job_id, state in seen.items():
             states[job_id] = state
@@ -78,8 +82,9 @@ def order(api: Api, mission: dict[str, Any], jobs: int = ORDER_JOBS, *, poll_s: 
             if now > timeout_s:
                 raise TimeoutError(f"{len(ids) - len(ended)} jobs still running after {now:.0f} s")
             sleep(poll_s)
-    late_start = _out_of_order(ids, started, poll_s)
-    late_end = _out_of_order(ids, ended, poll_s)
+    slack_s = poll_s + sweep_s
+    late_start = _out_of_order(ids, started, slack_s)
+    late_end = _out_of_order(ids, ended, slack_s)
     return {
         "passed": all(states[j] == "done" for j in ids) and not late_start and not late_end,
         "jobs": [
@@ -116,7 +121,7 @@ def compare(first: Path, second: Path, tolerance_px: float = SAME_PX) -> dict[st
     """Two runs' job folders (``<output>/<job id>``) image by image: the largest distance,
     over a grid of each image, between where their corrected RPCs put the same ground
     point. The gate passes when every image of each run is in the other, and every
-    distance is within ``tolerance_px``."""
+    distance is within ``tolerance_px`` (a distance that is not a number fails it)."""
     ones = {p.parent.name: p for p in first.glob("*/*.RPB") if p.stem == p.parent.name}
     others = {p.parent.name: p for p in second.glob("*/*.RPB") if p.stem == p.parent.name}
     apart = {name: round(_largest_px(parse_rpb(ones[name].read_text()),
@@ -124,7 +129,9 @@ def compare(first: Path, second: Path, tolerance_px: float = SAME_PX) -> dict[st
              for name in sorted(ones.keys() & others.keys())}  # fmt: skip
     missing = sorted(ones.keys() ^ others.keys())
     return {
-        "passed": bool(apart) and not missing and max(apart.values()) <= tolerance_px,
+        "passed": bool(apart)
+        and not missing
+        and all(math.isfinite(d) and d <= tolerance_px for d in apart.values()),
         "tolerance_px": tolerance_px,
         "images": len(apart),
         "missing": missing,
@@ -165,21 +172,22 @@ def leader(urls: Sequence[str], connect: Callable[[str], Api] = http) -> str | N
 
 def any_of(urls: Sequence[str], connect: Callable[[str], Api] = http) -> Api:
     """The API of whichever of ``urls`` answers, tried in turn from the last that did:
-    all coordinators serve every request, so a stopped one is passed over."""
+    all coordinators serve every request, so a stopped one (unreachable, or a server
+    error) is passed over. A refusal (4xx) is the API's answer and is not retried."""
     apis = [connect(u) for u in urls]
     current = [0]
 
     def call(*args: Any) -> Any:
-        order = [(current[0] + step) % len(apis) for step in range(len(apis))]
-        for i in order[:-1]:
+        tries = [(current[0] + step) % len(apis) for step in range(len(apis))]
+        for i in tries[:-1]:
             try:
                 result = apis[i](*args)
             except OSError:
                 continue
             current[0] = i
             return result
-        result = apis[order[-1]](*args)  # the last one's error, if it fails too
-        current[0] = order[-1]
+        result = apis[tries[-1]](*args)  # the last one's error, if it fails too
+        current[0] = tries[-1]
         return result
 
     return call
@@ -194,8 +202,11 @@ def failover(urls: Sequence[str], mission: dict[str, Any], stop: Callable[[], No
     whichever coordinator answers, and ``after_s`` seconds in, ``stop()`` the leading one
     (a command of the site's: ``systemctl stop``, ``oc delete pod`` ...). Reports how long
     the site had no leader, and the jobs it knew before that it no longer knows after
-    (none, to pass); no new leader within ``takeover_limit_s`` fails it. The job's own
-    outputs are checked as ``georeg gate run`` checks them."""
+    (none, to pass). It fails when the mission ended before the stop (nothing was
+    drilled), the stop command failed, or no new leader came within
+    ``takeover_limit_s``. ``takeover_s`` counts from just before the stop command, so a
+    slow command's time is in it. The job's own outputs are checked as ``georeg gate
+    run`` checks them."""
     if len(urls) < 2:
         raise ValueError("give two coordinators or more: one is stopped, another takes over")
     first = leader(urls, connect)
@@ -203,11 +214,17 @@ def failover(urls: Sequence[str], mission: dict[str, Any], stop: Callable[[], No
         raise ValueError("no coordinator says it leads: is the site up?")
     known = {j["job_id"] for j in connect(first)("/jobs")}
     timing: dict[str, Any] = {"stopped": first}
+    finished = threading.Event()
 
     def drill() -> None:
         sleep(after_s)
-        stop()
+        timing["during_mission"] = not finished.is_set()
         t0 = clock()
+        try:
+            stop()
+        except Exception as exc:  # reported, and the gate fails
+            timing["stop_error"] = f"{type(exc).__name__}: {exc}"
+            return
         others = [u for u in urls if u != first]
         while (new := leader(others, connect)) is None and clock() - t0 < takeover_limit_s:
             sleep(poll_s)
@@ -215,7 +232,10 @@ def failover(urls: Sequence[str], mission: dict[str, Any], stop: Callable[[], No
 
     thread = threading.Thread(target=drill, name="gate-failover", daemon=True)
     thread.start()
-    job = follow(any_of(urls, connect), mission)
+    try:
+        job = follow(any_of(urls, connect), mission)
+    finally:
+        finished.set()
     thread.join()
     after = {j["job_id"] for j in any_of(urls, connect)("/jobs")}
     lost = sorted(known - after)
@@ -224,7 +244,11 @@ def failover(urls: Sequence[str], mission: dict[str, Any], stop: Callable[[], No
             **timing,
             "jobs_before": len(known),
             "lost_jobs": lost,
-            "passed": not lost and job["state"] == "done" and timing.get("leader") is not None,
+            "passed": not lost
+            and job["state"] == "done"
+            and timing.get("during_mission", False)
+            and "stop_error" not in timing
+            and timing.get("leader") is not None,
         },
     }
 
@@ -250,6 +274,12 @@ def scale(reports: Sequence[dict[str, Any]]) -> dict[str, Any]:
         raise ValueError("a report counts no worker on line")
     if len({r["images"] for r in reports}) > 1:
         raise ValueError("the runs are of missions of different sizes")
+    if any(not r.get("passed") or not r["seconds"] > 0 for r in reports):
+        raise ValueError("a run did not pass, or took no time: compare runs that passed")
+    if len({frozenset(k for k, n in r["workers"].items() if n) for r in reports}) > 1:
+        raise ValueError(
+            "the runs have different kinds of worker (gpu, cpu): compare runs of the same kinds"
+        )
     runs = sorted(reports, key=lambda r: sum(r["workers"].values()))
     base = runs[0]
     base_n = sum(base["workers"].values())
