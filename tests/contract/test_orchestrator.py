@@ -360,6 +360,80 @@ def test_a_lost_or_rerun_machines_images_are_anyones_again(q: Orchestrator, cloc
     assert take(q, "d/cpu", CPU).image == "y"
 
 
+def _spares(make: Factory, clock: Clock) -> tuple[Orchestrator, list[Lease]]:
+    """A queue with one image of 4 tile batches that may run twice, all taken by machine a,
+    two finished in 1 and 2 s (median 1.5 s); 5 s on, the other two are due a copy."""
+    q = make(lease_s=LEASE_S, clock=clock, spare_min_s=0.0)
+    q.submit(JobSpec("ana", (ImageSpec("x", (StageSpec("match", CPU, 4, spare=True),)),)))
+    leases = [take(q, "a/cpu", CPU) for _ in range(4)]
+    for lease in leases[:2]:
+        clock.now += 1
+        q.complete(lease)
+    clock.now += 3  # the others have run 5 s: over 3 times the median
+    return q, leases[2:]
+
+
+def test_a_straggler_is_run_again_on_another_machine_and_the_first_copy_wins(
+    make: Factory, clock: Clock
+) -> None:
+    q, (slow, slower) = _spares(make, clock)
+    assert q.claim("a/cpu", CPU) is None  # not on its own machine
+    copy = take(q, "b/cpu", CPU)
+    assert (copy.task_id, copy.worker, copy.attempt) == (slow.task_id, "b/cpu", slow.attempt)
+    copy2 = take(q, "b/cpu", CPU)
+    assert copy2.task_id == slower.task_id
+    assert q.claim("c/cpu", CPU) is None  # one copy a task
+    assert q.check(copy).worker == "b/cpu"
+    copy = q.renew(copy, 0.5)
+    q.complete(copy)  # the copy wins ...
+    with pytest.raises(LeaseLostError):
+        q.complete(slow)  # ... and the first is told
+    q.complete(slower)  # the first wins ...
+    with pytest.raises(LeaseLostError):
+        q.renew(copy2)  # ... and the copy is told
+    (job_status,) = q.jobs()
+    assert job_status.images[0].state is ImageState.SUCCEEDED
+    assert any("match task 3 also run on b/cpu" in e for e in job_status.events)
+
+
+def test_a_copy_goes_on_when_the_first_is_lost_or_fails(make: Factory, clock: Clock) -> None:
+    q, (slow, slower) = _spares(make, clock)
+    copy, copy2 = take(q, "b/cpu", CPU), take(q, "b/cpu", CPU)
+    q.fail(slower, "out of memory")  # a failed first copy: the second goes on, no try lost
+    clock.now += LEASE_S - 4  # a's lease on the other runs out; b's does not
+    q.expire()
+    with pytest.raises(LeaseLostError):
+        q.complete(slow)
+    q.complete(copy)
+    q.complete(copy2)
+    (job_status,) = q.jobs()
+    assert job_status.images[0].state is ImageState.SUCCEEDED
+    assert sum("goes on on b/cpu" in e for e in job_status.events) == 2
+
+
+def test_a_copy_that_fails_or_asks_is_dropped(make: Factory, clock: Clock) -> None:
+    q, (slow, slower) = _spares(make, clock)
+    copy, copy2 = take(q, "b/cpu", CPU), take(q, "b/cpu", CPU)
+    q.fail(copy, "disk full")  # not a try of the task: the first runs on
+    with pytest.raises(LeaseLostError):
+        q.ask(copy2, Ask("bands", "Which bands?"))
+    q.complete(slow)
+    q.complete(slower)
+    (job_status,) = q.jobs()
+    assert job_status.images[0].state is ImageState.SUCCEEDED
+
+
+def test_only_spare_stages_are_run_twice(make: Factory, clock: Clock) -> None:
+    q = make(lease_s=LEASE_S, clock=clock, spare_min_s=0.0)
+    q.submit(job(image("x", ("match", CPU, 4))))
+    leases = [take(q, "a/cpu", CPU) for _ in range(4)]
+    for lease in leases[:2]:
+        clock.now += 1
+        q.complete(lease)
+    clock.now += 3
+    assert q.claim("b/cpu", CPU) is None
+
+
 def test_only_max_admitted_jobs_run(make: Factory, clock: Clock) -> None:
     q = make(max_admitted=2, clock=clock)
     ids = [q.submit(job(image(n, ("ingest", CPU, 1)))) for n in "abc"]

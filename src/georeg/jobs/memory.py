@@ -10,6 +10,7 @@ from __future__ import annotations
 import heapq
 import itertools
 import math
+import statistics
 import threading
 import time
 import uuid
@@ -20,6 +21,9 @@ from dataclasses import dataclass, field
 from georeg.jobs.model import (
     IMAGE_ENDED,
     JOB_ACTIVE,
+    SPARE_AFTER,
+    SPARE_MIN_DONE,
+    SPARE_MIN_S,
     WAITING_FOR_JOB,
     Ask,
     ImageSpec,
@@ -61,6 +65,12 @@ class _Task:
     worker: str = ""
     expires_at: float = 0.0
     progress: float = 0.0
+    started: float = 0.0  # when this try was leased
+    #: A second copy, on another machine, of a task running far longer than expected
+    #: (StageSpec.spare): its worker, when it started, and its lease's end ("": none).
+    spare: str = ""
+    spare_started: float = 0.0
+    spare_until: float = 0.0
 
 
 @dataclass(slots=True)
@@ -77,6 +87,8 @@ class _Image:
     held: bool = False
     #: The machine that took the image's first task: its other tasks prefer it.
     node: str | None = None
+    #: How long each finished task of the current stage took (for spare copies).
+    took: list[float] = field(default_factory=list)
 
     @property
     def tasks(self) -> list[_Task]:
@@ -130,10 +142,12 @@ class MemoryOrchestrator:
         max_attempts: int = MAX_ATTEMPTS,
         clock: Callable[[], float] = time.monotonic,
         wall: Callable[[], float] = time.time,
+        spare_min_s: float = SPARE_MIN_S,
     ) -> None:
         if max_admitted < 1 or lease_s <= 0 or max_attempts < 1:
             raise ValueError("max_admitted, lease_s and max_attempts must be positive")
         self.max_admitted, self.lease_s, self.max_attempts = max_admitted, lease_s, max_attempts
+        self.spare_min_s = spare_min_s
         # Leases are timed on a monotonic clock, so a step of the wall clock (NTP) does not
         # expire them all at once; submission times are wall times, for users.
         self._clock, self._wall = clock, wall
@@ -221,37 +235,82 @@ class MemoryOrchestrator:
                     task = best.ready.popleft()
                     task.state, task.worker = TaskState.LEASED, worker
                     task.attempts += 1
-                    task.progress = 0.0
+                    task.progress, task.started, task.spare = 0.0, now, ""
                     self._lease_until(task, now + self.lease_s)
                     best.state = ImageState.RUNNING
                     if best.node is None:
                         best.node = node
                     return self._lease(job, best, task)
-            return None
+            return self._spare(worker, node, wanted, now)
 
-    def _lease(self, job: _Job, image: _Image, task: _Task) -> Lease:
+    def _spare(
+        self, worker: str, node: str, wanted: frozenset[Resource], now: float
+    ) -> Lease | None:
+        """With nothing ready for it: a second copy of a task of a spare stage that has run
+        SPARE_AFTER times its stage's median, on another machine, in job order."""
+        for job in self._active:
+            if job.state is not JobState.RUNNING:
+                continue
+            for image in job.images:
+                stage = image.spec.stages[image.stage]
+                if (
+                    image.state not in _CLAIMABLE
+                    or not stage.spare
+                    or stage.resource not in wanted
+                    or len(image.took) < SPARE_MIN_DONE
+                ):
+                    continue  # fmt: skip
+                due = max(SPARE_AFTER * statistics.median(image.took), self.spare_min_s)
+                for task in image.stages[image.stage]:
+                    if (task.state is TaskState.LEASED and now - task.started > due
+                            and machine_of(task.worker) != node
+                            and not (task.spare and task.spare_until >= now)):  # fmt: skip
+                        task.spare, task.spare_started = worker, now
+                        task.spare_until = now + self.lease_s
+                        job.events.append(
+                            f"{image.spec.name}: {stage.kind} task {task.index + 1} also run "
+                            f"on {worker} (running {now - task.started:.0f} s, the stage's "
+                            f"median {statistics.median(image.took):.0f} s)"
+                        )
+                        return self._lease(job, image, task, spare=True)
+        return None
+
+    def _lease(self, job: _Job, image: _Image, task: _Task, *, spare: bool = False) -> Lease:
         stage = image.spec.stages[task.stage]
+        worker, until = (task.spare, task.spare_until) if spare else (task.worker, task.expires_at)
         return Lease(task.id, job.id, image.spec.name, task.stage, stage.kind, task.index,
-                     stage.resource, task.worker, task.expires_at, task.attempts,
-                     self.lease_s)  # fmt: skip
+                     stage.resource, worker, until, task.attempts, self.lease_s)  # fmt: skip
+
+    @staticmethod
+    def _is_spare(task: _Task, lease: Lease) -> bool:
+        return bool(task.spare) and lease.worker == task.spare != task.worker
 
     def _held(self, lease: Lease) -> tuple[_Job, _Image, _Task]:
         found = self._tasks.get(lease.task_id)
         if found is None:
             raise LeaseLostError(f"task {lease.task_id} no longer exists (its job was deleted)")
         job, image, task = found
-        if (task.state is not TaskState.LEASED or task.worker != lease.worker
-                or task.attempts != lease.attempt):  # fmt: skip
+        spare = task.state is TaskState.LEASED and self._is_spare(task, lease)
+        if (task.state is not TaskState.LEASED or task.attempts != lease.attempt
+                or (task.worker != lease.worker and not spare)):  # fmt: skip
             raise LeaseLostError(f"task {lease.task_id} is no longer leased to {lease.worker} "
                                  f"for try {lease.attempt} (it is {task.state.value})")  # fmt: skip
+        if spare:
+            if task.spare_until < self._clock():
+                task.spare = ""
+                raise LeaseLostError(f"task {lease.task_id}: the lease of {lease.worker} ran out")
+            return job, image, task
         if task.expires_at < self._clock():
-            self._requeue(job, image, task, f"the lease of {lease.worker} ran out")
+            why = f"the lease of {lease.worker} ran out"
+            if not self._promote(job, image, task, why):
+                self._requeue(job, image, task, why)
             raise LeaseLostError(f"task {lease.task_id}: the lease of {lease.worker} ran out")
         return job, image, task
 
     def check(self, lease: Lease) -> Lease:
         with self._lock:
-            return self._lease(*self._held(lease))
+            job, image, task = self._held(lease)
+            return self._lease(job, image, task, spare=self._is_spare(task, lease))
 
     def renew(self, lease: Lease, progress: float | None = None, message: str = "") -> Lease:
         with self._lock:
@@ -259,18 +318,23 @@ class MemoryOrchestrator:
             if progress is not None:
                 if not 0.0 <= progress <= 1.0:
                     raise ValueError(f"progress is 0 to 1, got {progress}")
-                task.progress = progress
+                task.progress = max(task.progress, progress) if task.spare else progress
             if message:
                 image.message = message
             if lease.worker in self._gpus:
                 self._gpu_seen = self._clock()
+            if self._is_spare(task, lease):
+                task.spare_until = self._clock() + self.lease_s
+                return self._lease(job, image, task, spare=True)
             self._lease_until(task, self._clock() + self.lease_s)
             return self._lease(job, image, task)
 
     def complete(self, lease: Lease) -> None:
         with self._lock:
             job, image, task = self._held(lease)
-            task.state, task.progress = TaskState.DONE, 1.0
+            started = task.spare_started if self._is_spare(task, lease) else task.started
+            image.took.append(self._clock() - started)
+            task.state, task.progress, task.spare = TaskState.DONE, 1.0, ""
             image.left -= 1
             if image.left == 0:
                 if task.stage + 1 < len(image.spec.stages):
@@ -281,6 +345,13 @@ class MemoryOrchestrator:
     def fail(self, lease: Lease, error: str, *, retry: bool = True) -> None:
         with self._lock:
             job, image, task = self._held(lease)
+            if retry and self._is_spare(task, lease):  # the first copy runs on: not a try
+                task.spare = ""
+                job.events.append(f"{image.spec.name}: the copy on {lease.worker} failed "
+                                  f"({error}); the first runs on")  # fmt: skip
+                return
+            if retry and self._promote(job, image, task, error):
+                return
             if retry and task.attempts < self.max_attempts:
                 self._requeue(job, image, task, error)
             else:
@@ -297,6 +368,9 @@ class MemoryOrchestrator:
     def ask(self, lease: Lease, ask: Ask) -> str:
         with self._lock:
             job, image, task = self._held(lease)
+            if self._is_spare(task, lease):  # the first copy asks, if it must
+                task.spare = ""
+                raise LeaseLostError(f"task {lease.task_id}: a copy does not ask; dropped")
             name = image.spec.name
             for old in job.open_questions(name):
                 if old.ask.key == ask.key:
@@ -371,9 +445,23 @@ class MemoryOrchestrator:
             # this sweep included) or a later try replaced.
             if (task.state is TaskState.LEASED and task.attempts == attempt
                     and task.expires_at == until):  # fmt: skip
-                self._requeue(job, image, task, f"the lease of {task.worker} ran out")
+                why = f"the lease of {task.worker} ran out"
+                if not self._promote(job, image, task, why):
+                    self._requeue(job, image, task, why)
                 out.append(task.id)
         return out
+
+    def _promote(self, job: _Job, image: _Image, task: _Task, why: str) -> bool:
+        """Whether a live copy of ``task`` takes its place, its first copy ended by ``why``."""
+        if not task.spare or task.spare_until < self._clock():
+            return False
+        if image.node == machine_of(task.worker):
+            image.node = None
+        job.events.append(f"{image.spec.name}: {image.spec.stages[task.stage].kind} task "
+                          f"{task.index + 1} goes on on {task.spare} ({why})")  # fmt: skip
+        task.worker, task.started, task.spare = task.spare, task.spare_started, ""
+        self._lease_until(task, task.spare_until)
+        return True
 
     def _requeue(self, job: _Job, image: _Image, task: _Task, why: str) -> None:
         kind = image.spec.stages[task.stage].kind
@@ -385,7 +473,7 @@ class MemoryOrchestrator:
             return
         if image.node == machine_of(task.worker):  # it may be gone: the image is anyone's
             image.node = None
-        task.state, task.worker, task.progress = TaskState.READY, "", 0.0
+        task.state, task.worker, task.progress, task.spare = TaskState.READY, "", 0.0, ""
         image.ready.append(task)
         job.events.append(f"{name} queued again ({why})")
 
@@ -418,6 +506,7 @@ class MemoryOrchestrator:
         )  # the last stage's step no longer applies
         image.ready = deque(image.stages[stage])
         image.left = len(image.ready)
+        image.took = []
         for t in image.ready:
             t.state = TaskState.READY
 

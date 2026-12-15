@@ -24,7 +24,15 @@ worker.
   image's first claim and forgotten when a task it held there is queued again (its lease
   ran out, or the task failed: the machine may be gone or unfit) or the job is re-run. So each machine works through its own images, and a machine with
   nothing of its own left helps the others.
-- **Stragglers** are run again by a later change (Phase 5, PR 3c).
+- **Stragglers.** A stage may allow its tasks to run twice (`StageSpec.spare`), when
+  either copy's output is the same: the `match` stage does, since a batch's tie points are
+  written whole under one name. Once two of an image's tasks in such a stage have finished,
+  a task that has run 3 times their median, and at least 30 s, is given to a worker on
+  another machine that has nothing ready to claim. Both copies run; the first to report
+  completes the task, and the other learns at its next renewal that the task is no longer
+  its own, and stops. A copy that fails or asks a question is dropped without costing the
+  task a try; a first copy that fails or loses its lease hands the task to its copy.
+  These numbers are defaults, not yet measured on the site's machines.
 
 ## Consequences
 

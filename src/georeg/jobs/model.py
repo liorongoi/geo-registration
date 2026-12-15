@@ -48,6 +48,14 @@ def check_worker_resource(resource: Resource | str) -> Resource:
     return r
 
 
+#: A task of a ``spare`` stage is run again once it has run this many times the median of
+#: its stage's finished tasks, and at least SPARE_MIN_S seconds...
+SPARE_AFTER = 3.0
+SPARE_MIN_S = 30.0
+#: ... and once this many of the stage's tasks have finished, to know what to expect.
+SPARE_MIN_DONE = 2
+
+
 def machine_of(worker: str) -> str:
     """The machine a worker runs on: workers are named ``<machine>/<resource>`` (a name
     without ``/`` is a machine of its own)."""
@@ -111,6 +119,10 @@ class TaskState(StrEnum):
 class StageSpec:
     """One stage of an image: ``tasks`` parallel tasks of ``kind`` on ``resource``.
 
+    ``spare``: a task may run twice at once, its output the same whichever copy writes it
+    (a tile batch's tie points): one running far longer than the stage's others is run
+    again, on another machine, and the first copy to finish counts (Phase 5).
+
     A ``whole_job`` stage of an image opens only once every image of the job has finished
     the stages before it or ended: for work across images, such as the joint adjustment of
     a block, which needs every image's matches. The job's images should then share their
@@ -120,6 +132,7 @@ class StageSpec:
     resource: Resource
     tasks: int = 1
     whole_job: bool = False
+    spare: bool = False
 
     def __post_init__(self) -> None:
         if not self.kind:
