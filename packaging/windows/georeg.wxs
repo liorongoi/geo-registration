@@ -41,6 +41,13 @@
   servers alone reach its port. An upgrade keeps PUBLICHOST and TRUSTEDPROXY; give
   TRUSTEDPROXY=none (PUBLICHOST=none) to go back to this machine only.
 
+  Before it finishes, the install checks what the service will use (georeg check): a
+  worker's COORDINATOR address and token, the GPU's driver, each of the ROOTS and the AD
+  settings, before anything changes. A failed check stops the install, naming what to
+  fix in the MSI log; CHECKS=warn installs anyway. Once installed, the findings are in
+  <data>\logs\install-check.txt. The checks run as SYSTEM: a share the service account
+  alone may read is checked as this computer's account.
+
   With no SERVICEACCOUNT the services run as Network Service. The account's password
   goes to Windows only (it is a hidden property: never logged, never written to a file).
   The other choices are kept in HKLM\Software\georeg, so an upgrade (msiexec /i of a
@@ -70,6 +77,7 @@
     <Property Id="WORKERTOKENFILE" Secure="yes" />
     <Property Id="CAFILE" Secure="yes" />
     <Property Id="CACHEGB" Secure="yes" />
+    <Property Id="CHECKS" Secure="yes" />
     <!-- The last install's choices, used where this one gives none. -->
     <Property Id="SAVED_ROLE"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Role" Type="raw" /></Property>
     <Property Id="SAVED_ACCOUNT"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="ServiceAccount" Type="raw" /></Property>
@@ -190,7 +198,7 @@
          in a backslash before its closing quote (";" or " " follows, which the step
          ignores), so a root such as D:\dem\ cannot swallow the arguments after it. -->
     <SetProperty Id="GeoregSetup" Sequence="execute" Before="GeoregSetup"
-                 Value="&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli setup-windows --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot; --role [ROLE] --account &quot;[SERVICEACCOUNT]&quot; --port [PORT] --pg-port [PGPORT] --dsn &quot;[DSN] &quot; --roots &quot;[ROOTS];&quot; --password-source &quot;[DBPASSWORDFILE] &quot; --ad-config &quot;[ADCONFIG] &quot; --public-hosts &quot;[PUBLICHOST];&quot; --trusted-proxies &quot;[TRUSTEDPROXY];&quot; --coordinators &quot;[COORDINATOR];&quot; --token-source &quot;[WORKERTOKENFILE] &quot; --ca-source &quot;[CAFILE] &quot; --cache-gb &quot;[CACHEGB] &quot;" />
+                 Value="&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli setup-windows --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot; --role [ROLE] --account &quot;[SERVICEACCOUNT]&quot; --port [PORT] --pg-port [PGPORT] --dsn &quot;[DSN] &quot; --roots &quot;[ROOTS];&quot; --password-source &quot;[DBPASSWORDFILE] &quot; --ad-config &quot;[ADCONFIG] &quot; --public-hosts &quot;[PUBLICHOST];&quot; --trusted-proxies &quot;[TRUSTEDPROXY];&quot; --coordinators &quot;[COORDINATOR];&quot; --token-source &quot;[WORKERTOKENFILE] &quot; --ca-source &quot;[CAFILE] &quot; --cache-gb &quot;[CACHEGB] &quot; --checks &quot;[CHECKS] &quot;" />
     <CustomAction Id="GeoregSetup" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
                   Execute="deferred" Impersonate="no" Return="check" />
     <!-- Uninstalled: the firewall rule for the site's NGINX goes too (none: nothing). -->

@@ -319,6 +319,36 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
     return [xml]
 
 
+def check_argv(layout: Layout, options: Options) -> list[str]:
+    """The service's command line as the install checks (``georeg check``) test it before
+    :func:`setup` copies anything in: the token, the CA and the AD settings read from where
+    they were given, or else from the last install's copies."""
+
+    # A kept copy counts only in a data folder an install closed: before that, any user
+    # could have planted one (setup checks the folder's owners after the checks).
+    closed = (layout.data / ".closed").exists()
+
+    def given_or_kept(given: Path | None, kept: Path, flag: str) -> list[str]:
+        path = given or (kept if closed and kept.exists() else None)
+        return [] if path is None else [flag, str(path)]
+
+    if options.role == "coordinator":
+        argv = ["serve", "--workers", "auto",
+                *given_or_kept(options.ad_config, layout.ad_config, "--ad-config")]  # fmt: skip
+    elif options.dsn:
+        argv = ["worker", "--dsn", options.dsn]
+    else:
+        argv = ["worker"]
+        for url in options.coordinators:
+            argv += ["--coordinator", url]
+        argv += ["--token-file", str(options.token_source or layout.worker_token)]
+        if options.ca_source != FORGET:
+            argv += given_or_kept(options.ca_source, layout.ca_file, "--ca-file")
+    for r in options.roots:
+        argv += ["--root", r]
+    return argv
+
+
 def _database_worker(layout: Layout, options: Options) -> list[str]:
     """A worker against the coordinator's database, with its password file copied into
     the closed secrets folder and checked."""

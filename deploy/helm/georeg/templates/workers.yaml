@@ -61,6 +61,27 @@ spec:
       {{- include "georeg.podCommon" $ | nindent 6 }}
       # A worker hands back its tasks' leases when stopped; a long tile batch is let finish.
       terminationGracePeriodSeconds: 120
+      {{- if $.Values.workers.checkAtStart }}
+      initContainers:
+        # The install checks, with the worker's own arguments (SRS NFR-OPS-012).
+        - name: check
+          image: {{ include "georeg.image" (list $ "worker") }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: [georeg, check, worker]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef: {fieldPath: metadata.name}
+          args:
+            {{- include "georeg.workerArgs" (list $ $pool) | trim | nindent 12 }}
+          terminationMessagePolicy: FallbackToLogsOnError
+          securityContext:
+            {{- include "georeg.containerSecurity" $ | nindent 12 }}
+          resources:
+            {{- toYaml $w.resources | nindent 12 }}
+          volumeMounts:
+            {{- include "georeg.workerMounts" $ | trim | nindent 12 }}
+      {{- end }}
       containers:
         - name: worker
           image: {{ include "georeg.image" (list $ "worker") }}
@@ -71,41 +92,13 @@ spec:
               valueFrom:
                 fieldRef: {fieldPath: metadata.name}
           args:
-            - --coordinator
-            - {{ include "georeg.coordinatorUrl" $ | quote }}
-            - --token-file
-            - /var/run/georeg/tokens/$(POD_NAME)
-            - --name
-            - $(POD_NAME)
-            - --resource
-            - {{ $pool }}
-            {{- if $.Values.tls.caSecretName }}
-            - --ca-file
-            - /var/run/georeg/ca/ca.crt
-            {{- end }}
-            {{- if not $.Values.workers.cacheGB }}
-            {{- include "georeg.rootArgs" $ | trim | nindent 12 }}
-            {{- else }}
-            - --cache
-            - /var/cache/georeg
-            - --cache-gb
-            - {{ $.Values.workers.cacheGB | quote }}
-            {{- end }}
+            {{- include "georeg.workerArgs" (list $ $pool) | trim | nindent 12 }}
           securityContext:
             {{- include "georeg.containerSecurity" $ | nindent 12 }}
           resources:
             {{- toYaml $w.resources | nindent 12 }}
           volumeMounts:
-            {{- include "georeg.scratchMounts" $ | nindent 12 }}
-            - {name: tokens, mountPath: /var/run/georeg/tokens, readOnly: true}
-            {{- if $.Values.tls.caSecretName }}
-            - {name: ca, mountPath: /var/run/georeg/ca, readOnly: true}
-            {{- end }}
-            {{- if not $.Values.workers.cacheGB }}
-            {{- include "georeg.rootMounts" $ | trim | nindent 12 }}
-            {{- else }}
-            - {name: cache, mountPath: /var/cache/georeg}
-            {{- end }}
+            {{- include "georeg.workerMounts" $ | trim | nindent 12 }}
       volumes:
         {{- include "georeg.scratchVolumes" $ | nindent 8 }}
         - name: tokens

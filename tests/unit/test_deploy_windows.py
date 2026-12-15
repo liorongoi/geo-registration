@@ -16,9 +16,11 @@ from georeg.deploy.windows import (
     COORDINATOR,
     DEFAULT_ACCOUNT,
     FIREWALL_RULE,
+    FORGET,
     WORKER,
     Layout,
     Options,
+    check_argv,
     listed,
     setup,
 )
@@ -245,7 +247,11 @@ def test_a_worker_without_the_share_keeps_a_cache(layout: Layout) -> None:
                for c in run.calls)  # fmt: skip
 
 
-def test_the_cli_passes_a_remote_workers_choices(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_cli_passes_a_remote_workers_choices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("georeg.install_check.findings", lambda command, args: iter(()))
     args = build_parser().parse_args(
         ["setup-windows", "--home", "h", "--data", "d", "--role", "worker", "--dsn", "none ",
          "--coordinators", "https://a.example.test;https://b.example.test;",
@@ -255,6 +261,7 @@ def test_the_cli_passes_a_remote_workers_choices(monkeypatch: pytest.MonkeyPatch
 
     def fake(layout: Layout, options: Options) -> list[Path]:
         seen.append(options)
+        layout.logs.mkdir(parents=True, exist_ok=True)
         return []
 
     monkeypatch.setattr("georeg.deploy.windows.setup", fake)
@@ -377,6 +384,63 @@ def test_a_closed_data_folder_is_checked_only_at_the_top(layout: Layout) -> None
     setup(layout, Options(), again, _refuse, foreign)
     assert seen[1] == [layout.data, layout.data / ".closed"]
     assert not any("/reset" in c or "/setowner" in c for c in again.calls)
+
+
+def test_the_checks_read_what_the_install_will_copy_in(layout: Layout) -> None:
+    worker = Options(role="worker", coordinators=("https://g.example.test",),
+                     token_source=Path("t.txt"), ca_source=Path("ca.pem"),
+                     cache_gb=5.0)  # fmt: skip
+    assert check_argv(layout, worker) == [
+        "worker", "--coordinator", "https://g.example.test", "--token-file", "t.txt",
+        "--ca-file", "ca.pem"]  # fmt: skip
+    layout.ca_file.parent.mkdir(parents=True)
+    layout.ca_file.write_text("planted before any install")
+    again = replace(worker, token_source=None, ca_source=None)
+    assert "--ca-file" not in check_argv(layout, again)  # the folder was never closed
+    (layout.data / ".closed").touch()  # an upgrade keeps the last install's
+    assert check_argv(layout, again)[4:] == [str(layout.worker_token), "--ca-file",
+                                             str(layout.ca_file)]  # fmt: skip
+    assert "--ca-file" not in check_argv(layout, replace(again, ca_source=FORGET))
+    assert check_argv(layout, Options(role="worker", dsn="u@h:1/d")) == ["worker", "--dsn",
+                                                                         "u@h:1/d"]  # fmt: skip
+    coordinator = Options(roots=("work=C:\\work",), ad_config=Path("ad.json"))
+    assert check_argv(layout, coordinator) == [
+        "serve", "--workers", "auto", "--ad-config", "ad.json",
+        "--root", "work=C:\\work"]  # fmt: skip
+
+
+@pytest.mark.parametrize(("checks", "code"), [("", 1), ("warn ", 0)])
+def test_failed_install_checks_stop_the_install_before_it_changes_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    checks: str, code: int,
+) -> None:  # fmt: skip
+    from georeg import cli  # noqa: PLC0415
+
+    ran: list[Options] = []
+
+    def fake(layout: Layout, options: Options) -> list[Path]:
+        ran.append(options)
+        layout.logs.mkdir(parents=True)
+        return []
+
+    monkeypatch.setattr("georeg.deploy.windows.setup", fake)
+    data = tmp_path / "data"
+    assert cli.main(["setup-windows", "--home", "h", "--data", str(data), "--no-basemap",
+                     "--roots", "work=C:\\not-mounted;", "--checks", checks]) == code  # fmt: skip
+    out, err = capsys.readouterr()
+    assert "FAIL  share" in out  # into the MSI's log
+    assert ("CHECKS=warn" in err) is (code == 1)
+    assert len(ran) == (code == 0)  # stopped: nothing changed
+    kept = data / "logs" / "install-check.txt"  # once installed
+    assert ("FAIL  share" in kept.read_text()) if ran else not kept.exists()
+
+
+def test_checks_is_warn_or_nothing() -> None:
+    from georeg import cli  # noqa: PLC0415
+
+    with pytest.raises(ValueError, match="CHECKS is warn"):
+        cli.cmd_setup_windows(build_parser().parse_args(
+            ["setup-windows", "--home", "h", "--data", "d", "--checks", "skip"]))  # fmt: skip
 
 
 def test_none_clears_a_choice_the_last_install_made() -> None:

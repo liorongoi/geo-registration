@@ -977,6 +977,7 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
     sp.set_defaults(fn=cmd_audit_verify)
 
     _setup_windows_parser(sub)
+    _check_parser(sub)
     _gate_parsers(sub)
     _reference_parsers(sub)
     _height_parsers(sub)
@@ -1329,6 +1330,31 @@ def cmd_gate_run(args: argparse.Namespace) -> int:
     return 0 if report["passed"] else 2
 
 
+def _check_parser(sub: Any) -> None:
+    """``georeg check``: the install checks (:mod:`georeg.install_check`)."""
+    sp = sub.add_parser(
+        "check",
+        help="before a service starts: test the coordinator address, GPU, shares and AD "
+        "it is given",
+        description="Give the service's own command and arguments: georeg check worker "
+        "--coordinator https://georeg.example.org --token-file t.txt --root in=/mnt/in. "
+        "Exits 2 when a check fails, naming what to fix.",
+    )
+    sp.add_argument("--json", action="store_true", help="the findings as JSON")
+    sp.add_argument("command", choices=("serve", "worker"), help="the service")
+    sp.add_argument("args", nargs=argparse.REMAINDER, help="its arguments")
+    sp.set_defaults(fn=cmd_check)
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    from georeg.install_check import as_json, findings, passed, summary  # noqa: PLC0415
+
+    service = build_parser().parse_args([args.command, *args.args])
+    found = list(findings(args.command, service))
+    print(as_json(found) if args.json else summary(found))
+    return 0 if passed(found) else 2
+
+
 def _setup_windows_parser(sub: Any) -> None:
     """``georeg setup-windows``, run by the MSI (see :mod:`georeg.deploy.windows`)."""
     from georeg.deploy.windows import DEFAULT_ACCOUNT, DEFAULT_PG_PORT  # noqa: PLC0415
@@ -1370,6 +1396,9 @@ def _setup_windows_parser(sub: Any) -> None:
         default="",
         help="worker with --coordinators and no roots: its cache's size in GB",
     )
+    sp.add_argument("--checks", default="",
+                    help="warn: install even when the install checks fail (default: "
+                         "stop)")  # fmt: skip
     sp.set_defaults(fn=cmd_setup_windows)
 
 
@@ -1379,10 +1408,12 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
         FORGET,
         Layout,
         Options,
+        check_argv,
         listed,
         one,
         setup,
     )
+    from georeg.install_check import findings, passed, summary  # noqa: PLC0415
 
     def path(text: str) -> Path | None:
         return Path(text.strip()) if text.strip() else None
@@ -1398,8 +1429,22 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
                       ca_source=FORGET if args.ca_source.strip().lower() == FORGET
                       else path(args.ca_source),
                       cache_gb=float(gb) if (gb := one(args.cache_gb)) else None)  # fmt: skip
-    for written in setup(Layout(args.home, args.data), options):
+    checks = one(args.checks).lower() or "stop"
+    if checks not in ("stop", "warn"):
+        raise ValueError(f"CHECKS is warn (install even when a check fails), got {checks!r}")
+    layout = Layout(args.home, args.data)
+
+    # The install checks, before anything changes: a failed one leaves the machine as it was.
+    argv = check_argv(layout, options)
+    found = list(findings(argv[0], build_parser().parse_args(argv)))
+    print(summary(found))  # into the MSI's log
+    if checks == "stop" and not passed(found):
+        raise ValueError("the install checks failed (above): fix what they name and install "
+                         "again, or install with CHECKS=warn")  # fmt: skip
+    for written in setup(layout, options):
         print(f"wrote {written}")
+    # Kept once the data folder is closed (setup), for the administrator to read again.
+    (layout.logs / "install-check.txt").write_text(summary(found) + "\n", encoding="utf-8")
     return 0
 
 

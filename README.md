@@ -17,6 +17,8 @@ uv run pre-commit install     # format, lint, type-check and data guards on comm
 uv run pytest                 # unit tests
 ```
 
+Installing at a site: start with the one-page [decision guide](docs/decision-guide.md).
+
 ## Web app
 
 The coordinator serves the web app at `http://127.0.0.1:8000/` (`georeg serve`). It is a
