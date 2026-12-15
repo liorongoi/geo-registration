@@ -233,6 +233,7 @@ def buildkit(out: Path, run: Run = _run) -> list[Path]:
     if changed := _changed(KIT_INPUTS):
         raise BuildKitError(f"commit {', '.join(changed)} first: the kit's source is the "
                             "commit, and its packages must be that commit's")  # fmt: skip
+    out = out.resolve()  # the steps run in other folders
     out.mkdir(parents=True)
     run(["git", "bundle", "create", str(out / "georeg.bundle"), "HEAD"], REPO)
     with tempfile.TemporaryDirectory() as tmp:

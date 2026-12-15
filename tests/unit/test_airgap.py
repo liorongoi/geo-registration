@@ -137,7 +137,10 @@ def kit_machine(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("kit_machine")
-def test_a_build_kit_holds_what_the_images_build_fetches(tmp_path: Path) -> None:
+def test_a_build_kit_holds_what_the_images_build_fetches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
     out = tmp_path / "kit"
     ran: list[list[str]] = []
 
@@ -146,8 +149,8 @@ def test_a_build_kit_holds_what_the_images_build_fetches(tmp_path: Path) -> None
         if argv[:2] == ["git", "bundle"]:
             Path(argv[3]).write_text("bundle")
 
-    written = airgap.buildkit(out, run)
-    names = {p.relative_to(out).as_posix() for p in written}
+    written = airgap.buildkit(Path("kit"), run)  # relative, as CI gives it: each step
+    names = {p.relative_to(out).as_posix() for p in written}  # runs in its own folder
     assert {"georeg.bundle", "base-images.txt", "SHA256SUMS"} <= names
     downloads = [argv for argv in ran if "download" in argv]
     (download,) = downloads  # the locked wheels, and the build tools
