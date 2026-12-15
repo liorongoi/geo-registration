@@ -5,6 +5,7 @@ import Feature, { type FeatureLike } from "ol/Feature";
 import OlMap from "ol/Map";
 import View from "ol/View";
 import { defaults as defaultControls, ScaleLine } from "ol/control";
+import { containsExtent } from "ol/extent";
 import Point from "ol/geom/Point";
 import Polygon from "ol/geom/Polygon";
 import TileLayer from "ol/layer/Tile";
@@ -17,13 +18,22 @@ import Draw from "ol/interaction/Draw";
 import Modify from "ol/interaction/Modify";
 import MultiPolygon from "ol/geom/MultiPolygon";
 import { useEffect, useRef, useState } from "react";
-import { mapApi, type Basemap, type Footprint, type Polygons, type SavedAoi } from "../api";
+import {
+  mapApi,
+  type Basemap,
+  type FoundImage,
+  type Footprint,
+  type Polygons,
+  type SavedAoi,
+} from "../api";
 import { boxOf, type Box } from "../aoi";
 import { degrees, DMS_KEY, savedDms } from "../format";
 import { t } from "../i18n";
 import { base } from "../mission";
 
 const BASEMAP_KEY = "georeg.basemap";
+// Half the world's width in Web Mercator metres.
+const WORLD = 20037508.342789244;
 
 // Fixed colours with a dark halo: they read on satellite imagery and on a street map alike,
 // in either theme.
@@ -140,11 +150,33 @@ interface Props {
   showAll: number; // each change moves the view to every saved AOI
   marks: { key: string; lon: number; lat: number; label: string; on: boolean }[]; // GCPs
   onSpot: ((lon: number, lat: number) => void) | undefined; // a click, for the point editor
+  found?: FoundImage[]; // images an image search found: their footprints
+  foundOn?: string | undefined; // the one pointed at in the list
+  onView?: (box: Box) => void; // what the map shows, after each move
+}
+
+const foundStyle = (width: number, alpha: number) => [
+  new Style({ stroke: HALO }),
+  new Style({
+    stroke: new Stroke({ color: "#4ade80", width }),
+    fill: new Fill({ color: `rgba(74, 222, 128, ${alpha})` }),
+  }),
+];
+const FOUND_STYLE = foundStyle(1.75, 0.06);
+const FOUND_ON = foundStyle(3, 0.22);
+
+/** A found image's GeoJSON footprint on the map, if it is a polygon. */
+function footprintOf(f: FoundImage): MultiPolygon | null {
+  const g = f.footprint;
+  if (g?.type === "Polygon") return toMap([g.coordinates as Polygons[number]]);
+  if (g?.type === "MultiPolygon") return toMap(g.coordinates as Polygons);
+  return null;
 }
 
 export function MapView(props: Props) {
   const { images, ortho, aois, aoiId, sketch, drawing, showAll, marks } = props;
   const pins = useRef(new VectorSource());
+  const founds = useRef(new VectorSource());
   // The latest callbacks, for the map's own listeners, which are made once.
   const calls = useRef(props);
   useEffect(() => {
@@ -174,6 +206,11 @@ export function MapView(props: Props) {
       target: target.current,
       layers: [
         tiles.current,
+        new VectorLayer({
+          source: founds.current,
+          zIndex: 1,
+          style: (f) => (f.get("on") ? FOUND_ON : FOUND_STYLE),
+        }),
         new VectorLayer({ source: outlines.current, zIndex: 1, declutter: true }),
         new VectorLayer({ source: areas.current, zIndex: 2, style: aoiStyle }),
         new VectorLayer({ source: sketched.current, zIndex: 3, style: AOI_PICKED }),
@@ -214,6 +251,15 @@ export function MapView(props: Props) {
         if (id) calls.current.onPickAoi(id);
         return !!id;
       });
+    });
+    m.on("moveend", () => {
+      // The view within the one world (zoomed out or panned past the antimeridian, the map
+      // shows more): west below east, as a STAC search takes it.
+      const [x0, y0, x1, y1] = m.getView().calculateExtent(m.getSize());
+      const x = (v: number | undefined) => Math.max(-WORLD, Math.min(WORLD, v ?? 0));
+      const [w, s] = toLonLat([x(x0), x(y0)]);
+      const [e, n] = toLonLat([x(x1), x(y1)]);
+      calls.current.onView?.([w ?? -180, s ?? -85, e ?? 180, n ?? 85]);
     });
     const modify = new Modify({ source: sketched.current });
     modify.on("modifyend", (e) => {
@@ -341,6 +387,32 @@ export function MapView(props: Props) {
     if (showAll) fitTo(map.current, areas.current.getExtent(), 15);
   }, [showAll]);
 
+  // An image search's footprints, the one pointed at in its list lit up.
+  const found = props.found;
+  useEffect(() => {
+    const features: Feature[] = [];
+    for (const f of found ?? []) {
+      const g = footprintOf(f);
+      if (!g) continue;
+      const feature = new Feature(g);
+      feature.setId(f.id);
+      features.push(feature);
+    }
+    founds.current.clear();
+    founds.current.addFeatures(features);
+    // Moved to them only when some are out of sight: the view, searched again, stays put.
+    const m = map.current;
+    const seen = m?.getView().calculateExtent(m.getSize());
+    const all = founds.current.getExtent();
+    if (features.length && all && !(seen && containsExtent(seen, all))) fitTo(m, all, 15);
+  }, [found]);
+  const foundOn = props.foundOn;
+  useEffect(() => {
+    const f = foundOn ? founds.current.getFeatureById(foundOn) : null;
+    f?.set("on", true);
+    return () => f?.set("on", false);
+  }, [found, foundOn]);
+
   // The AOI being drawn or imported, editable by its corners. A corner moved on the map is
   // already there: only a sketch from elsewhere (drawn, imported) is rebuilt and fitted.
   const sent = useRef<Polygons | null>(null);
@@ -423,7 +495,7 @@ export function MapView(props: Props) {
           </button>
         </div>
       )}
-      {!wanted.length && <p className="map-hint">{t("map.empty")}</p>}
+      {!wanted.length && !found?.length && <p className="map-hint">{t("map.empty")}</p>}
       {missing.length > 0 && (
         <div className="map-missing" role="status">
           <strong>{t("map.noFootprint", { n: missing.length })}</strong>

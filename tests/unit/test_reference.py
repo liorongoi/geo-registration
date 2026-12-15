@@ -682,7 +682,7 @@ def test_token_service_failures() -> None:
             req.url.path
         ]
 
-    for path, msg in [("/bad", "refused the client ID"), ("/odd", "no access_token")]:
+    for path, msg in [("/bad", "refused the credentials"), ("/odd", "no access_token")]:
         cc = ClientCredentialsAuth(
             token_url=f"https://auth.test{path}", client_id="id", client_secret=SecretStr("sec")
         )

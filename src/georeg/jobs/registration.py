@@ -793,9 +793,9 @@ class MissionTasks:
 
 
 def _licence(m: Mission, image: str, out: dict[str, Any]) -> dict[str, str | None] | None:
-    """``image``'s licence tag: the mission's, with the order ID the register stage read
-    from the supplier's metadata where the mission gave none (FR-SRC-004)."""
-    return licence_tag(m.unit(image).image.licence, (out.get("sensor") or {}).get("order_id"))
+    """``image``'s licence tag: the mission's, with what the register stage read from the
+    supplier's files where the mission gave none (FR-SRC-004)."""
+    return licence_tag(m.unit(image).image.licence, out.get("sensor") or {})
 
 
 def _output_tags(m: Mission, image: str, out: dict[str, Any]) -> dict[str, str]:
