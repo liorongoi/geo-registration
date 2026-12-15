@@ -18,7 +18,7 @@ build, with high and critical findings blocking. The plan named Trivy. In March 
 - Licences: `tools/check_licenses.py` allow-lists runtime licences and blocks GPL, AGPL and
   non-commercial terms.
 - SBOM: CycloneDX from Syft, kept as a build artifact.
-- Trivy is left out until there are container images to scan (Phase 6). It will then run as a
+- Trivy (added in Phase 6) scans both container images and the Helm chart in CI. It runs as a
   pinned binary with a verified checksum, not through the GitHub action.
 - Third-party actions are referenced by major tag and kept current by Dependabot. Pinning
   them to commit SHAs is a follow-up.

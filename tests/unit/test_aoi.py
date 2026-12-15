@@ -60,6 +60,12 @@ def test_read_multipolygon(tmp_path: Path) -> None:
         ("[1, 2]", "expected a Polygon"),
         ("{not json", "not GeoJSON"),
         (b"\xff\xfe".decode("latin-1"), "not GeoJSON"),
+        # Found by fuzzing (tools/fuzz.py): a list where the type goes, features that are
+        # not a list, coordinates nested deeper than a MultiPolygon's, and JSON too deep.
+        ('{"type": [[[301], [300, 0]]]}', "expected a Polygon"),
+        ('{"type": "FeatureCollection", "features": 7}', "must be a list"),
+        ('{"type": "Polygon", "coordinates": [[[[[1, 2]]]]]}', "finite \\(lon, lat\\) pairs"),
+        ("[" * 100_000, "nested too deeply"),
     ],
 )
 def test_read_rejects(tmp_path: Path, text: str, match: str) -> None:

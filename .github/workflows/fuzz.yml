@@ -1,0 +1,83 @@
+name: Fuzz
+
+# Phase 6 parser fuzzing campaign (plan: "fuzzing nightly"; SECURITY.md). Every parser of
+# untrusted input (tools/fuzz.py) runs under Atheris each night. A crash fails the run and
+# its input is kept as an artifact: fix it, then copy the input into
+# tests/fuzz-regressions/<target>/ so every PR replays it. The corpus each target grows is
+# cached between runs, so each night starts where the last one stopped.
+
+on:
+  schedule:
+    - cron: "41 1 * * *"   # nightly
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds to fuzz each target"
+        default: "900"
+      target:
+        description: "One target (empty: all)"
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  targets:
+    name: List the targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      names: ${{ steps.list.outputs.names }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync
+      - id: list
+        env:
+          ONE: ${{ inputs.target }}
+        run: |
+          if [ -n "$ONE" ]; then
+            names=$(jq -cn --arg t "$ONE" '[$t]')
+          else
+            names=$(uv run python tools/fuzz.py --list | awk '{print $1}' | jq -R . | jq -cs .)
+          fi
+          echo "names=$names" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    needs: targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 360  # GitHub's most; keep "seconds" well under it
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.targets.outputs.names) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync --group fuzz
+      - uses: actions/cache@v4
+        with:
+          path: fuzz-corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz
+        env:
+          SECONDS_EACH: ${{ inputs.seconds || '900' }}
+          TARGET: ${{ matrix.target }}
+        run: uv run --group fuzz python tools/fuzz.py "$TARGET" -- "-max_total_time=$SECONDS_EACH" -print_final_stats=1
+      - name: Keep what broke it
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v6
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz-crashes/${{ matrix.target }}
+          retention-days: 30
