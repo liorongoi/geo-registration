@@ -7,16 +7,18 @@ nothing reaches the internet.
 
 ## Ask the cluster's administrators first
 
-- **A namespace and its quota.** With the chart's defaults the namespace requests, at
-  most (each pod's requests; the limits are higher for memory):
+- **A namespace and its quota.** Every pod declares its memory request and limit (no CPU
+  limit), so a quota or LimitRange that asks for them is met. With the chart's defaults:
 
-  | Pods | CPU | Memory | GPU | Storage |
-  |---|---|---|---|---|
-  | 2 coordinators | 2 | 8 GiB | | |
-  | 1 GPU worker (`workers.gpu`) | 4 | 16 GiB | 1 | |
-  | 2 CPU workers (`workers.cpu`) | 16 | 32 GiB | | |
-  | 3 database instances (CloudNativePG) | the operator's default | | | 3 × 50 GiB |
+  | Pods | CPU (requests) | Memory (requests) | Memory (limits) | GPU | Storage |
+  |---|---|---|---|---|---|
+  | 2 coordinators (`coordinator.resources`) | 2 | 8 GiB | 16 GiB | | |
+  | 1 GPU worker (`workers.gpu.resources`) | 4 | 16 GiB | 32 GiB | 1 | |
+  | 2 CPU workers (`workers.cpu.resources`) | 16 | 32 GiB | 64 GiB | | |
+  | 3 database instances (`database.cloudnativepg.resources`) | 3 | 6 GiB | 12 GiB | | 3 × 50 GiB |
+  | The `helm test` pod, while it runs (`helmTest.resources`) | 0.05 | 64 MiB | 256 MiB | | |
 
+  A worker's install check runs first in the worker's pod with the worker's resources.
   Add the volume snapshots, and with autoscaling count every pool at its `maxReplicas`.
 - **The operators**, installed by the administrators before the chart:
   - the NVIDIA GPU Operator and Node Feature Discovery, for the GPU pool (the chart asks

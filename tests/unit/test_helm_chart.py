@@ -104,6 +104,25 @@ def test_every_pod_meets_openshifts_restricted_policy(site: str) -> None:
 
 
 @pytest.mark.parametrize("site", SITES)
+def test_every_pod_declares_its_memory(site: str) -> None:
+    """Clusters whose quota or LimitRange asks every pod for a memory limit take each
+    one: the chart's own containers, the helm test, and the database's (the operator
+    gives the Cluster's resources to its instances and jobs)."""
+    docs = render(site)
+    for pod in pods(docs):
+        for c in pod["containers"] + pod.get("initContainers", []):
+            assert c["resources"]["limits"]["memory"], c["name"]
+            assert c["resources"]["requests"]["memory"], c["name"]
+    clusters = [d["spec"]["resources"] for d in docs if d["kind"] == "Cluster"]
+    assert len(clusters) == (site == "ingress-values.yaml")  # the route site's is outside
+    for database in clusters:
+        assert database["limits"]["memory"]
+        assert database["requests"]["memory"]
+    assert all("cpu" not in r["resources"].get("limits", {})
+               for pod in pods(docs) for r in pod["containers"])  # fmt: skip
+
+
+@pytest.mark.parametrize("site", SITES)
 def test_nothing_points_at_the_internet_or_object_storage(site: str) -> None:
     text = _render(site).stdout.lower()
     for word in ("s3", "amazonaws", "minio", "docker.io", "ghcr.io", "quay.io"):

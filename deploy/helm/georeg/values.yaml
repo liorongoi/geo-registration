@@ -94,6 +94,11 @@ database:
     instances: 3
     # Empty: the operator's default PostgreSQL image (mirrored with the bundle).
     imageName: ""
+    # Each PostgreSQL pod's (and the operator's initdb and join jobs'): every pod declares
+    # a memory limit, as clusters with a LimitRange or quota require; no CPU limit.
+    resources:
+      requests: {cpu: "1", memory: 2Gi}
+      limits: {memory: 4Gi}
     storage:
       size: 50Gi
       storageClass: ""
@@ -213,3 +218,9 @@ networkPolicy:
   # More peers allowed in, as an NGINX controller on the host network:
   #   - ipBlock: {cidr: 10.0.0.0/24}
   extraFrom: []
+
+# The `helm test` pod (Argo CD does not run it): one HTTPS request to /health.
+helmTest:
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 256Mi}

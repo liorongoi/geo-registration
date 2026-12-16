@@ -31,6 +31,8 @@ spec:
         {{- end }}
       securityContext:
         {{- include "georeg.containerSecurity" . | nindent 8 }}
+      resources:
+        {{- toYaml .Values.helmTest.resources | nindent 8 }}
       {{- if .Values.tls.caSecretName }}
       volumeMounts:
         - {name: ca, mountPath: /var/run/georeg/ca, readOnly: true}
