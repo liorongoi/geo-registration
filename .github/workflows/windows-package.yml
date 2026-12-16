@@ -50,12 +50,12 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           python-version: "3.12"
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -66,7 +66,7 @@ jobs:
           wix extension add --global WixToolset.Util.wixext/6.0.2
       - run: uv sync --no-dev
       - name: Downloads (cached; each is checked against its pinned SHA-256 anyway)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           # Not uv's Python folder: its cpython-3.12-... link (a junction) comes back from
           # the cache as a broken folder that uv cannot replace.
@@ -162,7 +162,7 @@ jobs:
       - name: Service logs
         if: ${{ always() }}
         run: Get-ChildItem C:\ProgramData\georeg\logs -ErrorAction SilentlyContinue | ForEach-Object { "== $($_.Name)"; Get-Content $_.FullName -Tail 50 }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ always() }}
         with:
           name: georeg-msi
