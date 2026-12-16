@@ -15,6 +15,8 @@ name: Air-gapped release kit
 on:
   push:
     tags: ["v*"]
+  pull_request:  # a change to this workflow is tried before it merges
+    paths: [".github/workflows/release-kit.yml"]
   workflow_dispatch:
     inputs:
       ref:
