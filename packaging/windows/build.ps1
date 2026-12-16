@@ -34,6 +34,9 @@ New-Item -ItemType Directory -Force $Stage, $Cache | Out-Null
 Push-Location $Repo
 try {
   $Version = (Select-String -Path pyproject.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+  # An MSI version is numbers only: a release candidate (1.0.0rc1) installs as 1.0.0, and
+  # the release replaces it (the package allows same-version upgrades). The file keeps rc1.
+  $MsiVersion = $Version -replace '[^0-9.].*$', ''
 
   Write-Host "1/6 Python 3.12 (a relocatable CPython build, through uv)"
   $PyHome = Join-Path $Out "uv-python"
@@ -83,7 +86,7 @@ try {
   Write-Host "5/6 The MSI"
   $Msi = Join-Path $Out "georeg-$Version.msi"
   wix build packaging/windows/georeg.wxs -arch x64 -ext WixToolset.Util.wixext `
-    -bindpath "Bundle=$Stage" -d "Version=$Version" -d "Compression=$Compression" -o $Msi
+    -bindpath "Bundle=$Stage" -d "Version=$MsiVersion" -d "Compression=$Compression" -o $Msi
 
   Write-Host "6/6 Signing"
   if ($CertFile) {

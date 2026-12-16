@@ -146,7 +146,8 @@ def test_an_nginx_site_sends_users_and_workers_through_its_ingress() -> None:
     assert "--dsn" not in gpu  # a worker has no database login
     worker = container(docs, "StatefulSet", "georeg-worker-gpu")
     assert worker["resources"]["limits"]["nvidia.com/gpu"] == 2
-    assert worker["image"] == "registry.site.example:5000/georeg/georeg-worker:0.0.1"
+    tag = yaml.safe_load((CHART / "Chart.yaml").read_text())["appVersion"]  # image.tag unset
+    assert worker["image"] == f"registry.site.example:5000/georeg/georeg-worker:{tag}"
 
 
 @pytest.mark.parametrize("site", SITES)
