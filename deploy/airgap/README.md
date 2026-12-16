@@ -75,8 +75,8 @@ podman build -f packaging/container/Containerfile --target runtime-base \
 ### With no connected Linux machine
 
 CI makes the same for each release tag (`v*`), or by hand (Actions, "Air-gapped release
-kit", Run workflow, with the tag to make it for): the build kit, the runtime base and the base images, as one tar in
-parts. On any connected machine (a Mac will do), download the run's artifact
+kit", Run workflow, with the tag to make it for): the build kit, the runtime base, the base images,
+and georeg's coordinator and worker images built from them, as one tar in parts. On any connected machine (a Mac will do), download the run's artifact
 `georeg-<version>-airgap` and unzip it, then:
 
 ```sh
@@ -86,9 +86,16 @@ cat georeg-*-airgap.tar.part-* | tar -xf -    # buildkit/ and images/
 (cd images && sha256sum -c SHA256SUMS)
 ```
 
-Inside, load each image archive (`podman load -i images/<name>.tar`), tag and push it to
-the site's registry, and build as below with the kit as the `offline` context. The
-artifact is kept for 30 days.
+Inside, either use georeg's images as CI built them, or build your own as below.
+
+- **Ready made**: `podman load -i images/georeg-<version>.tar` loads
+  `georeg-coordinator:<version>` and `georeg-worker:<version>` (one archive: they share
+  their layers). Tag and push both to the registry the chart's `image.registry` names.
+- **Built at the site**: load the other archives (the runtime base and the base images),
+  tag and push them to the site's registry, and build as below with the kit as the
+  `offline` context.
+
+The artifact is kept for 30 days.
 
 Inside, give the kit to the build as its `offline` context, and the base images and the
 runtime base from the site's registry (Podman 4.3 or later, Buildah, or Docker with
