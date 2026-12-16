@@ -72,6 +72,24 @@ podman build -f packaging/container/Containerfile --target runtime-base \
   -t georeg-runtime-base:$(date +%Y%m%d) .
 ```
 
+### With no connected Linux machine
+
+CI makes the same for each release tag (`v*`), or by hand (Actions, "Air-gapped release
+kit", Run workflow, with the tag to make it for): the build kit, the runtime base and the base images, as one tar in
+parts. On any connected machine (a Mac will do), download the run's artifact
+`georeg-<version>-airgap` and unzip it, then:
+
+```sh
+sha256sum -c SHA256SUMS                       # the parts arrived whole (shasum -a 256 -c on a Mac)
+cat georeg-*-airgap.tar.part-* | tar -xf -    # buildkit/ and images/
+(cd buildkit && sha256sum -c SHA256SUMS)
+(cd images && sha256sum -c SHA256SUMS)
+```
+
+Inside, load each image archive (`podman load -i images/<name>.tar`), tag and push it to
+the site's registry, and build as below with the kit as the `offline` context. The
+artifact is kept for 30 days.
+
 Inside, give the kit to the build as its `offline` context, and the base images and the
 runtime base from the site's registry (Podman 4.3 or later, Buildah, or Docker with
 BuildKit):
@@ -100,6 +118,6 @@ digest, and renders the chart for each CI site (between them, every optional par
 It fails if the chart runs an image the bundle does not carry, or if the rendered chart or
 an observability file names a host outside the site or any object storage.
 
-The `offline-build` job makes a build kit and the runtime base, and builds the coordinator
+`release-kit.yml` makes the kit and images for a release (above). The `offline-build` job makes a build kit and the runtime base, and builds the coordinator
 image from them with no network at all (`docker buildx build --network=none`), so a kit that misses anything
 fails there first.
