@@ -1,0 +1,80 @@
+name: Air-gapped release kit
+
+# For a site with no connected Linux x86-64 machine: CI makes what the site's own CI needs
+# to build georeg's images with no internet (deploy/airgap/README.md), for a release tag
+# or by hand for any ref:
+#
+#   - the build kit (`tools/airgap.py buildkit`): wheels, npm cache, weights, the source;
+#   - the runtime base (the Containerfile's runtime-base stage, the one stage that needs
+#     apt) and the base images, saved as image archives for `podman load`.
+#
+# One artifact holds them as a tar split into parts (each under 2 GB), with SHA256SUMS
+# for the parts. Download it from the run's page, join the parts and check them on the
+# machine that carries them in.
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:  # a change to this workflow is tried before it merges
+    paths: [".github/workflows/release-kit.yml"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "the tag or commit to make the kit for (empty: the branch run from)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  kit:
+    name: Build kit and base images
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - name: Make room (the kit carries PyTorch with CUDA's wheels)
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: astral-sh/setup-uv@v7
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: uv sync --frozen
+      - name: The version
+        id: version
+        run: echo "version=$(uv run python -c 'import georeg; print(georeg.__version__)')" >> "$GITHUB_OUTPUT"
+      - name: The build kit, checked as a site would
+        run: |
+          uv run python tools/airgap.py buildkit release/buildkit
+          (cd release/buildkit && sha256sum -c --quiet SHA256SUMS)
+      - name: The base images and the runtime base, as image archives
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p release/images
+          xargs -n1 docker pull < release/buildkit/base-images.txt
+          docker buildx build --load -f packaging/container/Containerfile \
+            --target runtime-base -t "georeg-runtime-base:$VERSION" .
+          docker save -o "release/images/georeg-runtime-base-$VERSION.tar" "georeg-runtime-base:$VERSION"
+          while read -r image; do
+            docker save -o "release/images/$(echo "$image" | tr '/:@' '___').tar" "$image"
+          done < release/buildkit/base-images.txt
+          (cd release/images && sha256sum *.tar > SHA256SUMS)
+      - name: One tar, in parts under 2 GB
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir parts
+          tar -C release -cf - buildkit images \
+            | split -b 1900m -d - "parts/georeg-$VERSION-airgap.tar.part-"
+          rm -rf release
+          (cd parts && sha256sum georeg-* > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v6
+        with:
+          name: georeg-${{ steps.version.outputs.version }}-airgap
+          path: parts/
+          compression-level: 0  # wheels and images are compressed already
+          retention-days: 30
