@@ -6,7 +6,10 @@ name: Air-gapped release kit
 #
 #   - the build kit (`tools/airgap.py buildkit`): wheels, npm cache, weights, the source;
 #   - the runtime base (the Containerfile's runtime-base stage, the one stage that needs
-#     apt) and the base images, saved as image archives for `podman load`.
+#     apt) and the base images, saved as image archives for `podman load`;
+#   - georeg's coordinator and worker images, built from that kit and runtime base with no
+#     network (as a site's own CI would build them), in one archive (they share layers):
+#     a site with no build of its own loads, tags and pushes them as they are.
 #
 # One artifact holds them as a tar split into parts (each under 2 GB), with SHA256SUMS
 # for the parts. Download it from the run's page, join the parts and check them on the
@@ -29,9 +32,9 @@ permissions:
 
 jobs:
   kit:
-    name: Build kit and base images
+    name: Build kit and images
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v6
         with:
@@ -62,7 +65,21 @@ jobs:
           while read -r image; do
             docker save -o "release/images/$(echo "$image" | tr '/:@' '___').tar" "$image"
           done < release/buildkit/base-images.txt
-          (cd release/images && sha256sum *.tar > SHA256SUMS)
+      - name: georeg's images, built from the kit with no network
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          for target in coordinator worker; do
+            docker buildx build --network=none --build-context offline=release/buildkit --load \
+              --build-arg RUNTIME_BASE="georeg-runtime-base:$VERSION" \
+              -f packaging/container/Containerfile --target "$target" -t "georeg-$target:$VERSION" .
+          done
+          docker buildx prune -af
+          docker save -o "release/images/georeg-$VERSION.tar" \
+            "georeg-coordinator:$VERSION" "georeg-worker:$VERSION"
+          docker image ls
+          (cd release/images && sha256sum *.tar > SHA256SUMS && cat SHA256SUMS)
+          df -h .
       - name: One tar, in parts under 2 GB
         env:
           VERSION: ${{ steps.version.outputs.version }}
