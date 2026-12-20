@@ -69,6 +69,7 @@ from georeg.connectors.ogc import (
     wms_capabilities,
     wmts_capabilities,
 )
+from georeg.parsers.raster import open_raster
 from georeg.qa.report import atomic_write
 
 #: The largest reference, in pixels, one fetch writes (a 50 km square at 1 m).
@@ -680,7 +681,7 @@ def fetch_with(client: ServiceClient, provider: Provider, area: Area, folder: Pa
     out = folder / f"ref-{request_key(provider, plan, client.connection)}.tif"
     cached = out.exists()
     if cached:
-        with rasterio.open(out) as ds:
+        with open_raster(out) as ds:
             missing = int(ds.tags().get("GEOREG_MISSING_PIECES", "0"))
     else:
         tmp = folder / f".{out.stem}.{uuid.uuid4().hex}.part.tif"

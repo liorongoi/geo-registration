@@ -22,7 +22,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
-import rasterio
 from rasterio._err import CPLE_BaseError
 from rasterio.enums import ColorInterp
 from rasterio.errors import NotGeoreferencedWarning
@@ -30,6 +29,7 @@ from rasterio.io import DatasetReader
 
 from georeg import untrusted_json
 from georeg.geometry.ortho import Band
+from georeg.parsers.raster import open_raster
 
 #: A downloaded product's licence tag (georeg.connectors.image_search.LICENCE_FILE).
 LICENCE_FILE: Final = "georeg-licence.json"
@@ -224,7 +224,7 @@ def _vendor_tags(src: DatasetReader) -> tuple[dict[str, str], dict[str, str]]:
     with warnings.catch_warnings():
         # Raw (Level-1) imagery has no geotransform, which is expected here.
         warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        with rasterio.open(image_file) as image:
+        with open_raster(image_file) as image:
             return image.tags(ns="IMD"), image.tags(ns="IMAGERY")
 
 

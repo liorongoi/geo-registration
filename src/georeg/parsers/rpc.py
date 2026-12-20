@@ -25,11 +25,11 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Final
 
-import rasterio
-from rasterio.errors import NotGeoreferencedWarning, RasterioIOError
+from rasterio.errors import NotGeoreferencedWarning
 from rasterio.io import DatasetReader
 
 from georeg.geometry.rpc import COEFFS, N_TERMS, SCALARS, RpcModel
+from georeg.parsers.raster import open_raster
 
 #: Larger sidecars are not RPC files (a real one is about 3 KiB).
 MAX_TEXT_BYTES: Final = 256 * 1024
@@ -185,13 +185,9 @@ def quiet_georef() -> Iterator[None]:
 
 def open_image(path: str | Path, mode: str = "r", **options: str) -> DatasetReader:
     """Open a raw image: it has an RPC, not a geotransform, so GDAL's warning is expected.
-    ``options`` are GDAL open options. A file GDAL cannot open raises RasterioIOError, even
-    when GDAL's message about it is not UTF-8 (rasterio then raises UnicodeDecodeError)."""
+    ``options`` are GDAL open options (see :func:`open_raster`)."""
     with quiet_georef():
-        try:
-            return rasterio.open(path, mode, **options)
-        except UnicodeDecodeError:
-            raise RasterioIOError(f"{Path(path).name}: GDAL cannot open it") from None
+        return open_raster(path, mode, **options)
 
 
 def read_rpc(image: Path, src: DatasetReader | None = None) -> RpcModel:

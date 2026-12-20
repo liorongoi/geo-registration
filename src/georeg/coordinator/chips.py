@@ -28,6 +28,7 @@ from rasterio.enums import MaskFlags
 from rasterio.windows import Window
 
 from georeg.geometry.ortho import WGS84
+from georeg.parsers.raster import open_raster
 from georeg.parsers.rpc import open_image, read_rpc
 
 #: Chip sizes, screen pixels, and zooms, file pixels per screen pixel, a request may ask.
@@ -126,7 +127,7 @@ def image_chip(path: Path, line: float, sample: float, size: int, zoom: float) -
 
 def ortho_chip(path: Path, lon: float, lat: float, size: int, zoom: float) -> Chip:
     """The orthophoto around (lon, lat). ValueError when it has no CRS."""
-    with rasterio.open(path) as src:
+    with open_raster(path) as src:
         if src.crs is None:
             raise ValueError(f"{path.name} has no coordinate system")
         [x], [y] = rasterio.warp.transform(WGS84, src.crs, [lon], [lat])

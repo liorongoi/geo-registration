@@ -13,6 +13,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from rasterio.errors import RasterioIOError
 
+from georeg.parsers import raster as raster_parsers
 from georeg.parsers import rpc as rpc_parsers
 
 
@@ -95,6 +96,6 @@ def test_an_image_gdal_cannot_describe_in_utf8_is_refused(
     def undecodable(*args: object, **kwargs: object) -> None:
         raise UnicodeDecodeError("utf-8", b"\xf9", 0, 1, "invalid start byte")
 
-    monkeypatch.setattr(rpc_parsers.rasterio, "open", undecodable)
+    monkeypatch.setattr(raster_parsers.rasterio, "open", undecodable)
     with pytest.raises(RasterioIOError, match=r"image\.ntf: GDAL cannot open it"):
         rpc_parsers.open_image(tmp_path / "image.ntf")

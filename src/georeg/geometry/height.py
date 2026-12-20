@@ -36,6 +36,7 @@ from rasterio.transform import Affine
 from rasterio.windows import Window
 
 from georeg.geometry._kernels import F32, F64, JIT, JIT_INLINE, flatten_broadcast
+from georeg.parsers.raster import open_raster
 
 U8 = NDArray[np.uint8]
 
@@ -194,7 +195,7 @@ def read_grid(paths: Sequence[Path], bounds: Bounds) -> Grid:
     if not paths:
         raise ValueError("no rasters given")
     with ExitStack() as stack:
-        srcs = [stack.enter_context(rasterio.open(p)) for p in paths]
+        srcs = [stack.enter_context(open_raster(p)) for p in paths]
         for p, s in zip(paths, srcs, strict=True):
             check_geographic(s.crs, p.name)
         t0 = srcs[0].transform
@@ -215,7 +216,7 @@ def read_geoid(path: Path, bounds: Bounds) -> Grid:
     A global grid (360 degrees wide, optionally with a repeated column at +180) is read
     across the antimeridian as one window whose longitudes continue past 180.
     """
-    with rasterio.open(path) as src:
+    with open_raster(path) as src:
         check_geographic(src.crs, path.name)
         t = src.transform
         cols = round(360.0 / t.a)
@@ -238,7 +239,7 @@ def _post_area(tiles: Sequence[Path]) -> float:
     first tile's), from its header alone."""
     if not tiles:
         raise ValueError("no rasters given")
-    with rasterio.open(tiles[0]) as src:
+    with open_raster(tiles[0]) as src:
         return float(abs(src.transform.a * src.transform.e))
 
 
