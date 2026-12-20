@@ -33,7 +33,7 @@ jobs:
     outputs:
       names: ${{ steps.list.outputs.names }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
@@ -59,12 +59,12 @@ jobs:
       matrix:
         target: ${{ fromJSON(needs.targets.outputs.names) }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
       - run: uv sync --group fuzz
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: fuzz-corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
@@ -76,7 +76,7 @@ jobs:
         run: uv run --group fuzz python tools/fuzz.py "$TARGET" -- "-max_total_time=$SECONDS_EACH" -print_final_stats=1
       - name: Keep what broke it
         if: failure() || cancelled()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-crash-${{ matrix.target }}
           path: fuzz-crashes/${{ matrix.target }}
