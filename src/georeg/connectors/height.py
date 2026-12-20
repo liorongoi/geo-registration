@@ -35,6 +35,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from georeg.geometry.height import Bounds, HeightSource, check_geographic
 from georeg.jobs.mission import StoredPath
 from georeg.jobs.storage import ROOT_NAME, StorageRoots, normalize
+from georeg.parsers.raster import open_raster
 from georeg.qa.report import atomic_write
 
 #: File name endings read as height tiles (compared without case).
@@ -128,7 +129,7 @@ def _read_tile(path: Path, stored: str, st: os.stat_result) -> Tile:
     # The format the name says, nothing else: GDAL picks a format by content, and a VRT
     # named .tif could point at other files.
     driver = "DTED" if path.suffix.lower().startswith(".dt") else "GTiff"
-    with rasterio.open(path, driver=driver) as src:
+    with open_raster(path, driver=driver) as src:
         check_geographic(src.crs, path.name)
         t = src.transform
         if t.b or t.d:

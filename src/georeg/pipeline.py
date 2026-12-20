@@ -73,6 +73,7 @@ from georeg.matching.route import (
     fallback_route,
 )
 from georeg.parsers.metadata import SensorMetadata, image_band, read_metadata
+from georeg.parsers.raster import open_raster
 from georeg.parsers.rpc import open_image, read_rpc, read_rpc_text
 from georeg.preprocess.masks import nodata_weight
 from georeg.preprocess.radiometry import harmonise
@@ -833,7 +834,7 @@ class _Run:
         le90: float,
         gcps: Gcps | None = None,
     ) -> Iterator[_Run]:
-        with open_image(image) as src, rasterio.open(ortho) as ref:
+        with open_image(image) as src, open_raster(ortho) as ref:
             sensor = read_metadata(src)
             params = dataclasses.replace(params, band=image_band(src.count, sensor, params.band))
             h0 = model.height_off
@@ -1095,7 +1096,7 @@ def match_batch(  # noqa: PLR0917 (the pipeline's inputs)
     if params.scope is not RpcScope.IMAGE:
         raise ValueError("tile batches are for whole images: an AOI is matched in one task")
     job = choose_route(device or select_device(), route, matcher)
-    with open_image(image) as src, rasterio.open(ortho) as ref:
+    with open_image(image) as src, open_raster(ortho) as ref:
         params = dataclasses.replace(params, band=image_band(src.count, read_metadata(src),
                                                              params.band))  # fmt: skip
         grid = footprint_grid(src, model, ref, model.height_off)

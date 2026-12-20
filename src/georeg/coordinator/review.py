@@ -36,6 +36,7 @@ from georeg.geometry.height import HeightService
 from georeg.geometry.ortho import TargetGrid, orthorectify
 from georeg.geometry.rpc import RpcModel, corners_to_ground
 from georeg.jobs.model import PROVISIONAL
+from georeg.parsers.raster import open_raster
 from georeg.parsers.rpc import open_image, read_rpc
 from georeg.parsers.rpc_write import read_rpc_file
 
@@ -170,7 +171,7 @@ def geo_tile(path: Path, z: int, x: int, y: int) -> bytes | None:
     """The tile of a georeferenced file (the orthophoto), in colour when it has three bands
     or more; None where it is not. ValueError when it has no CRS."""
     w, s, e, n = tile_bounds(z, x, y)
-    with rasterio.open(path) as src:
+    with open_raster(path) as src:
         if src.crs is None:
             raise ValueError(f"{path.name} has no coordinate system")
         bands = (1, 2, 3) if src.count >= 3 else (1,)

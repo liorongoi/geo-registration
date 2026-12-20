@@ -11,6 +11,10 @@ from types import ModuleType
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+from rasterio.errors import RasterioIOError
+
+from georeg.parsers import raster as raster_parsers
+from georeg.parsers import rpc as rpc_parsers
 
 
 def _tool() -> ModuleType:
@@ -81,3 +85,17 @@ def test_list(capsys: pytest.CaptureFixture[str]) -> None:
     assert fuzz.main(["--list"]) == 0
     out = capsys.readouterr().out
     assert all(n in out for n in NAMES)
+
+
+def test_an_image_gdal_cannot_describe_in_utf8_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Found by the gdal_open target (Dec 2026): rasterio decodes GDAL's error message as
+    UTF-8, so a file whose message quotes its own bytes raised UnicodeDecodeError."""
+
+    def undecodable(*args: object, **kwargs: object) -> None:
+        raise UnicodeDecodeError("utf-8", b"\xf9", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(raster_parsers.rasterio, "open", undecodable)
+    with pytest.raises(RasterioIOError, match=r"image\.ntf: GDAL cannot open it"):
+        rpc_parsers.open_image(tmp_path / "image.ntf")

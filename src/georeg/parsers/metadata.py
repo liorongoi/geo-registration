@@ -16,20 +16,18 @@ from __future__ import annotations
 
 import math
 import re
-import warnings
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
-import rasterio
 from rasterio._err import CPLE_BaseError
 from rasterio.enums import ColorInterp
-from rasterio.errors import NotGeoreferencedWarning
 from rasterio.io import DatasetReader
 
 from georeg import untrusted_json
 from georeg.geometry.ortho import Band
+from georeg.parsers.rpc import open_image
 
 #: A downloaded product's licence tag (georeg.connectors.image_search.LICENCE_FILE).
 LICENCE_FILE: Final = "georeg-licence.json"
@@ -221,11 +219,8 @@ def _vendor_tags(src: DatasetReader) -> tuple[dict[str, str], dict[str, str]]:
     image_file = next((n for n in src.files if not n.upper().endswith(".XML")), None)
     if image_file is None:
         return imd, imagery
-    with warnings.catch_warnings():
-        # Raw (Level-1) imagery has no geotransform, which is expected here.
-        warnings.simplefilter("ignore", NotGeoreferencedWarning)
-        with rasterio.open(image_file) as image:
-            return image.tags(ns="IMD"), image.tags(ns="IMAGERY")
+    with open_image(image_file) as image:  # raw imagery: no geotransform, as expected
+        return image.tags(ns="IMD"), image.tags(ns="IMAGERY")
 
 
 def read_metadata(src: DatasetReader) -> SensorMetadata:

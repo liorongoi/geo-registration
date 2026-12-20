@@ -53,6 +53,7 @@ from georeg.jobs.nodes import NodeReport
 from georeg.parsers.metadata import nrsc_metadata, parse_licence_tag, read_metadata
 from georeg.parsers.rpc import (
     RpcFormatError,
+    open_image,
     parse_rpc_text,
     read_rpc,
     rpc_from_gdal_metadata,
@@ -152,7 +153,7 @@ def _gdal_open(data: bytes) -> None:
     image.write_bytes(data)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        with rasterio.open(image) as src:
+        with open_image(image) as src:
             with contextlib.suppress(RpcFormatError):
                 read_rpc(image, src)
             read_metadata(src)

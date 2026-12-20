@@ -25,11 +25,11 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Final
 
-import rasterio
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.io import DatasetReader
 
 from georeg.geometry.rpc import COEFFS, N_TERMS, SCALARS, RpcModel
+from georeg.parsers.raster import open_raster
 
 #: Larger sidecars are not RPC files (a real one is about 3 KiB).
 MAX_TEXT_BYTES: Final = 256 * 1024
@@ -185,9 +185,9 @@ def quiet_georef() -> Iterator[None]:
 
 def open_image(path: str | Path, mode: str = "r", **options: str) -> DatasetReader:
     """Open a raw image: it has an RPC, not a geotransform, so GDAL's warning is expected.
-    ``options`` are GDAL open options."""
+    ``options`` are GDAL open options (see :func:`open_raster`)."""
     with quiet_georef():
-        return rasterio.open(path, mode, **options)
+        return open_raster(path, mode, **options)
 
 
 def read_rpc(image: Path, src: DatasetReader | None = None) -> RpcModel:
