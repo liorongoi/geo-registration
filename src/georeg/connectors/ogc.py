@@ -381,9 +381,9 @@ def arcgis_info(client: ServiceClient) -> ArcGisInfo:
         raise ConnectorError("the ArcGIS service's description is not a JSON object")
     if isinstance(err := d.get("error"), dict):
         raise ConnectorError(f"ArcGIS: {client.scrub(str(err.get('message', 'error')))}")
-    extent = d.get("extent")
     sr = d.get("spatialReference")
-    if not isinstance(sr, dict) or not sr:  # the service's own, else its extent's
+    if not (isinstance(sr, dict) and sr):  # the service's own, else its extent's
+        extent = d.get("extent")
         sr = extent.get("spatialReference") if isinstance(extent, dict) else None
     if not isinstance(sr, dict):
         sr = {}
