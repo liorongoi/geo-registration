@@ -88,7 +88,7 @@ def user_view(kept: Kept) -> dict[str, Any]:
     """A saved connection as a user who is not an administrator sees it: no address, no
     sign-in."""
     return {"id": kept.id, "name": kept.body["name"],
-            "kind": kept.body["source"]["layer"]["kind"],
+            "kind": kept.body["source"]["layer"]["kind"], "changed_at": kept.changed_at,
             "terms_acknowledged": kept.terms_acknowledged_by is not None}  # fmt: skip
 
 

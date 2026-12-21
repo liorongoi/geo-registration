@@ -290,7 +290,7 @@ export function MapView(props: Props) {
       ...props.services.map((s) => ({
         id: `service:${s.id}`,
         name: s.name,
-        url: serviceTiles(s.id),
+        url: serviceTiles(s),
         attribution: s.name.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`), // read as HTML
       })),
     ],

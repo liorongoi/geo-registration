@@ -479,6 +479,7 @@ export interface MapService {
   name: string;
   kind: string;
   terms_acknowledged: boolean;
+  changed_at: number;
 }
 
 export interface ServiceConnection {
@@ -494,6 +495,7 @@ export interface ServiceLayer {
   format?: string;
   crs?: string; // WMS
   version?: string; // WMS
+  max_piece_px?: number; // WMS
   tile_matrix_set?: string; // WMTS
 }
 
@@ -509,6 +511,7 @@ export interface NewService {
 export interface AdminService extends NewService {
   id: string;
   request_url: string;
+  changed_at: number;
   terms_acknowledged: boolean;
 }
 
@@ -528,6 +531,7 @@ export interface OfferedLayer {
 export interface LayersOffered {
   version?: string; // WMS
   formats?: string[]; // WMS
+  max_size?: [number | null, number | null]; // WMS: the largest picture, pixels
   layers: OfferedLayer[];
   tile_matrix_sets?: Record<string, string>; // WMTS: name, CRS
 }
@@ -550,6 +554,7 @@ export const serviceApi = {
         name: s.name,
         kind: "source" in s ? s.source.layer.kind : s.kind,
         terms_acknowledged: s.terms_acknowledged,
+        changed_at: s.changed_at,
       })),
     ),
   all: () => call<AdminService[]>("/connections"), // for administrators
@@ -566,5 +571,7 @@ export const serviceApi = {
     call<ReferenceFolder>("/reference-folder", send("PUT", { folder })),
 };
 
-/** A web-map tile URL template for a saved map service, through the coordinator. */
-export const serviceTiles = (id: string) => `/connections/${id}/tiles/{z}/{x}/{y}.png`;
+/** A web-map tile URL template for a saved map service, through the coordinator; a changed
+ *  service has another, so the browser shows none it kept of the old one. */
+export const serviceTiles = (s: MapService) =>
+  `/connections/${s.id}/tiles/{z}/{x}/{y}.png?v=${s.changed_at}`;

@@ -15,6 +15,7 @@ export type Kind = "wms" | "wmts";
 export interface ServiceForm {
   name: string;
   kind: Kind;
+  kindPicked: boolean; // by the administrator: the address does not change it
   url: string;
   user: string;
   password: string;
@@ -27,6 +28,7 @@ export interface ServiceForm {
 export const emptyForm: ServiceForm = {
   name: "",
   kind: "wmts",
+  kindPicked: false,
   url: "",
   user: "",
   password: "",
@@ -54,7 +56,11 @@ const decode = (s: string) => {
 
 /** The parts of an address's query that are the service's own, as they stand in it. */
 const own = (query: string) =>
-  query.split("&").filter((p) => p && !OGC.has(decode(p.split("=")[0] ?? "").toLowerCase()));
+  query
+    .trim()
+    .replace(/^[?&]+/, "")
+    .split("&")
+    .filter((p) => p && !OGC.has(decode(p.split("=")[0] ?? "").toLowerCase()));
 
 /** A whole address, as the service's owner gives it, taken apart: the user name and
  *  password before the host, and the service's own text after the ?. Nothing it lacks
@@ -70,10 +76,13 @@ export function splitAddress(f: ServiceForm): ServiceForm {
     if (at >= 0) out.password = decode(signIn.slice(at + 1));
   }
   const had = new Set(own(f.extra));
-  out.extra = [...had, ...own(query).filter((p) => !had.has(p))].join("&");
-  const said = /(?:^|&)service=(wmts|wms)(?:&|$)/i.exec(query)?.[1];
-  const kind = (said ?? /(wmts|wms)/i.exec(rest)?.[1])?.toLowerCase() as Kind | undefined;
-  if (kind && query + rest !== "" && kind !== f.kind) {
+  // In a whole address a + is a space; in the extra text, which may be typed, it is a +.
+  const said = own(query).map((p) => p.replace(/\+/g, "%20"));
+  out.extra = [...had, ...said.filter((p) => !had.has(p))].join("&");
+  const named = /(?:^|&)service=(wmts|wms)(?:&|$)/i.exec(query)?.[1];
+  const last = f.kindPicked ? undefined : /\/(wmts|wms)\/?$/i.exec(rest)?.[1];
+  const kind = (named ?? last)?.toLowerCase() as Kind | undefined;
+  if (kind && kind !== f.kind) {
     out.kind = kind;
     out.layer = null;
   }
@@ -92,7 +101,12 @@ export function toConnection(f: ServiceForm, before?: ServiceConnection): Servic
     ...before,
     url: f.url.trim(),
     auth: signIn,
-    add_ons: Object.fromEntries(new URLSearchParams(own(f.extra).join("&"))),
+    add_ons: Object.fromEntries(
+      own(f.extra).map((p) => {
+        const at = p.indexOf("=");
+        return [decode(p.slice(0, at)), decode(p.slice(at + 1))];
+      }),
+    ),
   };
 }
 
@@ -114,6 +128,7 @@ export function fromService(s: AdminService): ServiceForm {
   return {
     name: s.name,
     kind: layer.kind as Kind,
+    kindPicked: true,
     url: c.url,
     user: basic?.username ?? "",
     password: basic?.password ?? "",
@@ -134,6 +149,8 @@ export function problem(f: ServiceForm): Key | null {
   return null;
 }
 
+// The picture size the server asks a WMS for, unless the service allows less.
+const PIECE_PX = 2048;
 const MERCATOR = /(?:3857|900913|GoogleMapsCompatible)$/i;
 const first = (all: string[], ...wanted: string[]) =>
   wanted.find((w) => all.includes(w)) ?? all[0] ?? "";
@@ -154,6 +171,10 @@ export function pickLayer(kind: Kind, l: OfferedLayer, o: LayersOffered): Servic
       format: first(o.formats ?? [], "image/png", "image/jpeg") || "image/png",
       crs: crs.find((c) => c === "EPSG:3857") ?? crs.find((c) => /^EPSG:/i.test(c)) ?? "EPSG:3857",
       version: o.version?.startsWith("1.1") ? "1.1.1" : "1.3.0",
+      max_piece_px: Math.max(
+        64,
+        Math.min(PIECE_PX, ...(o.max_size ?? []).map((v) => v ?? PIECE_PX)),
+      ),
     };
   }
   const sets = matrixSets(l, o);
@@ -165,4 +186,38 @@ export function pickLayer(kind: Kind, l: OfferedLayer, o: LayersOffered): Servic
     tile_matrix_set:
       sets.find((s) => MERCATOR.test(o.tile_matrix_sets?.[s] ?? "")) ?? sets[0] ?? "",
   };
+}
+
+/** ``was``, set up before, on what the service offers now: each choice it still has is
+ *  kept, the others are picked again. */
+export function stillOffered(
+  kind: Kind,
+  was: ServiceLayer,
+  l: OfferedLayer,
+  o: LayersOffered,
+): ServiceLayer {
+  const now = pickLayer(kind, l, o);
+  const keep = (value: string | undefined, all: string[] | undefined) =>
+    value !== undefined && all?.includes(value) ? value : undefined;
+  const style = keep(was.style, l.styles);
+  const format = keep(was.format, kind === "wms" ? o.formats : l.formats);
+  const crs = kind === "wms" ? keep(was.crs, l.crs) : undefined;
+  const set = kind === "wmts" ? keep(was.tile_matrix_set, matrixSets(l, o)) : undefined;
+  return {
+    ...was,
+    ...now,
+    ...(style !== undefined && { style }),
+    ...(format !== undefined && { format }),
+    ...(crs !== undefined && { crs }),
+    ...(set !== undefined && { tile_matrix_set: set }),
+  };
+}
+
+/** Whether two addresses are on one provider's server: what its terms were read for. */
+export function sameServer(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return a === b; // still being typed
+  }
 }

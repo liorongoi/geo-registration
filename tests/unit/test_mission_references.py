@@ -137,12 +137,15 @@ def test_a_file_that_may_not_be_kept_goes_with_its_job(
     folder = a.roots.resolve(stored).parent
     assert (folder / "job").read_text() == job_id
     refs = References(a.links, a.vault, a.roots, "in:refs")
+    theirs = a.roots.resolve("in:refs/once/survey")  # a user's own, in a folder chosen later
+    theirs.mkdir()
+    os.utime(theirs, (0, 0))
     assert refs.sweep(lambda j: False) == 0  # still there: it may be re-run
     assert folder.exists()
     assert a.client.delete(f"/jobs/{job_id}").status_code == 204
     assert not folder.exists()  # gone with its job
     # A fetch no job claimed (its mission refused afterwards) goes after a while.
-    orphan = a.roots.resolve("in:refs/once/abc")
+    orphan = a.roots.resolve("in:refs/once/" + "c" * 32)
     orphan.mkdir(parents=True)
     (orphan / "ref-1.tif").write_bytes(b"x")
     assert refs.sweep(lambda j: True) == 0
@@ -150,6 +153,7 @@ def test_a_file_that_may_not_be_kept_goes_with_its_job(
     os.utime(orphan, (old, old))
     assert refs.sweep(lambda j: True) == 1
     assert not orphan.exists()
+    assert theirs.exists()
 
 
 def test_refusals_say_what_to_fix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

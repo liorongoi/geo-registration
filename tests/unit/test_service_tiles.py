@@ -215,7 +215,7 @@ def test_files_in_a_folder_used_before_are_still_removed(tmp_path: Path) -> None
                       chosen=lambda: chosen)  # fmt: skip
     assert refs.folder == "out:new"
     for f in ("new", "old"):
-        d = tmp_path / f / "once" / "a"
+        d = tmp_path / f / "once" / ("a" * 32)
         d.mkdir(parents=True)
         (d / "job").write_text("j1")
     assert refs.sweep(lambda j: True) == 2
@@ -311,6 +311,20 @@ def test_a_failed_service_is_asked_again_after_a_while(tmp_path: Path, service: 
     service.down = False
     now[0] += service_tiles.RETRY_S
     assert tiles.tile(cid, *at)[0] is not None
+
+
+def test_a_service_that_keeps_failing_is_left_alone_for_a_while(
+    tmp_path: Path, service: Service
+) -> None:
+    client = _client(tmp_path)
+    cid = _saved(client, "wms")
+    z, x, y = _tile_at(34.9, 32.1, 14)
+    url = f"/connections/{cid}/tiles/{z}/{x}/{y}.png"
+    assert client.get(url).status_code == 200
+    service.down = True
+    n = len(service.seen)
+    assert [client.get(url).status_code for _ in range(6)] == [502] * 6
+    assert len(service.seen) - n == service_tiles.MAX_FAILED
 
 
 # --------------------------------------------------------------------------- who may

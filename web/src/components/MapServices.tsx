@@ -19,7 +19,9 @@ import {
   matrixSets,
   pickLayer,
   problem,
+  sameServer,
   splitAddress,
+  stillOffered,
   toConnection,
   toService,
   type ServiceForm,
@@ -98,7 +100,14 @@ export function MapServices({ folder, onChanged, onClose }: Props) {
   };
 
   return (
-    <dialog ref={dialog} className="svc" aria-labelledby="svc-title" onCancel={close}>
+    <dialog
+      ref={dialog}
+      className="svc"
+      aria-labelledby="svc-title"
+      onCancel={(e) => {
+        if (e.target === e.currentTarget) close(); // not the folder browser's, inside it
+      }}
+    >
       <div className="dlg-head">
         <h2 id="svc-title">
           {editing
@@ -245,7 +254,10 @@ function Form(props: {
   const set = (patch: Partial<ServiceForm>) => setForm((f) => ({ ...f, ...patch }));
   /** A change to where the service is, or how it is signed in to: its layers are asked for
    *  again. */
+  const asked = useRef(0); // which request for layers is the latest
   const reach = (patch: Partial<ServiceForm>) => {
+    asked.current += 1; // an answer still on its way is about the service as it was
+    setBusy("");
     set(patch);
     setOffered(null);
   };
@@ -259,19 +271,23 @@ function Form(props: {
     setForm(f);
     const bad = problem(f);
     if (bad) return setError(t(bad));
+    const n = ++asked.current;
     setBusy("layers");
     setError("");
     try {
       const o = await serviceApi.layers(toConnection(f, was?.source.connection), f.kind, was?.id);
+      if (n !== asked.current) return;
       setOffered(o);
-      const now = o.layers.find((l) => l.name === f.layer?.layer);
-      const pick = now ?? o.layers[0];
-      // The layer picked before, with its own set-up, when the service still has it.
-      if (!now) set({ layer: pick ? pickLayer(f.kind, pick, o) : null });
-      if (!pick) setError(t("svc.layers.none"));
+      // The layer picked before, when the service still has it; else its first.
+      const now = f.layer && o.layers.find((l) => l.name === f.layer?.layer);
+      const [first] = o.layers;
+      if (f.layer && now) set({ layer: stillOffered(f.kind, f.layer, now, o) });
+      else set({ layer: first ? pickLayer(f.kind, first, o) : null });
+      if (!first) setError(t("svc.layers.none"));
+      setBusy("");
     } catch (e) {
+      if (n !== asked.current) return;
       setError(why(e));
-    } finally {
       setBusy("");
     }
   };
@@ -345,7 +361,7 @@ function Form(props: {
           options={["wmts", "wms"] as const}
           value={form.kind}
           text={(k) => k.toUpperCase()}
-          onChange={(kind) => reach({ kind, layer: null })}
+          onChange={(kind) => reach({ kind, kindPicked: true, layer: null })}
         />
         <div className="field inline">
           <label htmlFor="svc-url">{t("svc.url")}</label>
@@ -356,7 +372,11 @@ function Form(props: {
             value={form.url}
             placeholder="https://maps.example.com/wmts"
             aria-describedby="svc-url-hint"
-            onChange={(e) => reach({ url: e.target.value })}
+            onChange={(e) => {
+              const url = e.target.value;
+              // Another provider's terms are another matter.
+              reach(sameServer(url, form.url) ? { url } : { url, terms: false });
+            }}
             onBlur={() => setForm(splitAddress)}
           />
           <span id="svc-url-hint" className="hint">
@@ -471,7 +491,7 @@ function Form(props: {
             id="svc-terms"
             type="checkbox"
             checked={form.terms}
-            disabled={was?.terms_acknowledged}
+            disabled={was?.terms_acknowledged && sameServer(form.url, was.source.connection.url)}
             onChange={(e) => set({ terms: e.target.checked })}
           />
           {t("svc.terms")}

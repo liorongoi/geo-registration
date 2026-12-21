@@ -44,15 +44,20 @@ from georeg.coordinator.review import EMPTY_TILE, MAX_ZOOM, TILE, tile_bounds
 MAX_PIECES: Final = 25
 #: The most pixels a map tile's source may hold (the service's tiles may be large).
 MAX_SOURCE_PX: Final = 4096 * 4096
-#: Tiles fetched at once, over every user and service.
-WORKERS: Final = 8
-#: A map waits no longer than this for a service, whatever the connection allows a job.
+#: Tiles are fetched in lanes, a service always in the same one, so that one that hangs does
+#: not hold up the others; and the tiles a lane fetches at once, over every user.
+LANES: Final = 16
+WORKERS: Final = 4
+#: A map waits no longer than this for a service's answer, whatever the connection allows a
+#: job, and starts no further request for a tile after it.
 TIMEOUT_S: Final = 20.0
 #: Services kept open (a WMTS's capabilities are read when it is opened), and how long.
 MAX_OPEN: Final = 16
 OPEN_S: Final = 3600.0
-#: After a service fails to open, how long until it is asked again.
+#: After a service fails to open, or fails this many tiles in a row, how long until it is
+#: asked again.
 RETRY_S: Final = 30.0
+MAX_FAILED: Final = 3
 
 _MERCATOR: Final = parse_crs("EPSG:3857")
 _log = logging.getLogger(__name__)
@@ -84,7 +89,10 @@ def draw(client: ServiceClient, provider: Provider, z: int, x: int, y: int) -> b
         return None
     g = plan.grid
     source: NDArray[np.uint8] = np.zeros((4, g.height, g.width), np.uint8)
+    late = time.monotonic() + TIMEOUT_S
     for piece in plan.pieces:
+        if time.monotonic() > late:
+            raise ConnectorError("the service is too slow for the map")
         if (rgba := fetch_piece(client, piece)) is None:
             continue
         c0, r0 = max(piece.col, 0), max(piece.row, 0)
@@ -117,6 +125,7 @@ class _Service:
     ready: tuple[ServiceClient, Provider] | None = None
     error: str = ""
     until: float = 0.0
+    failed: int = 0  # tiles in a row
 
 
 class ServiceTiles:
@@ -133,9 +142,8 @@ class ServiceTiles:
         """The tile (None: nothing there), and whether the connection's terms let a browser
         keep it. :class:`OrthoRefusedError` when the connection may not be used,
         :class:`ConnectorError` when the service fails."""
-        saved = self._refs.connection(cid)  # read each time: it may be changed or removed
-        kept = self._refs.store.get(cid)
-        key = (cid, kept.changed_at if kept else 0.0)
+        saved, changed_at = self._refs.usable(cid)  # each time: it may be changed or removed
+        key = (cid, changed_at)
         with self._lock:
             service = self._open.pop(key, None) or _Service(saved.source.connection)
             self._open[key] = service
@@ -148,7 +156,17 @@ class ServiceTiles:
             if service.ready is None:
                 raise ConnectorError(service.error)
             client, provider = service.ready
-        return draw(client, provider, z, x, y), saved.cache_allowed
+        try:
+            png = draw(client, provider, z, x, y)
+        except ConnectorError as e:
+            with service.lock:
+                service.failed += 1
+                if service.failed >= MAX_FAILED:
+                    service.ready, service.error, service.failed = None, str(e), 0
+                    service.until = self._clock() + RETRY_S
+            raise
+        service.failed = 0
+        return png, saved.cache_allowed
 
     def _start(self, service: _Service, conn: Connection,
                provider: Callable[[ServiceClient], Provider]) -> None:  # fmt: skip
@@ -165,7 +183,9 @@ class ServiceTiles:
 
 def mount_service_tiles(app: FastAPI, tiles: ServiceTiles) -> None:
     """Add the tile route to ``app``, for every signed-in user."""
-    pool = ThreadPoolExecutor(WORKERS, thread_name_prefix="service-tiles")
+    lanes = [
+        ThreadPoolExecutor(WORKERS, thread_name_prefix=f"service-tiles-{i}") for i in range(LANES)
+    ]  # threads are made as tiles need them
 
     @app.get("/connections/{cid}/tiles/{z}/{x}/{y}.png")
     async def service_tile(
@@ -178,7 +198,7 @@ def mount_service_tiles(app: FastAPI, tiles: ServiceTiles) -> None:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"no tile {z}/{x}/{y}")
         run = asyncio.get_running_loop().run_in_executor
         try:
-            png, keep = await run(pool, tiles.tile, cid, z, x, y)
+            png, keep = await run(lanes[int(cid, 16) % LANES], tiles.tile, cid, z, x, y)
         except OrthoRefusedError as e:
             raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from None
         except ConnectorError as e:
@@ -187,6 +207,8 @@ def mount_service_tiles(app: FastAPI, tiles: ServiceTiles) -> None:
             _log.info("map service %s: %s", cid, e)
             raise HTTPException(status.HTTP_502_BAD_GATEWAY,
                                 "the map service did not give this tile") from None  # fmt: skip
+        # The app's tile URLs name the connection's last change (?v=), so a changed service
+        # is not shown from what a browser kept.
         cache = "private, max-age=3600" if keep else "no-store"
         return Response(png or EMPTY_TILE, media_type="image/png",
                         headers={"cache-control": cache})  # fmt: skip

@@ -21,6 +21,7 @@ import contextlib
 import functools
 import logging
 import math
+import re
 import time
 import uuid
 from collections.abc import Callable, Sequence
@@ -51,6 +52,7 @@ ONCE: Final = "once"
 #: An uncached file no job claimed (its submission failed) is removed after this long.
 UNCLAIMED_S: Final = 3600.0
 
+_ONCE_NAME: Final = re.compile(r"[0-9a-f]{32}")
 _log = logging.getLogger(__name__)
 
 Bounds = tuple[float, float, float, float]
@@ -140,6 +142,10 @@ class References:
 
     def connection(self, cid: str) -> SavedConnection:
         """Saved connection ``cid``, when a mission may use it."""
+        return self.usable(cid)[0]
+
+    def usable(self, cid: str) -> tuple[SavedConnection, float]:
+        """:meth:`connection`, and when it was last changed."""
         kept = self.store.get(cid)
         if kept is None:
             raise OrthoRefusedError(f"no saved connection {cid}")
@@ -147,7 +153,7 @@ class References:
             raise OrthoRefusedError(f"an administrator has not yet acknowledged the terms of "
                                    f"{kept.body['name']}")  # fmt: skip
         try:
-            return unseal(kept.body, self.vault, kept.id)
+            return unseal(kept.body, self.vault, kept.id), kept.changed_at
         except VaultError as exc:
             raise OrthoRefusedError(str(exc)) from None
 
@@ -193,7 +199,9 @@ class References:
             with contextlib.suppress(OSError, StorageError):  # none yet, or its root is gone
                 folders.extend((self.roots.resolve(stored) / ONCE).iterdir())
         for d in folders:
-            if d.is_symlink():  # never followed: only folders the fetch made are removed
+            # Only folders the fetch made (named by :meth:`fetch`), never a link followed: the
+            # folder may be one that holds other files.
+            if d.is_symlink() or not _ONCE_NAME.fullmatch(d.name):
                 continue
             try:
                 job = (d / "job").read_text(encoding="ascii").strip()

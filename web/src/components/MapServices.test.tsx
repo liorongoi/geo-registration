@@ -1,8 +1,16 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AdminService, LayersOffered } from "../api";
-import { emptyForm, fromService, problem, splitAddress, toConnection } from "../mapservice";
+import type { AdminService, LayersOffered, OfferedLayer } from "../api";
+import {
+  emptyForm,
+  fromService,
+  pickLayer,
+  problem,
+  splitAddress,
+  stillOffered,
+  toConnection,
+} from "../mapservice";
 import { MapServices } from "./MapServices";
 
 const HIDDEN = "**********";
@@ -40,6 +48,7 @@ const saved: AdminService = {
   terms_url: null,
   cache_allowed: false,
   test_point: null,
+  changed_at: 1,
   request_url: `https://dana:${HIDDEN}@maps.test/wmts?sitekey=${HIDDEN}`,
   terms_acknowledged: false,
 };
@@ -102,6 +111,42 @@ describe("a map service's address", () => {
     expect(toConnection(f)).toMatchObject({
       auth: null,
       add_ons: { user: "dana", password: "pw", code: "x1" },
+    });
+  });
+
+  it("leaves the type picked alone, whatever words the address holds", () => {
+    const url = "https://wms.maps.test/geoserver/gwc/service/wmts";
+    expect(splitAddress({ ...emptyForm, url }).kind).toBe("wmts");
+    const picked = { ...emptyForm, kindPicked: true };
+    expect(splitAddress({ ...picked, url: "https://maps.test/wms" }).kind).toBe("wmts");
+    expect(splitAddress({ ...picked, url: "https://maps.test/x?service=WMS" }).kind).toBe("wms");
+  });
+
+  it("sends the extra text as it is typed", () => {
+    const typed = { ...emptyForm, url: "https://maps.test/wmts", extra: "?key=a+b/c==&n=50%" };
+    expect(problem(typed)).toBeNull();
+    expect(toConnection(typed).add_ons).toEqual({ key: "a+b/c==", n: "50%" });
+    const pasted = splitAddress({ ...emptyForm, url: "https://maps.test/wmts?name=my+site" });
+    expect(toConnection(pasted).add_ons).toEqual({ name: "my site" });
+  });
+
+  it("sets a layer up with what the service offers", () => {
+    const wms: LayersOffered = {
+      version: "1.3.0",
+      formats: ["image/jpeg"],
+      max_size: [1024, null],
+      layers: [{ name: "o", title: "o", styles: [], crs: ["CRS:84", "EPSG:2039"] }],
+    };
+    const [o] = wms.layers;
+    expect(pickLayer("wms", o as OfferedLayer, wms)).toMatchObject({
+      crs: "EPSG:2039",
+      format: "image/jpeg",
+      max_piece_px: 1024,
+    });
+    const was = { ...saved.source.layer, format: "image/jpeg", tile_matrix_set: "gone" };
+    expect(stillOffered("wmts", was, offered.layers[1] as OfferedLayer, offered)).toMatchObject({
+      format: "image/jpeg", // still offered: kept
+      tile_matrix_set: "web",
     });
   });
 
@@ -184,6 +229,43 @@ describe("the map services", () => {
       url: `/connections/${CID}`,
       body: { name: "Site ortho 2", source: saved.source },
     });
+  });
+
+  it("asks for the terms again when the service moves to another provider", async () => {
+    services = [{ ...saved, terms_acknowledged: true }];
+    open();
+    await userEvent.click(await screen.findByRole("button", { name: "Change Site ortho" }));
+    const terms = screen.getByLabelText(/checked the provider's terms/);
+    expect(terms).toBeChecked();
+    expect(terms).toBeDisabled();
+    const url = screen.getByLabelText("Address (URL)");
+    await userEvent.clear(url);
+    await userEvent.type(url, "https://other.test/wmts");
+    expect(terms).not.toBeChecked();
+    expect(terms).toBeEnabled();
+    await userEvent.click(screen.getByRole("button", { name: "Save and test" }));
+    await waitFor(() => expect(sent).toHaveLength(1)); // saved, and nothing acknowledged
+  });
+
+  it("drops the layers of a service changed while they were read", async () => {
+    let answer: (r: Response) => void = () => undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) =>
+        url === "/connection-layers"
+          ? new Promise<Response>((done) => (answer = done))
+          : fakeFetch(url, init),
+      ),
+    );
+    open();
+    await userEvent.click(await screen.findByRole("button", { name: "Add a service" }));
+    await userEvent.type(screen.getByLabelText("Address (URL)"), "https://maps.test/wmts");
+    await userEvent.click(screen.getByRole("button", { name: "Show layers" }));
+    await userEvent.click(screen.getByRole("radio", { name: "WMS" }));
+    answer(new Response(JSON.stringify(offered)));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByLabelText("Layer")).toBeNull();
+    expect(screen.getByRole("button", { name: "Save and test" })).toBeDisabled();
   });
 
   it("says why the layers cannot be read, and confirms terms from the list", async () => {
