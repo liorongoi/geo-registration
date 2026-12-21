@@ -53,6 +53,7 @@ Var WorkDir
 !define MUI_WELCOMEPAGE_TEXT "This installs everything georeg needs on this one computer, for you only: the web app, the database and the processing.$\r$\n$\r$\nNo administrator is needed, and nothing is downloaded.$\r$\n$\r$\nClick Next to continue."
 !insertmacro MUI_PAGE_WELCOME
 
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipFolderOnUpgrade
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE CheckInstallDir
 !insertmacro MUI_PAGE_DIRECTORY
 
@@ -86,7 +87,7 @@ Var WorkDir
     nsExec::ExecToLog '"$INSTDIR\python\python.exe" ${DESKTOP} --quit'
     Pop $0
     ${If} $0 == 2
-      MessageBox MB_OK|MB_ICONSTOP "georeg is still running. Close its window, then try again." /SD IDOK
+      MessageBox MB_OK|MB_ICONSTOP "georeg is still running. Close its window, then try again. $LOCALAPPDATA\georeg\logs\desktop.log may say more." /SD IDOK
       SetErrorLevel 3
       Abort "georeg is still running"
     ${EndIf}
@@ -106,6 +107,13 @@ Function .onInit
     MessageBox MB_OK|MB_ICONSTOP "georeg needs 64-bit Windows 10 or later." /SD IDOK
     SetErrorLevel 3
     Abort
+  ${EndIf}
+  ; An upgrade goes where georeg is, even over /D: a second copy would leave the first one
+  ; with no way to uninstall it.
+  ReadRegStr $0 HKCU "${SETTINGS}" "InstallDir"
+  ${If} $0 != ""
+  ${AndIf} ${FileExists} "$0\${MARKER}"
+    StrCpy $INSTDIR $0
   ${EndIf}
   ; Not Documents: it is often kept in OneDrive, which would upload every image.
   StrCpy $WorkDir "$PROFILE\georeg"
@@ -139,6 +147,12 @@ Function CheckInstallDir
   Pop $0
   ${If} $0 == 0
     MessageBox MB_OK|MB_ICONEXCLAMATION "$INSTDIR already holds other files. Choose an empty or a new folder."
+    Abort
+  ${EndIf}
+FunctionEnd
+
+Function SkipFolderOnUpgrade
+  ${If} ${FileExists} "$INSTDIR\${MARKER}"
     Abort
   ${EndIf}
 FunctionEnd

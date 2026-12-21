@@ -131,6 +131,12 @@ try {
   Invoke-AsUser "$App\python\pythonw.exe" "-I -X utf8 -m georeg.deploy.desktop --minimized"
   Wait-For "georeg answers after the upgrade" 600 { Get-Running }
 
+  # Ended by force: the coordinator goes with the window, and the database it leaves behind
+  # does not keep the uninstaller from its files.
+  Stop-Process -Name pythonw -Force
+  Wait-For "the coordinator ends with its window" 30 { -not (Get-Process python -ErrorAction SilentlyContinue | Where-Object Path -like "$App\*") }
+  Assert ([bool](Get-Process postgres -ErrorAction SilentlyContinue)) "the database is left"
+
   # _?=: run in place, so that it can be waited for (it then cannot delete itself).
   $code = Invoke-AsUser "$App\uninstall.exe" "/S _?=$App" 10
   Assert ($code -eq 0) "the uninstall ends well ($code)"

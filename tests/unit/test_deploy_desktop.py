@@ -49,8 +49,9 @@ class Postgres:
         self.calls.append(list(argv))
         pid = self.layout.pgdata / "postmaster.pid"
         if Path(argv[0]).stem == "initdb":
-            self.layout.pgdata.mkdir()
-            (self.layout.pgdata / "PG_VERSION").write_text("16\n")
+            new = Path(argv[argv.index("-D") + 1])
+            new.mkdir()
+            (new / "PG_VERSION").write_text("16\n")
         elif argv[1] == "status":
             if not self.up:
                 raise DesktopError("pg_ctl.exe failed (3): no server running")
@@ -145,7 +146,7 @@ def test_it_starts_and_stops_everything(site: Site) -> None:
         assert site.healthy()
     finally:
         site.stop()
-    assert pg.actions == ["initdb", "status", "start", "status", "stop"]
+    assert pg.actions == ["initdb", "start", "status", "status", "stop"]
     assert not site.alive()
     assert site.active_jobs() == 0
     assert not site.running_file.exists()
@@ -160,6 +161,67 @@ def test_a_database_left_running_is_used_again(site: Site) -> None:
     site.start(timeout=30)
     site.stop()
     assert site.pg_port == 5777
+
+
+def test_a_database_a_pc_switched_off_left_is_started_again(site: Site) -> None:
+    prepare(site.layout, run=site.run)
+    (site.layout.pgdata / "postmaster.pid").write_text("1\n")
+    site.start(timeout=30)
+    site.stop()
+    assert isinstance(site.run, Postgres)
+    assert site.run.actions == ["initdb", "status", "start", "status", "stop"]
+
+
+def test_a_database_cut_off_half_way_is_made_again(layout: Layout) -> None:
+    new = layout.data / "pgdata.new"
+    new.mkdir(parents=True)
+    (new / "PG_VERSION").write_text("16\n")
+    (new / "half").touch()
+    run = Postgres(layout)
+    prepare(layout, run=run)
+    assert run.actions == ["initdb"]
+    assert [p.name for p in layout.pgdata.iterdir()] == ["PG_VERSION"]
+    assert not new.exists()
+
+
+def test_moving_the_database_waits_for_an_antivirus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, real, busy = tmp_path / "a", Path.rename, iter([True, False])
+    source.mkdir()
+
+    def rename(self: Path, to: Path) -> Path:
+        if next(busy, True):
+            raise PermissionError("in use")
+        return real(self, to)
+
+    monkeypatch.setattr(Path, "rename", rename)
+    monkeypatch.setattr(desktop.time, "sleep", lambda s: None)
+    desktop._move(source, tmp_path / "b")
+    assert (tmp_path / "b").is_dir()
+    with pytest.raises(PermissionError):
+        desktop._move(tmp_path / "b", source)
+
+
+def test_quit_stops_a_database_left_running(layout: Layout) -> None:
+    run = Postgres(layout)
+    prepare(layout, run=run)
+    run(["pg_ctl", "start", "-p 5777 -c x=y"])
+    assert desktop.quit_running(layout, run=run)
+    assert run.actions[-2:] == ["status", "stop"]
+    assert desktop.quit_running(layout, run=run)  # nothing left
+    assert run.actions[-1] == "stop"
+
+
+def test_quit_says_when_the_database_stays(
+    layout: Layout, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def stays(layout: Layout) -> bool:
+        raise DesktopError("pg_ctl.exe failed (1)")
+
+    monkeypatch.setattr(desktop, "quit_running", stays)
+    assert desktop.main(["--quit", *_folders(layout)]) == 2
+    assert "database is still running" in capsys.readouterr().err
 
 
 def test_a_coordinator_that_ends_says_why(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:

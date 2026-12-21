@@ -25,6 +25,7 @@ import locale
 import os
 import queue
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -148,13 +149,32 @@ def prepare(layout: Layout, work: Path | None = None, run: Run = _run) -> None:
         new_password(layout.password_file)
     load_or_create_key(layout.secret_key_file)
     if not (layout.pgdata / "PG_VERSION").exists():
+        # Made beside its place and moved in whole: one cut off half way is made again.
+        new = layout.pgdata.with_name("pgdata.new")
+        if new.exists():
+            shutil.rmtree(new)
         run([tool_path(_pg(layout, "initdb")), "-D",
-             str(Path(tool_path(layout.data)) / layout.pgdata.name), "-U", DB_USER,
+             str(Path(tool_path(layout.data)) / new.name), "-U", DB_USER,
              "--auth=scram-sha-256", f"--pwfile={tool_path(layout.password_file)}",
              "-E", "UTF8", "--locale=C"])  # fmt: skip
+        _move(new, layout.pgdata)
     if work is not None:
         work.mkdir(parents=True, exist_ok=True)
         save_roots(layout, load_roots(layout) | {WORK: str(work)})
+
+
+def _move(source: Path, to: Path, tries: int = 20) -> None:
+    """Renames a folder, trying for a few seconds: an antivirus may still be reading it."""
+    while True:
+        try:
+            source.rename(to)
+        except PermissionError:
+            tries -= 1
+            if not tries:
+                raise
+            time.sleep(0.5)
+        else:
+            return
 
 
 def _pg(layout: Layout, program: str) -> Path:
@@ -213,15 +233,16 @@ def _lock(f: IO[bytes]) -> bool:
     return True
 
 
-def quit_running(layout: Layout, timeout: float = QUIT_TIMEOUT_S) -> bool:
+def quit_running(layout: Layout, timeout: float = QUIT_TIMEOUT_S, run: Run = _run) -> bool:
     """Asks the running window to stop georeg and waits until it has; True when none runs
-    (any more)."""
+    (any more). A database left by a window that was ended by force is stopped too."""
     if not layout.data.exists():
         return True
     deadline = time.monotonic() + timeout
     while True:
         with only_one(layout) as alone:
             if alone:
+                stop_database(layout, run)
                 return True
         if time.monotonic() >= deadline:
             return False
@@ -232,12 +253,34 @@ def quit_running(layout: Layout, timeout: float = QUIT_TIMEOUT_S) -> bool:
 # --------------------------------------------------------------------- the programs
 
 
+def _pg_ctl(layout: Layout, run: Run, action: str, *more: str) -> None:
+    run([tool_path(_pg(layout, "pg_ctl")), action, "-D", tool_path(layout.pgdata), "-w",
+         *more])  # fmt: skip
+
+
+def database_runs(layout: Layout, run: Run) -> bool:
+    if not (layout.pgdata / "postmaster.pid").exists():
+        return False
+    try:
+        _pg_ctl(layout, run, "status")
+    except DesktopError:  # the file was left by a PC that was switched off
+        return False
+    return True
+
+
+def stop_database(layout: Layout, run: Run) -> None:
+    """Stops the database, if it runs, once it has written everything out."""
+    if database_runs(layout, run):
+        _pg_ctl(layout, run, "stop", "-m", "fast")
+
+
 def free_port(preferred: int, avoid: Iterable[int] = ()) -> int:
     """``preferred`` when nothing on this PC listens there (another user's georeg, the
     MSI's services), else a free port near it."""
     skip = set(avoid)
     for port in range(preferred, preferred + 100):
-        if port in skip:
+        # Windows lets 127.0.0.1 be bound beside a program that listens on every address.
+        if port in skip or _answers(port):
             continue
         with socket.socket() as probe, contextlib.suppress(OSError):
             if sys.platform == "win32":  # pragma: no cover (Windows shares ports otherwise)
@@ -247,6 +290,12 @@ def free_port(preferred: int, avoid: Iterable[int] = ()) -> int:
             probe.bind((PG_HOST, port))
             return port
     raise DesktopError(f"no free port from {preferred} to {preferred + 99} on this PC")
+
+
+def _answers(port: int) -> bool:
+    with socket.socket() as probe:
+        probe.settimeout(0.5)
+        return probe.connect_ex((PG_HOST, port)) == 0
 
 
 def rotate(path: Path) -> None:
@@ -288,21 +337,17 @@ class Site:
         self._start_coordinator()
         self._wait(stop or threading.Event(), timeout)
 
-    def _pg_ctl(self, action: str, *more: str) -> None:
-        self.run([tool_path(_pg(self.layout, "pg_ctl")), action, "-D",
-                  tool_path(self.layout.pgdata), "-w", *more])  # fmt: skip
-
     def _start_database(self) -> None:
-        with contextlib.suppress(DesktopError):  # 3: no server runs in this folder
-            self._pg_ctl("status")
-            # One is left from a window that was ended by force: go on with it.
+        if database_runs(self.layout, self.run):
+            # Left from a window that was ended by force, or up during a restart.
             lines = (self.layout.pgdata / "postmaster.pid").read_text().splitlines()
             self.pg_port = int(lines[3])
             return
         self.pg_port = free_port(self.pg_port)
         log = self.layout.logs / "postgres.log"
         rotate(log)
-        self._pg_ctl("start", "-l", str(Path(tool_path(log.parent)) / log.name), "-o",
+        _pg_ctl(self.layout, self.run, "start",
+                "-l", str(Path(tool_path(log.parent)) / log.name), "-o",
                      f"-p {self.pg_port} -c listen_addresses={PG_HOST} "
                      "-c unix_socket_directories=")  # fmt: skip
 
@@ -388,8 +433,7 @@ class Site:
     def stop(self) -> None:
         """Stops the coordinator, then the database (which writes everything out)."""
         self.stop_coordinator()
-        if (self.layout.pgdata / "postmaster.pid").exists():
-            self._pg_ctl("stop", "-m", "fast")
+        stop_database(self.layout, self.run)
 
     def restart(self, stop: threading.Event | None = None) -> None:
         """Starts again whatever is not running, with the folders as they are now."""
@@ -705,9 +749,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     usual = default_layout()
     layout = Layout(args.home or usual.home, args.data or usual.data)
     if args.quit:
-        if quit_running(layout):
-            return 0
-        print("georeg is still running: close its window first", file=sys.stderr)
+        try:
+            if quit_running(layout):
+                return 0
+            print("georeg is still running: close its window first", file=sys.stderr)
+        except (DesktopError, OSError) as exc:
+            _note(layout, exc)
+            print(f"error: the database is still running: {exc}", file=sys.stderr)
         return 2
     if not args.setup:
         return show_window(layout, minimized=args.minimized)
