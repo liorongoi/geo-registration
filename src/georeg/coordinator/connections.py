@@ -9,10 +9,13 @@ its name, kind and URL without its query.
 from __future__ import annotations
 
 import base64
+import contextlib
+import uuid
 from collections.abc import Callable
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Path, Request, status
+from pydantic import BaseModel, ConfigDict
 
 from georeg.audit import AuditLog
 from georeg.connectors.http import Connection, ConnectorError, ServiceClient, redact
@@ -20,6 +23,7 @@ from georeg.connectors.inside import Networks, transport
 from georeg.connectors.library import (
     ConnectionStore,
     Kept,
+    MemoryConnectionStore,
     SavedConnection,
     has_hidden,
     merge_hidden,
@@ -29,10 +33,31 @@ from georeg.connectors.library import (
     seal,
     unseal,
 )
-from georeg.connectors.reference import describe_service, probe
+from georeg.connectors.reference import Layer, WmsLayer, WmtsLayer, describe_service, probe
 from georeg.connectors.vault import Vault, VaultError
+from georeg.coordinator.references import References
+from georeg.jobs.mission import StoredPath
+from georeg.jobs.storage import StorageError
+from georeg.settings import SettingsStore
 
 ConnectionId = Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")]
+
+
+class LayersIn(BaseModel):
+    """A service as it is being entered, not saved yet: what it offers is asked for."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    connection: Connection
+    kind: Literal["wms", "wmts"]
+    #: The saved connection being changed, whose stored secrets the hidden ones stand for.
+    saved: Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")] | None = None
+
+
+class FolderIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    folder: StoredPath
 
 
 def check_result(saved: SavedConnection, site: Networks | None = None) -> dict[str, Any]:
@@ -73,6 +98,8 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
     vault: Vault,
     log: AuditLog,
     *,
+    refs: References,
+    settings: SettingsStore,
     admin_only: Callable[[Request], None],
     is_admin: Callable[[Request], bool],
     actor: Callable[[Request], str],
@@ -174,14 +201,76 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
                    subject={"connection_id": cid})  # fmt: skip
         return result
 
+    def offered(conn: Connection, layer: Layer) -> dict[str, Any]:
+        try:
+            with ServiceClient(conn, retries=0, transport=transport(conn, site)) as client:
+                return describe_service(client, layer)
+        except ConnectorError as e:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(e)) from e
+
     @app.get("/connections/{cid}/layers")
     def connection_layers(cid: ConnectionId, request: Request) -> dict[str, Any]:
         """What the service offers, to pick the layer, style and tile matrix set."""
         admin_only(request)
         saved = opened(kept(cid))
+        return offered(saved.source.connection, saved.source.layer)
+
+    @app.post("/connection-layers")
+    def layers_before_saving(body: LayersIn, request: Request) -> dict[str, Any]:
+        """What a WMS or WMTS being entered offers, before it is saved: its layers are
+        picked from a list, not typed."""
+        admin_only(request)
+        conn = body.connection
+        if has_hidden(conn):
+            if body.saved is None:
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                    "enter the password, token and add-on values")  # fmt: skip
+            old = opened(kept(body.saved))
+            as_sent = old.model_copy(update={
+                "source": old.source.model_copy(update={"connection": conn})})  # fmt: skip
+            try:
+                conn = merge_hidden(as_sent, old).source.connection
+            except ValueError as e:
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
+        log.record(actor(request), "connection.layers",
+                   detail={"kind": body.kind, "url": redact(conn.url)})  # fmt: skip
+        return offered(conn, WmsLayer(layer="?") if body.kind == "wms"
+                       else WmtsLayer(layer="?", tile_matrix_set="?"))  # fmt: skip
+
+    # Where missions' orthophotos from these services are fetched to.
+
+    @app.get("/reference-folder")
+    def reference_folder() -> dict[str, Any]:
+        """The folder, whether the server's command line sets it (then it is not changed
+        here), and whether saved connections outlast a restart."""
+        return {"folder": refs.folder, "fixed": refs.fixed is not None,
+                "lasting": not isinstance(store, MemoryConnectionStore)}  # fmt: skip
+
+    @app.put("/reference-folder")
+    def reference_folder_change(body: FolderIn, request: Request) -> dict[str, Any]:
+        admin_only(request)
+        if refs.fixed is not None:
+            raise HTTPException(status.HTTP_409_CONFLICT,
+                                "the server's command line sets this folder "
+                                "(--reference-cache)")  # fmt: skip
         try:
-            conn = saved.source.connection
-            with ServiceClient(conn, retries=0, transport=transport(conn, site)) as client:
-                return describe_service(client, saved.source.layer)
-        except ConnectorError as e:
-            raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(e)) from e
+            _check_writable(refs, body.folder)
+        except (StorageError, OSError) as e:
+            why = str(e) if isinstance(e, StorageError) else (
+                f"the coordinator cannot write to {body.folder}")  # fmt: skip
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, why) from e
+        now, by = settings.get(), actor(request)
+        settings.put(now.model_copy(update={"reference_folder": body.folder}), by)
+        log.record(by, "settings.change", detail={
+            "reference_folder": {"from": now.reference_folder, "to": body.folder}})  # fmt: skip
+        return reference_folder()
+
+
+def _check_writable(refs: References, stored: str) -> None:
+    """OSError or StorageError when the coordinator cannot write a file in ``stored``."""
+    probe_file = refs.roots.resolve(stored) / f".georeg-{uuid.uuid4().hex}"
+    try:
+        probe_file.touch(exist_ok=False)
+    finally:
+        with contextlib.suppress(OSError):
+            probe_file.unlink(missing_ok=True)

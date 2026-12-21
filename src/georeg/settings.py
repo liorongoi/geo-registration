@@ -15,7 +15,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+
+from georeg.jobs.storage import normalize
 
 if TYPE_CHECKING:
     import pg8000.native
@@ -45,6 +47,9 @@ class OrthoDefaults(_Section):
 
 class Settings(_Section):
     ortho_export: OrthoDefaults = OrthoDefaults()
+    #: The stored folder that orthophotos fetched from map services go to, chosen in the
+    #: app (georeg.coordinator.references); ``serve --reference-cache`` goes before it.
+    reference_folder: Annotated[str, AfterValidator(normalize)] | None = None
 
 
 @dataclass(frozen=True, slots=True)

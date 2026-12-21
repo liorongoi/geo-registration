@@ -17,12 +17,14 @@ import { Circle as CircleStyle, Fill, Stroke, Style, Text } from "ol/style";
 import Draw from "ol/interaction/Draw";
 import Modify from "ol/interaction/Modify";
 import MultiPolygon from "ol/geom/MultiPolygon";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   mapApi,
+  serviceTiles,
   type Basemap,
   type FoundImage,
   type Footprint,
+  type MapService,
   type Polygons,
   type SavedAoi,
 } from "../api";
@@ -152,6 +154,7 @@ interface Props {
   onSpot: ((lon: number, lat: number) => void) | undefined; // a click, for the point editor
   found?: FoundImage[]; // images an image search found: their footprints
   foundOn?: string | undefined; // the one pointed at in the list
+  services: MapService[]; // the site's map services, offered as basemaps
   onView?: (box: Box) => void; // what the map shows, after each move
 }
 
@@ -189,7 +192,7 @@ export function MapView(props: Props) {
   const map = useRef<OlMap | null>(null);
   const tiles = useRef(new TileLayer({ zIndex: 0 }));
   const outlines = useRef(new VectorSource());
-  const [basemaps, setBasemaps] = useState<Basemap[]>([]);
+  const [online, setOnline] = useState<Basemap[]>([]);
   const [chosen, setChosen] = useState(() => localStorage.getItem(BASEMAP_KEY));
   const [dms, setDms] = useState(savedDms);
   const [cursor, setCursor] = useState<[number, number] | null>(null);
@@ -276,11 +279,23 @@ export function MapView(props: Props) {
 
   useEffect(() => {
     mapApi.config().then(
-      (c) => setBasemaps(c.basemaps),
-      () => setBasemaps([]),
+      (c) => setOnline(c.basemaps),
+      () => setOnline([]),
     );
   }, []);
 
+  const basemaps = useMemo(
+    () => [
+      ...online,
+      ...props.services.map((s) => ({
+        id: `service:${s.id}`,
+        name: s.name,
+        url: serviceTiles(s.id),
+        attribution: s.name.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`), // read as HTML
+      })),
+    ],
+    [online, props.services],
+  );
   const active = basemaps.find((b) => b.id === (chosen ?? basemaps[0]?.id));
   useEffect(() => {
     tiles.current.setSource(
@@ -288,7 +303,7 @@ export function MapView(props: Props) {
         ? new XYZ({
             url: active.url,
             attributions: active.attribution,
-            maxZoom: 19,
+            maxZoom: active.id.startsWith("service:") ? 22 : 19,
             crossOrigin: null,
           })
         : null,

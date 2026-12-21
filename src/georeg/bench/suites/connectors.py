@@ -1,4 +1,5 @@
-"""Connector benchmarks: fetching a reference from a tile service into a COG.
+"""Connector benchmarks: fetching a reference from a tile service into a COG, and drawing
+a map tile from one.
 
 The service is an in-process fake with PNG tiles encoded once, so the figure measures
 this side of the network: requests, PNG decoding, writing the mosaic and the COG copy,
@@ -17,8 +18,15 @@ import numpy as np
 from PIL import Image
 
 from georeg.bench.registry import BenchContext, Workload, register
-from georeg.connectors.http import Connection
-from georeg.connectors.reference import Area, ReferenceSource, XyzLayer, fetch_reference
+from georeg.connectors.http import Connection, ServiceClient
+from georeg.connectors.reference import (
+    Area,
+    ReferenceSource,
+    XyzLayer,
+    fetch_reference,
+    open_provider,
+)
+from georeg.coordinator.service_tiles import draw
 
 _SEED = 20261214
 
@@ -74,3 +82,27 @@ def xyz_fetch(ctx: BenchContext) -> Workload:
         close=lambda: shutil.rmtree(tmp, ignore_errors=True),
         params={"pieces": probe.pieces, "size": [probe.grid.width, probe.grid.height]},
     )
+
+
+@register(
+    "connectors.map_tile",
+    "Draw the map's tiles from an XYZ tile service (in-process), as the web app asks.",
+)
+def map_tile(ctx: BenchContext) -> Workload:
+    pngs = _tiles(16)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        x, y = (int(v) for v in req.url.path.removesuffix(".png").split("/")[-2:])
+        return httpx.Response(200, content=pngs[(x + 3 * y) % len(pngs)])
+
+    client = ServiceClient(Connection.model_validate({"url": "https://tiles.bench/"}),
+                           transport=httpx.MockTransport(handler))  # fmt: skip
+    provider = open_provider(client, XyzLayer(template="{z}/{x}/{y}.png"))
+    side = 2 if ctx.quick else 6
+
+    def run() -> object:
+        return [draw(client, provider, 14, 9774 + i % side, 6640 + i // side)
+                for i in range(side * side)]  # fmt: skip
+
+    return Workload(run, items=side * side, unit="tiles", close=client.close,
+                    params={"tiles": side * side})  # fmt: skip

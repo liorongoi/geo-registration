@@ -120,7 +120,7 @@ def test_without_a_reference_folder_a_connection_is_refused(
     a.links.acknowledge(a.cid, "admin")
     r = a.submit()
     assert r.status_code == 422
-    assert "--reference-cache" in r.text
+    assert "administrator chooses the folder" in r.text
     assert a.fake.calls == []
 
 

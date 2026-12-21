@@ -36,6 +36,7 @@ export interface Spot {
 interface Props {
   images: string[]; // stored paths
   ortho: string | null | undefined;
+  fromService: boolean; // the orthophoto comes from a map service, when the mission runs
   dem: string[];
   output: string | undefined;
   owner: string;
@@ -433,7 +434,7 @@ export function PointEditor(p: Props) {
             title={ortho ? t("pts.onOrtho", { ortho: base(ortho) }) : t("pts.noOrtho")}
             chip={ortho ? orthoChip : null}
             marks={orthoMarks}
-            hint={ortho ? t("pts.mapFirst") : t("pts.noOrthoHint")}
+            hint={t(ortho ? "pts.mapFirst" : p.fromService ? "pts.serviceHint" : "pts.noOrthoHint")}
             zoom={orthoZoom}
             onZoom={setOrthoZoom}
             busy={orthoView.busy}

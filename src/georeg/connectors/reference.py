@@ -618,6 +618,11 @@ def _decode(r: httpx.Response, piece: Piece, client: ServiceClient) -> NDArray[n
     return np.ascontiguousarray(rgba.transpose(2, 0, 1))
 
 
+def fetch_piece(client: ServiceClient, piece: Piece) -> NDArray[np.uint8] | None:
+    """``piece`` as (4, height, width) RGBA, or None where the service has none (404)."""
+    return _decode(client.get(piece.url, piece.params), piece, client)
+
+
 def _bounded(
     pool: ThreadPoolExecutor,
     fn: Callable[[Piece], NDArray[np.uint8] | None],
@@ -729,7 +734,7 @@ def _mosaic(client: ServiceClient, plan: Plan, path: Path, tags: dict[str, str])
         ds.colorinterp = (ColorInterp.red, ColorInterp.green, ColorInterp.blue, ColorInterp.alpha)
         fetched = _bounded(
             pool,
-            lambda p: _decode(client.get(p.url, p.params), p, client),
+            lambda p: fetch_piece(client, p),
             plan.pieces,
             workers * _QUEUE_PER_WORKER,
         )
@@ -757,7 +762,8 @@ def describe_service(client: ServiceClient, layer: Layer) -> dict[str, Any]:
     match layer:
         case WmsLayer():
             caps = wms_capabilities(client, layer.version)
-            return {"formats": caps.formats, "max_size": [caps.max_width, caps.max_height],
+            return {"version": caps.version, "formats": caps.formats,
+                    "max_size": [caps.max_width, caps.max_height],
                     "layers": [{"name": lyr.name, "title": lyr.title, "styles": lyr.styles,
                                 "crs": lyr.crs, "bbox": lyr.wgs84_bbox}
                                for lyr in caps.layers]}  # fmt: skip
@@ -843,7 +849,7 @@ def probe(source: ReferenceSource, point: tuple[float, float] | None = None, *,
         plan = provider.plan(area)
         piece = plan.pieces[0]
         t_tile = time.perf_counter()
-        rgba = _decode(client.get(piece.url, piece.params), piece, client)
+        rgba = fetch_piece(client, piece)
         t2 = time.perf_counter()
         png = None
         if rgba is not None:

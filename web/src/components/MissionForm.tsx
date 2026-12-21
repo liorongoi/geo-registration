@@ -1,7 +1,7 @@
 // The submission workflow, every step on screen at once: images, reference, accuracy,
 // output, and what is still missing before it can run.
 import { useState, type ReactNode } from "react";
-import { api, ApiError, type Polygons } from "../api";
+import { api, ApiError, type MapService, type Polygons } from "../api";
 import { t } from "../i18n";
 import { base, missing, parent, toMission, type Draft } from "../mission";
 import { Seg } from "./Seg";
@@ -17,6 +17,9 @@ const CRS = [
 interface Props {
   area: ReactNode; // the Area step's body (AreaStep), which shares the map with the app
   points: ReactNode; // the Control points step's body, which opens the point editor
+  services: MapService[]; // map services an orthophoto may come from
+  noFolder: boolean; // no folder is set up for what they give
+  onSetUp: (() => void) | undefined; // opens the map services, for an administrator
   draft: Draft;
   aoi: { name: string; polygons: Polygons } | undefined; // the picked AOI
   setDraft: (update: (d: Draft) => Draft) => void;
@@ -85,7 +88,8 @@ function keepFolder(p: Purpose, folder: string) {
   localStorage.setItem(FOLDER_KEY, folder);
 }
 
-export function MissionForm({ area, points, draft: d, aoi, setDraft, onSubmitted, onFind }: Props) {
+export function MissionForm(props: Props) {
+  const { area, points, draft: d, aoi, setDraft, onSubmitted, onFind, services } = props;
   const [browsing, setBrowsing] = useState<Purpose | null>(null);
   const [state, setState] = useState<
     { s: "idle" } | { s: "sending" } | { s: "sent" } | { s: "refused"; why: string[] }
@@ -100,7 +104,7 @@ export function MissionForm({ area, points, draft: d, aoi, setDraft, onSubmitted
     const first = paths[0];
     if (browsing && first) keepFolder(browsing, browsing === "output" ? first : parent(first));
     if (browsing === "images") set({ images: [...new Set([...d.images, ...paths])] });
-    if (browsing === "ortho") set({ ortho: paths[0] });
+    if (browsing === "ortho") set({ ortho: paths[0], orthoService: undefined });
     if (browsing === "dem") set({ dem: [...new Set([...d.dem, ...paths])] });
     if (browsing === "geoid") set({ geoid: paths[0] });
     if (browsing === "output") set({ output: paths[0] });
@@ -190,11 +194,28 @@ export function MissionForm({ area, points, draft: d, aoi, setDraft, onSubmitted
         <Step
           n={2}
           title={t("step.reference")}
-          done={d.ortho !== undefined && d.dem.length > 0 && !needs.includes("need.ortho.none")}
+          done={
+            (d.ortho !== undefined || !!d.orthoService) &&
+            d.dem.length > 0 &&
+            !needs.includes("need.ortho.none")
+          }
         >
           <div className="field inline">
             <span>{t("ortho.label")}</span>
-            {d.ortho === null ? (
+            {d.orthoService ? (
+              <div className="chosen">
+                <span className="path" title={d.orthoService.name}>
+                  {d.orthoService.name} <small>{t("ortho.service")}</small>
+                </span>
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => set({ orthoService: undefined })}
+                >
+                  {t("change")}
+                </button>
+              </div>
+            ) : d.ortho === null ? (
               <div className="chosen">
                 <span className="path">{t("ortho.none")}</span>
                 <button
@@ -224,6 +245,31 @@ export function MissionForm({ area, points, draft: d, aoi, setDraft, onSubmitted
               />
             )}
             {d.ortho === null && <p className="note">{t("ortho.none.note")}</p>}
+            {d.ortho === undefined && !d.orthoService && services.length > 0 && (
+              <select
+                aria-label={t("ortho.service")}
+                value=""
+                onChange={(e) => {
+                  const s = services.find((x) => x.id === e.target.value);
+                  if (s) set({ orthoService: { id: s.id, name: s.name } });
+                }}
+              >
+                <option value="">{t("ortho.service.pick")}</option>
+                {services.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            )}
+            {d.ortho === undefined && !services.length && props.onSetUp && (
+              <button type="button" className="link" onClick={props.onSetUp}>
+                {t("ortho.service.setUp")}
+              </button>
+            )}
+            {d.orthoService && props.noFolder && (
+              <p className="note">{t("ortho.service.folder")}</p>
+            )}
           </div>
           <div className="field inline">
             <span>{t("dem.label")}</span>
@@ -365,7 +411,11 @@ export function MissionForm({ area, points, draft: d, aoi, setDraft, onSubmitted
           disabled={needs.length > 0 || state.s === "sending"}
           onClick={submit}
         >
-          {state.s === "sending" ? t("submitting") : t("submit")}
+          {state.s !== "sending"
+            ? t("submit")
+            : d.orthoService
+              ? t("submitting.service", { name: d.orthoService.name })
+              : t("submitting")}
         </button>
         <div aria-live="polite">
           {state.s === "sent" && <p className="msg ok">{t("submitted")}</p>}

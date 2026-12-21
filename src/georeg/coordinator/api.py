@@ -70,6 +70,7 @@ from georeg.coordinator.references import (
     References,
     images_bounds,
 )
+from georeg.coordinator.service_tiles import ServiceTiles, mount_service_tiles
 from georeg.coordinator.tokens import McpToken, MemoryTokenStore, Tokens, TokenStore
 from georeg.coordinator.watch_api import mount_watch
 from georeg.coordinator.web import mount_web
@@ -792,7 +793,13 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     share = heights or HeightShare(None, roots, None)
     links, vault = connections or (MemoryConnectionStore(), Vault.ephemeral())
     site = None if restricted is None else restricted.networks()  # map services: only there
-    refs = References(links, vault, roots, reference_cache, site=site)
+
+    def chosen_folders() -> list[str]:
+        """The folders for fetched orthophotos chosen in the app, the one now first."""
+        kept = (c.settings.reference_folder for c in store.history(1000))
+        return list(dict.fromkeys(f for f in kept if f is not None))
+
+    refs = References(links, vault, roots, reference_cache, chosen=chosen_folders, site=site)
 
     def with_heights(mission: Mission, bounds: Callable[[], Bounds]) -> Mission:
         """``mission`` with DEM tiles and their geoid from the height share over its
@@ -1184,9 +1191,11 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         readable(request, path)
         return _tile(_read_file(roots, path, review.geo_tile, z, x, y))
 
-    mount_connections(app, links, vault, log, admin_only=admin_only,
+    mount_connections(app, links, vault, log, refs=refs, settings=store,
+                      admin_only=admin_only,
                       is_admin=lambda r: sees_all(user_of(r)), actor=actor,
                       site=site)  # fmt: skip
+    mount_service_tiles(app, ServiceTiles(refs, site))
 
     # Watch folders (SRS 4.1): deliveries picked up from folders on the shares.
     def ended(job_id: str) -> str | None:

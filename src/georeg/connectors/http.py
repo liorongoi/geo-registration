@@ -16,6 +16,7 @@ the add-ons in its query; they are split out on entry.
 - Errors, logs and stored metadata name a URL by :func:`redact`, which drops the query,
   the fragment and any user name or password in it.
 - Secrets are :class:`pydantic.SecretStr`, which prints as ``**********``.
+- httpx and httpcore log no request: their lines hold the whole URL, add-ons included.
 
 HTTP 429 and 503 are retried after the server's ``Retry-After`` (capped), otherwise with
 exponential backoff; the remaining quota a provider reports is kept (FR-CON-009).
@@ -23,6 +24,7 @@ exponential backoff; the remaining quota a provider reports is kept (FR-CON-009)
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 
@@ -40,6 +42,9 @@ import httpx
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 from georeg import untrusted_json
+
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 
 USER_AGENT: Final = "georeg-connector/0.1"
 #: Retries after HTTP 429 or 503, or a dropped connection, before giving up.

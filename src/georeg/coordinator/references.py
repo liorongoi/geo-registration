@@ -4,7 +4,8 @@ A mission may name a saved connection (``ortho_connection``) instead of an ortho
 The coordinator fetches the images' area from it when the mission is submitted (Lior, 14
 Dec: the service's passwords stay on the coordinator, and workers need no route to the
 service), as a COG in the reference folder (``serve --reference-cache``), and queues the
-mission with that file as its orthophoto.
+mission with that file as its orthophoto. Without ``--reference-cache``, an administrator
+chooses the folder in the app (:attr:`georeg.settings.Settings.reference_folder`).
 
 The area is the images' outlines with a margin, at the finest image's ground pixel size:
 a WMTS or XYZ service gives the level closest to it that is not coarser (Lior, 14 Dec), a
@@ -16,6 +17,7 @@ that ended can be re-run, and needs it).
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
 import math
@@ -37,7 +39,7 @@ from georeg.connectors.vault import Vault, VaultError
 from georeg.coordinator.footprints import footprints
 from georeg.geometry.rpc import gsd_m
 from georeg.jobs.mission import MissionImage
-from georeg.jobs.storage import StorageRoots
+from georeg.jobs.storage import StorageError, StorageRoots
 from georeg.parsers.rpc import open_image, read_rpc
 from georeg.parsers.rpc_write import read_rpc_file
 
@@ -105,7 +107,8 @@ class Fetched:
 class References:
     """Fetches missions' orthophotos from saved connections into ``folder`` (a stored
     path every worker reads), or refuses when no folder is set up; services only on the
-    ``site`` networks, when given (restricted mode)."""
+    ``site`` networks, when given (restricted mode). ``chosen`` gives the folders chosen in
+    the app, the one now first, used when ``folder`` is None."""
 
     def __init__(
         self,
@@ -114,13 +117,26 @@ class References:
         roots: StorageRoots,
         folder: str | None,
         *,
+        chosen: Callable[[], Sequence[str]] = tuple,
         site: Networks | None = None,
         fetch: Fetch | None = None,
         wall: Callable[[], float] = time.time,
     ) -> None:
-        self.store, self.vault, self.roots, self.folder = store, vault, roots, folder
+        self.store, self.vault, self.roots = store, vault, roots
+        self.fixed, self._chosen = folder, chosen
         self._fetch: Fetch = fetch or functools.partial(fetch_reference, site=site)
         self.wall = wall
+
+    def folders(self) -> Sequence[str]:
+        """The folder used now, first, then those used before it (whose uncached files
+        :meth:`sweep` still removes)."""
+        chosen = [f for f in self._chosen() if f != self.fixed]
+        return chosen if self.fixed is None else [self.fixed, *chosen]
+
+    @property
+    def folder(self) -> str | None:
+        """The stored folder orthophotos are fetched into now, if one is set up."""
+        return next(iter(self.folders()), None)
 
     def connection(self, cid: str) -> SavedConnection:
         """Saved connection ``cid``, when a mission may use it."""
@@ -137,13 +153,13 @@ class References:
 
     def fetch(self, cid: str, images: Sequence[MissionImage], bounds: Bounds) -> Fetched:
         """The orthophoto over ``bounds`` (around ``images``) from connection ``cid``."""
-        if self.folder is None:
-            raise OrthoRefusedError("map services cannot give a mission's orthophoto here: "
-                                    "no reference folder is set up (serve "
-                                    "--reference-cache)")  # fmt: skip
+        if (stored := self.folder) is None:
+            raise OrthoRefusedError("map services cannot give a mission's orthophoto yet: an "
+                                    "administrator chooses the folder it is fetched to, "
+                                    "under Map services (or serve --reference-cache)")  # fmt: skip
         saved = self.connection(cid)
         area = Area(*bounds, finest_gsd(images, self.roots))
-        base = self.roots.resolve(self.folder)
+        base = self.roots.resolve(stored)
         once = not saved.cache_allowed
         folder = base / ONCE / uuid.uuid4().hex if once else base / "services" / cid
         try:
@@ -171,13 +187,11 @@ class References:
         """Remove the uncached files whose job is deleted (``gone(job_id)``: a job that
         ended can still be re-run), and those no job claimed within :data:`UNCLAIMED_S`;
         the number removed."""
-        if self.folder is None:
-            return 0
         removed = 0
-        try:
-            folders = list((self.roots.resolve(self.folder) / ONCE).iterdir())
-        except OSError:
-            return 0
+        folders: list[Path] = []
+        for stored in self.folders():
+            with contextlib.suppress(OSError, StorageError):  # none yet, or its root is gone
+                folders.extend((self.roots.resolve(stored) / ONCE).iterdir())
         for d in folders:
             if d.is_symlink():  # never followed: only folders the fetch made are removed
                 continue
