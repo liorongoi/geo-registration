@@ -28,7 +28,7 @@ Copy-Item $Setup "$Shared\setup.exe"
 function Invoke-AsUser([string]$Program, [string]$Arguments, [int]$Minutes = 0) {
   # Its exit code after at most $Minutes; 0 minutes: started, not waited for.
   $given = @{ FilePath = $Program; Credential = $Login; LoadUserProfile = $true
-              WorkingDirectory = $Shared; PassThru = $true }
+              WorkingDirectory = $Shared; PassThru = $true; Environment = $UserEnvironment }
   if ($Arguments) { $given.ArgumentList = $Arguments }
   $p = Start-Process @given
   $null = $p.Handle  # kept open, or the exit code is lost
@@ -70,11 +70,16 @@ function Assert([bool]$Ok, [string]$What) {
   Write-Host "ok: $What"
 }
 
+$UserEnvironment = @{}  # until its profile is there
 # The account's own answer, so that this check cannot pass as an administrator.
 Invoke-AsUser "$env:SystemRoot\System32\cmd.exe" "/c whoami /groups > $Shared\groups.txt" 5 | Out-Null
 Assert (-not (Select-String -Path "$Shared\groups.txt" -Pattern "S-1-5-32-544" -Quiet)) "the account is no administrator"
 $UserHome = (Get-CimInstance Win32_UserProfile |
   Where-Object SID -eq (Get-LocalUser $Name).SID.Value).LocalPath
+# Start-Process passes this administrator's variables on: give it the account's, as at sign-in.
+$UserEnvironment = @{ USERNAME = $Name; USERPROFILE = $UserHome; HOMEPATH = $UserHome.Substring(2)
+                      APPDATA = "$UserHome\AppData\Roaming"; LOCALAPPDATA = "$UserHome\AppData\Local"
+                      TEMP = "$UserHome\AppData\Local\Temp"; TMP = "$UserHome\AppData\Local\Temp" }
 $App = "$UserHome\AppData\Local\Programs\georeg"
 $Data = "$UserHome\AppData\Local\georeg"
 $Running = "$Data\running.json"
@@ -144,6 +149,7 @@ try {
   Assert (-not (Test-Path "$App\python") -and -not (Test-Path $StartMenu)) "the programs are gone"
   Assert ((Test-Path "$Data\pgdata\PG_VERSION") -and (Test-Path "$Shared\images")) "the user's data stays"
 } finally {
+  Get-Content "$App\setup-error.txt" -ErrorAction SilentlyContinue
   Copy-Item "$Data\logs" $Out -Recurse -Force -ErrorAction SilentlyContinue
   Get-ChildItem "$Out\logs" -File -ErrorAction SilentlyContinue |
     ForEach-Object { "== $($_.Name)"; Get-Content $_.FullName -Tail 40 }

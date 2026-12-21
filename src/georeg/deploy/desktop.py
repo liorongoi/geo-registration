@@ -739,8 +739,19 @@ def _note(layout: Layout, exc: BaseException) -> None:
 
 def default_layout() -> Layout:
     """The install this Python is in, and the user's own data folder."""
-    local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-    return Layout(Path(sys.executable).parent.parent, Path(local) / "georeg")
+    return Layout(Path(sys.executable).parent.parent, _local_app_data() / "georeg")
+
+
+def _local_app_data() -> Path:
+    """The user's ``%LOCALAPPDATA%``, asked of Windows as the installer does: a program run
+    as another user ("Run as different user") can hold the first user's variables."""
+    if sys.platform == "win32":  # pragma: no cover (Windows only; CI installs it)
+        buffer, csidl_local_appdata = ctypes.create_unicode_buffer(260), 0x1C
+        if ctypes.windll.shell32.SHGetFolderPathW(None, csidl_local_appdata, None, 0, buffer):
+            raise DesktopError("Windows names no local folder for this user")
+        return Path(buffer.value)
+    else:
+        return Path.home() / ".local" / "share"
 
 
 def show_window(layout: Layout, *, minimized: bool) -> int:

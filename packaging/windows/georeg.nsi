@@ -14,6 +14,7 @@
 
 Unicode true
 RequestExecutionLevel user
+AllowSkipFiles off ; a file that cannot be written ends a silent install, not skipped
 ManifestDPIAware true
 !if ${COMPRESSOR} == "lzma"
   SetCompressor lzma
@@ -105,6 +106,7 @@ Var WorkDir
   RMDir /r "$INSTDIR\pgsql"
   RMDir /r "$INSTDIR\weights"
   Delete "$INSTDIR\georeg.ico"
+  Delete "$INSTDIR\setup-error.txt"
 !macroend
 
 Function .onInit
@@ -207,10 +209,15 @@ Section "georeg (required)" Required
   ${IfNot} ${FileExists} "$LOCALAPPDATA\georeg\desktop.json"
     StrCpy $1 '--work "$WorkDir\."' ; "\.": a drive's own "D:\" would swallow the quote
   ${EndIf}
-  nsExec::ExecToLog '"$INSTDIR\python\python.exe" ${DESKTOP} --setup $1'
+  nsExec::ExecToStack '"$INSTDIR\python\python.exe" ${DESKTOP} --setup $1'
   Pop $0
+  Pop $1 ; what it said, its first 1000 letters
+  DetailPrint "$1"
   ${If} $0 != 0
-    MessageBox MB_OK|MB_ICONSTOP "georeg could not make its database. Click Show details to read why; it is also in $LOCALAPPDATA\georeg\logs\desktop.log." /SD IDOK
+    FileOpen $2 "$INSTDIR\setup-error.txt" w
+    FileWriteUTF16LE /BOM $2 "($0) $1"
+    FileClose $2
+    MessageBox MB_OK|MB_ICONSTOP "georeg could not make its database:$\r$\n$\r$\n$1$\r$\nThis is also in $INSTDIR\setup-error.txt." /SD IDOK
     SetErrorLevel 4
     Abort "The set-up failed ($0)"
   ${EndIf}
