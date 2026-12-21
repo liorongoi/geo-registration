@@ -23,7 +23,6 @@ import contextlib
 import json
 import locale
 import os
-import queue
 import re
 import shutil
 import socket
@@ -36,17 +35,22 @@ import urllib.request
 import webbrowser
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
+from queue import Empty, Queue
 from typing import IO, Any, Final
 
 from georeg.connectors.vault import load_or_create_key
 from georeg.deploy.windows import (
-    DB_NAME,
-    DB_USER,
     DEFAULT_PG_PORT,
     PG_HOST,
     Layout,
+    initdb_argv,
+    local_dsn,
     new_password,
+    program_env,
+    serve_argv,
 )
+from georeg.jobs.model import JOB_ACTIVE
+from georeg.jobs.postgres import PostgresOrchestrator, connect_from_dsn, read_password
 from georeg.jobs.storage import StorageRoots
 from georeg.qa.report import atomic_write
 
@@ -60,8 +64,6 @@ START_TIMEOUT_S: Final = 600.0
 QUIT_TIMEOUT_S: Final = 90.0
 #: A log above this size starts anew at the next start (the last one is kept).
 _LOG_MAX: Final = 10 * 2**20
-#: Job states with work left (georeg.jobs.model.JOB_ACTIVE; tests hold them equal).
-_ACTIVE: Final = frozenset({"queued", "running", "paused"})
 #: Windows' CREATE_NO_WINDOW: a console program started from a window shows no console.
 _NO_WINDOW: Final = 0x08000000 if sys.platform == "win32" else 0
 
@@ -153,10 +155,9 @@ def prepare(layout: Layout, work: Path | None = None, run: Run = _run) -> None:
         new = layout.pgdata.with_name("pgdata.new")
         if new.exists():
             shutil.rmtree(new)
-        run([tool_path(_pg(layout, "initdb")), "-D",
-             str(Path(tool_path(layout.data)) / new.name), "-U", DB_USER,
-             "--auth=scram-sha-256", f"--pwfile={tool_path(layout.password_file)}",
-             "-E", "UTF8", "--locale=C"])  # fmt: skip
+        run(initdb_argv(tool_path(_pg(layout, "initdb")),
+                        str(Path(tool_path(layout.data)) / new.name),
+                        tool_path(layout.password_file)))  # fmt: skip
         _move(new, layout.pgdata)
     if work is not None:
         work.mkdir(parents=True, exist_ok=True)
@@ -355,24 +356,20 @@ class Site:
         """The coordinator's command line, with this PC's workers in its process."""
         layout = self.layout
         # UTF-8 mode: a folder name in any script may be printed to the log.
-        argv = [str(layout.python), "-I", "-X", "utf8", "-m", "georeg.cli", "serve",
-                "--host", PG_HOST, "--port", str(self.port), "--workers", "auto",
-                "--secret-key-file", str(layout.secret_key_file),
-                "--dsn", f"{DB_USER}@{PG_HOST}:{self.pg_port}/{DB_NAME}",
-                "--password-file", str(layout.password_file)]  # fmt: skip
+        argv = [str(layout.python), "-I", "-X", "utf8", "-m", "georeg.cli",
+                *serve_argv(layout, PG_HOST, self.port, self.pg_port)]  # fmt: skip
         for name, folder in load_roots(layout).items():
             argv += ["--root", f"{name}={folder}"]
         return argv
 
     def _start_coordinator(self) -> None:
         self.port = free_port(self.port, avoid=(self.pg_port,))
-        env = os.environ | {"GEOREG_WEIGHTS": str(self.layout.home / "weights"),
-                            "NUMBA_CACHE_DIR": str(self.layout.numba)}  # fmt: skip
         rotate(self.log)
         with self.log.open("ab") as log:
             self.process = subprocess.Popen(  # noqa: S603 (our own python)
                 self.argv(), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                cwd=self.layout.data, env=env, creationflags=_NO_WINDOW)  # fmt: skip
+                cwd=self.layout.data, env=os.environ | program_env(self.layout),
+                creationflags=_NO_WINDOW)  # fmt: skip
         if sys.platform == "win32":  # pragma: no cover (Windows only)
             self._job = _ends_with_us(self.process)
 
@@ -403,13 +400,13 @@ class Site:
         jobs = self._get("jobs")
         if not isinstance(jobs, list):
             return 0
-        return sum(isinstance(j, dict) and j.get("state") in _ACTIVE for j in jobs)
+        return sum(isinstance(j, dict) and j.get("state") in JOB_ACTIVE for j in jobs)
 
     def _get(self, path: str) -> Any:
         # Straight to this PC, whatever proxy Windows is set to use.
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with opener.open(self.url + path, timeout=5) as r:
+            with opener.open(self.url + path, timeout=3) as r:
                 return json.load(r)
         except (OSError, ValueError):
             return None
@@ -417,18 +414,32 @@ class Site:
     def tail(self, lines: int = 12) -> str:
         """The end of georeg's log."""
         try:
-            text = self.log.read_text(encoding="utf-8", errors="replace")
+            with self.log.open("rb") as f:
+                f.seek(max(0, self.log.stat().st_size - 2**16))
+                text = f.read().decode(errors="replace")
         except OSError:
             return ""
         return "\n".join(text.splitlines()[-lines:])
 
     def stop_coordinator(self) -> None:
-        """Ends the coordinator: its running tasks go back to the queue, in the database."""
+        """Ends the coordinator. Its running tasks go back to the queue at once, the try not
+        counted: a user may stop georeg as often as they like."""
         self.running_file.unlink(missing_ok=True)
-        if self.process is not None:
-            self.process.terminate()
-            self.process.wait(timeout=30)
-            self.process = None
+        if self.process is None:
+            return
+        ours = self.alive()  # one that ended by itself keeps its count
+        self.process.terminate()
+        self.process.wait(timeout=30)
+        self.process = None
+        if ours:
+            try:
+                connect = connect_from_dsn(local_dsn(self.pg_port),
+                                           read_password(self.layout.password_file),
+                                           timeout=30)  # fmt: skip
+                with contextlib.closing(PostgresOrchestrator(connect)) as queue:
+                    queue.release_all("georeg was stopped")
+            except Exception as exc:  # then they go back when their leases run out
+                _note(self.layout, exc)
 
     def stop(self) -> None:
         """Stops the coordinator, then the database (which writes everything out)."""
@@ -512,7 +523,7 @@ class Window:  # pragma: no cover (a screen is needed: the Windows CI runs it)
 
         self.site = Site(layout)
         self.stop = threading.Event()
-        self.done: queue.Queue[Exception | None] = queue.Queue()
+        self.done: Queue[Exception | None] = Queue()
         self.after: Callable[[Exception | None], None] | None = None  # the thread's end
         self.up = False
         self.browse = not minimized
@@ -591,7 +602,7 @@ class Window:  # pragma: no cover (a screen is needed: the Windows CI runs it)
         webbrowser.open(self.site.url)
 
     def _tick(self) -> None:
-        with contextlib.suppress(queue.Empty):
+        with contextlib.suppress(Empty):
             result = self.done.get_nowait()
             after, self.after = self.after, None
             if after is not None:
@@ -611,17 +622,21 @@ class Window:  # pragma: no cover (a screen is needed: the Windows CI runs it)
             self._say("georeg stopped", "It ended unexpectedly. Close this window and start "
                       f"georeg again.\n\n{self.site.tail()}", busy=False)  # fmt: skip
             self.root.deiconify()
-        self.root.after(250, self._tick)
+        self.root.after(500, self._tick)
 
-    def close(self, *, ask_first: bool = True) -> None:
+    def _may_stop(self, question: str, parent: Any) -> bool:
+        """Whether no job is running, or the user agrees to interrupt those that are."""
         from tkinter import messagebox  # noqa: PLC0415
 
+        jobs = self.site.active_jobs() if self.up else 0
+        return not jobs or bool(messagebox.askyesno(
+            "georeg", f"{jobs} job(s) are not finished. {question}", parent=parent))  # fmt: skip
+
+    def close(self, *, ask_first: bool = True) -> None:
         if self.stop.is_set():  # closing already
             return
-        jobs = self.site.active_jobs() if ask_first and self.up else 0
-        if jobs and not messagebox.askyesno(
-                "georeg", f"{jobs} job(s) are not finished. Stop georeg now? They go on "
-                "when you start it again.", parent=self.root):  # fmt: skip
+        if ask_first and not self._may_stop("Stop georeg now? They go on when you start it "
+                                            "again.", self.root):  # fmt: skip
             return
         self.stop.set()
         busy, self.up = self.after is not None, False
@@ -679,10 +694,9 @@ class Window:  # pragma: no cover (a screen is needed: the Windows CI runs it)
             show()
 
         def save() -> None:
-            jobs = self.site.active_jobs() if self.up and roots != before else 0
-            if jobs and not messagebox.askyesno(
-                    "georeg", f"georeg restarts to use the new folders. {jobs} job(s) are not "
-                    "finished; they go on after it.", parent=top):  # fmt: skip
+            if roots != before and not self._may_stop(
+                    "georeg restarts to use the new folders, and they go on after it. Restart "
+                    "now?", top):  # fmt: skip
                 return
             top.destroy()
             if roots != before:

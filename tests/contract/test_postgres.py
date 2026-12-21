@@ -59,6 +59,21 @@ def test_the_queue_survives_a_restart(pg_schema: tuple[Connect, str]) -> None:
     second.close()
 
 
+def test_a_pc_that_stops_its_workers_loses_no_try(pg_schema: tuple[Connect, str]) -> None:
+    connect, prefix = pg_schema
+    q = PostgresOrchestrator(connect, schema=prefix, max_attempts=1)
+    jid = q.submit(spec(tiles=1))
+    for _ in range(3):  # as often as the user likes, on the task's only try
+        held = q.claim("pc/gpu", GPU)
+        assert held is not None
+        assert held.attempt == 1
+        assert q.release_all("georeg was stopped") == 1
+        assert q.status(jid).state is JobState.RUNNING
+    assert q.release_all("georeg was stopped") == 0
+    assert any("queued again (georeg was stopped)" in e for e in q.status(jid).events)
+    q.close()
+
+
 def test_coordinators_share_one_queue(pg_schema: tuple[Connect, str]) -> None:
     connect, prefix = pg_schema
     a = PostgresOrchestrator(connect, schema=prefix)  # the database's clock

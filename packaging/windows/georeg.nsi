@@ -94,6 +94,11 @@ Var WorkDir
   ${EndIf}
 !macroend
 
+!macro Shortcut LINK MORE
+  SetOutPath "$PROFILE" ; the shortcut's working folder
+  CreateShortcut "${LINK}" "$INSTDIR\python\pythonw.exe" "${DESKTOP}${MORE}" "$INSTDIR\georeg.ico"
+!macroend
+
 ; Only georeg's own folders, never $INSTDIR whole: the user chose it.
 !macro RemovePrograms
   RMDir /r "$INSTDIR\python"
@@ -128,18 +133,13 @@ FunctionEnd
 ; A folder with someone else's files in it is not used: georeg replaces its "python"
 ; folder at an upgrade and removes it when uninstalled.
 Function InstallDirIsOurs ; pushes 1 or 0
-  ${If} ${FileExists} "$INSTDIR\${MARKER}"
+  ${DirState} "$INSTDIR" $0 ; 1: it is there, with files in it
+  ${If} $0 == 1
+  ${AndIfNot} ${FileExists} "$INSTDIR\${MARKER}"
+    Push 0
+  ${Else}
     Push 1
-    Return
   ${EndIf}
-  ${If} ${FileExists} "$INSTDIR\*.*"
-    ${DirState} "$INSTDIR" $0
-    ${If} $0 == 1
-      Push 0
-      Return
-    ${EndIf}
-  ${EndIf}
-  Push 1
 FunctionEnd
 
 Function CheckInstallDir
@@ -215,18 +215,15 @@ Section "georeg (required)" Required
     Abort "The set-up failed ($0)"
   ${EndIf}
 
-  SetOutPath "$PROFILE" ; the shortcuts' working folder
-  CreateShortcut "$SMPROGRAMS\georeg.lnk" "$INSTDIR\python\pythonw.exe" "${DESKTOP}" "$INSTDIR\georeg.ico"
+  !insertmacro Shortcut "$SMPROGRAMS\georeg.lnk" ""
 SectionEnd
 
 Section "Desktop shortcut" DesktopShortcut
-  SetOutPath "$PROFILE"
-  CreateShortcut "$DESKTOP\georeg.lnk" "$INSTDIR\python\pythonw.exe" "${DESKTOP}" "$INSTDIR\georeg.ico"
+  !insertmacro Shortcut "$DESKTOP\georeg.lnk" ""
 SectionEnd
 
 Section /o "Start georeg when I sign in" AtSignIn
-  SetOutPath "$PROFILE"
-  CreateShortcut "$SMSTARTUP\georeg.lnk" "$INSTDIR\python\pythonw.exe" "${DESKTOP} --minimized" "$INSTDIR\georeg.ico"
+  !insertmacro Shortcut "$SMSTARTUP\georeg.lnk" " --minimized"
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN

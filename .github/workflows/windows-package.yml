@@ -4,8 +4,8 @@ name: Windows installers
 # (msiexec /qn), checks that PostgreSQL, the coordinator and its API come up as Windows
 # services, and uninstalls it. Then a standard user, with no administrator's rights and a
 # Hebrew name, installs the per-user setup.exe (ADR 0020), starts georeg from its window,
-# upgrades and uninstalls it (packaging/windows/check-user-setup.ps1). Both are kept as build artifacts. They are signed only
-# when the repository holds a certificate (secrets WINDOWS_SIGN_PFX, base64, and
+# upgrades and uninstalls it (packaging/windows/check-user-setup.ps1). Both are kept as
+# build artifacts. They are signed only when the repository holds a certificate (secrets WINDOWS_SIGN_PFX, base64, and
 # WINDOWS_SIGN_PASSWORD); no secret is ever available to a pull request from a fork.
 #
 # With the gate (by hand with gate=true, or on a pull request labelled "gate"), the

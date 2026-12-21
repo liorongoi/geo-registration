@@ -17,7 +17,6 @@ from georeg.cli import build_parser
 from georeg.deploy import desktop
 from georeg.deploy.desktop import DesktopError, Site, prepare
 from georeg.deploy.windows import Layout
-from georeg.jobs.model import JOB_ACTIVE
 from georeg.jobs.postgres import read_password
 
 #: A coordinator that answers /health and /jobs as georeg's does.
@@ -317,10 +316,6 @@ def test_big_logs_start_anew(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     desktop.rotate(log)
     assert not log.exists()
     assert (tmp_path / "a.log.1").read_text() == "long"
-
-
-def test_the_active_states_are_the_queues() -> None:
-    assert {str(s) for s in JOB_ACTIVE} == desktop._ACTIVE
 
 
 def _folders(layout: Layout) -> list[str]:

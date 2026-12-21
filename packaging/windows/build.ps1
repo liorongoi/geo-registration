@@ -120,13 +120,6 @@ try {
     (Join-Path $Stage "pgsql\bin\pgAdmin*"), (Join-Path $Stage "pgsql\bin\stackbuilder*")
 
   Copy-CppRuntime (Join-Path $Stage "python"), (Join-Path $Stage "pgsql\bin")
-
-  Write-Host "5/7 The MSI"
-  $Msi = Join-Path $Out "georeg-$Version.msi"
-  wix build packaging/windows/georeg.wxs -arch x64 -ext WixToolset.Util.wixext `
-    -bindpath "Bundle=$Stage" -d "Version=$MsiVersion" -d "Compression=$Compression" -o $Msi
-
-  Write-Host "6/7 The per-user installer"
   # What only compiles C++ against PyTorch: size, and its longest paths.
   $Torch = Join-Path $Stage "python\Lib\site-packages\torch"
   Remove-Item -Recurse -Force (Join-Path $Torch "include"), (Join-Path $Torch "share")
@@ -136,6 +129,13 @@ try {
   $Long = Get-ChildItem $Stage -Recurse -File |
     Where-Object { $_.FullName.Length - $Stage.Length -gt 170 }
   if ($Long) { throw "paths too long for a user's folder: $($Long.FullName -join ', ')" }
+
+  Write-Host "5/7 The MSI"
+  $Msi = Join-Path $Out "georeg-$Version.msi"
+  wix build packaging/windows/georeg.wxs -arch x64 -ext WixToolset.Util.wixext `
+    -bindpath "Bundle=$Stage" -d "Version=$MsiVersion" -d "Compression=$Compression" -o $Msi
+
+  Write-Host "6/7 The per-user installer"
   $Tools = Join-Path $Out "nsis"
   if (Test-Path $Tools) { Remove-Item -Recurse -Force $Tools }
   Expand-Archive (Get-ChildItem (Join-Path $Cache "windows-bundle\nsis") -Filter "*.zip").FullName $Tools
