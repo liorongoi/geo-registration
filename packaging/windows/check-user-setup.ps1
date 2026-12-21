@@ -84,6 +84,7 @@ $App = "$UserHome\AppData\Local\Programs\georeg"
 $Data = "$UserHome\AppData\Local\georeg"
 $Running = "$Data\running.json"
 $StartMenu = "$UserHome\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\georeg.lnk"
+$Icon = "$UserHome\Desktop\georeg.lnk"
 Write-Host "installing into $App"
 
 try {
@@ -97,12 +98,13 @@ try {
   $took = Measure-Command { $script:code = Invoke-AsUser "$Shared\setup.exe" "/S /WORK=$Shared\images" 20 }
   Assert ($code -eq 0) "the install ends well ($code) in $([math]::Round($took.TotalSeconds)) s"
   Assert (Test-Path $StartMenu) "georeg is in the Start menu"
+  Assert (Test-Path $Icon) "georeg has an icon on the desktop"
   Assert (Test-Path "$Data\pgdata\PG_VERSION") "the database is made"
   Assert ((Get-Content "$Data\desktop.json" -Raw | ConvertFrom-Json).roots.work -eq "$Shared\images") "the work folder is kept"
   Assert (-not (Get-Service "georeg*")) "no service is registered"
 
   $took = Measure-Command {
-    Invoke-AsUser "$env:SystemRoot\System32\cmd.exe" "/c start `"`" `"$StartMenu`""
+    Invoke-AsUser "$env:SystemRoot\System32\cmd.exe" "/c start `"`" `"$Icon`""
     Start-Sleep -Seconds 5
     Save-Screen "2-starting"
     Wait-For "georeg answers" 600 { Get-Running }
@@ -112,7 +114,14 @@ try {
   Start-Sleep -Seconds 5
   Save-Screen "3-running"
   Assert ((Invoke-WebRequest "$($first.url)app/").Content -match "<div id=") "the web app is served"
-  Assert (@(Invoke-RestMethod "$($first.url)jobs").Count -eq 0) "the queue answers"
+  # As text: Invoke-RestMethod gives an empty list as one object.
+  Assert ((Invoke-WebRequest "$($first.url)jobs").Content -eq "[]") "the queue answers"
+
+  # A map service with a password, which must outlive the upgrade below. Nothing answers there.
+  $service = @{ name = "Kept service"; source = @{
+      connection = @{ url = "http://127.0.0.1:9/wmts"; auth = @{ kind = "basic"; username = "me"; password = "not-a-secret" } }
+      layer = @{ kind = "xyz"; template = "{z}/{x}/{y}.png" } } } | ConvertTo-Json -Depth 5
+  $saved = Invoke-RestMethod "$($first.url)connections" -Method Post -ContentType "application/json" -Body $service
 
   # What a PC without Visual C++ lacks must come from the install itself.
   $programs = @(Get-Process -Id $first.pid) + @(Get-Process postgres)
@@ -123,9 +132,9 @@ try {
   $open = Get-NetTCPConnection -State Listen | Where-Object OwningProcess -in $programs.Id
   Assert (-not ($open | Where-Object LocalAddress -notin "127.0.0.1", "::1")) "it listens on this PC only"
 
-  Invoke-AsUser "$App\python\pythonw.exe" "-I -X utf8 -m georeg.deploy.desktop"
+  Invoke-AsUser "$env:SystemRoot\System32\cmd.exe" "/c start `"`" `"$Icon`""
   Start-Sleep -Seconds 10
-  Assert (@(Get-Process pythonw).Count -eq 1) "a second start opens no second window"
+  Assert (@(Get-Process pythonw).Count -eq 1) "pressing the icon again opens no second window"
 
   # An upgrade while it runs: it stops georeg, replaces the programs and keeps the data.
   $key = (Get-FileHash "$Data\secrets\connections.key").Hash
@@ -135,6 +144,10 @@ try {
   Assert ((Get-FileHash "$Data\secrets\connections.key").Hash -eq $key) "it keeps the data"
   Invoke-AsUser "$App\python\pythonw.exe" "-I -X utf8 -m georeg.deploy.desktop --minimized"
   Wait-For "georeg answers after the upgrade" 600 { Get-Running }
+  $again = Get-Running
+  Assert ((Invoke-RestMethod "$($again.url)connections/$($saved.id)").name -eq "Kept service") "the saved map service is still there"
+  # The test opens the stored password with the key: it fails with an error if it cannot.
+  Assert ((Invoke-WebRequest "$($again.url)connections/$($saved.id)/test" -Method Post).StatusCode -eq 200) "its password still opens"
 
   # Ended by force: the coordinator goes with the window, and the database it leaves behind
   # does not keep the uninstaller from its files.
@@ -146,7 +159,7 @@ try {
   $code = Invoke-AsUser "$App\uninstall.exe" "/S _?=$App" 10
   Assert ($code -eq 0) "the uninstall ends well ($code)"
   Assert (-not (Get-Process pythonw, postgres -ErrorAction SilentlyContinue)) "nothing runs"
-  Assert (-not (Test-Path "$App\python") -and -not (Test-Path $StartMenu)) "the programs are gone"
+  Assert (-not (Test-Path "$App\python") -and -not (Test-Path $StartMenu) -and -not (Test-Path $Icon)) "the programs are gone"
   Assert ((Test-Path "$Data\pgdata\PG_VERSION") -and (Test-Path "$Shared\images")) "the user's data stays"
 } finally {
   Get-Content "$App\setup-error.txt" -ErrorAction SilentlyContinue

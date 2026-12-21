@@ -5,7 +5,8 @@
 ;            /DNUMBERS=<x.y.z> /DCOMPRESSOR=zlib|lzma /DOUT=<setup.exe> georeg.nsi
 ;
 ; It copies everything (Python, the web app, the matcher weights, PostgreSQL) under
-; %LOCALAPPDATA%\Programs\georeg, makes the user's own database, and adds a Start menu entry.
+; %LOCALAPPDATA%\Programs\georeg, makes the user's own database, and adds a Start menu entry
+; and a desktop icon.
 ; It registers no service, writes nothing outside the user's profile and HKCU, and never asks
 ; for an administrator. georeg.deploy.desktop starts and stops what a service would run.
 ;
@@ -71,7 +72,7 @@ Var WorkDir
 !insertmacro MUI_PAGE_INSTFILES
 
 !define MUI_FINISHPAGE_TITLE "georeg is installed"
-!define MUI_FINISHPAGE_TEXT "Start it from the Start menu at any time. A small window shows that it is running, and your browser opens on georeg. The first start can take a few minutes."
+!define MUI_FINISHPAGE_TEXT "Open it at any time with the georeg icon on your desktop, or from the Start menu. A small window shows that it is running, and your browser opens on georeg. The first start can take a few minutes."
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "Start georeg now"
 !define MUI_FINISHPAGE_RUN_FUNCTION StartGeoreg

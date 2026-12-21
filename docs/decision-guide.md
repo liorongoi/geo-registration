@@ -64,8 +64,8 @@ CUDA libraries come with georeg.
 
 `georeg-<version>-user-setup.exe` installs everything on one PC, for the user who runs it:
 the web app, the database and the processing. It asks for a work folder, and it needs no
-administrator, no service account and no internet. georeg then runs from its Start menu
-entry, in a window that must stay open (minimised is fine) while it works.
+administrator, no service account and no internet. georeg then opens from an icon on the desktop or in the Start
+menu, in a window that must stay open (minimised is fine) while it works.
 
 It is not for a site: it serves only this PC, with no sign-in, runs only while the user is
 signed in, and has no backups of its own. It processes on the CPU, as the MSI does. It

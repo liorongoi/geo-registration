@@ -7,6 +7,7 @@ import os
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 
 from georeg.backup import BackupError, pg_bin
@@ -35,7 +36,24 @@ def test_the_database_and_the_coordinator_come_up_and_stop(tmp_path: Path) -> No
         site.start(timeout=300)
         assert site.healthy()
         assert site.active_jobs() == 0
-        site.restart()  # the queue's tables are there already
+        # Nothing answers there: only the keeping is tried.
+        saved = httpx.post(f"{site.url}connections", timeout=60, json={
+            "name": "Ortho",
+            "source": {"connection": {"url": "http://127.0.0.1:9/wmts",
+                                      "auth": {"kind": "basic", "username": "me",
+                                               "password": "pa ss"}},
+                       "layer": {"kind": "xyz", "template": "{z}/{x}/{y}.png"}},
+        }).raise_for_status().json()  # fmt: skip
+        site.stop()
+        prepare(layout, None)  # what an upgrade does
+        site = Site(layout, port=18200, pg_port=18300)
+        site.start(timeout=300)
+        assert site.healthy()
+        assert [c["name"] for c in httpx.get(f"{site.url}connections").json()] == ["Ortho"]
+        # The test opens the stored password with the key; it answers 409 if it cannot.
+        tested = httpx.post(f"{site.url}connections/{saved['id']}/test", timeout=60)
+        assert tested.raise_for_status().json()["ok"] is False
+        site.restart()
         assert site.healthy()
     finally:
         site.stop()
