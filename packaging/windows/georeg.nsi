@@ -49,6 +49,7 @@ Var WorkDir
 
 !define MUI_ICON "georeg.ico"
 !define MUI_UNICON "georeg.ico"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "welcome.bmp"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "Install georeg on this PC"
 !define MUI_WELCOMEPAGE_TEXT "This installs everything georeg needs on this one computer, for you only: the web app, the database and the processing.$\r$\n$\r$\nNo administrator is needed, and nothing is downloaded.$\r$\n$\r$\nClick Next to continue."
@@ -229,7 +230,7 @@ Section "Desktop shortcut" DesktopShortcut
   !insertmacro Shortcut "$DESKTOP\georeg.lnk" ""
 SectionEnd
 
-Section /o "Start georeg when I sign in" AtSignIn
+Section /o "Start at sign-in" AtSignIn
   !insertmacro Shortcut "$SMSTARTUP\georeg.lnk" " --minimized"
 SectionEnd
 
