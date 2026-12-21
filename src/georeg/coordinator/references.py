@@ -24,7 +24,7 @@ import math
 import re
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -109,8 +109,8 @@ class Fetched:
 class References:
     """Fetches missions' orthophotos from saved connections into ``folder`` (a stored
     path every worker reads), or refuses when no folder is set up; services only on the
-    ``site`` networks, when given (restricted mode). ``chosen`` gives the folders chosen in
-    the app, the one now first, used when ``folder`` is None."""
+    ``site`` networks, when given (restricted mode). ``chosen`` gives the folder chosen in
+    the app, used when ``folder`` is None, and ``past`` those chosen before it."""
 
     def __init__(
         self,
@@ -119,26 +119,35 @@ class References:
         roots: StorageRoots,
         folder: str | None,
         *,
-        chosen: Callable[[], Sequence[str]] = tuple,
+        chosen: Callable[[], str | None] = lambda: None,
+        past: Callable[[], Iterable[str]] = tuple,
         site: Networks | None = None,
         fetch: Fetch | None = None,
         wall: Callable[[], float] = time.time,
     ) -> None:
         self.store, self.vault, self.roots = store, vault, roots
-        self.fixed, self._chosen = folder, chosen
+        self.fixed, self._chosen, self._past = folder, chosen, past
         self._fetch: Fetch = fetch or functools.partial(fetch_reference, site=site)
         self.wall = wall
-
-    def folders(self) -> Sequence[str]:
-        """The folder used now, first, then those used before it (whose uncached files
-        :meth:`sweep` still removes)."""
-        chosen = [f for f in self._chosen() if f != self.fixed]
-        return chosen if self.fixed is None else [self.fixed, *chosen]
 
     @property
     def folder(self) -> str | None:
         """The stored folder orthophotos are fetched into now, if one is set up."""
-        return next(iter(self.folders()), None)
+        return self._chosen() if self.fixed is None else self.fixed
+
+    def check_folder(self, stored: str) -> None:
+        """:class:`OrthoRefusedError` when the coordinator cannot write in ``stored``."""
+        try:
+            probe = self.roots.resolve(stored) / f".georeg-{uuid.uuid4().hex}"
+            try:
+                probe.touch(exist_ok=False)
+            finally:
+                with contextlib.suppress(OSError):
+                    probe.unlink(missing_ok=True)
+        except StorageError as exc:
+            raise OrthoRefusedError(str(exc)) from None
+        except OSError:
+            raise OrthoRefusedError(f"the coordinator cannot write to {stored}") from None
 
     def connection(self, cid: str) -> SavedConnection:
         """Saved connection ``cid``, when a mission may use it."""
@@ -195,7 +204,8 @@ class References:
         the number removed."""
         removed = 0
         folders: list[Path] = []
-        for stored in self.folders():
+        # Also in the folders used before: their files stay there.
+        for stored in {f for f in (self.folder, *self._past()) if f is not None}:
             with contextlib.suppress(OSError, StorageError):  # none yet, or its root is gone
                 folders.extend((self.roots.resolve(stored) / ONCE).iterdir())
         for d in folders:

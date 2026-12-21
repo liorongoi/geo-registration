@@ -131,11 +131,16 @@ def unseal(body: dict[str, Any], vault: Vault, cid: str) -> SavedConnection:
 
 
 def merge_hidden(new: SavedConnection, old: SavedConnection) -> SavedConnection:
-    """``new`` with each secret sent as :data:`HIDDEN` taken from ``old``: the
+    """``new`` with the secrets it hides taken from ``old`` (:func:`merge_secrets`)."""
+    merged = merge_secrets(new.source.connection, old.source.connection)
+    return new.model_copy(update={"source": new.source.model_copy(update={"connection": merged})})
+
+
+def merge_secrets(conn: Connection, before: Connection) -> Connection:
+    """``conn`` with each secret sent as :data:`HIDDEN` taken from ``before``: the
     password, token or client secret when the sign-in kind and identity are unchanged,
-    and an add-on's value when ``old`` has that add-on. Nothing is kept for a service on
+    and an add-on's value when ``before`` has that add-on. Nothing is kept for a service on
     another origin (scheme, host, port): a stored secret is never sent to a new host."""
-    conn, before = new.source.connection, old.source.connection
     if not same_service(conn, before):
         before = before.model_copy(update={"add_ons": {}, "auth": None})
     add_ons = {k: before.add_ons.get(k, v) if v == HIDDEN else v for k, v in conn.add_ons.items()}
@@ -163,8 +168,7 @@ def merge_hidden(new: SavedConnection, old: SavedConnection) -> SavedConnection:
             pass
     if _hidden_in(auth_secrets(auth).values()):
         raise ValueError("the sign-in changed: enter its password, token or secret")
-    merged = conn.model_copy(update={"add_ons": add_ons, "auth": auth})
-    return new.model_copy(update={"source": new.source.model_copy(update={"connection": merged})})
+    return conn.model_copy(update={"add_ons": add_ons, "auth": auth})
 
 
 def _hidden_in(secrets: Iterable[SecretStr]) -> bool:
@@ -197,6 +201,7 @@ def public_view(kept: Kept) -> dict[str, Any]:
     return {
         "id": kept.id,
         **body,
+        "kind": body["source"]["layer"]["kind"],
         "request_url": combined_url(conn),
         "terms_warning": TERMS_WARNING,
         "terms_acknowledged": kept.terms_acknowledged_by is not None,

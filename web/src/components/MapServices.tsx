@@ -2,7 +2,7 @@
 // address, user name, password and any text that goes after it, picks a layer from those it
 // offers, and sees a first tile. Missions then take their orthophoto from it, and the map
 // shows it.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type InputHTMLAttributes } from "react";
 import {
   serviceApi,
   why,
@@ -71,20 +71,25 @@ export function MapServices({ folder, onChanged, onClose }: Props) {
     void reload();
   }, [reload]);
 
-  /** Run one action on service ``id``, then read the list again. */
+  /** Run one action on service ``id``. */
   const act = async (id: string, what: () => Promise<unknown>) => {
     setBusy(id);
     setError("");
     try {
       await what();
-      await reload();
-      onChanged();
     } catch (e) {
       setError(why(e));
     } finally {
       setBusy("");
     }
   };
+  /** One that changes what is saved: the list is read again. */
+  const change = (id: string, what: () => Promise<unknown>) =>
+    act(id, async () => {
+      await what();
+      await reload();
+      onChanged();
+    });
   const test = (s: AdminService) =>
     act(s.id, async () => {
       const result = await serviceApi.test(s.id);
@@ -92,7 +97,7 @@ export function MapServices({ folder, onChanged, onClose }: Props) {
     });
   const remove = (s: AdminService) => {
     if (!window.confirm(t("svc.confirmRemove", { name: s.name }))) return;
-    void act(s.id, () => serviceApi.remove(s.id));
+    void change(s.id, () => serviceApi.remove(s.id));
   };
   const close = () => {
     dialog.current?.close();
@@ -180,7 +185,7 @@ export function MapServices({ folder, onChanged, onClose }: Props) {
                       <button
                         type="button"
                         className="btn small"
-                        onClick={() => void act(s.id, () => serviceApi.acknowledge(s.id))}
+                        onClick={() => void change(s.id, () => serviceApi.acknowledge(s.id))}
                       >
                         {t("svc.terms.confirm")}
                       </button>
@@ -232,12 +237,31 @@ export function MapServices({ folder, onChanged, onClose }: Props) {
           purpose="reference"
           start={folder?.folder ?? undefined}
           onPick={([to]) => {
-            if (to) void act("", () => serviceApi.setFolder(to));
+            if (to) void change("", () => serviceApi.setFolder(to));
           }}
           onClose={() => setBrowsing(false)}
         />
       )}
     </dialog>
+  );
+}
+
+function TextField({
+  id,
+  label,
+  hint,
+  ...input
+}: { id: string; label: string; hint?: string } & InputHTMLAttributes<HTMLInputElement>) {
+  return (
+    <div className="field inline">
+      <label htmlFor={id}>{label}</label>
+      <input id={id} className="text" aria-describedby={hint && `${id}-hint`} {...input} />
+      {hint && (
+        <span id={`${id}-hint`} className="hint">
+          {hint}
+        </span>
+      )}
+    </div>
   );
 }
 
@@ -345,16 +369,13 @@ function Form(props: {
       }}
     >
       <div className="svc-body">
-        <div className="field inline">
-          <label htmlFor="svc-name">{t("svc.name")}</label>
-          <input
-            id="svc-name"
-            className="text"
-            value={form.name}
-            maxLength={100}
-            onChange={(e) => set({ name: e.target.value })}
-          />
-        </div>
+        <TextField
+          id="svc-name"
+          label={t("svc.name")}
+          value={form.name}
+          maxLength={100}
+          onChange={(e) => set({ name: e.target.value })}
+        />
         <Seg
           name="svc-kind"
           label={t("svc.kind")}
@@ -363,63 +384,45 @@ function Form(props: {
           text={(k) => k.toUpperCase()}
           onChange={(kind) => reach({ kind, kindPicked: true, layer: null })}
         />
-        <div className="field inline">
-          <label htmlFor="svc-url">{t("svc.url")}</label>
-          <input
-            id="svc-url"
-            className="text"
-            type="url"
-            value={form.url}
-            placeholder="https://maps.example.com/wmts"
-            aria-describedby="svc-url-hint"
-            onChange={(e) => {
-              const url = e.target.value;
-              // Another provider's terms are another matter.
-              reach(sameServer(url, form.url) ? { url } : { url, terms: false });
-            }}
-            onBlur={() => setForm(splitAddress)}
-          />
-          <span id="svc-url-hint" className="hint">
-            {t("svc.url.hint")}
-          </span>
-        </div>
-        <div className="field inline">
-          <label htmlFor="svc-user">{t("signin.name")}</label>
-          <input
-            id="svc-user"
-            className="text"
-            autoComplete="off"
-            value={form.user}
-            onChange={(e) => reach({ user: e.target.value })}
-          />
-        </div>
-        <div className="field inline">
-          <label htmlFor="svc-password">{t("signin.password")}</label>
-          <input
-            id="svc-password"
-            className="text"
-            type="password"
-            autoComplete="new-password"
-            value={form.password}
-            onChange={(e) => reach({ password: e.target.value })}
-          />
-        </div>
-        <div className="field inline">
-          <label htmlFor="svc-extra">{t("svc.extra")}</label>
-          <input
-            id="svc-extra"
-            className="text"
-            autoComplete="off"
-            spellCheck={false}
-            value={form.extra}
-            placeholder="name=value"
-            aria-describedby="svc-extra-hint"
-            onChange={(e) => reach({ extra: e.target.value })}
-          />
-          <span id="svc-extra-hint" className="hint">
-            {t("svc.extra.hint")}
-          </span>
-        </div>
+        <TextField
+          id="svc-url"
+          label={t("svc.url")}
+          hint={t("svc.url.hint")}
+          type="url"
+          value={form.url}
+          placeholder="https://maps.example.com/wmts"
+          onChange={(e) => {
+            const url = e.target.value;
+            // Another provider's terms are another matter.
+            reach(sameServer(url, form.url) ? { url } : { url, terms: false });
+          }}
+          onBlur={() => setForm(splitAddress)}
+        />
+        <TextField
+          id="svc-user"
+          label={t("signin.name")}
+          autoComplete="off"
+          value={form.user}
+          onChange={(e) => reach({ user: e.target.value })}
+        />
+        <TextField
+          id="svc-password"
+          label={t("signin.password")}
+          type="password"
+          autoComplete="new-password"
+          value={form.password}
+          onChange={(e) => reach({ password: e.target.value })}
+        />
+        <TextField
+          id="svc-extra"
+          label={t("svc.extra")}
+          hint={t("svc.extra.hint")}
+          autoComplete="off"
+          spellCheck={false}
+          value={form.extra}
+          placeholder="name=value"
+          onChange={(e) => reach({ extra: e.target.value })}
+        />
         <div className="field inline">
           <span>{t("svc.layer")}</span>
           <div className="row">

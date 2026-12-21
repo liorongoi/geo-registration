@@ -196,21 +196,17 @@ export function stillOffered(
   l: OfferedLayer,
   o: LayersOffered,
 ): ServiceLayer {
-  const now = pickLayer(kind, l, o);
-  const keep = (value: string | undefined, all: string[] | undefined) =>
-    value !== undefined && all?.includes(value) ? value : undefined;
-  const style = keep(was.style, l.styles);
-  const format = keep(was.format, kind === "wms" ? o.formats : l.formats);
-  const crs = kind === "wms" ? keep(was.crs, l.crs) : undefined;
-  const set = kind === "wmts" ? keep(was.tile_matrix_set, matrixSets(l, o)) : undefined;
-  return {
-    ...was,
-    ...now,
-    ...(style !== undefined && { style }),
-    ...(format !== undefined && { format }),
-    ...(crs !== undefined && { crs }),
-    ...(set !== undefined && { tile_matrix_set: set }),
+  const offers = {
+    style: l.styles,
+    format: kind === "wms" ? o.formats : l.formats,
+    crs: l.crs,
+    tile_matrix_set: matrixSets(l, o),
   };
+  const kept = Object.entries(offers).flatMap(([k, all]) => {
+    const value = was[k as keyof typeof offers];
+    return value !== undefined && all?.includes(value) ? [[k, value]] : [];
+  });
+  return { ...was, ...pickLayer(kind, l, o), ...Object.fromEntries(kept) };
 }
 
 /** Whether two addresses are on one provider's server: what its terms were read for. */

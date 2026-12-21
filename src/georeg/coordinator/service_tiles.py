@@ -12,32 +12,40 @@ A slow service must not hold up the API, so tiles are fetched on threads of thei
 from __future__ import annotations
 
 import asyncio
-import functools
-import io
 import logging
+import math
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Annotated, Final
+from typing import Final
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, Path, Response, status
+from fastapi import FastAPI, HTTPException, Response, status
 from numpy.typing import NDArray
-from PIL import Image
 from rasterio.enums import Resampling
-from rasterio.transform import from_origin
+from rasterio.transform import Affine, from_origin
 from rasterio.warp import reproject, transform_bounds
 
-from georeg.connectors.http import Connection, ConnectorError, ServiceClient
+from georeg.connectors.http import ConnectorError, ServiceClient
 from georeg.connectors.inside import Networks, transport
 from georeg.connectors.ogc import parse_crs
-from georeg.connectors.reference import Area, Plan, Provider, fetch_piece, open_provider
+from georeg.connectors.reference import (
+    Area,
+    Grid,
+    Plan,
+    Provider,
+    ReferenceSource,
+    fetch_piece,
+    on_grid,
+    open_provider,
+)
+from georeg.coordinator.chips import png
 from georeg.coordinator.connections import ConnectionId
 from georeg.coordinator.references import OrthoRefusedError, References
-from georeg.coordinator.review import EMPTY_TILE, MAX_ZOOM, TILE, tile_bounds
+from georeg.coordinator.review import EMPTY_TILE, TILE, TileXY, TileZ, tile_bounds
 
 #: The most of a service's tiles one map tile is made from: a service with no coarse level
 #: shows nothing when zoomed far out, rather than have hundreds fetched.
@@ -82,6 +90,15 @@ def _plan(provider: Provider, z: int, x: int, y: int) -> Plan | None:
     return plan if fits else None
 
 
+def _same_grid(grid: Grid, to: Affine) -> bool:
+    """Whether ``grid`` is the map tile at ``to``, to a hundredth of a pixel."""
+    if (grid.width, grid.height) != (TILE, TILE) or grid.crs.crs != _MERCATOR.crs:
+        return False
+    ends = ((0.0, 0.0), (float(TILE), float(TILE)))
+    at = ~to @ grid.transform
+    return all(math.dist(at @ end, end) <= 0.01 for end in ends)
+
+
 def draw(client: ServiceClient, provider: Provider, z: int, x: int, y: int) -> bytes | None:
     """The Web Mercator tile as PNG, or None where the service has nothing.
     :class:`ConnectorError` when the service fails."""
@@ -95,32 +112,27 @@ def draw(client: ServiceClient, provider: Provider, z: int, x: int, y: int) -> b
             raise ConnectorError("the service is too slow for the map")
         if (rgba := fetch_piece(client, piece)) is None:
             continue
-        c0, r0 = max(piece.col, 0), max(piece.row, 0)
-        c1 = min(piece.col + piece.width, g.width)
-        r1 = min(piece.row + piece.height, g.height)
-        source[:, r0:r1, c0:c1] = rgba[
-            :, r0 - piece.row : r1 - piece.row, c0 - piece.col : c1 - piece.col
-        ]
+        rows, cols, part = on_grid(piece, rgba, g)
+        source[:, rows, cols] = part
     if not source[3].any():
         return None
     w, _, e, n = tile_bounds(z, x, y)
     px = (e - w) / TILE
-    out: NDArray[np.uint8] = np.zeros((4, TILE, TILE), np.uint8)
-    reproject(source, out, src_transform=g.transform, src_crs=g.crs.crs,
-              dst_transform=from_origin(w, n, px, px), dst_crs=_MERCATOR.crs,
-              src_alpha=4, dst_alpha=4, resampling=Resampling.bilinear)  # fmt: skip
-    buf = io.BytesIO()
-    Image.fromarray(np.ascontiguousarray(out.transpose(1, 2, 0)), "RGBA").save(
-        buf, "PNG", compress_level=1)  # fmt: skip
-    return buf.getvalue()
+    to = from_origin(w, n, px, px)
+    if _same_grid(g, to):
+        out = source  # the service's own tile is the map's: nothing to warp
+    else:
+        out = np.zeros((4, TILE, TILE), np.uint8)
+        reproject(source, out, src_transform=g.transform, src_crs=g.crs.crs,
+                  dst_transform=to, dst_crs=_MERCATOR.crs,
+                  src_alpha=4, dst_alpha=4, resampling=Resampling.bilinear)  # fmt: skip
+    return png(out[:3], out[3])
 
 
 @dataclass(slots=True)
 class _Service:
-    """An open service: the connection it was opened from, and its provider or why it
-    did not open."""
+    """An open service: its provider, or why it did not open."""
 
-    connection: Connection
     lock: threading.Lock = field(default_factory=threading.Lock)
     ready: tuple[ServiceClient, Provider] | None = None
     error: str = ""
@@ -145,19 +157,18 @@ class ServiceTiles:
         saved, changed_at = self._refs.usable(cid)  # each time: it may be changed or removed
         key = (cid, changed_at)
         with self._lock:
-            service = self._open.pop(key, None) or _Service(saved.source.connection)
+            service = self._open.pop(key, None) or _Service()
             self._open[key] = service
             while len(self._open) > MAX_OPEN:
                 self._open.popitem(last=False)
         with service.lock:  # one thread opens it, the others wait for that
             if self._clock() >= service.until:
-                self._start(service, saved.source.connection, functools.partial(
-                    open_provider, layer=saved.source.layer))  # fmt: skip
+                self._start(service, saved.source)
             if service.ready is None:
                 raise ConnectorError(service.error)
             client, provider = service.ready
         try:
-            png = draw(client, provider, z, x, y)
+            tile = draw(client, provider, z, x, y)
         except ConnectorError as e:
             with service.lock:
                 service.failed += 1
@@ -166,14 +177,14 @@ class ServiceTiles:
                     service.until = self._clock() + RETRY_S
             raise
         service.failed = 0
-        return png, saved.cache_allowed
+        return tile, saved.cache_allowed
 
-    def _start(self, service: _Service, conn: Connection,
-               provider: Callable[[ServiceClient], Provider]) -> None:  # fmt: skip
+    def _start(self, service: _Service, source: ReferenceSource) -> None:
+        conn = source.connection
         quick = conn.model_copy(update={"timeout_s": min(conn.timeout_s, TIMEOUT_S)})
         client = ServiceClient(quick, retries=0, transport=transport(quick, self._site))
         try:
-            service.ready, service.error = (client, provider(client)), ""
+            service.ready, service.error = (client, open_provider(client, source.layer)), ""
             service.until = self._clock() + OPEN_S
         except ConnectorError as e:
             client.close()
@@ -188,17 +199,14 @@ def mount_service_tiles(app: FastAPI, tiles: ServiceTiles) -> None:
     ]  # threads are made as tiles need them
 
     @app.get("/connections/{cid}/tiles/{z}/{x}/{y}.png")
-    async def service_tile(
-        cid: ConnectionId,
-        z: Annotated[int, Path(ge=0, le=MAX_ZOOM)],
-        x: Annotated[int, Path(ge=0)],
-        y: Annotated[int, Path(ge=0)],
-    ) -> Response:
-        if max(x, y) >= 1 << z:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"no tile {z}/{x}/{y}")
+    async def service_tile(cid: ConnectionId, z: TileZ, x: TileXY, y: TileXY) -> Response:
+        try:
+            tile_bounds(z, x, y)
+        except ValueError as e:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from None
         run = asyncio.get_running_loop().run_in_executor
         try:
-            png, keep = await run(lanes[int(cid, 16) % LANES], tiles.tile, cid, z, x, y)
+            tile, keep = await run(lanes[int(cid, 16) % LANES], tiles.tile, cid, z, x, y)
         except OrthoRefusedError as e:
             raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from None
         except ConnectorError as e:
@@ -210,5 +218,5 @@ def mount_service_tiles(app: FastAPI, tiles: ServiceTiles) -> None:
         # The app's tile URLs name the connection's last change (?v=), so a changed service
         # is not shown from what a browser kept.
         cache = "private, max-age=3600" if keep else "no-store"
-        return Response(png or EMPTY_TILE, media_type="image/png",
+        return Response(tile or EMPTY_TILE, media_type="image/png",
                         headers={"cache-control": cache})  # fmt: skip

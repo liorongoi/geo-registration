@@ -704,6 +704,18 @@ def fetch_with(client: ServiceClient, provider: Provider, area: Area, folder: Pa
     return Reference(out, cached, g, plan.level, len(plan.pieces), missing, client.quota_remaining)
 
 
+def on_grid(
+    piece: Piece, rgba: NDArray[np.uint8], grid: Grid
+) -> tuple[slice, slice, NDArray[np.uint8]]:
+    """The rows and columns of ``grid`` that ``piece`` covers, and its pixels there (none
+    when it lies outside)."""
+    r0, c0 = max(piece.row, 0), max(piece.col, 0)
+    r1 = max(r0, min(piece.row + piece.height, grid.height))
+    c1 = max(c0, min(piece.col + piece.width, grid.width))
+    part = rgba[:, r0 - piece.row : r1 - piece.row, c0 - piece.col : c1 - piece.col]
+    return slice(r0, r1), slice(c0, c1), part
+
+
 def _mosaic(client: ServiceClient, plan: Plan, path: Path, tags: dict[str, str]) -> int:
     """Fetch every piece into an uncompressed tiled RGBA GeoTIFF at ``path`` (a piece is
     written as soon as it arrives), tagged with ``tags`` and the count of pieces the
@@ -742,12 +754,9 @@ def _mosaic(client: ServiceClient, plan: Plan, path: Path, tags: dict[str, str])
             if rgba is None:
                 missing += 1
                 continue
-            c0, r0 = max(piece.col, 0), max(piece.row, 0)
-            c1 = min(piece.col + piece.width, g.width)
-            r1 = min(piece.row + piece.height, g.height)
-            if c1 > c0 and r1 > r0:
-                part = rgba[:, r0 - piece.row : r1 - piece.row, c0 - piece.col : c1 - piece.col]
-                ds.write(part, window=Window(c0, r0, c1 - c0, r1 - r0))
+            rows, cols, part = on_grid(piece, rgba, g)
+            if part.size:
+                ds.write(part, window=Window.from_slices(rows, cols))
         tags = tags | {"missing_pieces": str(missing)}
         ds.update_tags(**{f"GEOREG_{k.upper()}": v for k, v in tags.items()})
     return missing

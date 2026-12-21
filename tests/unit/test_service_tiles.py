@@ -21,12 +21,15 @@ from rasterio.warp import transform
 
 from georeg.audit import MemoryAuditLog
 from georeg.connectors import http as connector_http
+from georeg.connectors.http import Connection, ServiceClient
 from georeg.connectors.library import HIDDEN, MemoryConnectionStore, SavedConnection, seal
+from georeg.connectors.reference import XyzLayer, open_provider
 from georeg.connectors.vault import Vault
 from georeg.coordinator import api, service_tiles
 from georeg.coordinator.auth import LocalAdmin, Sessions, SignIn, User
 from georeg.coordinator.references import References
 from georeg.coordinator.review import EMPTY_TILE, tile_bounds
+from georeg.coordinator.service_tiles import draw
 from georeg.jobs import MemoryOrchestrator
 from georeg.jobs.storage import StorageRoots
 
@@ -204,15 +207,20 @@ def test_the_reference_folder_is_chosen_in_the_app(tmp_path: Path) -> None:
         r = client.put("/reference-folder", json={"folder": bad})
         assert r.status_code == 422, bad
         assert str(tmp_path) not in r.text
+        # The settings route asks the same of it.
+        r = client.put("/settings", json={"settings": {"reference_folder": bad}})
+        assert r.status_code == 422, bad
+    client.put("/settings", json={"settings": {}}).raise_for_status()
+    assert client.get("/reference-folder").json()["folder"] is None
     fixed = _client(tmp_path, reference_cache="out:refs")
     assert fixed.get("/reference-folder").json()["fixed"]
     assert fixed.put("/reference-folder", json={"folder": "out:refs"}).status_code == 409
 
 
 def test_files_in_a_folder_used_before_are_still_removed(tmp_path: Path) -> None:
-    chosen = ["out:new", "out:old", "gone:x"]
+    past = ["out:new", "out:old", "gone:x"]
     refs = References(None, None, StorageRoots({"out": tmp_path}), None,  # type: ignore[arg-type]
-                      chosen=lambda: chosen)  # fmt: skip
+                      chosen=lambda: "out:new", past=lambda: past)  # fmt: skip
     assert refs.folder == "out:new"
     for f in ("new", "old"):
         d = tmp_path / f / "once" / ("a" * 32)
@@ -220,7 +228,7 @@ def test_files_in_a_folder_used_before_are_still_removed(tmp_path: Path) -> None
         (d / "job").write_text("j1")
     assert refs.sweep(lambda j: True) == 2
     fixed = References(None, None, StorageRoots({"out": tmp_path}), "out:line",  # type: ignore[arg-type]
-                       chosen=lambda: chosen)  # fmt: skip
+                       chosen=lambda: "out:new")  # fmt: skip
     assert fixed.folder == "out:line"
 
 
@@ -248,6 +256,22 @@ def test_a_tile_shows_the_service_in_its_place(tmp_path: Path, service: Service,
         assert got[row, col, :2] == pytest.approx(want, abs=1.6)
     asked = [q for q in service.seen if "GetTile" in str(q.url) or "GetMap" in str(q.url)]
     assert all(q.headers["authorization"] == AUTH for q in asked)
+
+
+def test_a_tile_on_the_maps_own_grid_is_shown_as_it_is() -> None:
+    pixels = np.random.default_rng(1).integers(0, 256, (256, 256, 3), np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(pixels).save(buf, "PNG")
+    fake = httpx.MockTransport(
+        lambda _: httpx.Response(200, content=buf.getvalue(), headers={"content-type": "image/png"})
+    )
+    with ServiceClient(
+        Connection.model_validate({"url": "https://maps.test/"}), transport=fake
+    ) as c:
+        z, x, y = _tile_at(34.9, 32.1, 14)
+        tile = draw(c, open_provider(c, XyzLayer(template="{z}/{x}/{y}.png")), z, x, y)
+    assert tile is not None
+    assert np.array_equal(np.asarray(Image.open(io.BytesIO(tile)))[..., :3], pixels)
 
 
 def test_tiles_open_the_service_once_and_stay_few_when_zoomed_out(

@@ -292,23 +292,19 @@ export function MapView(props: Props) {
         name: s.name,
         url: serviceTiles(s),
         attribution: s.name.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`), // read as HTML
+        max_zoom: 22,
       })),
     ],
     [online, props.services],
   );
   const active = basemaps.find((b) => b.id === (chosen ?? basemaps[0]?.id));
+  const { url, attribution, max_zoom: maxZoom } = active ?? {};
   useEffect(() => {
+    // By its values: the list read again must not fetch the same map's tiles again.
     tiles.current.setSource(
-      active
-        ? new XYZ({
-            url: active.url,
-            attributions: active.attribution,
-            maxZoom: active.id.startsWith("service:") ? 22 : 19,
-            crossOrigin: null,
-          })
-        : null,
+      url ? new XYZ({ url, attributions: attribution, maxZoom, crossOrigin: null }) : null,
     );
-  }, [active]);
+  }, [url, attribution, maxZoom]);
 
   // The outlines of what the mission names, fetched when it changes.
   const wanted = [...images, ...(ortho ? [ortho] : [])];

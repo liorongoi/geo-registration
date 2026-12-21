@@ -37,6 +37,7 @@ const offered: LayersOffered = {
 const saved: AdminService = {
   id: CID,
   name: "Site ortho",
+  kind: "wmts",
   source: {
     connection: {
       url: "https://maps.test/wmts",

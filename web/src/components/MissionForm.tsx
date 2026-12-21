@@ -3,7 +3,7 @@
 import { useState, type ReactNode } from "react";
 import { api, ApiError, type MapService, type Polygons } from "../api";
 import { t } from "../i18n";
-import { base, missing, parent, toMission, type Draft } from "../mission";
+import { base, missing, orthoChosen, parent, toMission, type Draft } from "../mission";
 import { Seg } from "./Seg";
 import { FolderBrowser, type Purpose } from "./FolderBrowser";
 
@@ -194,11 +194,7 @@ export function MissionForm(props: Props) {
         <Step
           n={2}
           title={t("step.reference")}
-          done={
-            (d.ortho !== undefined || !!d.orthoService) &&
-            d.dem.length > 0 &&
-            !needs.includes("need.ortho.none")
-          }
+          done={orthoChosen(d) && d.dem.length > 0 && !needs.includes("need.ortho.none")}
         >
           <div className="field inline">
             <span>{t("ortho.label")}</span>
@@ -245,7 +241,7 @@ export function MissionForm(props: Props) {
               />
             )}
             {d.ortho === null && <p className="note">{t("ortho.none.note")}</p>}
-            {d.ortho === undefined && !d.orthoService && services.length > 0 && (
+            {!orthoChosen(d) && services.length > 0 && (
               <select
                 aria-label={t("ortho.service")}
                 value=""
@@ -262,7 +258,7 @@ export function MissionForm(props: Props) {
                 ))}
               </select>
             )}
-            {d.ortho === undefined && !services.length && props.onSetUp && (
+            {!orthoChosen(d) && !services.length && props.onSetUp && (
               <button type="button" className="link" onClick={props.onSetUp}>
                 {t("ortho.service.setUp")}
               </button>

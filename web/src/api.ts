@@ -184,6 +184,7 @@ export interface Basemap {
   name: string;
   url: string;
   attribution: string;
+  max_zoom: number;
 }
 
 export type Footprint = { ring: [number, number][] } | { error: string };
@@ -508,11 +509,8 @@ export interface NewService {
 }
 
 /** A saved connection as an administrator sees it, each secret hidden. */
-export interface AdminService extends NewService {
-  id: string;
+export interface AdminService extends NewService, MapService {
   request_url: string;
-  changed_at: number;
-  terms_acknowledged: boolean;
 }
 
 export type ServiceTest =
@@ -547,16 +545,7 @@ type Saved = AdminService & { test: ServiceTest | null };
 const send = (method: string, body: unknown) => ({ method, body: JSON.stringify(body) });
 
 export const serviceApi = {
-  list: () =>
-    call<(MapService | AdminService)[]>("/connections").then((all) =>
-      all.map((s) => ({
-        id: s.id,
-        name: s.name,
-        kind: "source" in s ? s.source.layer.kind : s.kind,
-        terms_acknowledged: s.terms_acknowledged,
-        changed_at: s.changed_at,
-      })),
-    ),
+  list: () => call<MapService[]>("/connections"),
   all: () => call<AdminService[]>("/connections"), // for administrators
   add: (s: NewService) => call<Saved>("/connections", send("POST", s)),
   change: (id: string, s: NewService) => call<Saved>(`/connections/${id}`, send("PUT", s)),

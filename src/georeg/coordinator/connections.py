@@ -9,10 +9,8 @@ its name, kind and URL without its query.
 from __future__ import annotations
 
 import base64
-import contextlib
-import uuid
 from collections.abc import Callable
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Final, Literal
 
 from fastapi import FastAPI, HTTPException, Path, Request, status
 from pydantic import BaseModel, ConfigDict
@@ -27,6 +25,7 @@ from georeg.connectors.library import (
     SavedConnection,
     has_hidden,
     merge_hidden,
+    merge_secrets,
     new_id,
     public_view,
     same_service,
@@ -35,12 +34,12 @@ from georeg.connectors.library import (
 )
 from georeg.connectors.reference import Layer, WmsLayer, WmtsLayer, describe_service, probe
 from georeg.connectors.vault import Vault, VaultError
-from georeg.coordinator.references import References
+from georeg.coordinator.references import OrthoRefusedError, References
 from georeg.jobs.mission import StoredPath
-from georeg.jobs.storage import StorageError
 from georeg.settings import SettingsStore
 
 ConnectionId = Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")]
+_ENTER_SECRETS: Final = "enter the password, token and add-on values"
 
 
 class LayersIn(BaseModel):
@@ -51,7 +50,7 @@ class LayersIn(BaseModel):
     connection: Connection
     kind: Literal["wms", "wmts"]
     #: The saved connection being changed, whose stored secrets the hidden ones stand for.
-    saved: Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")] | None = None
+    saved: ConnectionId | None = None
 
 
 class FolderIn(BaseModel):
@@ -135,8 +134,7 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
     def connection_add(body: SavedConnection, request: Request) -> dict[str, Any]:
         admin_only(request)
         if has_hidden(body.source.connection):  # a new connection has nothing stored
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
-                                "enter the password, token and add-on values")  # fmt: skip
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, _ENTER_SECRETS)
         cid, by = new_id(), actor(request)
         stored(lambda: store.add(seal(body, vault, cid), by, cid))
         log.record(by, "connection.add", subject={"connection_id": cid}, detail=_describe(body))
@@ -223,13 +221,10 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
         conn = body.connection
         if has_hidden(conn):
             if body.saved is None:
-                raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
-                                    "enter the password, token and add-on values")  # fmt: skip
-            old = opened(kept(body.saved))
-            as_sent = old.model_copy(update={
-                "source": old.source.model_copy(update={"connection": conn})})  # fmt: skip
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, _ENTER_SECRETS)
+            before = opened(kept(body.saved)).source.connection
             try:
-                conn = merge_hidden(as_sent, old).source.connection
+                conn = merge_secrets(conn, before)
             except ValueError as e:
                 raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
         log.record(actor(request), "connection.layers",
@@ -254,23 +249,11 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
                                 "the server's command line sets this folder "
                                 "(--reference-cache)")  # fmt: skip
         try:
-            _check_writable(refs, body.folder)
-        except (StorageError, OSError) as e:
-            why = str(e) if isinstance(e, StorageError) else (
-                f"the coordinator cannot write to {body.folder}")  # fmt: skip
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, why) from e
+            refs.check_folder(body.folder)
+        except OrthoRefusedError as e:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
         now, by = settings.get(), actor(request)
         settings.put(now.model_copy(update={"reference_folder": body.folder}), by)
         log.record(by, "settings.change", detail={
             "reference_folder": {"from": now.reference_folder, "to": body.folder}})  # fmt: skip
         return reference_folder()
-
-
-def _check_writable(refs: References, stored: str) -> None:
-    """OSError or StorageError when the coordinator cannot write a file in ``stored``."""
-    probe_file = refs.roots.resolve(stored) / f".georeg-{uuid.uuid4().hex}"
-    try:
-        probe_file.touch(exist_ok=False)
-    finally:
-        with contextlib.suppress(OSError):
-            probe_file.unlink(missing_ok=True)

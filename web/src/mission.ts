@@ -46,12 +46,15 @@ export const emptyDraft = (owner = ""): Draft => ({
 const W = String.raw`\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}`;
 const OWNER = new RegExp(`^[${W}][${W} .:@+-]{0,199}$`, "u");
 
+/** Whether where the orthophoto comes from is settled: a file, a map service, or none. */
+export const orthoChosen = (d: Draft) => d.ortho !== undefined || d.orthoService !== undefined;
+
 /** What the draft still needs before it can run, as message keys, in the form's order. */
 export function missing(d: Draft): Key[] {
   const out: Key[] = [];
   if (!OWNER.test(d.owner.trim())) out.push("need.owner");
   if (!d.images.length) out.push("need.images");
-  if (d.ortho === undefined && !d.orthoService) out.push("need.ortho");
+  if (!orthoChosen(d)) out.push("need.ortho");
   else if (
     d.ortho === null &&
     d.extent !== "aoi" && // an AOI mission needs one outright (need.aoi.ortho below)
