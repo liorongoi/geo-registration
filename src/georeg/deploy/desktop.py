@@ -276,21 +276,31 @@ def stop_database(layout: Layout, run: Run) -> None:
 
 
 def free_port(preferred: int, avoid: Iterable[int] = ()) -> int:
-    """``preferred`` when nothing on this PC listens there (another user's georeg, the
-    MSI's services), else a free port near it."""
+    """``preferred`` when nothing on this PC uses it (another user's georeg, the MSI's
+    services), else a free port near it, else any: Windows can keep a whole range of ports
+    for Hyper-V, WSL or Docker."""
     skip = set(avoid)
-    for port in range(preferred, preferred + 100):
+    for port in [*range(preferred, preferred + 100), *[0] * 10]:  # 0: one Windows picks
+        found = _bound(port)
         # Windows lets 127.0.0.1 be bound beside a program that listens on every address.
-        if port in skip or _answers(port):
-            continue
-        with socket.socket() as probe, contextlib.suppress(OSError):
-            if sys.platform == "win32":  # pragma: no cover (Windows shares ports otherwise)
-                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            else:
-                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if found is not None and found not in skip and not _answers(found):
+            return found
+    raise DesktopError("no free port on this PC")
+
+
+def _bound(port: int) -> int | None:
+    """The port a program of ours could listen on, asked for ``port``; None if it is not
+    to be had."""
+    with socket.socket() as probe:
+        if sys.platform == "win32":  # pragma: no cover (Windows shares ports otherwise)
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
             probe.bind((PG_HOST, port))
-            return port
-    raise DesktopError(f"no free port from {preferred} to {preferred + 99} on this PC")
+        except OSError:
+            return None
+        return int(probe.getsockname()[1])
 
 
 def _answers(port: int) -> bool:

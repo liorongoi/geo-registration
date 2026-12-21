@@ -253,9 +253,18 @@ def test_a_port_in_use_is_passed_over() -> None:
         taken.bind(("127.0.0.1", 0))
         taken.listen()
         port = taken.getsockname()[1]
-        assert desktop.free_port(port) > port
+        assert desktop.free_port(port) != port
     free = _free()
-    assert desktop.free_port(free, avoid=[free]) > free
+    assert desktop.free_port(free, avoid=[free]) != free
+
+
+def test_a_range_windows_keeps_is_left_for_any_free_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = desktop._bound
+    monkeypatch.setattr(desktop, "_bound", lambda port: None if port else real(port))
+    assert not 8000 <= desktop.free_port(8000) < 8100
+    monkeypatch.setattr(desktop, "_bound", lambda port: None)
+    with pytest.raises(DesktopError, match="no free port"):
+        desktop.free_port(8000)
 
 
 def test_a_program_that_fails_says_what_it_said() -> None:
