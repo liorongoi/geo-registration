@@ -51,6 +51,9 @@ MARGIN_DEG: Final = 0.01
 ONCE: Final = "once"
 #: An uncached file no job claimed (its submission failed) is removed after this long.
 UNCLAIMED_S: Final = 3600.0
+#: With a queue in memory, a job another server of this account may still run is unknown
+#: here: its file is taken for left over only after this long.
+ELSEWHERE_S: Final = 7 * 86400.0
 
 _ONCE_NAME: Final = re.compile(r"[0-9a-f]{32}")
 _log = logging.getLogger(__name__)
@@ -110,7 +113,8 @@ class References:
     """Fetches missions' orthophotos from saved connections into ``folder`` (a stored
     path every worker reads), or refuses when no folder is set up; services only on the
     ``site`` networks, when given (restricted mode). ``chosen`` gives the folder chosen in
-    the app, used when ``folder`` is None, and ``past`` those chosen before it."""
+    the app, used when ``folder`` is None, and ``past`` those chosen before it.
+    ``own_jobs_only``: the queue knows only this process's jobs (it is in memory)."""
 
     def __init__(
         self,
@@ -122,6 +126,7 @@ class References:
         chosen: Callable[[], str | None] = lambda: None,
         past: Callable[[], Iterable[str]] = tuple,
         site: Networks | None = None,
+        own_jobs_only: bool = False,
         fetch: Fetch | None = None,
         wall: Callable[[], float] = time.time,
     ) -> None:
@@ -129,6 +134,7 @@ class References:
         self.fixed, self._chosen, self._past = folder, chosen, past
         self._fetch: Fetch = fetch or functools.partial(fetch_reference, site=site)
         self.wall = wall
+        self._claimed: set[str] | None = set() if own_jobs_only else None
 
     @property
     def folder(self) -> str | None:
@@ -192,6 +198,8 @@ class References:
         """Mark an uncached file as ``job_id``'s, so :meth:`sweep` removes it once that
         job has ended."""
         if fetched.once:
+            if self._claimed is not None:
+                self._claimed.add(job_id)
             path = self.roots.resolve(fetched.stored)
             try:
                 (path.parent / "job").write_text(job_id, encoding="ascii")
@@ -218,8 +226,13 @@ class References:
             except OSError:
                 job = None
             try:
-                stale = (gone(job) if job else
-                         self.wall() - d.stat().st_mtime > UNCLAIMED_S)  # fmt: skip
+                age = self.wall() - d.stat().st_mtime
+                if job is None or not job:
+                    stale = age > UNCLAIMED_S
+                elif self._claimed is not None and job not in self._claimed:
+                    stale = age > ELSEWHERE_S
+                else:
+                    stale = gone(job)
                 if stale:
                     for f in d.iterdir():
                         f.unlink(missing_ok=True)

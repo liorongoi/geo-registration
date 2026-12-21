@@ -692,6 +692,9 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
     nodes: NodeStore = MemoryNodeStore()
     deliveries: DeliveryStore | None = None
     if args.dsn:
+        if args.state is not None:
+            raise ValueError("--state is for a server without --dsn: the database keeps the "
+                             "settings and the map services")  # fmt: skip
         orchestrator = _queue(args)
         settings = _pg_store(args, PostgresSettings, "settings")  # kept with the queue
         library = _pg_store(args, PostgresGcpLibrary, "GCP library")
@@ -725,8 +728,8 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
         except VaultError as exc:
             raise ValueError(str(exc)) from None
         except (OSError, RuntimeError) as exc:  # not writable, or an account with no home
-            if args.state is not None or args.secret_key_file is not None:
-                raise
+            if args.state is not None:
+                raise ValueError(f"--state {args.state}: {exc}") from None
             print(f"warning: the settings and map services are in memory too, and a restart "
                   f"empties them ({exc}): name a folder for them with --state",
                   file=sys.stderr)  # fmt: skip
@@ -994,7 +997,8 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
                          "(default: in memory)")  # fmt: skip
     sp.add_argument("--state", type=Path, metavar="FOLDER",
                     help="without --dsn: where the settings and the saved map services are "
-                         "kept (default: georeg-server in this account's data folder)")  # fmt: skip
+                         "kept (default: georeg-server in this account's data folder). It "
+                         "holds their key too: name one only this account can open")  # fmt: skip
     sp.add_argument("--secret-key-file", type=Path, metavar="PATH",
                     help="the key that encrypts map-service passwords (made, readable by this "
                          "account only, if missing); keep it outside the database and its "

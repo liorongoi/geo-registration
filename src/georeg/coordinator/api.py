@@ -89,6 +89,7 @@ from georeg.gcp_library import (
     MemoryGcpLibrary,
 )
 from georeg.gcp_proposals import image_proposals, proposals_csv
+from georeg.jobs.memory import MemoryOrchestrator
 from georeg.jobs.mission import (
     IMAGE_NAME_PATTERN,
     MAX_DEM_TILES,
@@ -798,7 +799,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         return {f for f in kept if f is not None}
 
     refs = References(links, vault, roots, reference_cache, site=site, past=past_folders,
-                      chosen=lambda: store.get().reference_folder)  # fmt: skip
+                      chosen=lambda: store.get().reference_folder,
+                      own_jobs_only=isinstance(orchestrator, MemoryOrchestrator))  # fmt: skip
 
     def with_heights(mission: Mission, bounds: Callable[[], Bounds]) -> Mission:
         """``mission`` with DEM tiles and their geoid from the height share over its

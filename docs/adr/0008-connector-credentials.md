@@ -34,4 +34,4 @@ backed up and, from Phase 5, replicated. A copy of it must not be enough to read
 - A coordinator without a database keeps the connections and the settings in a small file
   of its own (`--state`; Lior, 22 Dec: map services are remembered). Their secrets are
   sealed the same way, with a key that is by default in the same folder, readable by that
-  account only: a copy of the whole folder can read them, a copy of the file alone cannot.
+  account only (on Windows as the folder's permissions say; the default one is private): a copy of the whole folder can read them, a copy of the file alone cannot.

@@ -31,7 +31,8 @@ def default_folder() -> Path:
 
 
 class LocalFile:
-    """The file at ``path``, made (readable by this account only) when there is none.
+    """The file at ``path``, made when there is none; readable by this account only,
+    but on Windows by whom its folder lets (the default one is the account's own).
     OSError when it cannot be written, ValueError when it is something else."""
 
     def __init__(self, path: Path) -> None:

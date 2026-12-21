@@ -80,6 +80,14 @@ def test_without_a_folder_to_write_the_server_starts_and_says_so(
     assert "a restart empties them" in capsys.readouterr().err
     assert not _client(served[-1]).get("/reference-folder").json()["lasting"]
     assert main(["serve", "--state", str(tmp_path / "file" / "state")]) == 1  # asked for
+    assert main(["serve", "--state", "x", "--dsn", "u@h:1/d"]) == 1
+    assert "without --dsn" in capsys.readouterr().err
+
+    def no_home() -> Path:
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(localfile, "default_folder", no_home)
+    assert main(["serve", "--secret-key-file", str(tmp_path / "k")]) == 0
 
 
 def test_a_file_that_is_something_else_is_left_alone(tmp_path: Path) -> None:

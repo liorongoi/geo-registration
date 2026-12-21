@@ -43,6 +43,8 @@ def load_or_create_key(path: Path) -> bytes:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="ascii") as f:
                 f.write(key.hex() + "\n")
+                f.flush()
+                os.fsync(f.fileno())
             os.link(tmp, path)
         except FileExistsError:
             pass  # another process made it first: read theirs
@@ -53,9 +55,15 @@ def load_or_create_key(path: Path) -> bytes:
     try:
         key = bytes.fromhex(path.read_text(encoding="ascii").strip())
     except (ValueError, UnicodeDecodeError):
-        raise VaultError(f"{path.name} is not a georeg secret key") from None
+        raise VaultError(
+            f"{path} is not a georeg secret key: restore it from a backup, or move it "
+            "away and enter the map services' passwords again"
+        ) from None
     if len(key) != _KEY_BYTES:
-        raise VaultError(f"{path.name} is not a georeg secret key")
+        raise VaultError(
+            f"{path} is not a georeg secret key: restore it from a backup, or move it "
+            "away and enter the map services' passwords again"
+        )
     return key
 
 
