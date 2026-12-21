@@ -8,7 +8,7 @@ import json
 import socket
 import sys
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import pytest
@@ -21,7 +21,7 @@ from georeg.jobs.postgres import read_password
 
 #: A coordinator that answers /health and /jobs as georeg's does.
 STAND_IN = """
-import http.server, json, sys
+import http.server, json, socketserver, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = {"/health": {"status": "ok"}, "/jobs": [
@@ -29,7 +29,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(body).encode())
     def log_message(self, *a): pass
 print("up", flush=True)
-http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+# Not HTTPServer: it looks its own name up, which takes a Mac without DNS half a minute.
+socketserver.TCPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 """
 
 
@@ -68,10 +69,11 @@ class Postgres:
 
 
 @pytest.fixture
-def site(layout: Layout, monkeypatch: pytest.MonkeyPatch) -> Site:
+def site(layout: Layout, monkeypatch: pytest.MonkeyPatch) -> Iterator[Site]:
     site = Site(layout, port=_free(), pg_port=_free(), run=Postgres(layout))
     monkeypatch.setattr(Site, "argv", lambda self: [sys.executable, "-c", STAND_IN, str(self.port)])
-    return site
+    yield site
+    site.stop()  # a failed test leaves no program behind
 
 
 def _free() -> int:
