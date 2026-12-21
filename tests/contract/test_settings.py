@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from pathlib import Path
 
 import pg8000.exceptions
 import pg8000.native
 import pytest
 
-from georeg.settings import MemorySettings, PostgresSettings, Settings, SettingsStore
+from georeg.localfile import LocalFile
+from georeg.settings import LocalSettings, MemorySettings, PostgresSettings, Settings, SettingsStore
 
 Connect = Callable[[], pg8000.native.Connection]
 
@@ -22,10 +24,13 @@ class Wall:
         return self.now
 
 
-@pytest.fixture(params=["memory", "postgres"])
-def store(request: pytest.FixtureRequest) -> Iterator[SettingsStore]:
+@pytest.fixture(params=["memory", "file", "postgres"])
+def store(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[SettingsStore]:
     if request.param == "memory":
         yield MemorySettings(Wall())
+        return
+    if request.param == "file":
+        yield LocalSettings(LocalFile(tmp_path / "s.sqlite3"), Wall())
         return
     connect, schema = request.getfixturevalue("pg_schema")
     s = PostgresSettings(connect, schema, Wall())

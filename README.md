@@ -37,7 +37,8 @@ npm test && npm run lint && npm run typecheck && npm run format:check
 It loads nothing from the internet but the map's online basemap tiles (for now);
 `georeg serve --no-basemap` turns those off for an air-gapped site. An administrator adds the
 site's own WMS or WMTS under **Map services**: the map can show it, and missions can take their
-orthophoto from it.
+orthophoto from it. The server remembers them, with their passwords encrypted; without a
+database it keeps them in this account's data folder (`georeg serve --state` names another).
 
 ## Performance benchmark and speed gate
 

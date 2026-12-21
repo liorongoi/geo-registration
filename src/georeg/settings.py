@@ -13,11 +13,12 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Literal, Protocol
+from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from georeg.jobs.storage import normalize
+from georeg.localfile import LocalFile
 
 if TYPE_CHECKING:
     import pg8000.native
@@ -33,6 +34,10 @@ NoData = Annotated[float, Field(allow_inf_nan=False)]
 OrthoFormat = Literal["COG", "GeoTIFF", "GeoTIFF-striped"]
 #: Who changed the settings, shown in their history (a user's name, after sign-in).
 ChangedBy = Annotated[str, Field(pattern=r"^[\w][\w .:@+-]{0,199}$")]
+
+
+#: The changes a coordinator without a database keeps.
+MAX_LOCAL_CHANGES: Final = 1000
 
 
 class _Section(BaseModel):
@@ -82,8 +87,8 @@ class MemorySettings:
         self._wall = wall
 
     def get(self) -> Settings:
-        with self._lock:
-            return self._changes[-1].settings if self._changes else Settings()
+        latest = self.history(1)
+        return latest[0].settings if latest else Settings()
 
     def put(self, settings: Settings, by: str) -> None:
         with self._lock:
@@ -92,6 +97,24 @@ class MemorySettings:
     def history(self, limit: int = 100) -> list[Change]:
         with self._lock:
             return self._changes[::-1][:limit]
+
+
+class LocalSettings(MemorySettings):
+    """Settings for a coordinator without a database, in its own file."""
+
+    def __init__(self, file: LocalFile, wall: Callable[[], float] = time.time) -> None:
+        super().__init__(wall)
+        self._file = file
+
+    def put(self, settings: Settings, by: str) -> None:
+        with self._file.rows("settings", write=True) as rows:
+            rows.append({"at": self._wall(), "by": by, "settings": settings.model_dump()})
+            del rows[:-MAX_LOCAL_CHANGES]
+
+    def history(self, limit: int = 100) -> list[Change]:
+        with self._file.rows("settings") as rows:
+            return [Change(r["at"], r["by"], Settings.model_validate(r["settings"]))
+                    for r in rows[::-1][:limit]]  # fmt: skip
 
 
 class PostgresSettings:

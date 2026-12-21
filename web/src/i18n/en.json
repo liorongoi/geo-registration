@@ -272,7 +272,7 @@
   "svc.title.add": "Add a map service",
   "svc.title.change": "Change {name}",
   "svc.none": "No map services yet. Add your WMS or WMTS: missions can then take their orthophoto from it, and the map can show it.",
-  "svc.notLasting": "This server runs without a database, or without a key file: map services are forgotten when it restarts.",
+  "svc.notLasting": "This server has nowhere to keep map services: they are forgotten when it restarts. Its start-up messages say what to set.",
   "svc.add": "Add a service",
   "svc.remove": "Remove",
   "svc.confirmRemove": "Remove the map service {name} for everyone?",

@@ -31,3 +31,7 @@ backed up and, from Phase 5, replicated. A copy of it must not be enough to read
 - The key must be backed up apart from the database.
 - Without `--secret-key-file`, a coordinator on PostgreSQL keeps connections in memory and
   warns at start-up. Existing installs keep working until the key file is given.
+- A coordinator without a database keeps the connections and the settings in a small file
+  of its own (`--state`; Lior, 22 Dec: map services are remembered). Their secrets are
+  sealed the same way, with a key that is by default in the same folder, readable by that
+  account only: a copy of the whole folder can read them, a copy of the file alone cannot.

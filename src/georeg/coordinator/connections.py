@@ -21,7 +21,6 @@ from georeg.connectors.inside import Networks, transport
 from georeg.connectors.library import (
     ConnectionStore,
     Kept,
-    MemoryConnectionStore,
     SavedConnection,
     has_hidden,
     merge_hidden,
@@ -239,7 +238,7 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
         """The folder, whether the server's command line sets it (then it is not changed
         here), and whether saved connections outlast a restart."""
         return {"folder": refs.folder, "fixed": refs.fixed is not None,
-                "lasting": not isinstance(store, MemoryConnectionStore)}  # fmt: skip
+                "lasting": store.lasting}  # fmt: skip
 
     @app.put("/reference-folder")
     def reference_folder_change(body: FolderIn, request: Request) -> dict[str, Any]:

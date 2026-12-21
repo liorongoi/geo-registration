@@ -9,19 +9,20 @@ on a change keeps the stored value, so an administrator can edit a connection wi
 typing its password again. The view also shows the combined request URL with the
 secrets hidden (``https://user:**********@host/path?key=**********``).
 
-The store sits beside the queue: in PostgreSQL, or in memory for a coordinator without a
-database, like the AOI library (:mod:`georeg.aoi_library`).
+The store sits beside the queue, in PostgreSQL; a coordinator without a database keeps the
+connections in a file of its own (:mod:`georeg.localfile`).
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import json
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Final, Protocol
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
@@ -42,6 +43,7 @@ from georeg.connectors.http import (
 )
 from georeg.connectors.reference import ReferenceSource
 from georeg.connectors.vault import Vault
+from georeg.localfile import LocalFile
 
 if TYPE_CHECKING:
     import pg8000.native
@@ -230,6 +232,11 @@ def combined_url(conn: dict[str, Any]) -> str:
 
 
 class ConnectionStore(Protocol):
+    @property
+    def lasting(self) -> bool:
+        """Whether the connections outlast a restart."""
+        ...
+
     def add(self, body: dict[str, Any], by: str, cid: str) -> None:
         """Keep a new connection under ``cid`` (from :func:`new_id`, already sealed)."""
         ...
@@ -272,54 +279,82 @@ def _check_name(kept: list[Kept], name: str, cid: str) -> None:
 class MemoryConnectionStore:
     """The store in memory: a restart empties it."""
 
+    lasting = False
+
     def __init__(self, wall: Callable[[], float] = time.time) -> None:
         self._lock = threading.Lock()
         self._kept: dict[str, Kept] = {}
         self._wall = wall
 
-    def add(self, body: dict[str, Any], by: str, cid: str) -> None:
+    @contextlib.contextmanager
+    def _open(self, *, write: bool = False) -> Iterator[dict[str, Kept]]:
+        """The connections by ID, for one caller at a time; changed only with ``write``."""
+        del write
         with self._lock:
-            if len(self._kept) >= MAX_CONNECTIONS:
+            yield self._kept
+
+    def add(self, body: dict[str, Any], by: str, cid: str) -> None:
+        with self._open(write=True) as kept:
+            if len(kept) >= MAX_CONNECTIONS:
                 raise _full()
-            _check_name(list(self._kept.values()), body["name"], cid)
+            _check_name(list(kept.values()), body["name"], cid)
             at = self._wall()
-            self._kept[cid] = Kept(cid, copy.deepcopy(body), at, by, at, by, None, None)
+            kept[cid] = Kept(cid, copy.deepcopy(body), at, by, at, by, None, None)
 
     def all(self) -> list[Kept]:
-        with self._lock:
-            return sorted(self._kept.values(), key=lambda k: k.created_at, reverse=True)
+        with self._open() as kept:
+            return sorted(kept.values(), key=lambda k: k.created_at, reverse=True)
 
     def get(self, cid: str) -> Kept | None:
-        with self._lock:
-            return self._kept.get(cid)
+        with self._open() as kept:
+            return kept.get(cid)
 
     def change(self, cid: str, body: dict[str, Any], by: str, *, reset_terms: bool) -> bool:
-        with self._lock:
-            if (k := self._kept.get(cid)) is None:
+        with self._open(write=True) as kept:
+            if (k := kept.get(cid)) is None:
                 return False
-            _check_name(list(self._kept.values()), body["name"], cid)
+            _check_name(list(kept.values()), body["name"], cid)
             k = dataclasses.replace(k, body=copy.deepcopy(body), changed_at=self._wall(),
                                     changed_by=by)  # fmt: skip
             if reset_terms:
                 k = dataclasses.replace(k, terms_acknowledged_by=None, terms_acknowledged_at=None)
-            self._kept[cid] = k
+            kept[cid] = k
             return True
 
     def acknowledge(self, cid: str, by: str) -> bool:
-        with self._lock:
-            if (k := self._kept.get(cid)) is None:
+        with self._open(write=True) as kept:
+            if (k := kept.get(cid)) is None:
                 return False
-            self._kept[cid] = dataclasses.replace(k, terms_acknowledged_by=by,
+            kept[cid] = dataclasses.replace(k, terms_acknowledged_by=by,
                                                   terms_acknowledged_at=self._wall())  # fmt: skip
             return True
 
     def remove(self, cid: str) -> bool:
-        with self._lock:
-            return self._kept.pop(cid, None) is not None
+        with self._open(write=True) as kept:
+            return kept.pop(cid, None) is not None
+
+
+class LocalConnectionStore(MemoryConnectionStore):
+    """The store of a coordinator without a database, in its own file."""
+
+    lasting = True
+
+    def __init__(self, file: LocalFile, wall: Callable[[], float] = time.time) -> None:
+        super().__init__(wall)
+        self._file = file
+
+    @contextlib.contextmanager
+    def _open(self, *, write: bool = False) -> Iterator[dict[str, Kept]]:
+        with self._file.rows("connections", write=write) as rows:
+            kept = {r["id"]: Kept(**r) for r in rows}
+            yield kept
+            rows[:] = [dataclasses.asdict(k) for k in kept.values()]
 
 
 class PostgresConnectionStore:
     """The store in the queue's database, ``<schema>.connections``."""
+
+    lasting = True
 
     def __init__(
         self,
