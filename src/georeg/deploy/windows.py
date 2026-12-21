@@ -299,7 +299,7 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
     _restrict(layout.password_file.parent, account, run, write=False)
     if options.role == "coordinator":
         if not layout.password_file.exists():
-            _new_password(layout.password_file)
+            new_password(layout.password_file)
         layout.pgdata.mkdir(exist_ok=True)
         _restrict(layout.pgdata, account, run, write=True)
         if not (layout.pgdata / "PG_VERSION").exists():
@@ -536,7 +536,7 @@ def service_xml(layout: Layout, service: str, argv: Sequence[str], depends: str 
     )
 
 
-def _new_password(path: Path) -> None:
+def new_password(path: Path) -> None:
     """A new random database password in ``path`` (created, never overwritten)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

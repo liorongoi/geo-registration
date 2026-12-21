@@ -8,8 +8,8 @@
 
 [dataset]
 name = "windows-bundle"
-version = "1.0.0"
-description = "The Windows service wrapper and the PostgreSQL server the MSI installs."
+version = "1.1.0"
+description = "The Windows service wrapper and the PostgreSQL server the installers carry, and the tool that builds the per-user one."
 frozen = true
 
 [[item]]
@@ -29,3 +29,12 @@ licence = "PostgreSQL Licence; bundled libraries under their own licences (see t
 source = "EDB's PostgreSQL 16.16 binaries for Windows, linked from postgresql.org/download/windows"
 sha256 = "5c0d06f3d26a929ecb36dd931409f1e51a4181355794a259b90aae8bffc57a9f"
 size = 378078504
+
+[[item]]
+id = "nsis"
+role = "program"
+url = "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip"
+licence = "zlib/libpng; its LZMA module CPL 1.0 with an exception for installers"
+source = "NSIS 3.13 official release, nsis.sourceforge.io (builds the per-user installer)"
+sha256 = "ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8"
+size = 2363925

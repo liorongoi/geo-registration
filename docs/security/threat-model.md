@@ -57,5 +57,8 @@ cluster, and the site's own network, AD and share permissions.
   coordinator is plain HTTP on the site network, limited to the named proxies.
 - Network Service (the Windows default account) can write the data folders, as can other
   services running as Network Service. Sites that need separation give `SERVICEACCOUNT`.
+- The per-user Windows install (ADR 0020) has no sign-in: any user signed in to the same PC
+  can reach its page on localhost and act as its owner. It is for one person's own PC. Its
+  programs are in the user's profile, so what runs as that user can change them.
 - The storage roots' own share permissions are the site's: georeg reads and writes what
   its service account can.
