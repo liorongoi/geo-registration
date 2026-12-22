@@ -154,6 +154,7 @@ interface Props {
   onSpot: ((lon: number, lat: number) => void) | undefined; // a click, for the point editor
   found?: FoundImage[]; // images an image search found: their footprints
   foundOn?: string | undefined; // the one pointed at in the list
+  online: Basemap[]; // the online basemaps the server offers
   services: MapService[]; // the site's map services, offered as basemaps
   onView?: (box: Box) => void; // what the map shows, after each move
 }
@@ -177,7 +178,7 @@ function footprintOf(f: FoundImage): MultiPolygon | null {
 }
 
 export function MapView(props: Props) {
-  const { images, ortho, aois, aoiId, sketch, drawing, showAll, marks } = props;
+  const { images, ortho, online, aois, aoiId, sketch, drawing, showAll, marks } = props;
   const pins = useRef(new VectorSource());
   const founds = useRef(new VectorSource());
   // The latest callbacks, for the map's own listeners, which are made once.
@@ -192,7 +193,6 @@ export function MapView(props: Props) {
   const map = useRef<OlMap | null>(null);
   const tiles = useRef(new TileLayer({ zIndex: 0 }));
   const outlines = useRef(new VectorSource());
-  const [online, setOnline] = useState<Basemap[]>([]);
   const [chosen, setChosen] = useState(() => localStorage.getItem(BASEMAP_KEY));
   const [dms, setDms] = useState(savedDms);
   const [cursor, setCursor] = useState<[number, number] | null>(null);
@@ -277,23 +277,19 @@ export function MapView(props: Props) {
     return () => m.setTarget(undefined);
   }, []);
 
-  useEffect(() => {
-    mapApi.config().then(
-      (c) => setOnline(c.basemaps),
-      () => setOnline([]),
-    );
-  }, []);
-
   const basemaps = useMemo(
     () => [
       ...online,
-      ...props.services.map((s) => ({
-        id: `service:${s.id}`,
-        name: s.name,
-        url: serviceTiles(s),
-        attribution: s.name.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`), // read as HTML
-        max_zoom: 22,
-      })),
+      // The satellite basemap let as an orthophoto is among the online ones already.
+      ...props.services
+        .filter((s) => !s.basemap)
+        .map((s) => ({
+          id: `service:${s.id}`,
+          name: s.name,
+          url: serviceTiles(s),
+          attribution: s.name.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`), // read as HTML
+          max_zoom: 22,
+        })),
     ],
     [online, props.services],
   );

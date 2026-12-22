@@ -6,6 +6,7 @@ import { t } from "../i18n";
 import { base, missing, orthoChosen, parent, toMission, type Draft } from "../mission";
 import { Seg } from "./Seg";
 import { FolderBrowser, type Purpose } from "./FolderBrowser";
+import { SatelliteWarning } from "./SatelliteWarning";
 
 const CRS = [
   ["EPSG:4326", "WGS 84 (EPSG:4326)"],
@@ -18,8 +19,11 @@ interface Props {
   area: ReactNode; // the Area step's body (AreaStep), which shares the map with the app
   points: ReactNode; // the Control points step's body, which opens the point editor
   services: MapService[]; // map services an orthophoto may come from
-  noFolder: boolean; // no folder is set up for what they give
+  onlineHeights: boolean; // the server fetches heights when no DEM tiles are named
+  noFolder: boolean; // no folder is set up for what is fetched
   onSetUp: (() => void) | undefined; // opens the map services, for an administrator
+  satellite: boolean; // the satellite basemap can be let as an orthophoto, once warned
+  onServices: () => void; // the map services changed
   draft: Draft;
   aoi: { name: string; polygons: Polygons } | undefined; // the picked AOI
   setDraft: (update: (d: Draft) => Draft) => void;
@@ -73,6 +77,8 @@ function Chosen(props: {
   );
 }
 
+/** The picker's value for the satellite basemap before it is a saved service. */
+const SATELLITE = "satellite";
 const FOLDER_KEY = "georeg.folder";
 
 /** The folder last picked from for ``p``, or else for anything: where the browser opens
@@ -94,11 +100,16 @@ export function MissionForm(props: Props) {
   const [state, setState] = useState<
     { s: "idle" } | { s: "sending" } | { s: "sent" } | { s: "refused"; why: string[] }
   >({ s: "idle" });
-  const needs = missing(d);
+  const [warning, setWarning] = useState(false); // the satellite map's, before its use
+  const online = props.onlineHeights && !d.dem.length;
+  const needs = missing(d, props.onlineHeights);
   const set = (patch: Partial<Draft>) => {
     setDraft((x) => ({ ...x, ...patch }));
     if (state.s !== "sending") setState({ s: "idle" });
   };
+
+  const takeFrom = (s: MapService) =>
+    set({ orthoService: { id: s.id, name: s.name, basemap: s.basemap } });
 
   const picked = (paths: string[]) => {
     const first = paths[0];
@@ -194,7 +205,7 @@ export function MissionForm(props: Props) {
         <Step
           n={2}
           title={t("step.reference")}
-          done={orthoChosen(d) && d.dem.length > 0 && !needs.includes("need.ortho.none")}
+          done={orthoChosen(d) && !needs.includes("need.dem") && !needs.includes("need.ortho.none")}
         >
           <div className="field inline">
             <span>{t("ortho.label")}</span>
@@ -241,13 +252,14 @@ export function MissionForm(props: Props) {
               />
             )}
             {d.ortho === null && <p className="note">{t("ortho.none.note")}</p>}
-            {!orthoChosen(d) && services.length > 0 && (
+            {!orthoChosen(d) && !warning && (services.length > 0 || props.satellite) && (
               <select
                 aria-label={t("ortho.service")}
                 value=""
                 onChange={(e) => {
+                  if (e.target.value === SATELLITE) setWarning(true);
                   const s = services.find((x) => x.id === e.target.value);
-                  if (s) set({ orthoService: { id: s.id, name: s.name } });
+                  if (s) takeFrom(s);
                 }}
               >
                 <option value="">{t("ortho.service.pick")}</option>
@@ -256,16 +268,34 @@ export function MissionForm(props: Props) {
                     {s.name}
                   </option>
                 ))}
+                {props.satellite && <option value={SATELLITE}>{t("sat.option")}</option>}
               </select>
             )}
-            {!orthoChosen(d) && !services.length && props.onSetUp && (
+            {!orthoChosen(d) && warning && (
+              <SatelliteWarning
+                onAccepted={(s) => {
+                  setWarning(false);
+                  takeFrom(s);
+                  props.onServices();
+                }}
+                onCancel={() => setWarning(false)}
+              />
+            )}
+            {d.orthoService?.basemap && <p className="note">{t("sat.note")}</p>}
+            {!orthoChosen(d) && !warning && !services.length && props.onSetUp && (
               <button type="button" className="link" onClick={props.onSetUp}>
                 {t("ortho.service.setUp")}
               </button>
             )}
-            {d.orthoService && props.noFolder && (
-              <p className="note">{t("ortho.service.folder")}</p>
-            )}
+            {d.orthoService &&
+              props.noFolder &&
+              (props.onSetUp ? (
+                <button type="button" className="link" onClick={props.onSetUp}>
+                  {t("ortho.service.folder.choose")}
+                </button>
+              ) : (
+                <p className="note">{t("ortho.service.folder")}</p>
+              ))}
           </div>
           <div className="field inline">
             <span>{t("dem.label")}</span>
@@ -274,6 +304,10 @@ export function MissionForm(props: Props) {
                 <span className="path" title={d.dem.join("\n")}>
                   {t("dem.count", { n: d.dem.length })}{" "}
                   <small>{parent(d.dem[0] ?? "").replace(/:$/, "")}</small>
+                </span>
+              ) : online ? (
+                <span className="path" title={t("heights.glo30")}>
+                  {t("dem.online")} <small>{t("dem.online.where")}</small>
                 </span>
               ) : (
                 <span className="unset">{t("not.set")}</span>
@@ -287,27 +321,44 @@ export function MissionForm(props: Props) {
                 {t("dem.pick")}
               </button>
             </div>
+            {online && <p className="hint">{t("dem.online.geoid")}</p>}
+            {online &&
+              props.noFolder &&
+              (props.onSetUp ? (
+                <button type="button" className="link" onClick={props.onSetUp}>
+                  {t("dem.online.folder.choose")}
+                </button>
+              ) : (
+                <p className="note">{t("dem.online.folder")}</p>
+              ))}
+            {!online && !d.dem.length && props.onSetUp && (
+              <button type="button" className="link" onClick={props.onSetUp}>
+                {t("dem.online.setUp")}
+              </button>
+            )}
           </div>
-          <div className="field inline">
-            <span>{t("geoid.label")}</span>
-            <Chosen
-              value={d.geoid}
-              unset={t("geoid.optional")}
-              label={t("choose")}
-              onChange={() => setBrowsing("geoid")}
-              extra={
-                d.geoid && (
-                  <button
-                    type="button"
-                    className="btn quiet small"
-                    onClick={() => set({ geoid: undefined })}
-                  >
-                    {t("images.clear")}
-                  </button>
-                )
-              }
-            />
-          </div>
+          {!online && (
+            <div className="field inline">
+              <span>{t("geoid.label")}</span>
+              <Chosen
+                value={d.geoid}
+                unset={t("geoid.optional")}
+                label={t("choose")}
+                onChange={() => setBrowsing("geoid")}
+                extra={
+                  d.geoid && (
+                    <button
+                      type="button"
+                      className="btn quiet small"
+                      onClick={() => set({ geoid: undefined })}
+                    >
+                      {t("images.clear")}
+                    </button>
+                  )
+                }
+              />
+            </div>
+          )}
         </Step>
 
         <Step n={3} title={t("step.points")} done={!!d.gcps}>
@@ -411,7 +462,9 @@ export function MissionForm(props: Props) {
             ? t("submit")
             : d.orthoService
               ? t("submitting.service", { name: d.orthoService.name })
-              : t("submitting")}
+              : online
+                ? t("submitting.heights")
+                : t("submitting")}
         </button>
         <div aria-live="polite">
           {state.s === "sent" && <p className="msg ok">{t("submitted")}</p>}

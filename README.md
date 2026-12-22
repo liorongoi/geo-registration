@@ -36,11 +36,14 @@ npm run dev        # or: a live-reloading copy on :5173, using the coordinator o
 npm test && npm run lint && npm run typecheck && npm run format:check
 ```
 
-It loads nothing from the internet but the map's online basemap tiles (for now);
+The browser loads nothing from the internet but the map's online basemap tiles (for now);
 `georeg serve --no-basemap` turns those off for an air-gapped site. An administrator adds the
 site's own WMS or WMTS under **Map services**: the map can show it, and missions can take their
-orthophoto from it. The server remembers them, with their passwords encrypted; without a
-database it keeps them in this account's data folder (`georeg serve --state` names another).
+orthophoto from it. There an administrator can also turn on online heights: a mission that
+names no DEM tiles then gets the Copernicus GLO-30 tiles under its images and the EGM2008
+geoid, downloaded by the server (from AWS and cdn.proj.org) and kept. The server remembers
+the services, with their passwords encrypted; without a database it keeps them in this
+account's data folder (`georeg serve --state` names another).
 
 ## Performance benchmark and speed gate
 

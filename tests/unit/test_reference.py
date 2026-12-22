@@ -20,6 +20,7 @@ from pydantic import SecretStr, ValidationError
 
 from georeg import cli
 from georeg.connectors import http as http_mod
+from georeg.connectors import reference
 from georeg.connectors.http import (
     BasicAuth,
     ClientCredentialsAuth,
@@ -46,6 +47,7 @@ from georeg.connectors.reference import (
     WmtsLayer,
     XyzLayer,
     fetch_reference,
+    open_provider,
     pick_matrix,
     web_mercator_tms,
 )
@@ -835,3 +837,45 @@ def test_cli_refuses_a_password_in_the_source_file(
                              "layer": {"kind": "xyz", "template": "{z}/{x}/{y}"}}))  # fmt: skip
     assert cli.main(["reference", "layers", str(f)]) == 1
     assert "keep credentials out" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("lacking", "zoom"),
+    [(set(), 18), ({18}, 17), ({18, 17}, 16), ({18, 17, 16}, None)],
+)
+def test_a_coarser_level_is_fetched_where_the_finest_lacks_the_area(
+    tmp_path: Path, lacking: set[int], zoom: int | None
+) -> None:
+    seen: list[httpx.Request] = []
+    draw = _xyz_handler(seen)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        r = draw(req)
+        return httpx.Response(404) if int(req.url.path.split("/")[-3]) in lacking else r
+
+    layer = XyzLayer(template="{z}/{x}/{y}.png", max_zoom=18, coarser=2)
+    src = ReferenceSource(connection=Connection(url="https://tiles.test/"), layer=layer)
+    if zoom is None:
+        with pytest.raises(ConnectorError, match="no picture of the area"):
+            fetch_reference(src, AREA, tmp_path, transport=_client(handler))
+        assert not list(tmp_path.iterdir())  # nothing kept: asked again next time
+        return
+    ref = fetch_reference(src, AREA, tmp_path, transport=_client(handler))
+    assert ref.level.startswith(f"{zoom} ")
+    assert ref.missing == 0
+
+
+def test_a_coarser_level_is_fetched_where_the_finest_is_too_large(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    layer = XyzLayer(template="{z}/{x}/{y}.png", max_zoom=18)
+    conn = Connection(url="https://tiles.test/")
+    with ServiceClient(conn) as client:
+        g = open_provider(client, layer).plan(AREA).grid
+    monkeypatch.setattr(reference, "MAX_PIXELS", g.width * g.height - 1)
+    src = ReferenceSource(connection=conn, layer=layer)
+    with pytest.raises(ConnectorError, match="use a smaller area"):
+        fetch_reference(src, AREA, tmp_path, transport=_client(_xyz_handler([])))
+    src = ReferenceSource(connection=conn, layer=layer.model_copy(update={"coarser": 1}))
+    ref = fetch_reference(src, AREA, tmp_path, transport=_client(_xyz_handler([])))
+    assert ref.level.startswith("17 ")

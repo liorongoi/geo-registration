@@ -213,6 +213,7 @@ export interface Basemap {
   url: string;
   attribution: string;
   max_zoom: number;
+  reference?: boolean; // missions may use it as the orthophoto, once warned
 }
 
 export type Footprint = { ring: [number, number][] } | { error: string };
@@ -509,6 +510,7 @@ export interface MapService {
   kind: string;
   terms_acknowledged: boolean;
   changed_at: number;
+  basemap?: boolean; // it is the map's own satellite basemap
 }
 
 export interface ServiceConnection {
@@ -569,8 +571,22 @@ export interface ReferenceFolder {
   lasting: boolean; // saved services outlast a restart
 }
 
-type Saved = AdminService & { test: ServiceTest | null };
 const send = (method: string, body: unknown) => ({ method, body: JSON.stringify(body) });
+
+/** Where missions that name no DEM tiles get their heights (georeg.coordinator.height_source). */
+export interface HeightSource {
+  source: "glo30" | null;
+  offered: boolean; // false in restricted mode: no outbound connections
+}
+
+export const heightApi = {
+  source: () => call<HeightSource>("/height-source"),
+  /** ``problem``: why the source does not answer now; the choice is saved all the same. */
+  setSource: (source: HeightSource["source"]) =>
+    call<HeightSource & { problem: string | null }>("/height-source", send("PUT", { source })),
+};
+
+type Saved = AdminService & { test: ServiceTest | null };
 
 export const serviceApi = {
   list: () => call<MapService[]>("/connections"),
@@ -583,6 +599,8 @@ export const serviceApi = {
     call<AdminService>(`/connections/${id}/acknowledge-terms`, { method: "POST" }),
   layers: (connection: ServiceConnection, kind: string, saved?: string) =>
     call<LayersOffered>("/connection-layers", send("POST", { connection, kind, saved })),
+  /** Lets missions use the satellite basemap: its warning was accepted. */
+  useBasemap: () => call<MapService>("/basemap-reference", { method: "POST" }),
   folder: () => call<ReferenceFolder>("/reference-folder"),
   setFolder: (folder: string) =>
     call<ReferenceFolder>("/reference-folder", send("PUT", { folder })),
