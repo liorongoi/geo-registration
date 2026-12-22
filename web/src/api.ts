@@ -182,15 +182,16 @@ export const authApi = {
 
 export const api = {
   storage: () => call<Storage>("/storage"),
-  /** Opens this PC's own file window; answers when the user has picked, [] if cancelled. */
+  /** Opens this PC's own file window; answers when the user has picked, nothing if
+   *  they cancelled. ``previews``: picked images that are too small to use. */
   pick: (what: PickWhat, start?: string) =>
-    call<{ paths: string[] }>("/storage/pick", {
+    call<{ paths: string[]; previews: string[] }>("/storage/pick", {
       method: "POST",
       body: JSON.stringify({ what, start: start ?? null }),
-    }).then((r) => r.paths),
-  images: (root: string, path = "") =>
+    }),
+  images: (root: string, path = "", deep = true) =>
     call<{ images: FolderImage[]; cut: boolean }>(
-      `/storage/${encodeURIComponent(root)}/images?path=${encodeURIComponent(path)}`,
+      `/storage/${encodeURIComponent(root)}/images?path=${encodeURIComponent(path)}&deep=${deep}`,
     ),
   folder: (root: string, path = "") =>
     call<Listing>(`/storage/${encodeURIComponent(root)}?path=${encodeURIComponent(path)}`),

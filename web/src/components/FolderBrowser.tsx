@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type FileKind, type FolderImage, type Listing, type Storage } from "../api";
 import { size } from "../format";
 import { t, type Key } from "../i18n";
-import { split } from "../mission";
+import { base, split } from "../mission";
 
 export type Purpose = "images" | "ortho" | "dem" | "geoid" | "output" | "gcp" | "qa" | "reference";
 
@@ -69,20 +69,20 @@ export function FolderBrowser({ purpose, start, onPick, onClose }: Props) {
   }, []);
 
   useEffect(() => {
-    if (!where || !finding) return;
+    if (!where || purpose !== "images") return;
     let live = true;
-    api.images(where.root, where.path).then(
+    api.images(where.root, where.path, finding).then(
       (f) => {
         if (!live) return;
         setFound(f);
-        setPicked(f.images.filter((x) => !x.preview).map((x) => x.path));
+        if (finding) setPicked(f.images.filter((x) => !x.preview).map((x) => x.path));
       },
       (e: Error) => live && setError(e.message),
     );
     return () => {
       live = false;
     };
-  }, [where, finding]);
+  }, [where, finding, purpose]);
 
   useEffect(() => {
     if (!where || finding) return;
@@ -125,8 +125,16 @@ export function FolderBrowser({ purpose, start, onPick, onClose }: Props) {
     setWaiting(true);
     setRefused(null);
     try {
-      const paths = await api.pick(what, where ? here : undefined);
-      if (gone.current || !paths[0]) return;
+      const { paths, previews } = await api.pick(what, where ? here : undefined);
+      if (gone.current) return;
+      if (previews.length) {
+        // Kept open, to say why; the full-size ones picked with them stay ticked.
+        setRefused(t("browser.pc.previews", { names: previews.map(base).join(", ") }));
+        setPicked((p) => [...new Set([...p, ...paths])]);
+        setStorage(await api.storage());
+        return;
+      }
+      if (!paths[0]) return;
       if (what !== "folder") {
         onPick(wants.many ? [...new Set([...picked, ...paths])] : paths);
         close();
@@ -142,9 +150,13 @@ export function FolderBrowser({ purpose, start, onPick, onClose }: Props) {
       setWaiting(false);
     }
   };
-  const usable = (listing?.files ?? []).filter((f) =>
-    wants.kinds.includes(listing?.kinds[f.name] ?? "other"),
-  );
+  // Only full-size images can be picked (Lior, 22 Dec 2026), once it is known which are.
+  const heads = new Map(found?.images.map((x) => [x.path, x]));
+  const canPick = (f: { name: string; path: string }) =>
+    !wants.folder &&
+    wants.kinds.includes(listing?.kinds[f.name] ?? "other") &&
+    (purpose !== "images" || heads.get(f.path)?.preview === false);
+  const usable = (listing?.files ?? []).filter(canPick);
   const toggle = (path: string) =>
     setPicked((p) =>
       wants.many ? (p.includes(path) ? p.filter((x) => x !== path) : [...p, path]) : [path],
@@ -256,7 +268,8 @@ export function FolderBrowser({ purpose, start, onPick, onClose }: Props) {
               ))}
               {listing.files.map((f) => {
                 const kind = listing.kinds[f.name] ?? "other";
-                const ok = !wants.folder && wants.kinds.includes(kind);
+                const ok = canPick(f);
+                const head = heads.get(f.path);
                 const id = `pick-${f.path}`;
                 return (
                   <tr key={f.path} className={ok ? "" : "dim"}>
@@ -275,7 +288,11 @@ export function FolderBrowser({ purpose, start, onPick, onClose }: Props) {
                     )}
                     <td>
                       <label htmlFor={ok ? id : undefined}>{f.name}</label>
-                      {kind !== "other" && <span className="kind">{kind}</span>}
+                      {head?.preview ? (
+                        <WhyNot image={head} />
+                      ) : (
+                        kind !== "other" && <span className="kind">{kind}</span>
+                      )}
                     </td>
                     <td className="size">{size(f.size)}</td>
                   </tr>
@@ -334,7 +351,18 @@ export function FolderBrowser({ purpose, start, onPick, onClose }: Props) {
   );
 }
 
-/** The images found in a folder and below it: the full-size ones first, then previews. */
+/** Why an image cannot be picked. */
+function WhyNot({ image }: { image: FolderImage }) {
+  const why = !image.width
+    ? "browser.found.unread"
+    : image.rpc
+      ? "browser.found.preview"
+      : "browser.found.noRpc";
+  return <span className="kind">{t(why)}</span>;
+}
+
+/** The images found in a folder and below it: the full-size ones first, then those that
+ *  cannot be picked, so nobody wonders where they are. */
 function Found(props: {
   images: FolderImage[] | null;
   chosen: Set<string>;
@@ -364,28 +392,20 @@ function Found(props: {
               {of.map((x) => {
                 const id = `pick-${x.path}`;
                 return (
-                  <tr key={x.path}>
+                  <tr key={x.path} className={x.preview ? "dim" : ""}>
                     <td className="pick">
-                      <input
-                        id={id}
-                        type="checkbox"
-                        checked={chosen.has(x.path)}
-                        onChange={() => onToggle(x.path)}
-                      />
+                      {!x.preview && (
+                        <input
+                          id={id}
+                          type="checkbox"
+                          checked={chosen.has(x.path)}
+                          onChange={() => onToggle(x.path)}
+                        />
+                      )}
                     </td>
                     <td>
-                      <label htmlFor={id}>{x.below}</label>
-                      {x.preview && (
-                        <span className="kind">
-                          {t(
-                            !x.width
-                              ? "browser.found.unread"
-                              : x.rpc
-                                ? "browser.found.preview"
-                                : "browser.found.noRpc",
-                          )}
-                        </span>
-                      )}
+                      <label htmlFor={x.preview ? undefined : id}>{x.below}</label>
+                      {x.preview && <WhyNot image={x} />}
                     </td>
                     <td className="size">
                       {x.width > 0 &&

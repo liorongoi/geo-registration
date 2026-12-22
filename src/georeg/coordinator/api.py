@@ -56,7 +56,7 @@ from georeg.coordinator.browse import list_folder
 from georeg.coordinator.connections import mount_connections, user_view
 from georeg.coordinator.delivery import DeliveryService, DeliveryStore, MemoryDeliveryStore
 from georeg.coordinator.delivery_api import mount_delivery
-from georeg.coordinator.find_images import find_images
+from georeg.coordinator.find_images import find_images, previews_among
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
 from georeg.coordinator.image_search import DownloadsFolder, mount_image_search
 from georeg.coordinator.leader import AlwaysLeads, Leader
@@ -1020,13 +1020,15 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     @app.post("/storage/pick")
     def pick(body: PickIn) -> dict[str, list[str]]:
         """Opens the system's file window on this PC, and answers once the user has picked:
-        stored paths, none when they cancelled."""
+        stored paths, none when they cancelled. Of images, only full-size ones are paths;
+        the others are ``previews`` (Lior, 22 Dec 2026)."""
         if own_folders is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "this server's folders are its "
                                 "administrator's to add")  # fmt: skip
         before = roots.names
         try:
             paths = own_folders.pick(body.what, body.start)
+            previews = previews_among(roots, paths) if body.what == "images" else []
         except PickBusyError as exc:
             raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
         except (PickError, OSError, ValueError) as exc:  # ValueError: a name or its file
@@ -1034,7 +1036,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         finally:  # a pick that failed half way may have added some
             for name in roots.names[len(before) :]:
                 log.record(ANYONE, "storage.add", subject={"root": name})
-        return {"paths": paths}
+        return {"paths": [p for p in paths if p not in previews], "previews": previews}
 
     @app.get("/storage/{root}")
     def storage_folder(
@@ -1051,13 +1053,16 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     @app.get("/storage/{root}/images")
     def storage_images(
-        root: str, request: Request, path: Annotated[str, Query(max_length=MAX_STORED)] = ""
+        root: str,
+        request: Request,
+        path: Annotated[str, Query(max_length=MAX_STORED)] = "",
+        deep: bool = True,
     ) -> Response:
-        """Every image in the folder and below it, previews told apart. Job folders are left
-        out: they hold results, some of them another user's."""
+        """Every image in the folder and (``deep``) below it, previews told apart. Job
+        folders are left out: they hold results, some of them another user's."""
         readable(request, path)
         try:
-            return _json(find_images(roots, root, path,
+            return _json(find_images(roots, root, path, deep=deep,
                                      skip=lambda name: bool(_JOB_DIR.fullmatch(name))))  # fmt: skip
         except StorageError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc

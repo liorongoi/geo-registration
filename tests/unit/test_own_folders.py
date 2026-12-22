@@ -159,13 +159,17 @@ def test_the_page_asks_for_the_window_and_the_log_names_the_new_folder(pc: Path)
     app = api.create_app(MemoryOrchestrator(), own.roots, audit=log, own_folders=own)
     client = TestClient(app, base_url="http://127.0.0.1:8000")
     r = client.post("/storage/pick", json={"what": "folder", "start": None})
-    assert r.json() == {"paths": ["delivery-7:"]}
+    assert r.json() == {"paths": ["delivery-7:"], "previews": []}
     assert client.get("/storage").json() == {
         "roots": ["work", "delivery-7"],
         "folders": {"work": str(pc / "work"), "delivery-7": str(pc / "Delivery 7")}}  # fmt: skip
     assert [f["name"] for f in client.get("/storage/delivery-7").json()["folders"]] == ["P001"]
     assert [(e.action, e.subject) for e in log.entries(10)] == [
         ("storage.add", {"root": "delivery-7"})]  # fmt: skip
+    (pc / "Delivery 7" / "small.tif").write_bytes(b"x")  # nothing georeg can use
+    own.ask = Screen(pc / "Delivery 7" / "small.tif")
+    r = client.post("/storage/pick", json={"what": "images"})
+    assert r.json() == {"paths": [], "previews": ["delivery-7:small.tif"]}
     cross = client.post("/storage/pick", json={"what": "folder"},
                         headers={"origin": "https://example.com"})  # fmt: skip
     assert cross.status_code == 403

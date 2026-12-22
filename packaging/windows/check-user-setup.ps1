@@ -166,11 +166,11 @@ try {
   # file picked in a folder georeg did not know brings that folder with it.
   New-Item -ItemType Directory -Force "$Shared\Delivery 7" | Out-Null
   Set-Content "$Shared\Delivery 7\scene.tif" "not read here"
-  $pick = Start-ThreadJob { param($url) Invoke-RestMethod "$($url)storage/pick" -Method Post -ContentType "application/json" -Body '{"what": "images", "start": "work:"}' } -ArgumentList $first.url
-  Wait-For "Windows' file window opens" 60 { [Dialog]::Find("Add images") -ne [IntPtr]::Zero }
+  $pick = Start-ThreadJob { param($url) Invoke-RestMethod "$($url)storage/pick" -Method Post -ContentType "application/json" -Body '{"what": "ortho", "start": "work:"}' } -ArgumentList $first.url
+  Wait-For "Windows' file window opens" 60 { [Dialog]::Find("Choose the orthophoto") -ne [IntPtr]::Zero }
   Start-Sleep -Seconds 3  # its list fills
   Save-Screen "4-browse-this-pc"
-  $window = [Dialog]::Find("Add images")
+  $window = [Dialog]::Find("Choose the orthophoto")
   Assert ([Dialog]::OnTop($window)) "it is above the browser"
   Assert ([Dialog]::Answer($window, "$Shared\Delivery 7\scene.tif")) "it takes a file name"
   Wait-For "the pick is answered" 60 { $pick.State -ne "Running" }

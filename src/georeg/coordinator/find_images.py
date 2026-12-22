@@ -9,7 +9,7 @@ small fraction of the largest image beside it. Only headers are read, never pixe
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final, TypedDict
@@ -47,9 +47,15 @@ class FoundImages(TypedDict):
 
 
 def find_images(
-    roots: StorageRoots, root: str, rel: str = "", skip: Callable[[str], bool] = lambda _: False
+    roots: StorageRoots,
+    root: str,
+    rel: str = "",
+    skip: Callable[[str], bool] = lambda _: False,
+    *,
+    deep: bool = True,
 ) -> FoundImages:
-    """The images in ``root:rel`` and below it, but not in folders whose name ``skip`` says.
+    """The images in ``root:rel`` and (``deep``) below it, but not in folders whose name
+    ``skip`` says.
     Links to folders are not followed. Raises as :func:`list_folder` for ``rel`` itself."""
     files: list[tuple[Entry, str]] = []  # each with its path under ``rel``
     beside: dict[Path, dict[str, Path]] = {}  # each folder's files, by lower-case name
@@ -73,7 +79,7 @@ def find_images(
         files += [(f, under + f["name"]) for f in listing["files"]
                   if listing["kinds"][f["name"]] in {"raw", "image"}]  # fmt: skip
         below = [f["path"].partition(":")[2] for f in listing["folders"]
-                 if not skip(f["name"]) and not _is_link(folder / f["name"])]  # fmt: skip
+                 if deep and not skip(f["name"]) and not _is_link(folder / f["name"])]  # fmt: skip
         waiting += reversed(below)  # the next folder looked in is the first by name
     cut |= len(files) > MAX_FOUND
     files = files[:MAX_FOUND]
@@ -91,6 +97,15 @@ def find_images(
         images.append({**f, "below": inside, "width": width, "height": height, "rpc": rpc,
                        "preview": small or not rpc})  # fmt: skip
     return {"images": images, "cut": cut}
+
+
+def previews_among(roots: StorageRoots, stored: Iterable[str]) -> list[str]:
+    """Which of the images ``stored`` are no full-size images: georeg cannot correct them."""
+    wanted = list(stored)
+    small = {i["path"] for root, folder in {parent(p) for p in wanted}
+             for i in find_images(roots, root, folder, deep=False)["images"]
+             if i["preview"]}  # fmt: skip
+    return [p for p in wanted if p in small]
 
 
 def _is_link(folder: Path) -> bool:
@@ -112,4 +127,4 @@ def _head(path: Path, beside: dict[str, Path] | None) -> tuple[int, int, bool]:
         return 0, 0, False
 
 
-__all__ = ["MAX_FOLDERS", "MAX_FOUND", "Found", "FoundImages", "find_images"]
+__all__ = ["MAX_FOLDERS", "MAX_FOUND", "Found", "FoundImages", "find_images", "previews_among"]

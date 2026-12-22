@@ -1,4 +1,4 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -42,8 +42,9 @@ const listings: Record<string, Listing> = {
       { name: "a.tif", path: "inputs:m1/a.tif", size: 1000 },
       { name: "a_RPC.TXT", path: "inputs:m1/a_RPC.TXT", size: 10 },
       { name: "b.tif", path: "inputs:m1/b.tif", size: 2000 },
+      { name: "small.tif", path: "inputs:m1/small.tif", size: 20 },
     ],
-    kinds: { "a.tif": "image", "a_RPC.TXT": "rpc", "b.tif": "image" },
+    kinds: { "a.tif": "image", "a_RPC.TXT": "rpc", "b.tif": "image", "small.tif": "image" },
     cut: false,
   },
 };
@@ -51,6 +52,7 @@ const listings: Record<string, Listing> = {
 let posted: unknown[] = [];
 let own: Record<string, string> | null = null; // the folders of one's own PC
 let picks: string[] = [];
+let small = false; // a preview is among the images picked
 let questions: Question[] = [];
 let answers: { url: string; body: unknown }[] = [];
 
@@ -64,7 +66,8 @@ function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
     const { what } = JSON.parse(String(init?.body)) as { what: string };
     picks.push(what);
     if (what === "folder") own = { ...own, delivery: "D:\\Delivery" };
-    return json({ paths: what === "folder" ? ["delivery:"] : ["inputs:m1/a.tif"] });
+    if (small) return json({ paths: ["inputs:m1/a.tif"], previews: ["inputs:m1/small.tif"] });
+    return json({ paths: what === "folder" ? ["delivery:"] : ["inputs:m1/a.tif"], previews: [] });
   }
   if (url.pathname === "/storage/delivery/images") {
     const image = (name: string, width: number, rpc: boolean) => ({
@@ -81,6 +84,22 @@ function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
       images: [image("full.tif", 35000, true), image("small.tif", 900, false)],
       cut: false,
     });
+  }
+  if (url.pathname === "/storage/inputs/images") {
+    const at = url.searchParams.get("path");
+    const image = (name: string, preview: boolean) => ({
+      name,
+      path: `inputs:m1/${name}`,
+      below: name,
+      size: 1000,
+      width: preview ? 900 : 35000,
+      height: 900,
+      rpc: true,
+      preview,
+    });
+    const images =
+      at === "m1" ? [image("a.tif", false), image("b.tif", false), image("small.tif", true)] : [];
+    return json({ images, cut: false });
   }
   if (url.pathname.startsWith("/storage/")) {
     const key = `${url.pathname.slice(9)}:${url.searchParams.get("path") ?? ""}`;
@@ -103,6 +122,7 @@ beforeEach(() => {
   posted = [];
   own = null;
   picks = [];
+  small = false;
   questions = [];
   answers = [];
   localStorage.clear();
@@ -149,6 +169,18 @@ describe("the workspace", () => {
     expect(picks).toEqual(["images"]);
   });
 
+  it("says that a small preview picked in the PC's window is not added", async () => {
+    own = { inputs: "C:\\work" };
+    small = true;
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Add images" }));
+    await user.click(await screen.findByRole("button", { name: "Browse this PC…" }));
+    expect(await screen.findByText(/Not added: small.tif/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Add 1" }));
+    expect(screen.getByRole("list", { name: "1 image" })).toHaveTextContent("a.tif×");
+  });
+
   it("adds a folder and offers its full-size images, previews apart", async () => {
     own = { inputs: "C:\\work" };
     const user = userEvent.setup();
@@ -156,11 +188,11 @@ describe("the workspace", () => {
     await user.click(screen.getByRole("button", { name: "Add images" }));
     await user.click(await screen.findByRole("button", { name: "Add a folder…" }));
     expect(await screen.findByLabelText("P001/full.tif")).toBeChecked();
-    expect(screen.getByLabelText("P001/small.tif")).not.toBeChecked();
+    expect(screen.getByText("P001/small.tif")).toBeInTheDocument(); // shown, not offered
+    expect(screen.getAllByRole("checkbox", { name: /\.tif/ })).toHaveLength(1);
     expect(screen.getByRole("combobox", { name: "Storage" })).toHaveDisplayValue("D:\\Delivery");
-    await user.click(screen.getByLabelText("P001/small.tif"));
-    await user.click(screen.getByRole("button", { name: "Add 2" }));
-    expect(screen.getByRole("list", { name: "2 images" })).toHaveTextContent("full.tif×small.tif×");
+    await user.click(screen.getByRole("button", { name: "Add 1" }));
+    expect(screen.getByRole("list", { name: "1 image" })).toHaveTextContent("full.tif×");
   });
 
   it("builds a mission from picked files and shows the coordinator's refusal", async () => {
@@ -171,7 +203,8 @@ describe("the workspace", () => {
     const dialog = await screen.findByRole("dialog");
     await user.click(await within(dialog).findByRole("button", { name: "m1" }));
     await within(dialog).findByText("a_RPC.TXT");
-    expect(within(dialog).getAllByRole("checkbox")).toHaveLength(2); // the RPC is not offered
+    // neither the RPC nor the small preview is offered
+    await waitFor(() => expect(within(dialog).getAllByRole("checkbox")).toHaveLength(2));
     await user.click(within(dialog).getByRole("button", { name: "Select all 2 here" }));
     await user.click(within(dialog).getByRole("button", { name: "Add 2" }));
     expect(screen.getByRole("list", { name: "2 images" })).toHaveTextContent("a.tif×b.tif×");

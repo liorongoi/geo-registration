@@ -66,6 +66,14 @@ def test_images_are_found_at_any_depth_and_previews_told_apart(share: Path) -> N
         "browse.tif", "MUL/bands.tif", "PAN/full.tif", "PAN/quicklook.tif"]  # fmt: skip
 
 
+def test_one_folder_alone_and_the_previews_among_picked_images(share: Path) -> None:
+    roots = StorageRoots({"in": share})
+    alone = find_images.find_images(roots, "in", "P001", deep=False)
+    assert [i["name"] for i in alone["images"]] == ["browse.tif"]
+    picked = ["in:P001/PAN/full.tif", "in:P001/PAN/quicklook.tif", "in:P001/browse.tif"]
+    assert find_images.previews_among(roots, picked) == picked[1:]
+
+
 def test_a_bad_folder_is_refused(share: Path) -> None:
     assert _get(share, "nothing")["status"] == 404
     assert _get(share, "../x")["status"] == 422
