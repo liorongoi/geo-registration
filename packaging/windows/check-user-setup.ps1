@@ -174,7 +174,8 @@ try {
   Assert ([Dialog]::OnTop($window)) "it is above the browser"
   Assert ([Dialog]::Answer($window, "$Shared\Delivery 7\scene.tif")) "it takes a file name"
   Wait-For "the pick is answered" 60 { $pick.State -ne "Running" }
-  Assert ((Receive-Job $pick -ErrorAction Stop).paths -eq "delivery-7:scene.tif") "the picked file is named under its folder"
+  $paths = @((Receive-Job $pick -ErrorAction Stop).paths)
+  Assert ($paths.Count -eq 1 -and $paths[0] -eq "delivery-7:scene.tif") "the picked file is named under its folder"
   Assert ((Invoke-RestMethod "$($first.url)storage").folders."delivery-7" -eq "$Shared\Delivery 7") "its folder is georeg's to use at once"
 
   # What a PC without Visual C++ lacks must come from the install itself.
