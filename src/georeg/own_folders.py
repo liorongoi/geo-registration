@@ -191,8 +191,10 @@ def show(what: What, start: str) -> list[str]:  # pragma: no cover (needs a scre
         with contextlib.suppress(AttributeError, OSError):  # sharp on a scaled screen
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
     root = tk.Tk()
-    root.withdraw()
+    # Shown, but not to be seen: a window that was never shown keeps nothing above the browser.
+    root.attributes("-alpha", 0.0)
     root.attributes("-topmost", True)
+    root.geometry(f"1x1+{root.winfo_screenwidth() // 2}+{root.winfo_screenheight() // 3}")
     root.update()
     title, at = _TITLES[what], start or None
     if what in _FOLDERS:
