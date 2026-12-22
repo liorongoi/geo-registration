@@ -815,6 +815,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     refs = References(links, vault, roots, reference_cache, site=site, past=past_folders,
                       chosen=lambda: store.get().reference_folder,
+                      basemaps=basemaps and restricted is None,
                       own_jobs_only=isinstance(orchestrator, MemoryOrchestrator))  # fmt: skip
     online = OnlineHeights(roots, lambda: refs.folder)
 

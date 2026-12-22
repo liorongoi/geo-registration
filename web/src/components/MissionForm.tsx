@@ -6,6 +6,7 @@ import { t } from "../i18n";
 import { base, missing, orthoChosen, parent, toMission, type Draft } from "../mission";
 import { Seg } from "./Seg";
 import { FolderBrowser, type Purpose } from "./FolderBrowser";
+import { SatelliteWarning } from "./SatelliteWarning";
 
 const CRS = [
   ["EPSG:4326", "WGS 84 (EPSG:4326)"],
@@ -21,6 +22,8 @@ interface Props {
   onlineHeights: boolean; // the server fetches heights when no DEM tiles are named
   noFolder: boolean; // no folder is set up for what is fetched
   onSetUp: (() => void) | undefined; // opens the map services, for an administrator
+  satellite: boolean; // the satellite basemap can be let as an orthophoto, once warned
+  onServices: () => void; // the map services changed
   draft: Draft;
   aoi: { name: string; polygons: Polygons } | undefined; // the picked AOI
   setDraft: (update: (d: Draft) => Draft) => void;
@@ -74,6 +77,8 @@ function Chosen(props: {
   );
 }
 
+/** The picker's value for the satellite basemap before it is a saved service. */
+const SATELLITE = "satellite";
 const FOLDER_KEY = "georeg.folder";
 
 /** The folder last picked from for ``p``, or else for anything: where the browser opens
@@ -95,12 +100,16 @@ export function MissionForm(props: Props) {
   const [state, setState] = useState<
     { s: "idle" } | { s: "sending" } | { s: "sent" } | { s: "refused"; why: string[] }
   >({ s: "idle" });
+  const [warning, setWarning] = useState(false); // the satellite map's, before its use
   const online = props.onlineHeights && !d.dem.length;
   const needs = missing(d, props.onlineHeights);
   const set = (patch: Partial<Draft>) => {
     setDraft((x) => ({ ...x, ...patch }));
     if (state.s !== "sending") setState({ s: "idle" });
   };
+
+  const takeFrom = (s: MapService) =>
+    set({ orthoService: { id: s.id, name: s.name, basemap: s.basemap } });
 
   const picked = (paths: string[]) => {
     const first = paths[0];
@@ -243,13 +252,14 @@ export function MissionForm(props: Props) {
               />
             )}
             {d.ortho === null && <p className="note">{t("ortho.none.note")}</p>}
-            {!orthoChosen(d) && services.length > 0 && (
+            {!orthoChosen(d) && !warning && (services.length > 0 || props.satellite) && (
               <select
                 aria-label={t("ortho.service")}
                 value=""
                 onChange={(e) => {
+                  if (e.target.value === SATELLITE) setWarning(true);
                   const s = services.find((x) => x.id === e.target.value);
-                  if (s) set({ orthoService: { id: s.id, name: s.name } });
+                  if (s) takeFrom(s);
                 }}
               >
                 <option value="">{t("ortho.service.pick")}</option>
@@ -258,16 +268,34 @@ export function MissionForm(props: Props) {
                     {s.name}
                   </option>
                 ))}
+                {props.satellite && <option value={SATELLITE}>{t("sat.option")}</option>}
               </select>
             )}
-            {!orthoChosen(d) && !services.length && props.onSetUp && (
+            {!orthoChosen(d) && warning && (
+              <SatelliteWarning
+                onAccepted={(s) => {
+                  setWarning(false);
+                  takeFrom(s);
+                  props.onServices();
+                }}
+                onCancel={() => setWarning(false)}
+              />
+            )}
+            {d.orthoService?.basemap && <p className="note">{t("sat.note")}</p>}
+            {!orthoChosen(d) && !warning && !services.length && props.onSetUp && (
               <button type="button" className="link" onClick={props.onSetUp}>
                 {t("ortho.service.setUp")}
               </button>
             )}
-            {d.orthoService && props.noFolder && (
-              <p className="note">{t("ortho.service.folder")}</p>
-            )}
+            {d.orthoService &&
+              props.noFolder &&
+              (props.onSetUp ? (
+                <button type="button" className="link" onClick={props.onSetUp}>
+                  {t("ortho.service.folder.choose")}
+                </button>
+              ) : (
+                <p className="note">{t("ortho.service.folder")}</p>
+              ))}
           </div>
           <div className="field inline">
             <span>{t("dem.label")}</span>

@@ -3,8 +3,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   aoiApi,
+  mapApi,
   heightApi,
   serviceApi,
+  type Basemap,
   type Box,
   type FoundImage,
   type HeightSource,
@@ -93,6 +95,13 @@ export function App({ user = null, onSignOut }: Props) {
   const admin = user === null || user.admin;
   const [services, setServices] = useState<MapService[]>([]);
   const [folder, setFolder] = useState<ReferenceFolder | null>(null);
+  const [online, setOnline] = useState<Basemap[]>([]); // the map's online basemaps
+  useEffect(() => {
+    mapApi.config().then(
+      (c) => setOnline(c.basemaps),
+      () => undefined,
+    );
+  }, []);
   const [heights, setHeights] = useState<HeightSource | null>(null);
   const [settingUp, setSettingUp] = useState(false);
   const reloadServices = useCallback(() => {
@@ -210,6 +219,8 @@ export function App({ user = null, onSignOut }: Props) {
             onlineHeights={!!heights?.source}
             noFolder={folder !== null && !folder.folder}
             onSetUp={admin ? () => setSettingUp(true) : undefined}
+            satellite={admin && online.some((b) => b.reference) && !services.some((s) => s.basemap)}
+            onServices={reloadServices}
             draft={draft}
             setDraft={setDraft}
             onFind={() => {
@@ -237,6 +248,7 @@ export function App({ user = null, onSignOut }: Props) {
           <MapView
             images={draft.images}
             ortho={draft.ortho}
+            online={online}
             services={services}
             aois={aoiMode ? aois : NO_AOIS}
             aoiId={draft.aoiId}

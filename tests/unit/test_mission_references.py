@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -17,8 +18,14 @@ from rasterio.transform import from_origin
 from tests.unit.test_mcp import MODEL, _dem
 
 from georeg.audit import MemoryAuditLog
+from georeg.connectors.http import ServiceClient
 from georeg.connectors.library import MemoryConnectionStore, SavedConnection, new_id, seal
-from georeg.connectors.reference import Area, Reference, ReferenceSource
+from georeg.connectors.reference import (
+    Area,
+    Reference,
+    ReferenceSource,
+    open_provider,
+)
 from georeg.connectors.vault import Vault
 from georeg.coordinator import api, references
 from georeg.coordinator.references import ELSEWHERE_S, UNCLAIMED_S, References
@@ -111,6 +118,49 @@ def test_a_mission_takes_its_orthophoto_from_a_saved_connection(
     unknown = a.submit(ortho_connection="0" * 32)
     assert unknown.status_code == 422
     assert "no saved connection" in unknown.text
+
+
+def test_the_satellite_basemap_gives_an_orthophoto_once_its_warning_is_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    assert [c["basemap"] for c in a.client.get("/connections").json()] == [False]
+    first = a.client.post("/basemap-reference")
+    assert first.status_code == 200, first.text
+    saved = first.json()
+    assert saved["basemap"]
+    assert saved["terms_acknowledged"]
+    assert a.client.post("/basemap-reference").json()["id"] == saved["id"]  # the same one
+    assert len(a.client.get("/connections").json()) == 2
+    [entry] = a.log.entries(action="connection.acknowledge_terms")
+    assert entry.detail == {"basemap_warning": "accepted"}
+    r = a.submit(ortho_connection=saved["id"])
+    assert r.status_code == 201, r.text
+    [(source, _, folder)] = a.fake.calls
+    assert folder.parent.name == "once"  # no copy outlives its job
+    with ServiceClient(source.connection) as client:
+        plan = open_provider(client, source.layer).plan(Area(34.78, 32.07, 34.79, 32.08, 0.3))
+    assert plan.level.startswith("18 ")
+    assert re.fullmatch(
+        r"https://server\.arcgisonline\.com/ArcGIS/rest/services/World_Imagery/MapServer"
+        r"/tile/18/\d+/\d+\?blankTile=false", plan.pieces[0].url)  # fmt: skip
+
+
+def test_without_basemaps_the_satellite_map_is_not_let(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    saved = a.client.post("/basemap-reference").json()
+    # The same server, started again with --no-basemap.
+    app = api.create_app(a.orchestrator, a.roots, connections=(a.links, a.vault),
+                         reference_cache="in:refs", basemaps=False)  # fmt: skip
+    a.client = TestClient(app, base_url="http://127.0.0.1:8000")
+    assert a.client.post("/basemap-reference").status_code == 409
+    assert [c["id"] for c in a.client.get("/connections").json()] == [a.cid]
+    r = a.submit(ortho_connection=saved["id"])
+    assert r.status_code == 422
+    assert "online basemaps are off" in r.text
+    assert a.fake.calls == []
 
 
 def test_without_a_reference_folder_a_connection_is_refused(

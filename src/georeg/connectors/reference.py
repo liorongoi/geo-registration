@@ -76,6 +76,8 @@ from georeg.qa.report import atomic_write
 MAX_PIXELS: Final = 2_500_000_000
 #: Pieces waiting to be written, per request in flight (bounds memory).
 _QUEUE_PER_WORKER: Final = 4
+#: Tiles asked for to tell whether a level has the area (:func:`_suited`).
+_SAMPLE: Final = 23
 #: The edge, in pixels, of a WMS or ArcGIS piece unless the service allows less.
 DEFAULT_PIECE_PX: Final = 2048
 #: The COG a reference is written as. ZSTD level 1: lossless, and the copy takes 1.35 s
@@ -94,6 +96,10 @@ _COG: Final = {
 #: Web Mercator's half-width and the scale denominator of its zoom level 0 (256 px tiles).
 _MERCATOR_HALF: Final = 20037508.342789244
 _MERCATOR_Z0_SCALE: Final = 559082264.0287178
+
+
+class AreaTooLargeError(ConnectorError):
+    """The area holds more pixels, at the level chosen, than one fetch may write."""
 
 
 class WmsLayer(_Model):
@@ -123,6 +129,9 @@ class XyzLayer(_Model):
     template: str = Field(min_length=5, pattern=r"\{z\}")
     min_zoom: int = Field(default=0, ge=0, le=24)
     max_zoom: int = Field(default=19, ge=0, le=24)
+    #: How many levels coarser may be fetched where the one asked for is too large for one
+    #: fetch, or lacks most of the area (a public map is less deep away from towns).
+    coarser: int = Field(default=0, ge=0, le=10)
 
 
 class ArcGisLayer(_Model):
@@ -290,7 +299,7 @@ def _snapped_grid(info: CrsInfo, area: Area, res: float) -> tuple[Affine, int, i
 
 def _check_size(width: int, height: int, level: str) -> None:
     if width * height > MAX_PIXELS:
-        raise ConnectorError(
+        raise AreaTooLargeError(
             f"the area needs {width} x {height} pixels at {level}, more than the "
             f"{MAX_PIXELS / 1e9:g} billion one fetch may write; use a smaller area"
         )
@@ -674,8 +683,36 @@ def fetch_reference(
     networks, when given (restricted mode)."""
     transport = transport or inside.transport(source.connection, site)
     with ServiceClient(source.connection, transport=transport) as client:
-        provider = open_provider(client, source.layer)
-        return fetch_with(client, provider, area, folder)
+        layer = source.layer
+        if isinstance(layer, XyzLayer) and layer.coarser:
+            layer = _suited(client, layer, area)
+        return fetch_with(client, open_provider(client, layer), area, folder)
+
+
+def _suited(client: ServiceClient, layer: XyzLayer, area: Area) -> XyzLayer:
+    """``layer`` up to its finest level that suits ``area`` (:attr:`XyzLayer.coarser`): not
+    too large, and with at least half of :data:`_SAMPLE` tiles spread over the area; the
+    level with the most of them when none has half."""
+    best, most = layer, -1.0
+    planned = None
+    for up in range(layer.coarser + 1):
+        level = layer.model_copy(update={"max_zoom": max(layer.max_zoom - up, layer.min_zoom)})
+        try:
+            plan = open_provider(client, level).plan(area)
+        except AreaTooLargeError:
+            continue
+        if plan.level == planned:  # the images are coarser than both: the same level again
+            continue
+        planned, n = plan.level, len(plan.pieces)
+        picked = [plan.pieces[i * n // _SAMPLE] for i in range(_SAMPLE)] if n > _SAMPLE \
+            else plan.pieces  # fmt: skip
+        with ThreadPoolExecutor(client.connection.concurrency) as pool:
+            there = sum(p is not None for p in pool.map(lambda p: fetch_piece(client, p), picked))
+        if there / len(picked) > most:
+            best, most = level, there / len(picked)
+        if most >= 0.5:
+            break
+    return best
 
 
 def fetch_with(client: ServiceClient, provider: Provider, area: Area, folder: Path) -> Reference:
@@ -698,6 +735,8 @@ def fetch_with(client: ServiceClient, provider: Provider, area: Area, folder: Pa
                 "request_polygon": area.polygon_wkt(),
             }
             missing = _mosaic(client, plan, tmp, tags)
+            if missing == len(plan.pieces):  # and nothing kept: it may have it later
+                raise ConnectorError(f"it has no picture of the area at level {plan.level}")
             atomic_write(out, lambda cog: rasterio.shutil.copy(tmp, cog, **_COG))
         finally:
             tmp.unlink(missing_ok=True)

@@ -213,6 +213,7 @@ export interface Basemap {
   url: string;
   attribution: string;
   max_zoom: number;
+  reference?: boolean; // missions may use it as the orthophoto, once warned
 }
 
 export type Footprint = { ring: [number, number][] } | { error: string };
@@ -509,6 +510,7 @@ export interface MapService {
   kind: string;
   terms_acknowledged: boolean;
   changed_at: number;
+  basemap?: boolean; // it is the map's own satellite basemap
 }
 
 export interface ServiceConnection {
@@ -597,6 +599,8 @@ export const serviceApi = {
     call<AdminService>(`/connections/${id}/acknowledge-terms`, { method: "POST" }),
   layers: (connection: ServiceConnection, kind: string, saved?: string) =>
     call<LayersOffered>("/connection-layers", send("POST", { connection, kind, saved })),
+  /** Lets missions use the satellite basemap: its warning was accepted. */
+  useBasemap: () => call<MapService>("/basemap-reference", { method: "POST" }),
   folder: () => call<ReferenceFolder>("/reference-folder"),
   setFolder: (folder: string) =>
     call<ReferenceFolder>("/reference-folder", send("PUT", { folder })),

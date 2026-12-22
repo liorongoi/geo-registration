@@ -30,6 +30,12 @@ air-gapped.
   plus images from the online basemaps' tile servers (Esri World Imagery, OpenStreetMap),
   which Lior allowed for now (13 Dec). `georeg serve --no-basemap` removes them for an
   air-gapped site; a local WMS/WMTS basemap replaces them later.
+- **The satellite basemap as an orthophoto** (Lior, 22 Dec): offered in the Reference step,
+  behind a warning that Esri's terms may not allow automatic downloads and that the map can
+  be off by 5 m or more. An administrator who accepts it saves it as a map service
+  (`georeg.coordinator.basemap_reference`): fetched by the coordinator at zoom 18, or
+  up to two levels coarser where that is missing or too large, and no copy kept beyond its
+  job. `--no-basemap` and the restricted mode do not offer it.
 - **The map** is OpenLayers in Web Mercator for display only; every coordinate the user sees
   is WGS 84 latitude and longitude, to 7 decimals or in DMS (FR-CRS-001).
 - **Live progress by server-sent events** (`/jobs/stream`): one task reads the queue once a

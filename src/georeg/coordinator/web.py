@@ -32,6 +32,9 @@ class Basemap(TypedDict):
     url: str  # an XYZ tile template: {z}, {x}, {y}
     attribution: str
     max_zoom: int  # the deepest level it has
+    #: Whether missions may take their orthophoto from it, once an administrator accepted
+    #: the app's warning (georeg.coordinator.basemap_reference; Lior, 22 Dec 2026).
+    reference: bool
 
 
 #: The online basemaps the map offers, the first by default. Public tile services with
@@ -40,10 +43,11 @@ BASEMAPS: Final[tuple[Basemap, ...]] = (
     {"id": "satellite", "name": "Satellite",
      "url": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer"
             "/tile/{z}/{y}/{x}",
-     "attribution": "Imagery © Esri, Maxar, Earthstar Geographics", "max_zoom": 19},
+     "attribution": "Imagery © Esri, Maxar, Earthstar Geographics", "max_zoom": 19,
+     "reference": True},
     {"id": "streets", "name": "Streets",
      "url": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-     "attribution": "© OpenStreetMap contributors", "max_zoom": 19},
+     "attribution": "© OpenStreetMap contributors", "max_zoom": 19, "reference": False},
 )  # fmt: skip
 
 

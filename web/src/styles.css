@@ -312,6 +312,19 @@ h3 {
   margin: 4px 0 0;
 }
 
+.caution {
+  border: 1px solid var(--warn);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 13.5px;
+}
+.caution p {
+  margin: 6px 0 0;
+}
+.caution .row {
+  margin-block-start: 10px;
+}
+
 .list {
   list-style: none;
   margin: 0 0 6px;
@@ -761,6 +774,8 @@ select,
   font-size: 13px;
 }
 .link {
+  text-align: start;
+  justify-self: start;
   border: 0;
   background: none;
   padding: 2px 0;
