@@ -224,6 +224,11 @@ try {
   Assert ((Get-Content "$Data\desktop.json" -Raw | ConvertFrom-Json).roots.work -eq "$Shared\images") "the work folder is kept"
   Assert (-not (Get-Service "georeg*")) "no service is registered"
 
+  $env:GEOREG_WEIGHTS = "$App\weights"
+  & "$App\python\python.exe" -I -B -X utf8 "$PSScriptRoot\..\..\tools\check_contents.py" --per-user | Write-Host
+  Assert ($LASTEXITCODE -eq 0) "every feature is in it"
+  Remove-Item Env:GEOREG_WEIGHTS
+
   $took = Measure-Command {
     Invoke-AsUser "$env:SystemRoot\System32\cmd.exe" "/c start `"`" `"$Icon`""
     Start-Sleep -Seconds 5

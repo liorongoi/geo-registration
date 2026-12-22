@@ -74,6 +74,11 @@ jobs:
               --build-arg RUNTIME_BASE="georeg-runtime-base:$VERSION" \
               -f packaging/container/Containerfile --target "$target" -t "georeg-$target:$VERSION" .
           done
+          set -o pipefail  # tee must not hide what is missing
+          for target in coordinator worker; do
+            docker run --rm -i --network=none --entrypoint python "georeg-$target:$VERSION" \
+              -I - < tools/check_contents.py | tee -a "$GITHUB_STEP_SUMMARY"
+          done
           docker buildx prune -af
           docker save -o "release/images/georeg-$VERSION.tar" \
             "georeg-coordinator:$VERSION" "georeg-worker:$VERSION"

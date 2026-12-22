@@ -134,6 +134,10 @@ jobs:
             --dsn georeg@127.0.0.1:55433/postgres `
             --password-file "C:\ProgramData\georeg\secrets\db.txt"
           if ($LASTEXITCODE -ne 0) { throw "audit-verify failed" }
+          $env:GEOREG_WEIGHTS = "C:\Program Files\georeg\weights"
+          & "C:\Program Files\georeg\python\python.exe" -I -B -X utf8 tools/check_contents.py |
+            Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          if ($LASTEXITCODE -ne 0) { throw "the MSI lacks something" }
           # Only SYSTEM, Administrators and the services' account may open the data folder
           # (the password, the database, the services' configuration).
           foreach ($d in "", "secrets", "services", "pgdata") {
