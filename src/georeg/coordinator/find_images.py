@@ -34,6 +34,7 @@ _READERS: Final = 8
 
 
 class Found(Entry):
+    below: str  # its path under the folder looked in
     width: int  # pixels; 0 when it cannot be read
     height: int
     rpc: bool
@@ -50,7 +51,8 @@ def find_images(
 ) -> FoundImages:
     """The images in ``root:rel`` and below it, but not in folders whose name ``skip`` says.
     Links to folders are not followed. Raises as :func:`list_folder` for ``rel`` itself."""
-    files: list[Entry] = []
+    files: list[tuple[Entry, str]] = []  # each with its path under ``rel``
+    beside: dict[Path, dict[str, Path]] = {}  # each folder's files, by lower-case name
     waiting, seen, cut = [rel], 0, False
     while waiting:
         if seen == MAX_FOLDERS or len(files) > MAX_FOUND:
@@ -65,34 +67,44 @@ def find_images(
                 raise
             continue
         cut |= listing["cut"]
-        files += [f for f in listing["files"] if listing["kinds"][f["name"]] in {"raw", "image"}]
+        folder = roots.resolve(f"{root}:{here}") if here else roots.folder(root)
+        beside[folder] = {f["name"].lower(): folder / f["name"] for f in listing["files"]}
+        under = here[len(rel) :].lstrip("/") + "/" if here != rel else ""
+        files += [(f, under + f["name"]) for f in listing["files"]
+                  if listing["kinds"][f["name"]] in {"raw", "image"}]  # fmt: skip
         below = [f["path"].partition(":")[2] for f in listing["folders"]
-                 if not skip(f["name"]) and not roots.resolve(f["path"]).is_symlink()]  # fmt: skip
+                 if not skip(f["name"]) and not _is_link(folder / f["name"])]  # fmt: skip
         waiting += reversed(below)  # the next folder looked in is the first by name
     cut |= len(files) > MAX_FOUND
     files = files[:MAX_FOUND]
     with quiet_georef(), ThreadPoolExecutor(_READERS, thread_name_prefix="find-images") as pool:
-        heads = list(pool.map(_head, (roots.resolve(f["path"]) for f in files)))
+        paths = [roots.resolve(f["path"]) for f, _ in files]
+        heads = list(pool.map(lambda p: _head(p, beside.get(p.parent)), paths))
     largest: defaultdict[tuple[str, str], int] = defaultdict(int)
-    for f, (width, height, _) in zip(files, heads, strict=True):
-        folder = parent(f["path"])
-        largest[folder] = max(largest[folder], width, height)
+    for (f, _), (width, height, _) in zip(files, heads, strict=True):
+        at = parent(f["path"])
+        largest[at] = max(largest[at], width, height)
     images: list[Found] = []
-    for f, (width, height, rpc) in zip(files, heads, strict=True):
+    for (f, inside), (width, height, rpc) in zip(files, heads, strict=True):
         side = max(width, height)
         small = side <= PREVIEW_SIDE and side < PREVIEW_PART * largest[parent(f["path"])]
-        images.append({**f, "width": width, "height": height, "rpc": rpc,
+        images.append({**f, "below": inside, "width": width, "height": height, "rpc": rpc,
                        "preview": small or not rpc})  # fmt: skip
     return {"images": images, "cut": cut}
 
 
-def _head(path: Path) -> tuple[int, int, bool]:
+def _is_link(folder: Path) -> bool:
+    """A link, or Windows' junction: it may lead back up."""
+    return folder.is_symlink() or folder.is_junction()
+
+
+def _head(path: Path, beside: dict[str, Path] | None) -> tuple[int, int, bool]:
     """The image's width and height, and whether it has a usable RPC; zeros when it cannot be
     read."""
     try:
         with open_raster(path) as src:
             try:
-                read_rpc(path, src)
+                read_rpc(path, src, beside)
             except RpcFormatError:
                 return src.width, src.height, False
             return src.width, src.height, True

@@ -32,8 +32,9 @@ def share(tmp_path: Path) -> Path:
     _raw(root / "P001" / "PAN" / "quicklook.tif", 60)  # with an RPC of its own
     _raw(root / "P001" / "MUL" / "bands.tif", 100)
     _raw(root / JOB / "result.tif", 50)
-    with quiet_georef(), rasterio.open(root / "P001" / "browse.tif", "w", driver="GTiff",
-                                       width=40, height=30, count=1, dtype="uint8") as dst:  # fmt: skip
+    browse = root / "P001" / "browse.tif"
+    with quiet_georef(), rasterio.open(browse, "w", driver="GTiff", width=40, height=30,
+                                       count=1, dtype="uint8") as dst:  # fmt: skip
         dst.write(np.zeros((1, 30, 40), np.uint8))
     (root / "broken.tif").write_bytes(b"x")
     (root / "notes.txt").write_text("x")
@@ -59,9 +60,10 @@ def test_images_are_found_at_any_depth_and_previews_told_apart(share: Path) -> N
         ("in:P001/PAN/full.tif", 400, 400, True, False),
         ("in:P001/PAN/quicklook.tif", 60, 60, True, True),
     ]
-    below = _get(share, "P001/MUL")["images"]
+    below = _get(share, "P001")["images"]
     assert isinstance(below, list)
-    assert [i["name"] for i in below] == ["bands.tif"]
+    assert [i["below"] for i in below] == [
+        "browse.tif", "MUL/bands.tif", "PAN/full.tif", "PAN/quicklook.tif"]  # fmt: skip
 
 
 def test_a_bad_folder_is_refused(share: Path) -> None:

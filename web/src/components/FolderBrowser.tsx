@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type FileKind, type FolderImage, type Listing, type Storage } from "../api";
 import { size } from "../format";
 import { t, type Key } from "../i18n";
+import { split } from "../mission";
 
 export type Purpose = "images" | "ortho" | "dem" | "geoid" | "output" | "gcp" | "qa" | "reference";
 
@@ -19,8 +20,8 @@ export const WANTS: Record<Purpose, { kinds: FileKind[]; many: boolean; folder: 
 
 /** A stored path (root:a/b, or root: for the root itself) as the browser goes there. */
 function place(stored: string) {
-  const i = stored.indexOf(":");
-  return { root: stored.slice(0, i), path: stored.slice(i + 1) };
+  const [root, path] = split(stored);
+  return { root, path };
 }
 
 interface Props {
@@ -105,6 +106,7 @@ export function FolderBrowser({ purpose, start, onPick, onClose }: Props) {
   }, [where, finding]);
 
   const go = (to: { root: string; path: string }) => {
+    if (finding) setPicked([]); // they were ticked for the folder left
     setListing(null);
     setFound(null);
     setError(null);
@@ -126,7 +128,7 @@ export function FolderBrowser({ purpose, start, onPick, onClose }: Props) {
       const paths = await api.pick(what, where ? here : undefined);
       if (gone.current || !paths[0]) return;
       if (what !== "folder") {
-        onPick(paths);
+        onPick(wants.many ? [...new Set([...picked, ...paths])] : paths);
         close();
         return;
       }
@@ -230,12 +232,7 @@ export function FolderBrowser({ purpose, start, onPick, onClose }: Props) {
         ) : roots && !roots.length ? (
           <p className="blank">{t(folders ? "browser.pc.empty" : "browser.noRoots")}</p>
         ) : finding ? (
-          <Found
-            images={found?.images ?? null}
-            base={where?.path ?? ""}
-            chosen={chosen}
-            onToggle={toggle}
-          />
+          <Found images={found?.images ?? null} chosen={chosen} onToggle={toggle} />
         ) : !listing ? (
           <p className="blank">{t("browser.loading")}</p>
         ) : !listing.folders.length && !listing.files.length ? (
@@ -340,21 +337,16 @@ export function FolderBrowser({ purpose, start, onPick, onClose }: Props) {
 /** The images found in a folder and below it: the full-size ones first, then previews. */
 function Found(props: {
   images: FolderImage[] | null;
-  base: string; // the folder looked in, under its root
   chosen: Set<string>;
   onToggle: (path: string) => void;
 }) {
-  const { images, base, chosen, onToggle } = props;
+  const { images, chosen, onToggle } = props;
   if (!images) return <p className="blank">{t("browser.finding")}</p>;
   if (!images.length) return <p className="blank">{t("browser.found.none")}</p>;
   const groups = [
     { title: "browser.found.full", of: images.filter((x) => !x.preview) },
     { title: "browser.found.previews", of: images.filter((x) => x.preview) },
   ] as const;
-  const below = (stored: string) => {
-    const path = place(stored).path;
-    return base ? path.slice(base.length + 1) : path;
-  };
   return (
     <table>
       {groups.map(
@@ -382,7 +374,7 @@ function Found(props: {
                       />
                     </td>
                     <td>
-                      <label htmlFor={id}>{below(x.path)}</label>
+                      <label htmlFor={id}>{x.below}</label>
                       {x.preview && (
                         <span className="kind">
                           {t(

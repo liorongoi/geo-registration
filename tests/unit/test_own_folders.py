@@ -16,6 +16,8 @@ from georeg.audit import MemoryAuditLog
 from georeg.cli import main
 from georeg.coordinator import api
 from georeg.coordinator.auth import LocalAdmin, Sessions
+from georeg.coordinator.browse import list_folder
+from georeg.coordinator.find_images import find_images
 from georeg.jobs import MemoryOrchestrator
 from georeg.jobs.storage import StorageError, StorageRoots
 from georeg.own_folders import (
@@ -68,6 +70,7 @@ def test_a_folder_is_added_once_and_results_go_inside_it(pc: Path) -> None:
     assert own.pick("folder") == ["delivery-7:"]
     assert own.pick("folder", "delivery-7:") == ["delivery-7:"]
     assert own.pick("output", "gone:x") == ["delivery-7:georeg-results"]
+    assert (pc / "Delivery 7" / "georeg-results").is_dir()
     own.ask = Screen(pc / "Delivery 7" / "P001")
     assert own.pick("output") == ["delivery-7:P001"]
     assert own.roots.names == ("work", "delivery-7")
@@ -79,6 +82,25 @@ def test_a_folder_added_in_georegs_window_meanwhile_is_kept(pc: Path) -> None:
     save_roots(pc / "desktop.json", kept)
     assert own.pick("folder") == ["delivery-7-2:"]
     assert load_roots(pc / "desktop.json") == {**kept, "delivery-7-2": str(pc / "Delivery 7")}
+
+
+def test_a_file_georeg_cannot_name_adds_no_folder(pc: Path) -> None:
+    own = _own(pc, Screen(pc / "Delivery 7" / "scan:1.tif"))
+    with pytest.raises(StorageError):
+        own.pick("images")
+    assert own.roots.names == ("work",)
+
+
+def test_a_file_has_one_stored_path_under_overlapping_roots(pc: Path) -> None:
+    (pc / "Delivery 7" / "P001" / "a.tif").write_bytes(b"x")
+    own = _own(pc, Screen(pc / "Delivery 7" / "P001" / "a.tif"))
+    assert own.pick("images") == ["p001:a.tif"]
+    own.ask = Screen(pc / "Delivery 7")
+    assert own.pick("folder") == ["delivery-7:"]
+    [file] = list_folder(own.roots, "delivery-7", "P001")["files"]
+    assert file["path"] == "p001:a.tif"
+    [image] = find_images(own.roots, "delivery-7")["images"]
+    assert (image["path"], image["below"]) == ("p001:a.tif", "P001/a.tif")
 
 
 def test_only_one_window_opens(pc: Path) -> None:

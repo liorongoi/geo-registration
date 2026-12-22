@@ -693,8 +693,10 @@ class Window:  # pragma: no cover (a screen is needed: the Windows CI runs it)
             top.destroy()
             if roots != before:
                 # The web app may have added a folder while this list was open: it stays.
-                now = load_roots(layout)
-                save_roots(layout, {n: f for n, f in now.items() if n not in before} | roots)
+                merged = {n: f for n, f in load_roots(layout).items() if n not in before}
+                for n, f in roots.items():
+                    merged[n if n not in merged else root_name(Path(f), {*merged, *roots})] = f
+                save_roots(layout, merged)
                 self.start()
 
         show()

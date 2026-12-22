@@ -137,6 +137,7 @@ class OwnFolders:
         try:
             return self.roots.store(path)
         except StorageError:  # under no root yet: its folder becomes one
+            normalize(f"new:{path.name}")  # a name georeg cannot keep adds no folder
             return normalize(f"{self._add(path.parent)}:{path.name}")
 
     def _stored_folder(self, folder: Path, *, results: bool) -> str:
@@ -145,7 +146,10 @@ class OwnFolders:
             with contextlib.suppress(StorageError):
                 return self.roots.store(folder)
             root = self._add(folder)
-        return f"{root}:{RESULTS if results else ''}"
+        if not results:
+            return f"{root}:"
+        (folder / RESULTS).mkdir(exist_ok=True)
+        return f"{root}:{RESULTS}"
 
     def _add(self, folder: Path) -> str:
         """Makes ``folder`` a storage root, in the file first: the window that starts georeg

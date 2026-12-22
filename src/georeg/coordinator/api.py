@@ -1031,8 +1031,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
         except (PickError, OSError, ValueError) as exc:  # ValueError: a name or its file
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
-        for name in roots.names[len(before) :]:
-            log.record(ANYONE, "storage.add", subject={"root": name})
+        finally:  # a pick that failed half way may have added some
+            for name in roots.names[len(before) :]:
+                log.record(ANYONE, "storage.add", subject={"root": name})
         return {"paths": paths}
 
     @app.get("/storage/{root}")

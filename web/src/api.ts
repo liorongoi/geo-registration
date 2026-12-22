@@ -51,6 +51,7 @@ export interface Listing {
 
 /** An image found in a folder or below it, told from a preview by its RPC and size. */
 export interface FolderImage extends Entry {
+  below: string; // its path under the folder looked in
   width: number; // pixels; 0 when it cannot be read
   height: number;
   rpc: boolean;
@@ -67,7 +68,7 @@ export interface Storage {
 
 export interface MissionBody {
   owner: string;
-  images: { path: string }[];
+  images: { path: string; name?: string }[];
   ortho: string | null;
   ortho_connection?: string; // a saved map service, instead of an orthophoto file
   dem: string[];

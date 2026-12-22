@@ -70,6 +70,7 @@ function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
     const image = (name: string, width: number, rpc: boolean) => ({
       name,
       path: `delivery:P001/${name}`,
+      below: `P001/${name}`,
       size: 1000,
       width,
       height: width,
