@@ -19,7 +19,8 @@ interface Props {
   area: ReactNode; // the Area step's body (AreaStep), which shares the map with the app
   points: ReactNode; // the Control points step's body, which opens the point editor
   services: MapService[]; // map services an orthophoto may come from
-  noFolder: boolean; // no folder is set up for what they give
+  onlineHeights: boolean; // the server fetches heights when no DEM tiles are named
+  noFolder: boolean; // no folder is set up for what is fetched
   onSetUp: (() => void) | undefined; // opens the map services, for an administrator
   satellite: boolean; // the satellite basemap can be let as an orthophoto, once warned
   onServices: () => void; // the map services changed
@@ -100,7 +101,8 @@ export function MissionForm(props: Props) {
     { s: "idle" } | { s: "sending" } | { s: "sent" } | { s: "refused"; why: string[] }
   >({ s: "idle" });
   const [warning, setWarning] = useState(false); // the satellite map's, before its use
-  const needs = missing(d);
+  const online = props.onlineHeights && !d.dem.length;
+  const needs = missing(d, props.onlineHeights);
   const set = (patch: Partial<Draft>) => {
     setDraft((x) => ({ ...x, ...patch }));
     if (state.s !== "sending") setState({ s: "idle" });
@@ -203,7 +205,7 @@ export function MissionForm(props: Props) {
         <Step
           n={2}
           title={t("step.reference")}
-          done={orthoChosen(d) && d.dem.length > 0 && !needs.includes("need.ortho.none")}
+          done={orthoChosen(d) && !needs.includes("need.dem") && !needs.includes("need.ortho.none")}
         >
           <div className="field inline">
             <span>{t("ortho.label")}</span>
@@ -303,6 +305,10 @@ export function MissionForm(props: Props) {
                   {t("dem.count", { n: d.dem.length })}{" "}
                   <small>{parent(d.dem[0] ?? "").replace(/:$/, "")}</small>
                 </span>
+              ) : online ? (
+                <span className="path" title={t("heights.glo30")}>
+                  {t("dem.online")} <small>{t("dem.online.where")}</small>
+                </span>
               ) : (
                 <span className="unset">{t("not.set")}</span>
               )}
@@ -315,27 +321,44 @@ export function MissionForm(props: Props) {
                 {t("dem.pick")}
               </button>
             </div>
+            {online && <p className="hint">{t("dem.online.geoid")}</p>}
+            {online &&
+              props.noFolder &&
+              (props.onSetUp ? (
+                <button type="button" className="link" onClick={props.onSetUp}>
+                  {t("dem.online.folder.choose")}
+                </button>
+              ) : (
+                <p className="note">{t("dem.online.folder")}</p>
+              ))}
+            {!online && !d.dem.length && props.onSetUp && (
+              <button type="button" className="link" onClick={props.onSetUp}>
+                {t("dem.online.setUp")}
+              </button>
+            )}
           </div>
-          <div className="field inline">
-            <span>{t("geoid.label")}</span>
-            <Chosen
-              value={d.geoid}
-              unset={t("geoid.optional")}
-              label={t("choose")}
-              onChange={() => setBrowsing("geoid")}
-              extra={
-                d.geoid && (
-                  <button
-                    type="button"
-                    className="btn quiet small"
-                    onClick={() => set({ geoid: undefined })}
-                  >
-                    {t("images.clear")}
-                  </button>
-                )
-              }
-            />
-          </div>
+          {!online && (
+            <div className="field inline">
+              <span>{t("geoid.label")}</span>
+              <Chosen
+                value={d.geoid}
+                unset={t("geoid.optional")}
+                label={t("choose")}
+                onChange={() => setBrowsing("geoid")}
+                extra={
+                  d.geoid && (
+                    <button
+                      type="button"
+                      className="btn quiet small"
+                      onClick={() => set({ geoid: undefined })}
+                    >
+                      {t("images.clear")}
+                    </button>
+                  )
+                }
+              />
+            </div>
+          )}
         </Step>
 
         <Step n={3} title={t("step.points")} done={!!d.gcps}>
@@ -439,7 +462,9 @@ export function MissionForm(props: Props) {
             ? t("submit")
             : d.orthoService
               ? t("submitting.service", { name: d.orthoService.name })
-              : t("submitting")}
+              : online
+                ? t("submitting.heights")
+                : t("submitting")}
         </button>
         <div aria-live="polite">
           {state.s === "sent" && <p className="msg ok">{t("submitted")}</p>}

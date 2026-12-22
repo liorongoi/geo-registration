@@ -44,6 +44,7 @@ cluster, and the site's own network, AD and share permissions.
 | Worker machine to queue | gRPC with a per-machine token; a worker claims, renews and reports only its own tasks and reads only their jobs | ADR 0018, `coordinator/worker_tokens.py`, `jobs/remote.py` |
 | Files named in a job | `root:relative` paths, no `..`, absolute paths or drives; resolved under the root | `jobs/storage.py` |
 | Map services (outbound) | credentials sealed (ADR 0008), never sent back; restricted mode allows only the site's networks; MCP delivery only to `--mcc-allow` networks | `connectors/`, `api.Restricted`, `coordinator/delivery.py` |
+| Online heights (outbound) | off until an administrator turns them on, never in restricted mode; two fixed HTTPS sites, no credentials; the geoid's SHA-256 checked, each tile opened as GeoTIFF only and checked against its square; the tile site sees which one-degree squares are asked for | `connectors/online_heights.py`, `coordinator/height_source.py` |
 | Untrusted file and service parsers | every one is a fuzz target, nightly and per PR | `tools/fuzz.py`, `SECURITY.md` |
 | Host secrets | Windows: admin-only ACLs, data folder ownership checked; Linux: rootless Podman, secrets 0600 under the service account; OpenShift: Kubernetes secrets, random UID | `deploy/windows.py`, `deploy/linux.py`, the chart |
 | Supply chain | uv.lock and package-lock.json hashes, weights' SHA-256, images pinned by digest; Trivy, pip-audit, gitleaks, Semgrep on every PR | ADR 0004, ADR 0019, `deploy/airgap/` |

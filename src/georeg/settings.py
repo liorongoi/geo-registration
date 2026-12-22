@@ -32,6 +32,9 @@ NoData = Annotated[float, Field(allow_inf_nan=False)]
 #: "GeoTIFF-striped" is stored in strips of rows, for older tools. Lior, 12 Dec: COG unless
 #: asked for otherwise.
 OrthoFormat = Literal["COG", "GeoTIFF", "GeoTIFF-striped"]
+#: Where a mission that names no DEM tiles gets its heights online: Copernicus DEM GLO-30
+#: (georeg.connectors.online_heights).
+HeightSourceName = Literal["glo30"]
 #: Who changed the settings, shown in their history (a user's name, after sign-in).
 ChangedBy = Annotated[str, Field(pattern=r"^[\w][\w .:@+-]{0,199}$")]
 
@@ -55,6 +58,9 @@ class Settings(_Section):
     #: The stored folder that orthophotos fetched from map services go to, chosen in the
     #: app (georeg.coordinator.references); ``serve --reference-cache`` goes before it.
     reference_folder: Annotated[str, AfterValidator(normalize)] | None = None
+    #: None: heights are never fetched online; an administrator turns it on in the app.
+    #: Left out while None, so a coordinator of the version before can read the settings.
+    height_source: Annotated[HeightSourceName | None, Field(exclude_if=lambda v: v is None)] = None
 
 
 @dataclass(frozen=True, slots=True)

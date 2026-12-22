@@ -1633,6 +1633,9 @@ dialog.svc {
 .svc-body .check input {
   flex: none;
 }
+fieldset.plain {
+  display: contents;
+}
 .svc-list {
   list-style: none;
   margin: 0;

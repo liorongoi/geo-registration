@@ -4,10 +4,12 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   aoiApi,
   mapApi,
+  heightApi,
   serviceApi,
   type Basemap,
   type Box,
   type FoundImage,
+  type HeightSource,
   type MapService,
   type Me,
   type Polygons,
@@ -100,6 +102,7 @@ export function App({ user = null, onSignOut }: Props) {
       () => undefined,
     );
   }, []);
+  const [heights, setHeights] = useState<HeightSource | null>(null);
   const [settingUp, setSettingUp] = useState(false);
   const reloadServices = useCallback(() => {
     const usable = (s: MapService) => s.terms_acknowledged && ORTHO_KINDS.includes(s.kind);
@@ -108,6 +111,7 @@ export function App({ user = null, onSignOut }: Props) {
       () => undefined,
     );
     serviceApi.folder().then(setFolder, () => undefined);
+    heightApi.source().then(setHeights, () => undefined);
   }, []);
   useEffect(reloadServices, [reloadServices]);
   const pick = (aoiId: string | undefined) => setDraft((d) => ({ ...d, aoiId }));
@@ -212,6 +216,7 @@ export function App({ user = null, onSignOut }: Props) {
               />
             }
             services={services}
+            onlineHeights={!!heights?.source}
             noFolder={folder !== null && !folder.folder}
             onSetUp={admin ? () => setSettingUp(true) : undefined}
             satellite={admin && online.some((b) => b.reference) && !services.some((s) => s.basemap)}
@@ -320,6 +325,7 @@ export function App({ user = null, onSignOut }: Props) {
       {settingUp && (
         <MapServices
           folder={folder}
+          heights={heights}
           onChanged={reloadServices}
           onClose={() => setSettingUp(false)}
         />

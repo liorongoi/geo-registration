@@ -51,6 +51,7 @@ const listings: Record<string, Listing> = {
 
 let posted: unknown[] = [];
 let services: unknown[] = [];
+let onlineHeights = false;
 let own: Record<string, string> | null = null; // the folders of one's own PC
 let picks: string[] = [];
 let small = false; // a preview is among the images picked
@@ -106,6 +107,8 @@ function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
     const key = `${url.pathname.slice(9)}:${url.searchParams.get("path") ?? ""}`;
     return json(listings[key] ?? { detail: "no folder" }, listings[key] ? 200 : 404);
   }
+  if (url.pathname === "/height-source" && onlineHeights)
+    return json({ source: "glo30", offered: true });
   if (url.pathname === "/questions") return json(questions);
   if (url.pathname === "/web-config")
     return json({ basemaps: [{ id: "satellite", name: "Satellite", reference: true }] });
@@ -280,6 +283,15 @@ describe("the workspace", () => {
     // No folder is set up yet: the way to choose one is right there.
     await user.click(screen.getByRole("button", { name: /First choose the folder/ }));
     expect(await screen.findByRole("dialog", { name: "Map services" })).toBeInTheDocument();
+  });
+
+  it("needs no DEM tiles or geoid once an administrator turned online heights on", async () => {
+    onlineHeights = true;
+    render(<App />);
+    expect(await screen.findByTitle("Copernicus GLO-30")).toBeInTheDocument();
+    expect(screen.queryByText("Geoid")).toBeNull();
+    expect(screen.getByText(/Still needed/).parentElement).not.toHaveTextContent("DEM tiles");
+    onlineHeights = false;
   });
 
   it("lets each user choose light, dark or the system's colours, and keeps the choice", async () => {

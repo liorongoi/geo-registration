@@ -571,8 +571,22 @@ export interface ReferenceFolder {
   lasting: boolean; // saved services outlast a restart
 }
 
-type Saved = AdminService & { test: ServiceTest | null };
 const send = (method: string, body: unknown) => ({ method, body: JSON.stringify(body) });
+
+/** Where missions that name no DEM tiles get their heights (georeg.coordinator.height_source). */
+export interface HeightSource {
+  source: "glo30" | null;
+  offered: boolean; // false in restricted mode: no outbound connections
+}
+
+export const heightApi = {
+  source: () => call<HeightSource>("/height-source"),
+  /** ``problem``: why the source does not answer now; the choice is saved all the same. */
+  setSource: (source: HeightSource["source"]) =>
+    call<HeightSource & { problem: string | null }>("/height-source", send("PUT", { source })),
+};
+
+type Saved = AdminService & { test: ServiceTest | null };
 
 export const serviceApi = {
   list: () => call<MapService[]>("/connections"),
