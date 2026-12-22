@@ -123,6 +123,21 @@ try {
       layer = @{ kind = "xyz"; template = "{z}/{x}/{y}.png" } } } | ConvertTo-Json -Depth 5
   $saved = Invoke-RestMethod "$($first.url)connections" -Method Post -ContentType "application/json" -Body $service
 
+  # "Browse this PC" in the web app: Windows' own file window opens above the rest, and a
+  # file picked in a folder georeg did not know brings that folder with it.
+  New-Item -ItemType Directory -Force "$Shared\Delivery 7" | Out-Null
+  Set-Content "$Shared\Delivery 7\scene.tif" "not read here"
+  $pick = Start-ThreadJob { param($url) Invoke-RestMethod "$($url)storage/pick" -Method Post -ContentType "application/json" -Body '{"what": "images", "start": "work:"}' } -ArgumentList $first.url
+  $shell = New-Object -ComObject WScript.Shell
+  Wait-For "Windows' file window opens" 60 { $shell.AppActivate("Add images") }
+  Start-Sleep -Seconds 3
+  Save-Screen "4-browse-this-pc"
+  $null = $shell.AppActivate("Add images")
+  [System.Windows.Forms.SendKeys]::SendWait("$Shared\Delivery 7\scene.tif{ENTER}")
+  Wait-For "the pick is answered" 60 { $pick.State -ne "Running" }
+  Assert ((Receive-Job $pick -ErrorAction Stop).paths -eq "delivery-7:scene.tif") "the picked file is named under its folder"
+  Assert ((Invoke-RestMethod "$($first.url)storage").folders."delivery-7" -eq "$Shared\Delivery 7") "its folder is georeg's to use at once"
+
   # What a PC without Visual C++ lacks must come from the install itself.
   $programs = @(Get-Process -Id $first.pid) + @(Get-Process postgres)
   $runtime = $programs | ForEach-Object { $_.Modules } |
@@ -145,6 +160,7 @@ try {
   Invoke-AsUser "$App\python\pythonw.exe" "-I -X utf8 -m georeg.deploy.desktop --minimized"
   Wait-For "georeg answers after the upgrade" 600 { Get-Running }
   $again = Get-Running
+  Assert ((Invoke-RestMethod "$($again.url)storage").roots -contains "delivery-7") "the folder added in the web app is still there"
   Assert ((Invoke-RestMethod "$($again.url)connections/$($saved.id)").name -eq "Kept service") "the saved map service is still there"
   # The test opens the stored password with the key: it fails with an error if it cannot.
   Assert ((Invoke-WebRequest "$($again.url)connections/$($saved.id)/test" -Method Post).StatusCode -eq 200) "its password still opens"

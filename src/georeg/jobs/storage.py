@@ -93,6 +93,13 @@ class StorageRoots:
                 raise StorageError(f"root {name}: give an absolute folder, not {folder}")
             self._roots[name] = path
 
+    def add(self, name: str, folder: str | Path) -> None:
+        """Adds a storage root, for everyone who shares this object, at once."""
+        if name in self._roots:
+            raise StorageError(f"root {name} is there already")
+        # A new mapping, not a changed one: another thread may be going through it.
+        self._roots = {**self._roots, **StorageRoots({name: folder})._roots}
+
     @classmethod
     def parse(cls, items: Iterable[str]) -> StorageRoots:
         """From ``name=folder`` items (the command line's ``--root``)."""

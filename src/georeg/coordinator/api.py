@@ -56,6 +56,7 @@ from georeg.coordinator.browse import list_folder
 from georeg.coordinator.connections import mount_connections, user_view
 from georeg.coordinator.delivery import DeliveryService, DeliveryStore, MemoryDeliveryStore
 from georeg.coordinator.delivery_api import mount_delivery
+from georeg.coordinator.find_images import find_images
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
 from georeg.coordinator.image_search import DownloadsFolder, mount_image_search
 from georeg.coordinator.leader import AlwaysLeads, Leader
@@ -116,6 +117,7 @@ from georeg.jobs.model import (
 from georeg.jobs.nodes import MemoryNodeStore, NodeStore
 from georeg.jobs.orchestrator import JobStateError, Orchestrator, UnknownJobError
 from georeg.jobs.storage import MAX_STORED, StorageError, StorageRoots, split
+from georeg.own_folders import OwnFolders, PickBusyError, PickError, What
 from georeg.qa import pdf
 from georeg.settings import ChangedBy, MemorySettings, Settings, SettingsStore
 from georeg.transforms import HeightShare, TransformError
@@ -205,6 +207,11 @@ Lon = Annotated[float, Query(ge=-180, le=180, allow_inf_nan=False)]
 Lat = Annotated[float, Query(ge=-90, le=90, allow_inf_nan=False)]
 ChipSize = Annotated[int, Query(ge=chips.MIN_SIZE, le=chips.MAX_SIZE)]
 ChipZoom = Annotated[float, Query(ge=chips.MIN_ZOOM, le=chips.MAX_ZOOM, allow_inf_nan=False)]
+
+
+class PickIn(_Model):
+    what: What
+    start: Annotated[str, Field(max_length=MAX_STORED)] | None = None  # root: or root:a/b
 
 
 class JobIn(_Model):
@@ -608,6 +615,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     worker_tokens: WorkerTokens | None = None,
     nodes: NodeStore | None = None,
     match_batches: int = 1,
+    own_folders: OwnFolders | None = None,
 ) -> FastAPI:
     """The API over ``orchestrator``; missions are checked against ``roots``, this
     machine's storage roots, and take the system's ``settings`` where they set nothing;
@@ -629,7 +637,12 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     ``worker_tokens``, the worker machines' tokens for the queue's gRPC service (None: in
     memory), at ``app.state.worker_tokens``; ``nodes``, the worker machines' latest
     reports (None: in memory), at ``app.state.nodes``; ``match_batches``, the tile
-    batches each image's matching is split into, for workers to share (1: none)."""
+    batches each image's matching is split into, for workers to share (1: none);
+    ``own_folders``, on one person's own PC, adds storage roots picked on its screen (None:
+    the storage roots are as given)."""
+    if own_folders is not None and access is not None:
+        raise ValueError("folders are picked on one person's own PC, not on a server with "
+                         "sign-in")  # fmt: skip
     if not 1 <= match_batches <= MAX_MATCH_BATCHES:
         raise ValueError(f"match_batches: from 1 to {MAX_MATCH_BATCHES}")
     roots = roots or StorageRoots()
@@ -999,8 +1012,28 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     # The folder browser of the submission screen: the storage roots and their folders.
 
     @app.get("/storage")
-    def storage_roots() -> dict[str, list[str]]:
-        return {"roots": list(roots.names)}
+    def storage_roots() -> dict[str, Any]:
+        """The storage roots' names; on one's own PC also their folders."""
+        return {"roots": list(roots.names),
+                "folders": None if own_folders is None else own_folders.folders()}  # fmt: skip
+
+    @app.post("/storage/pick")
+    def pick(body: PickIn) -> dict[str, list[str]]:
+        """Opens the system's file window on this PC, and answers once the user has picked:
+        stored paths, none when they cancelled."""
+        if own_folders is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "this server's folders are its "
+                                "administrator's to add")  # fmt: skip
+        before = roots.names
+        try:
+            paths = own_folders.pick(body.what, body.start)
+        except PickBusyError as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+        except (PickError, OSError, ValueError) as exc:  # ValueError: a name or its file
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        for name in roots.names[len(before) :]:
+            log.record(ANYONE, "storage.add", subject={"root": name})
+        return {"paths": paths}
 
     @app.get("/storage/{root}")
     def storage_folder(
@@ -1009,6 +1042,22 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         readable(request, path)
         try:
             return _json(list_folder(roots, root, path))
+        except StorageError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        except OSError as exc:  # missing, or unreadable: the message would name the folder
+            raise HTTPException(status.HTTP_404_NOT_FOUND,
+                                f"no folder {root}:{path}") from exc  # fmt: skip
+
+    @app.get("/storage/{root}/images")
+    def storage_images(
+        root: str, request: Request, path: Annotated[str, Query(max_length=MAX_STORED)] = ""
+    ) -> Response:
+        """Every image in the folder and below it, previews told apart. Job folders are left
+        out: they hold results, some of them another user's."""
+        readable(request, path)
+        try:
+            return _json(find_images(roots, root, path,
+                                     skip=lambda name: bool(_JOB_DIR.fullmatch(name))))  # fmt: skip
         except StorageError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
         except OSError as exc:  # missing, or unreadable: the message would name the folder
@@ -1533,6 +1582,7 @@ def serve(
     worker_tokens: WorkerTokens | None = None,
     nodes: NodeStore | None = None,
     match_batches: int = 1,
+    own_folders: OwnFolders | None = None,
     lead: Callable[[Callable[[], None], Callable[[], None]], Leader] | None = None,
     json_logs: bool = False,
 ) -> None:
@@ -1550,7 +1600,7 @@ def serve(
                      mcp_allow=mcp_allow, deliveries=deliveries, mcc_allow=mcc_allow,
                      reference_cache=reference_cache, restricted=restricted,
                      downloads=downloads, worker_tokens=worker_tokens,
-                     nodes=nodes, match_batches=match_batches)  # fmt: skip
+                     nodes=nodes, match_batches=match_batches, own_folders=own_folders)  # fmt: skip
 
     def leads() -> None:
         app.state.watch.start()  # scans the watch folders that are due

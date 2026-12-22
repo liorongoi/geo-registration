@@ -23,7 +23,6 @@ import contextlib
 import json
 import locale
 import os
-import re
 import shutil
 import socket
 import subprocess
@@ -38,6 +37,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from typing import IO, Any, Final
 
+from georeg import own_folders
 from georeg.connectors.vault import load_or_create_key
 from georeg.deploy.windows import (
     DEFAULT_PG_PORT,
@@ -51,7 +51,7 @@ from georeg.deploy.windows import (
 )
 from georeg.jobs.model import JOB_ACTIVE
 from georeg.jobs.postgres import PostgresOrchestrator, connect_from_dsn, read_password
-from georeg.jobs.storage import StorageRoots
+from georeg.own_folders import root_name
 from georeg.qa.report import atomic_write
 
 DEFAULT_PORT: Final = 8000
@@ -83,33 +83,14 @@ def settings_file(layout: Layout) -> Path:
 
 def load_roots(layout: Layout) -> dict[str, str]:
     """The folders georeg may use, by storage root name; none before the set-up."""
-    path = settings_file(layout)
-    if not path.exists():
-        return {}
     try:
-        roots = json.loads(path.read_text(encoding="utf-8"))["roots"]
-        StorageRoots(roots)  # its rules: names, absolute folders
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        raise DesktopError(f"{path} cannot be read ({exc}); delete it and choose your "
-                           "folders again") from exc  # fmt: skip
-    return {str(name): str(folder) for name, folder in roots.items()}
+        return own_folders.load_roots(settings_file(layout))
+    except ValueError as exc:
+        raise DesktopError(str(exc)) from exc
 
 
 def save_roots(layout: Layout, roots: dict[str, str]) -> None:
-    StorageRoots(roots)
-    text = json.dumps({"roots": roots}, indent=1, ensure_ascii=False)
-    atomic_write(settings_file(layout), lambda p: p.write_text(text, encoding="utf-8"))
-
-
-def root_name(folder: Path, taken: Iterable[str]) -> str:
-    """A storage root name for ``folder``: its own name in lower-case letters, digits and
-    dashes (``folder`` when that leaves nothing), numbered when it is taken."""
-    base = re.sub(r"[^a-z0-9]+", "-", folder.name.lower()).strip("-")
-    base = re.sub(r"^[^a-z]+", "", base)[:28] or "folder"
-    used, name, n = set(taken), base, 2
-    while name in used:
-        name, n = f"{base}-{n}", n + 1
-    return name
+    own_folders.save_roots(settings_file(layout), roots)
 
 
 # -------------------------------------------------------------------------- set-up
@@ -370,7 +351,8 @@ class Site:
                 *serve_argv(layout, PG_HOST, self.port, self.pg_port)]  # fmt: skip
         for name, folder in load_roots(layout).items():
             argv += ["--root", f"{name}={folder}"]
-        return argv
+        # The web app adds folders to the same file, by the system's own window.
+        return [*argv, "--own-folders", str(settings_file(layout))]
 
     def _start_coordinator(self) -> None:
         self.port = free_port(self.port, avoid=(self.pg_port,))
@@ -710,7 +692,9 @@ class Window:  # pragma: no cover (a screen is needed: the Windows CI runs it)
                 return
             top.destroy()
             if roots != before:
-                save_roots(layout, roots)
+                # The web app may have added a folder while this list was open: it stays.
+                now = load_roots(layout)
+                save_roots(layout, {n: f for n, f in now.items() if n not in before} | roots)
                 self.start()
 
         show()

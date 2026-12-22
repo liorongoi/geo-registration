@@ -49,6 +49,22 @@ export interface Listing {
   cut: boolean;
 }
 
+/** An image found in a folder or below it, told from a preview by its RPC and size. */
+export interface FolderImage extends Entry {
+  width: number; // pixels; 0 when it cannot be read
+  height: number;
+  rpc: boolean;
+  preview: boolean;
+}
+
+/** What the system's own file window is asked for (georeg.own_folders). */
+export type PickWhat = "images" | "ortho" | "dem" | "geoid" | "gcp" | "qa" | "folder" | "output";
+
+export interface Storage {
+  roots: string[];
+  folders: Record<string, string> | null; // each root's folder, on one's own PC only
+}
+
 export interface MissionBody {
   owner: string;
   images: { path: string }[];
@@ -164,7 +180,17 @@ export const authApi = {
 };
 
 export const api = {
-  roots: () => call<{ roots: string[] }>("/storage").then((r) => r.roots),
+  storage: () => call<Storage>("/storage"),
+  /** Opens this PC's own file window; answers when the user has picked, [] if cancelled. */
+  pick: (what: PickWhat, start?: string) =>
+    call<{ paths: string[] }>("/storage/pick", {
+      method: "POST",
+      body: JSON.stringify({ what, start: start ?? null }),
+    }).then((r) => r.paths),
+  images: (root: string, path = "") =>
+    call<{ images: FolderImage[]; cut: boolean }>(
+      `/storage/${encodeURIComponent(root)}/images?path=${encodeURIComponent(path)}`,
+    ),
   folder: (root: string, path = "") =>
     call<Listing>(`/storage/${encodeURIComponent(root)}?path=${encodeURIComponent(path)}`),
   submit: (m: MissionBody) =>

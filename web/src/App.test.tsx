@@ -49,6 +49,8 @@ const listings: Record<string, Listing> = {
 };
 
 let posted: unknown[] = [];
+let own: Record<string, string> | null = null; // the folders of one's own PC
+let picks: string[] = [];
 let questions: Question[] = [];
 let answers: { url: string; body: unknown }[] = [];
 
@@ -56,7 +58,29 @@ function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
   const url = new URL(input, "http://127.0.0.1");
   const json = (body: unknown, status = 200) =>
     Promise.resolve(new Response(JSON.stringify(body), { status }));
-  if (url.pathname === "/storage") return json({ roots: ["inputs"] });
+  if (url.pathname === "/storage")
+    return json({ roots: Object.keys(own ?? { inputs: "" }), folders: own });
+  if (url.pathname === "/storage/pick") {
+    const { what } = JSON.parse(String(init?.body)) as { what: string };
+    picks.push(what);
+    if (what === "folder") own = { ...own, delivery: "D:\\Delivery" };
+    return json({ paths: what === "folder" ? ["delivery:"] : ["inputs:m1/a.tif"] });
+  }
+  if (url.pathname === "/storage/delivery/images") {
+    const image = (name: string, width: number, rpc: boolean) => ({
+      name,
+      path: `delivery:P001/${name}`,
+      size: 1000,
+      width,
+      height: width,
+      rpc,
+      preview: !rpc,
+    });
+    return json({
+      images: [image("full.tif", 35000, true), image("small.tif", 900, false)],
+      cut: false,
+    });
+  }
   if (url.pathname.startsWith("/storage/")) {
     const key = `${url.pathname.slice(9)}:${url.searchParams.get("path") ?? ""}`;
     return json(listings[key] ?? { detail: "no folder" }, listings[key] ? 200 : 404);
@@ -76,6 +100,8 @@ function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
 
 beforeEach(() => {
   posted = [];
+  own = null;
+  picks = [];
   questions = [];
   answers = [];
   localStorage.clear();
@@ -101,6 +127,39 @@ describe("the workspace", () => {
       "your name (top right) · images · orthophoto · DEM tiles · supplier CE90 · output folder",
     );
     expect(screen.getByRole("button", { name: "Run mission" })).toBeDisabled();
+  });
+
+  it("offers no window of this PC on a site's server", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Add images" }));
+    await screen.findByRole("button", { name: "m1" });
+    expect(screen.queryByRole("button", { name: "Browse this PC…" })).toBeNull();
+  });
+
+  it("adds images picked in this PC's own window", async () => {
+    own = { inputs: "C:\\work" };
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Add images" }));
+    await user.click(await screen.findByRole("button", { name: "Browse this PC…" }));
+    expect(await screen.findByRole("list", { name: "1 image" })).toHaveTextContent("a.tif");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(picks).toEqual(["images"]);
+  });
+
+  it("adds a folder and offers its full-size images, previews apart", async () => {
+    own = { inputs: "C:\\work" };
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Add images" }));
+    await user.click(await screen.findByRole("button", { name: "Add a folder…" }));
+    expect(await screen.findByLabelText("P001/full.tif")).toBeChecked();
+    expect(screen.getByLabelText("P001/small.tif")).not.toBeChecked();
+    expect(screen.getByRole("combobox", { name: "Storage" })).toHaveDisplayValue("D:\\Delivery");
+    await user.click(screen.getByLabelText("P001/small.tif"));
+    await user.click(screen.getByRole("button", { name: "Add 2" }));
+    expect(screen.getByRole("list", { name: "2 images" })).toHaveTextContent("full.tif×small.tif×");
   });
 
   it("builds a mission from picked files and shows the coordinator's refusal", async () => {
