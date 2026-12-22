@@ -49,6 +49,7 @@ from georeg.aoi_library import Aoi, AoiLibrary, MemoryAoiLibrary
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
 from georeg.connectors.inside import Networks, local_or_in, networks
 from georeg.connectors.library import ConnectionStore, MemoryConnectionStore
+from georeg.connectors.online_heights import HeightsError, OnlineHeights
 from georeg.connectors.vault import Vault
 from georeg.coordinator import chips, gcp_files, review
 from georeg.coordinator.auth import COOKIE, MAX_S, Sessions, Throttle, User
@@ -57,6 +58,7 @@ from georeg.coordinator.connections import mount_connections, user_view
 from georeg.coordinator.delivery import DeliveryService, DeliveryStore, MemoryDeliveryStore
 from georeg.coordinator.delivery_api import mount_delivery
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
+from georeg.coordinator.height_source import mount_height_source
 from georeg.coordinator.image_search import DownloadsFolder, mount_image_search
 from georeg.coordinator.leader import AlwaysLeads, Leader
 from georeg.coordinator.mcp_jobs import JobSources, RefusedError
@@ -801,11 +803,13 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     refs = References(links, vault, roots, reference_cache, site=site, past=past_folders,
                       chosen=lambda: store.get().reference_folder,
                       own_jobs_only=isinstance(orchestrator, MemoryOrchestrator))  # fmt: skip
+    online = OnlineHeights(roots, lambda: refs.folder)
 
     def with_heights(mission: Mission, bounds: Callable[[], Bounds]) -> Mission:
         """``mission`` with DEM tiles and their geoid from the height share over its
         images (``bounds``), when it names none (FR-DEM: the share is the site's
-        terrain)."""
+        terrain); or fetched online, when an administrator turned that on and the share
+        does not have them."""
         if mission.dem:
             return mission
         if mission.geoid is not None:
@@ -814,12 +818,23 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         try:
             tiles, geoid = share.mission_dem(bounds())
         except TransformError as exc:
+            if site is None and store.get().height_source is not None:
+                return with_online_heights(mission)
             raise MissionRefusedError(str(exc)) from None
         if len(tiles) > MAX_DEM_TILES:
             raise MissionRefusedError(f"the height share has {len(tiles)} tiles over the "
                                       f"images, more than a mission takes ({MAX_DEM_TILES}): "
                                       "name the DEM tiles")  # fmt: skip
         return mission.model_copy(update={"dem": tiles, "geoid": geoid})
+
+    def with_online_heights(mission: Mission) -> Mission:
+        try:
+            got = online.mission_dem([images_bounds([i], roots) for i in mission.images])
+        except HeightsError as exc:
+            raise MissionRefusedError(str(exc)) from None
+        log.record(mission.owner, "heights.fetch",
+                   detail={"tiles": len(got.tiles), "downloaded": got.downloaded})  # fmt: skip
+        return mission.model_copy(update={"dem": got.tiles, "geoid": got.geoid})
 
     def with_reference(
         mission: Mission, bounds: Callable[[], Bounds]
@@ -1206,6 +1221,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                       is_admin=lambda r: sees_all(user_of(r)), actor=actor,
                       site=site)  # fmt: skip
     mount_service_tiles(app, ServiceTiles(refs, site))
+    mount_height_source(app, online, log, settings=store, offered=site is None,
+                        admin_only=admin_only, actor=actor)  # fmt: skip
 
     # Watch folders (SRS 4.1): deliveries picked up from folders on the shares.
     def ended(job_id: str) -> str | None:

@@ -49,8 +49,9 @@ const OWNER = new RegExp(`^[${W}][${W} .:@+-]{0,199}$`, "u");
 /** Whether where the orthophoto comes from is settled: a file, a map service, or none. */
 export const orthoChosen = (d: Draft) => d.ortho !== undefined || d.orthoService !== undefined;
 
-/** What the draft still needs before it can run, as message keys, in the form's order. */
-export function missing(d: Draft): Key[] {
+/** What the draft still needs before it can run, as message keys, in the form's order;
+ *  ``onlineHeights``: the server fetches the heights when no DEM tiles are named. */
+export function missing(d: Draft, onlineHeights = false): Key[] {
   const out: Key[] = [];
   if (!OWNER.test(d.owner.trim())) out.push("need.owner");
   if (!d.images.length) out.push("need.images");
@@ -67,7 +68,7 @@ export function missing(d: Draft): Key[] {
     if (d.ortho === null) out.push("need.aoi.ortho");
     if (d.adjustment === "joint") out.push("need.aoi.joint");
   }
-  if (!d.dem.length) out.push("need.dem");
+  if (!d.dem.length && !onlineHeights) out.push("need.dem");
   const ce90 = Number(d.vendorCe90);
   if (!d.vendorCe90.trim() || !(ce90 > 0)) out.push("need.vendor");
   if (!d.output) out.push("need.output");
@@ -102,7 +103,7 @@ export function toMission(d: Draft, aoi?: { name: string; polygons: Polygons }):
     vendor_ce90_m: Number(d.vendorCe90),
   };
   if (d.orthoService) body.ortho_connection = d.orthoService.id;
-  if (d.geoid) body.geoid = d.geoid;
+  if (d.geoid && d.dem.length) body.geoid = d.geoid;
   if (d.adjustment !== "auto") body.adjustment = d.adjustment;
   if (d.exportCrs) body.ortho_export = { crs: d.exportCrs };
   if (d.extent === "aoi" && aoi) {

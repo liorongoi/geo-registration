@@ -56,6 +56,14 @@ describe("the mission draft", () => {
     expect(missing({ ...complete, ortho: null, adjustment: "image" })).toEqual(["need.ortho.none"]);
   });
 
+  it("needs no DEM tiles when the server fetches the heights, and then names no geoid", () => {
+    const online = { ...complete, dem: [], geoid: "height:g.tif" };
+    expect(missing(online)).toEqual(["need.dem"]);
+    expect(missing(online, true)).toEqual([]);
+    expect(toMission(online)).not.toHaveProperty("geoid");
+    expect(toMission({ ...complete, geoid: "height:g.tif" }).geoid).toBe("height:g.tif");
+  });
+
   it("takes the names the server takes, in any script", () => {
     for (const owner of ["ליאור", "José Ñ", "dana@site"]) {
       expect(missing({ ...complete, owner })).toEqual([]);

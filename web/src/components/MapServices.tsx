@@ -7,6 +7,7 @@ import {
   serviceApi,
   why,
   type AdminService,
+  type HeightSource,
   type LayersOffered,
   type ReferenceFolder,
   type ServiceLayer,
@@ -26,11 +27,13 @@ import {
   toService,
   type ServiceForm,
 } from "../mapservice";
+import { OnlineHeights } from "./OnlineHeights";
 import { FolderBrowser } from "./FolderBrowser";
 import { Seg } from "./Seg";
 
 interface Props {
   folder: ReferenceFolder | null;
+  heights: HeightSource | null;
   onChanged: () => void; // a service or the folder changed
   onClose: () => void;
 }
@@ -56,7 +59,7 @@ function TestResult({ test }: { test: ServiceTest }) {
   );
 }
 
-export function MapServices({ folder, onChanged, onClose }: Props) {
+export function MapServices({ folder, heights, onChanged, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [services, setServices] = useState<AdminService[] | null>(null);
   const [editing, setEditing] = useState<{ was: AdminService | undefined } | null>(null);
@@ -216,6 +219,13 @@ export function MapServices({ folder, onChanged, onClose }: Props) {
               )}
             </div>
             <p className={folder && !folder.folder ? "note" : "hint"}>{t("svc.folder.hint")}</p>
+            {heights && (
+              <OnlineHeights
+                heights={heights}
+                noFolder={folder !== null && !folder.folder}
+                onChanged={onChanged}
+              />
+            )}
           </div>
           <div className="dlg-foot">
             <span className="grow" />
