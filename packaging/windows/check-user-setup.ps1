@@ -67,6 +67,35 @@ public static class Dialog {
   [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr w, int id);
   static string Class(IntPtr w) { var s = new StringBuilder(64); GetClassNameW(w, s, 64); return s.ToString(); }
   public static IntPtr Find(string title) { return FindWindowW("#32770", title); }
+  [DllImport("user32.dll")] static extern bool EnumWindows(Each f, IntPtr l);
+  static string Text(IntPtr w) {
+    var s = new StringBuilder(256);
+    SendMessageW(w, 0x000D, new IntPtr(256), s);  // WM_GETTEXT
+    return s.ToString();
+  }
+  // A question of the same program has the same title as its window: told by its No button.
+  public static IntPtr Question(string title) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((w, l) => {
+      if (Class(w) != "#32770" || !IsWindowVisible(w) || GetDlgItem(w, 7) == IntPtr.Zero || Text(w) != title) return true;
+      found = w;
+      return false;
+    }, IntPtr.Zero);
+    return found;
+  }
+  public static string Open() {  // every open dialog and what it says, for a failure's log
+    var all = new StringBuilder();
+    EnumWindows((w, l) => {
+      if (Class(w) != "#32770" || !IsWindowVisible(w)) return true;
+      all.AppendLine(w + " " + Text(w));
+      EnumChildWindows(w, (c, m) => {
+        if (IsWindowVisible(c)) all.AppendLine("    " + Class(c) + ": " + Text(c));
+        return true;
+      }, IntPtr.Zero);
+      return true;
+    }, IntPtr.Zero);
+    return all.ToString();
+  }
   public static bool OnTop(IntPtr w) {
     Rect r; GetWindowRect(w, out r);
     var p = new Point { X = (r.L + r.R) / 2, Y = (r.T + r.B) / 2 };
@@ -119,7 +148,7 @@ public static class Dialog {
 function Wait-For([string]$What, [int]$Seconds, [scriptblock]$Test) {
   $end = (Get-Date).AddSeconds($Seconds)
   while (-not (& $Test)) {
-    if ((Get-Date) -gt $end) { Save-Screen "failed"; throw "$What did not happen in $Seconds s" }
+    if ((Get-Date) -gt $end) { Save-Screen "failed"; Write-Host ([Dialog]::Open()); throw "$What did not happen in $Seconds s" }
     Start-Sleep -Milliseconds 500
   }
   Write-Host "ok: $What"
@@ -175,10 +204,11 @@ try {
   Assert ($offered -eq "8620 8720 8820 9420 9520 9620") "the port page lists only free ports ($offered)"
   Assert ([Dialog]::ComboText($setup) -eq "8620") "it has chosen the first of them ($([Dialog]::ComboText($setup)))"
   [Dialog]::SetCombo($setup, "8420")
+  Assert ([Dialog]::ComboText($setup) -eq "8420") "another port can be typed"
   Assert ([Dialog]::Press($setup)) "Next with a port that is taken"
-  Wait-For "the warning opens" 20 { [Dialog]::Find("georeg Setup") -notin [IntPtr]::Zero, $setup }
+  Wait-For "the warning opens" 20 { [Dialog]::Question("georeg Setup") -ne [IntPtr]::Zero }
   Save-Screen "1-setup-port-taken"
-  Assert ([Dialog]::Press([Dialog]::Find("georeg Setup"), 7)) "No to it"
+  Assert ([Dialog]::Press([Dialog]::Question("georeg Setup"), 7)) "No to it"
   Start-Sleep -Seconds 2
   Assert ([Dialog]::ComboText($setup) -eq "8420") "the port page is still there"
   $others | ForEach-Object { $_.Stop() }
