@@ -49,6 +49,7 @@ const listings: Record<string, Listing> = {
 };
 
 let posted: unknown[] = [];
+let services: unknown[] = [];
 let questions: Question[] = [];
 let answers: { url: string; body: unknown }[] = [];
 
@@ -62,6 +63,24 @@ function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
     return json(listings[key] ?? { detail: "no folder" }, listings[key] ? 200 : 404);
   }
   if (url.pathname === "/questions") return json(questions);
+  if (url.pathname === "/web-config")
+    return json({ basemaps: [{ id: "satellite", name: "Satellite", reference: true }] });
+  if (url.pathname === "/connections") return json(services);
+  if (url.pathname === "/reference-folder")
+    return json({ folder: null, fixed: false, lasting: true });
+  if (url.pathname === "/basemap-reference" && init?.method === "POST") {
+    services = [
+      {
+        id: "s1",
+        name: "Satellite map",
+        kind: "xyz",
+        terms_acknowledged: true,
+        basemap: true,
+        source: { layer: { kind: "xyz" } },
+      },
+    ];
+    return json(services[0]);
+  }
   if (url.pathname.includes("/questions/") && init?.method === "POST") {
     answers.push({ url: url.pathname, body: JSON.parse(String(init.body)) });
     questions = [];
@@ -76,6 +95,7 @@ function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
 
 beforeEach(() => {
   posted = [];
+  services = [];
   questions = [];
   answers = [];
   localStorage.clear();
@@ -147,6 +167,26 @@ describe("the workspace", () => {
         vendor_ce90_m: 4.5,
       },
     ]);
+  });
+
+  it("offers the satellite map as the orthophoto only after its warning", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    const pick = () => screen.findByRole("combobox", { name: "From a map service" });
+    await user.selectOptions(await pick(), "Satellite map (Esri)…");
+    const warning = screen.getByRole("group", { name: /Before you use the satellite map/ });
+    expect(warning).toHaveTextContent("Esri's terms may not allow that");
+    expect(warning).toHaveTextContent("off by 5 m or more");
+    await user.click(within(warning).getByRole("button", { name: "Cancel" }));
+    expect(services).toEqual([]);
+
+    await user.selectOptions(await pick(), "Satellite map (Esri)…");
+    await user.click(screen.getByRole("button", { name: "Use it anyway" }));
+    expect(await screen.findByText(/measured against the map, not the true/)).toBeInTheDocument();
+    expect(screen.getByTitle("Satellite map")).toBeInTheDocument();
+    // No folder is set up yet: the way to choose one is right there.
+    await user.click(screen.getByRole("button", { name: /First choose the folder/ }));
+    expect(await screen.findByRole("dialog", { name: "Map services" })).toBeInTheDocument();
   });
 
   it("lets each user choose light, dark or the system's colours, and keeps the choice", async () => {

@@ -287,13 +287,16 @@ export function MapView(props: Props) {
   const basemaps = useMemo(
     () => [
       ...online,
-      ...props.services.map((s) => ({
-        id: `service:${s.id}`,
-        name: s.name,
-        url: serviceTiles(s),
-        attribution: s.name.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`), // read as HTML
-        max_zoom: 22,
-      })),
+      // The satellite basemap let as an orthophoto is among the online ones already.
+      ...props.services
+        .filter((s) => !s.basemap || !online.length)
+        .map((s) => ({
+          id: `service:${s.id}`,
+          name: s.name,
+          url: serviceTiles(s),
+          attribution: s.name.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`), // read as HTML
+          max_zoom: 22,
+        })),
     ],
     [online, props.services],
   );

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   aoiApi,
+  mapApi,
   serviceApi,
   type Box,
   type FoundImage,
@@ -91,6 +92,13 @@ export function App({ user = null, onSignOut }: Props) {
   const admin = user === null || user.admin;
   const [services, setServices] = useState<MapService[]>([]);
   const [folder, setFolder] = useState<ReferenceFolder | null>(null);
+  const [satellite, setSatellite] = useState(false); // the map has one missions may use
+  useEffect(() => {
+    mapApi.config().then(
+      (c) => setSatellite(c.basemaps.some((b) => b.reference)),
+      () => undefined,
+    );
+  }, []);
   const [settingUp, setSettingUp] = useState(false);
   const reloadServices = useCallback(() => {
     const usable = (s: MapService) => s.terms_acknowledged && ORTHO_KINDS.includes(s.kind);
@@ -205,6 +213,8 @@ export function App({ user = null, onSignOut }: Props) {
             services={services}
             noFolder={folder !== null && !folder.folder}
             onSetUp={admin ? () => setSettingUp(true) : undefined}
+            satellite={admin && satellite && !services.some((s) => s.basemap)}
+            onServices={reloadServices}
             draft={draft}
             setDraft={setDraft}
             onFind={() => {

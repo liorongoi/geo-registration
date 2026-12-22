@@ -192,6 +192,8 @@ class References:
             raise OrthoRefusedError(
                 f"{saved.name}: the orthophoto could not be written ({type(exc).__name__})"
             ) from None
+        if ref.pieces and ref.missing >= ref.pieces:
+            raise OrthoRefusedError(f"{saved.name}: it has no picture of the images' area")
         return Fetched(self.roots.store(ref.path), ref, once)
 
     def claim(self, fetched: Fetched, job_id: str) -> None:

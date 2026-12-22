@@ -1204,7 +1204,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     mount_connections(app, links, vault, log, refs=refs, settings=store,
                       admin_only=admin_only,
                       is_admin=lambda r: sees_all(user_of(r)), actor=actor,
-                      site=site)  # fmt: skip
+                      site=site, basemaps=basemaps and restricted is None)  # fmt: skip
     mount_service_tiles(app, ServiceTiles(refs, site))
 
     # Watch folders (SRS 4.1): deliveries picked up from folders on the shares.

@@ -306,8 +306,10 @@ def test_users_see_names_only_and_cannot_change(
     cid = client.post("/connections", json=NEW).json()["id"]
     _sign_in(client, "dana")
     assert client.get("/connections").json() == [
-        {"id": cid, "name": "Ortho", "kind": "wmts", "terms_acknowledged": False, "changed_at": ANY}
-    ]
+        {"id": cid, "name": "Ortho", "kind": "wmts", "terms_acknowledged": False, "changed_at": ANY,
+         "basemap": False}
+    ]  # fmt: skip
+    assert client.post("/basemap-reference").status_code == 403
     assert client.get(f"/connections/{cid}").status_code == 403
     assert client.post("/connections", json=NEW).status_code == 403
     assert client.delete(f"/connections/{cid}").status_code == 403

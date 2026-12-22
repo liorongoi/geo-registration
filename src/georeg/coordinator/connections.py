@@ -33,6 +33,7 @@ from georeg.connectors.library import (
 )
 from georeg.connectors.reference import Layer, WmsLayer, WmtsLayer, describe_service, probe
 from georeg.connectors.vault import Vault, VaultError
+from georeg.coordinator.basemap_reference import SATELLITE, basemap_of
 from georeg.coordinator.references import OrthoRefusedError, References
 from georeg.jobs.mission import StoredPath
 from georeg.settings import SettingsStore
@@ -87,7 +88,13 @@ def user_view(kept: Kept) -> dict[str, Any]:
     sign-in."""
     return {"id": kept.id, "name": kept.body["name"],
             "kind": kept.body["source"]["layer"]["kind"], "changed_at": kept.changed_at,
-            "terms_acknowledged": kept.terms_acknowledged_by is not None}  # fmt: skip
+            "terms_acknowledged": kept.terms_acknowledged_by is not None,
+            "basemap": basemap_of(kept.body)}  # fmt: skip
+
+
+def admin_view(kept: Kept) -> dict[str, Any]:
+    """A saved connection as an administrator sees it."""
+    return {**public_view(kept), "basemap": basemap_of(kept.body)}
 
 
 def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
@@ -102,9 +109,11 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
     is_admin: Callable[[Request], bool],
     actor: Callable[[Request], str],
     site: Networks | None = None,
+    basemaps: bool = False,
 ) -> None:
     """Add the connection routes to ``app``; services reached only on ``site``, when
-    given (restricted mode)."""
+    given (restricted mode). ``basemaps``: the map offers the online basemaps, so missions
+    may be let use the satellite one."""
 
     def kept(cid: str) -> Kept:
         if (k := store.get(cid)) is None:
@@ -126,7 +135,7 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
     @app.get("/connections")
     def connection_list(request: Request) -> list[dict[str, Any]]:
         if is_admin(request):
-            return [public_view(k) for k in store.all()]
+            return [admin_view(k) for k in store.all()]
         return [user_view(k) for k in store.all()]
 
     @app.post("/connections", status_code=status.HTTP_201_CREATED)
@@ -138,6 +147,29 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
         stored(lambda: store.add(seal(body, vault, cid), by, cid))
         log.record(by, "connection.add", subject={"connection_id": cid}, detail=_describe(body))
         return {**public_view(kept(cid)), "test": check_result(body, site)}
+
+    @app.post("/basemap-reference")
+    def basemap_reference(request: Request) -> dict[str, Any]:
+        """Let missions take their orthophoto from the satellite basemap: an administrator
+        accepted the app's warning about its terms and accuracy. Asked again, it gives the
+        same saved connection."""
+        admin_only(request)
+        if not basemaps:
+            raise HTTPException(status.HTTP_409_CONFLICT,
+                                "this server's online basemaps are off")  # fmt: skip
+        by = actor(request)
+        cid = next((k.id for k in store.all() if basemap_of(k.body)), None)
+        if cid is None:
+            cid = new_id()
+            body = seal(SATELLITE, vault, cid)
+            stored(lambda: store.add(body, by, cid))
+            log.record(by, "connection.add", subject={"connection_id": cid},
+                       detail=_describe(SATELLITE))  # fmt: skip
+        if kept(cid).terms_acknowledged_by is None:
+            store.acknowledge(cid, by)
+            log.record(by, "connection.acknowledge_terms", subject={"connection_id": cid},
+                       detail={"basemap_warning": "accepted"})  # fmt: skip
+        return admin_view(kept(cid))
 
     @app.get("/connections/{cid}")
     def connection_get(cid: ConnectionId, request: Request) -> dict[str, Any]:

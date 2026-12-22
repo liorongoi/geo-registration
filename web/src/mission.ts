@@ -9,7 +9,7 @@ export interface Draft {
   owner: string;
   images: string[]; // stored paths
   ortho: string | null | undefined; // undefined: not chosen yet; null: run without one
-  orthoService: { id: string; name: string } | undefined; // the orthophoto's map service, if from one
+  orthoService: { id: string; name: string; basemap?: boolean | undefined } | undefined; // the orthophoto's map service, if from one
   dem: string[];
   geoid: string | undefined;
   output: string | undefined;
