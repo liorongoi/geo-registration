@@ -62,5 +62,7 @@ cluster, and the site's own network, AD and share permissions.
   can reach its page on localhost and act as its owner. It is for one person's own PC. Its
   programs are in the user's profile, so what runs as that user can change them; another
   install folder has whatever access its place gives (`C:\georeg`: every user's).
+  They can also make its file window open on the owner's screen, but only the owner's pick
+  there adds a folder (`own_folders.py`), and only one window opens at a time.
 - The storage roots' own share permissions are the site's: georeg reads and writes what
   its service account can.

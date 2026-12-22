@@ -109,7 +109,7 @@ It needs no administrator. The sections above are about the MSI and do not apply
 | The programs                      | `%LOCALAPPDATA%\Programs\georeg` (or the folder chosen) |
 | The database, settings and secrets | `%LOCALAPPDATA%\georeg`                               |
 | The logs                          | `%LOCALAPPDATA%\georeg\logs` (the window's **Logs** button) |
-| Images and results                | the work folder chosen, and those added with **Folders...** |
+| Images and results                | the work folder chosen, and those added in the web app (**Browse this PC**, **Add a folder**) or with the window's **Folders...** |
 
 - **Silent install:** `georeg-<version>-user-setup.exe /S /WORK=D:\images`. Add
   `/D=<folder>` last for another install folder.

@@ -119,6 +119,8 @@ def list_folder(roots: StorageRoots, root: str, rel: str = "") -> Listing:
     # Folders first, as the screen shows them; then the files that fit.
     folders: list[Entry] = [{"name": e.name, "path": prefix + e.name, "size": 0}
                             for e in dirs[:MAX_ENTRIES]]  # fmt: skip
+    if plain:  # a file has one stored path, by its closest root, however it is reached
+        prefix = roots.store(folder / plain[0].name)[: -len(plain[0].name)]
     files: list[Entry] = []
     for e in plain[: MAX_ENTRIES - len(folders)]:
         try:

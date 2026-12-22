@@ -2,7 +2,16 @@ import { describe, expect, it } from "vitest";
 import { degrees, duration, percent, remaining, size } from "./format";
 import { t } from "./i18n";
 import en from "./i18n/en.json";
-import { areaName, base, emptyDraft, missing, parent, toMission, type Draft } from "./mission";
+import {
+  areaName,
+  base,
+  emptyDraft,
+  imageNames,
+  missing,
+  parent,
+  toMission,
+  type Draft,
+} from "./mission";
 import { actions } from "./components/Queue";
 import { askingKey, evidenceRows } from "./components/Questions";
 import { overlaps, readAoiFile, size as aoiSize } from "./aoi";
@@ -423,5 +432,23 @@ describe("questions", () => {
 
   it("lets a waiting image be paused or stopped", () => {
     expect(actions("needs-input", true)).toEqual(["pause", "stop"]);
+  });
+});
+
+describe("imageNames", () => {
+  it("names only images whose file names repeat, after their folders", () => {
+    expect(imageNames(["in:P001/image.tif", "in:P002/IMAGE.ntf", "in:P002/other.v1.tif"])).toEqual([
+      "P001_image",
+      "P002_IMAGE",
+      undefined,
+    ]);
+  });
+  it("numbers what still repeats, and keeps to the server's letters", () => {
+    expect(imageNames(["a:x/P(1)/i.tif", "a:y/P(1)/i.tif", "a:P_1__i.tif", "root:i.tif"])).toEqual([
+      "P_1__i_2",
+      "P_1__i_3",
+      undefined,
+      "root_i",
+    ]);
   });
 });
