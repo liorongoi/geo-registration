@@ -662,6 +662,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
         PostgresNodeStore,
     )
     from georeg.localfile import LocalFile, default_folder  # noqa: PLC0415
+    from georeg.own_folders import OwnFolders  # noqa: PLC0415
     from georeg.settings import (  # noqa: PLC0415
         LocalSettings,
         MemorySettings,
@@ -673,6 +674,8 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
     access = _access(args)  # before connecting to anything
     check_local(args.host, access)
     roots = StorageRoots.parse(args.root)
+    if args.own_folders is not None and access is not None:
+        raise ValueError("--own-folders is for one person's own PC, without sign-in")
     heights = _height_share(args, roots)
     for stored in (args.reference_cache, args.downloads):
         if stored is not None:
@@ -764,6 +767,8 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
                   args.downloads, int(args.download_max_gb * 2**30)),
               worker_tokens=worker_tokens, nodes=nodes,
               match_batches=args.match_batches, lead=_lead(args),
+              own_folders=None if args.own_folders is None else OwnFolders(
+                  roots, args.own_folders),
               json_logs=args.log_format == "json")  # fmt: skip
     finally:
         if metrics is not None:
@@ -990,6 +995,10 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
         help="also run workers in this process: gpu, cpu, gpu,cpu, or auto for what "
         "this machine has",
     )
+    sp.add_argument("--own-folders", type=Path, metavar="JSON",
+                    help="on one person's own PC: the web app adds storage roots, picked in "
+                         "this PC's own file window, and keeps them in this file "
+                         "(the per-user Windows install)")  # fmt: skip
     sp.add_argument("--no-basemap", action="store_true",
                     help="the map uses no online basemap (an air-gapped site)")  # fmt: skip
     sp.add_argument("--audit-file", type=Path, metavar="PATH",

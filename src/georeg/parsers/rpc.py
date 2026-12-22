@@ -166,12 +166,15 @@ def read_rpc_text(path: Path) -> RpcModel:
     return read_sidecar(path, parse_rpc_text)
 
 
-def find_sidecar(image: Path) -> Path | None:
-    """The first sidecar GDAL does not associate itself, matched case-insensitively."""
+def find_sidecar(image: Path, beside: Mapping[str, Path] | None = None) -> Path | None:
+    """The first sidecar GDAL does not associate itself, matched case-insensitively.
+    ``beside``, the files of its folder by lower-case name, saves listing it for each image."""
     names = [f"{image.stem.lower()}_rpc_org.txt"]
     if _BAND_RE.match(image.stem):
         names.append("band_rpc.txt")
-    by_lower = {p.name.lower(): p for p in image.parent.iterdir() if p.is_file()}
+    by_lower = beside
+    if by_lower is None:
+        by_lower = {p.name.lower(): p for p in image.parent.iterdir() if p.is_file()}
     return next((by_lower[n] for n in names if n in by_lower), None)
 
 
@@ -190,9 +193,11 @@ def open_image(path: str | Path, mode: str = "r", **options: str) -> DatasetRead
         return open_raster(path, mode, **options)
 
 
-def read_rpc(image: Path, src: DatasetReader | None = None) -> RpcModel:
+def read_rpc(
+    image: Path, src: DatasetReader | None = None, beside: Mapping[str, Path] | None = None
+) -> RpcModel:
     """The RPC model of an image, from GDAL or a known sidecar; ``src``, the image already
-    open, saves opening it again.
+    open, saves opening it again, and ``beside`` (see :func:`find_sidecar`) listing its folder.
 
     Raises :class:`RpcFormatError` if none is found or it is invalid. Errors opening the
     image itself (missing file, unsupported format) come from rasterio unchanged.
@@ -207,7 +212,7 @@ def read_rpc(image: Path, src: DatasetReader | None = None) -> RpcModel:
             return rpc_from_gdal_metadata(md)
         except RpcFormatError as e:
             raise RpcFormatError(f"{image.name}: {e}") from None
-    side = find_sidecar(image)
+    side = find_sidecar(image, beside)
     if side is None:
         raise RpcFormatError(f"{image.name}: no RPC found (embedded, GDAL sidecar or known file)")
     return read_rpc_text(side)

@@ -25,6 +25,11 @@ source, no firewall rule and no Visual C++ redistributable.
   ends the coordinator if the window dies, and the next start takes over a database left
   running.
 - **Only localhost**, so no firewall question. The ports move on when they are taken.
+- **Folders are added in the web app, through Windows' own file window** (Lior, 22 Dec: an
+  empty work folder left no way to add images). `georeg serve --own-folders FILE` opens the
+  window on the PC's screen (`georeg.own_folders`); what the user picks there becomes a
+  storage root at once and is kept in FILE. The page itself cannot name or list any other
+  folder. A site's server has no such option: it is refused together with sign-in.
 - **The C++ runtime goes beside the programs** (Microsoft allows app-local copies), in the
   MSI too, which had relied on the machine having it.
 - **Nothing outside the user's profile and HKCU.** The data folder keeps the profile's

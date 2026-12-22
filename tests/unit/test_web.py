@@ -172,7 +172,7 @@ def _browse(shared: Path) -> TestClient:
 
 
 def test_the_storage_roots_are_listed(shared: Path) -> None:
-    assert _browse(shared).get("/storage").json() == {"roots": ["inputs"]}
+    assert _browse(shared).get("/storage").json() == {"roots": ["inputs"], "folders": None}
 
 
 def test_a_folder_lists_its_folders_and_files_by_stored_path(shared: Path) -> None:

@@ -49,9 +49,26 @@ export interface Listing {
   cut: boolean;
 }
 
+/** An image found in a folder or below it, told from a preview by its RPC and size. */
+export interface FolderImage extends Entry {
+  below: string; // its path under the folder looked in
+  width: number; // pixels; 0 when it cannot be read
+  height: number;
+  rpc: boolean;
+  preview: boolean;
+}
+
+/** What the system's own file window is asked for (georeg.own_folders). */
+export type PickWhat = "images" | "ortho" | "dem" | "geoid" | "gcp" | "qa" | "folder" | "output";
+
+export interface Storage {
+  roots: string[];
+  folders: Record<string, string> | null; // each root's folder, on one's own PC only
+}
+
 export interface MissionBody {
   owner: string;
-  images: { path: string }[];
+  images: { path: string; name?: string }[];
   ortho: string | null;
   ortho_connection?: string; // a saved map service, instead of an orthophoto file
   dem: string[];
@@ -164,7 +181,18 @@ export const authApi = {
 };
 
 export const api = {
-  roots: () => call<{ roots: string[] }>("/storage").then((r) => r.roots),
+  storage: () => call<Storage>("/storage"),
+  /** Opens this PC's own file window; answers when the user has picked, nothing if
+   *  they cancelled. ``previews``: picked images that are too small to use. */
+  pick: (what: PickWhat, start?: string) =>
+    call<{ paths: string[]; previews: string[] }>("/storage/pick", {
+      method: "POST",
+      body: JSON.stringify({ what, start: start ?? null }),
+    }),
+  images: (root: string, path = "", deep = true) =>
+    call<{ images: FolderImage[]; cut: boolean }>(
+      `/storage/${encodeURIComponent(root)}/images?path=${encodeURIComponent(path)}&deep=${deep}`,
+    ),
   folder: (root: string, path = "") =>
     call<Listing>(`/storage/${encodeURIComponent(root)}?path=${encodeURIComponent(path)}`),
   submit: (m: MissionBody) =>
