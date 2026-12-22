@@ -99,7 +99,6 @@ from georeg.jobs.mission import (
     NAME_PATTERN,
     LicenceText,
     Mission,
-    MissionImage,
     MissionModel,
     Unit,
 )
@@ -820,7 +819,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             tiles, geoid = share.mission_dem(bounds())
         except TransformError as exc:
             if isinstance(exc, NoHeightsError) and online_heights_on():
-                got = fetch_heights(mission.owner, mission.images)
+                got = fetch_heights(mission.owner, [(i.path, i.rpc) for i in mission.images])
                 return mission.model_copy(update={"dem": got.tiles, "geoid": got.geoid})
             raise MissionRefusedError(str(exc)) from None
         if len(tiles) > MAX_DEM_TILES:
@@ -832,9 +831,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     def online_heights_on() -> bool:
         return site is None and store.get().height_source is not None
 
-    def fetch_heights(owner: str, images: Sequence[MissionImage]) -> Heights:
+    def fetch_heights(owner: str, images: Sequence[tuple[str, str | None]]) -> Heights:
+        """The online heights over ``images``: each its stored path and its RPC's, if apart."""
         try:
-            got = online.mission_dem([image_area(i, roots) for i in images])
+            got = online.mission_dem([image_area(i, rpc, roots) for i, rpc in images])
         except HeightsError as exc:
             raise MissionRefusedError(str(exc)) from None
         log.record(owner, "heights.fetch",
@@ -1339,7 +1339,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                 raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                                     f"{image}: {exc}") from exc  # fmt: skip
             try:
-                got = fetch_heights(actor(request), [MissionImage(path=image)])
+                got = fetch_heights(actor(request), [(image, None)])
             except MissionRefusedError as no:
                 raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, no.detail) from no
             response, found = make(dem=list(got.tiles), geoid=got.geoid)

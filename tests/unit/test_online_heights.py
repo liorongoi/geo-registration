@@ -29,7 +29,6 @@ from georeg.gcp_library import MemoryGcpLibrary
 from georeg.geometry.height import Bounds, HeightService
 from georeg.geometry.synthetic import open_rpc_image
 from georeg.jobs.memory import MemoryOrchestrator
-from georeg.jobs.mission import MissionImage
 from georeg.jobs.storage import StorageRoots
 from georeg.parsers.rpc_write import rpc_to_rpb
 from georeg.pipeline import footprint_bounds
@@ -220,17 +219,17 @@ def test_the_area_holds_what_the_worker_reads(tmp_path: Path) -> None:
     with open_rpc_image(tmp_path / "raw.tif", MODEL, np.zeros((1, 1000, 1000), np.uint16)) as src:
         w, s, e, n = footprint_bounds(src, MODEL)
     roots = StorageRoots({"in": tmp_path})
-    area = image_area(MissionImage(path="in:raw.tif"), roots)
+    area = image_area("in:raw.tif", None, roots)
     assert area[0] < w
     assert area[1] < s
     assert area[2] > e
     assert area[3] > n
     (tmp_path / "raw.RPB").write_text(rpc_to_rpb(MODEL))
-    given = image_area(MissionImage(path="in:raw.tif", rpc="in:raw.RPB"), roots)
+    given = image_area("in:raw.tif", "in:raw.RPB", roots)
     assert given == pytest.approx(area, abs=1e-6)
     (tmp_path / "bad.tif").write_bytes(b"no image")
     with pytest.raises(HeightsError, match=r"in:bad\.tif: no outline"):
-        image_area(MissionImage(path="in:bad.tif"), roots)
+        image_area("in:bad.tif", None, roots)
 
 
 def test_a_copy_open_elsewhere_is_used(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -17,7 +17,6 @@ from georeg.audit import AuditLog
 from georeg.connectors.online_heights import HeightsError, OnlineHeights
 from georeg.geometry.height import Bounds
 from georeg.geometry.rpc import corners_to_ground
-from georeg.jobs.mission import MissionImage
 from georeg.jobs.storage import StorageRoots
 from georeg.parsers.rpc import open_image, read_rpc
 from georeg.parsers.rpc_write import read_rpc_file
@@ -27,20 +26,21 @@ from georeg.settings import HeightSourceName, SettingsStore
 _MARGIN: Final = 0.06
 
 
-def image_area(image: MissionImage, roots: StorageRoots) -> Bounds:
-    """The box (W, S, E, N degrees) the image can see over its RPC's height range, with
+def image_area(image: str, rpc: str | None, roots: StorageRoots) -> Bounds:
+    """The box (W, S, E, N degrees) ``image`` (a stored path, as ``rpc``, when its RPC is
+    not its own) can see over its RPC's height range, with
     room to spare: what its worker reads the heights over
     (:func:`georeg.pipeline.footprint_bounds`) lies inside it."""
-    path = roots.resolve(image.path)
+    path = roots.resolve(image)
     try:
         with open_image(path) as src:
             size = (src.height, src.width)
-            model = read_rpc(path, src) if image.rpc is None else read_rpc_file(
-                roots.resolve(image.rpc))  # fmt: skip
+            model = read_rpc(path, src) if rpc is None else read_rpc_file(
+                roots.resolve(rpc))  # fmt: skip
         h, dh = model.height_off, model.height_scale
         lon, lat = corners_to_ground(model, size, [h - dh, h + dh], edges=True)
     except (ValueError, OSError, RasterioError, CPLE_BaseError):
-        raise HeightsError(f"{image.path}: no outline from its RPC, so its heights cannot be "
+        raise HeightsError(f"{image}: no outline from its RPC, so its heights cannot be "
                            "fetched") from None  # fmt: skip
     x, y = (_MARGIN * float(np.ptp(v)) for v in (lon, lat))
     return (float(lon.min()) - x, float(lat.min()) - y,
