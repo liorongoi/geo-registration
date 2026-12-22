@@ -651,6 +651,17 @@ class PostgresOrchestrator:
         with self._txn() as t:
             return self._expire(t)
 
+    def release_all(self, why: str) -> int:
+        """Queues every running task again at once, this try not counted, and returns how
+        many there were. Only for a queue whose workers have all been ended on purpose (one
+        PC's: georeg.deploy.desktop); any other's are still at work on theirs."""
+        with self._txn() as t:
+            rows = t.run("UPDATE {s}.tasks SET attempts = attempts - 1, spare = '' "
+                         "WHERE state = 'leased' RETURNING id")  # fmt: skip
+            for (task_id,) in rows:
+                self._requeue(t, task_id, why)
+            return len(rows)
+
     # ------------------------------------------------------------------- questions
 
     def ask(self, lease: Lease, ask: Ask) -> str:

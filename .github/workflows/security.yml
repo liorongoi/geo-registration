@@ -57,7 +57,15 @@ jobs:
       - name: Export runtime requirements
         run: uv export --no-dev --no-hashes --no-emit-project --format requirements-txt > runtime-requirements.txt
       - name: Vulnerability audit (pip-audit, OSV and PyPI advisories)
-        run: uvx pip-audit --strict --vulnerability-service osv -r runtime-requirements.txt
+        # CVE-2026-137940: a crash in Pillow's ImageMath, which neither georeg nor the packages
+        # it uses Pillow with call; fixed in Pillow 13.1.0, not on PyPI yet. Lior accepted it
+        # until 2027-01-22: from that day it blocks again. Remove it with the upgrade.
+        run: |
+          ignore=()
+          if [[ "$(date -u +%F)" < 2027-01-22 ]]; then
+            ignore=(--ignore-vuln CVE-2026-137940)
+          fi
+          uvx pip-audit --strict --vulnerability-service osv "${ignore[@]}" -r runtime-requirements.txt
       - name: Licence gate
         run: uv run python tools/check_licenses.py runtime-requirements.txt
       - name: SBOM (CycloneDX, Syft)

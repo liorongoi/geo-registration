@@ -299,21 +299,17 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
     _restrict(layout.password_file.parent, account, run, write=False)
     if options.role == "coordinator":
         if not layout.password_file.exists():
-            _new_password(layout.password_file)
+            new_password(layout.password_file)
         layout.pgdata.mkdir(exist_ok=True)
         _restrict(layout.pgdata, account, run, write=True)
         if not (layout.pgdata / "PG_VERSION").exists():
-            run([str(layout.home / "pgsql" / "bin" / "initdb.exe"), "-D", str(layout.pgdata),
-                 "-U", DB_USER, "--auth=scram-sha-256", f"--pwfile={layout.password_file}",
-                 "-E", "UTF8", "--locale=C"])  # fmt: skip
-        dsn = f"{DB_USER}@{PG_HOST}:{options.pg_port}/{DB_NAME}"
+            run(initdb_argv(str(layout.home / "pgsql" / "bin" / "initdb.exe"),
+                            str(layout.pgdata), str(layout.password_file)))  # fmt: skip
         load_or_create_key(layout.secret_key_file)
         sign_in = _sign_in(layout, options)
         host = "0.0.0.0" if options.proxies else "127.0.0.1"  # noqa: S104 (behind NGINX)
-        argv = ["serve", "--host", host, "--port", str(options.port),
-                "--workers", "auto", "--secret-key-file", str(layout.secret_key_file)
-                ] + ([] if options.basemap else ["--no-basemap"])  # fmt: skip
-        argv += [*sign_in, "--dsn", dsn, "--password-file", str(layout.password_file)]
+        argv = serve_argv(layout, host, options.port, options.pg_port)
+        argv += [*([] if options.basemap else ["--no-basemap"]), *sign_in]
         _firewall(options, run)
         service, depends = COORDINATOR, POSTGRES
     else:
@@ -504,12 +500,39 @@ def _walk(folder: Path) -> list[Path]:
     return [folder] + [Path(d) / n for d, dirs, files in os.walk(folder) for n in dirs + files]
 
 
+def initdb_argv(initdb: str, folder: str, password_file: str) -> list[str]:
+    """The command that makes a coordinator's database in ``folder``."""
+    return [initdb, "-D", folder, "-U", DB_USER, "--auth=scram-sha-256",
+            f"--pwfile={password_file}", "-E", "UTF8", "--locale=C"]  # fmt: skip
+
+
+def local_dsn(pg_port: int) -> str:
+    """This machine's own database, as ``--dsn`` names it."""
+    return f"{DB_USER}@{PG_HOST}:{pg_port}/{DB_NAME}"
+
+
+def serve_argv(layout: Layout, host: str, port: int, pg_port: int) -> list[str]:
+    """``georeg``'s arguments for a coordinator with this machine's database and workers."""
+    return ["serve", "--host", host, "--port", str(port), "--workers", "auto",
+            "--secret-key-file", str(layout.secret_key_file), "--dsn", local_dsn(pg_port),
+            "--password-file", str(layout.password_file)]  # fmt: skip
+
+
+def program_env(layout: Layout) -> dict[str, str]:
+    """What georeg's programs find in their environment: the weights and the compiled
+    kernels' cache."""
+    return {"GEOREG_WEIGHTS": str(layout.home / "weights"),
+            "NUMBA_CACHE_DIR": str(layout.numba)}  # fmt: skip
+
+
 def service_xml(layout: Layout, service: str, argv: Sequence[str], depends: str | None) -> str:
     """The WinSW configuration of one service: ``python -m georeg.cli`` with ``argv``,
     restarted after a failure, its output kept in rolled log files of JSON lines. The account is not
     here: the MSI sets it on the service."""
     title = service.replace("-", " ")
     args = subprocess.list2cmdline(["-I", "-m", "georeg.cli", *argv])
+    env = "".join(f'  <env name="{name}" value="{escape(value)}"/>\n'
+                  for name, value in program_env(layout).items())  # fmt: skip
     dep = f"  <depend>{escape(depends)}</depend>\n" if depends else ""
     return (
         "<service>\n"
@@ -519,8 +542,7 @@ def service_xml(layout: Layout, service: str, argv: Sequence[str], depends: str 
         f"  <executable>{escape(str(layout.python))}</executable>\n"
         f"  <arguments>{escape(args)}</arguments>\n"
         f"  <workingdirectory>{escape(str(layout.data))}</workingdirectory>\n"
-        f'  <env name="GEOREG_WEIGHTS" value="{escape(str(layout.home / "weights"))}"/>\n'
-        f'  <env name="NUMBA_CACHE_DIR" value="{escape(str(layout.numba))}"/>\n'
+        f"{env}"
         # One JSON object a line, naming each task's job and image, for Alloy (ADR 0017).
         '  <env name="GEOREG_LOG_FORMAT" value="json"/>\n'
         # Warnings and errors to the Event Log too, under the source the MSI registers.
@@ -536,7 +558,7 @@ def service_xml(layout: Layout, service: str, argv: Sequence[str], depends: str 
     )
 
 
-def _new_password(path: Path) -> None:
+def new_password(path: Path) -> None:
     """A new random database password in ``path`` (created, never overwritten)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

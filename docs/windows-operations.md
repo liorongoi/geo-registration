@@ -98,3 +98,29 @@ fails and rolls back. If
 Defender is not there, or the site's policy does not let local settings change it, the
 install goes on and its log says the exclusions were not added. Check with
 `Get-MpPreference | Select-Object ExclusionPath, ExclusionProcess`.
+
+## The per-user install
+
+`georeg-<version>-user-setup.exe` (ADR 0020) is another package, for one person on one PC.
+It needs no administrator. The sections above are about the MSI and do not apply to it.
+
+| What                              | Where                                                  |
+|-----------------------------------|--------------------------------------------------------|
+| The programs                      | `%LOCALAPPDATA%\Programs\georeg` (or the folder chosen) |
+| The database, settings and secrets | `%LOCALAPPDATA%\georeg`                               |
+| The logs                          | `%LOCALAPPDATA%\georeg\logs` (the window's **Logs** button) |
+| Images and results                | the work folder chosen, and those added with **Folders...** |
+
+- **Silent install:** `georeg-<version>-user-setup.exe /S /WORK=D:\images`. Add
+  `/D=<folder>` last for another install folder.
+- **Upgrade:** run the newer setup. It stops georeg, keeps the jobs and settings, and
+  replaces the programs.
+- **Uninstall:** Settings > Apps > georeg (this user). It keeps `%LOCALAPPDATA%\georeg` and
+  the work folder; delete them by hand if they are not wanted.
+- **The port:** 8000, or the next free one when something else uses it, such as the MSI's
+  services or another user's georeg. The window shows the address.
+- **"Windows protected your PC":** SmartScreen shows this for a setup that is not signed:
+  **More info**, then **Run anyway**. A site whose policy (AppLocker, WDAC) lets no program
+  run from a user's folder blocks this install; only the site's IT can allow it.
+- **Other users of the same PC** (a Remote Desktop server): the page has no sign-in, so
+  anyone signed in to that PC can open it. Use the MSI with sign-in there.
