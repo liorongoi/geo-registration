@@ -698,13 +698,8 @@ class Window:  # pragma: no cover (a screen is needed: the Windows CI runs it)
             return
         try:
             check_port(port)
-            if (
-                not self._may_stop(
-                    "georeg restarts on the new port, and they go on after it. Restart now?",
-                    self.root,
-                )
-                or self.stop.is_set()
-            ):
+            ask = "georeg restarts on the new port, and they go on after it. Restart now?"
+            if not self._may_stop(ask, self.root) or self.stop.is_set():
                 return  # an installer may be stopping georeg meanwhile
             save_port(layout, port)
         except (DesktopError, OSError, ValueError) as exc:
