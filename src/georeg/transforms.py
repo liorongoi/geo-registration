@@ -48,6 +48,10 @@ class TransformError(ValueError):
     """A call that cannot be answered, in words the caller can act on."""
 
 
+class NoHeightsError(TransformError):
+    """The height share has nothing at all over the area, or there is no share."""
+
+
 @dataclass(frozen=True, slots=True)
 class Camera:
     """The RPC a call uses, and the pixel frame the caller's positions are in.
@@ -116,6 +120,9 @@ class HeightShare:
         their geoid (None: above the ellipsoid); TransformError, in words a user can act
         on, when the share does not cover all of it on one datum."""
         plan = self._plan(bounds, "name the DEM tiles")
+        if not plan.sources:
+            raise NoHeightsError("the height share has no tiles over the images: name the DEM "
+                                 "tiles")  # fmt: skip
         if not plan.complete:
             raise TransformError(f"the height share covers {plan.covered:.0%} of the images' "
                                  "area: name the DEM tiles")  # fmt: skip
@@ -130,7 +137,7 @@ class HeightShare:
         """The share's plan over ``bounds``; TransformError starting ``without`` when no
         share is set up."""
         if self.config is None or self.cache is None:
-            raise TransformError(f"{without}: no height share is set up")
+            raise NoHeightsError(f"{without}: no height share is set up")
         indexes = {f.name: i for f in self.config.folders
                    if (i := self._index(self.cache, f)) is not None}  # fmt: skip
         try:
@@ -302,6 +309,7 @@ __all__ = [
     "GroundPoints",
     "HeightShare",
     "ImagePoints",
+    "NoHeightsError",
     "TransformError",
     "ground_to_image",
     "image_to_ground",

@@ -28,7 +28,7 @@ import os
 import re
 import time
 from collections import defaultdict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -49,6 +49,7 @@ from georeg.aoi_library import Aoi, AoiLibrary, MemoryAoiLibrary
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
 from georeg.connectors.inside import Networks, local_or_in, networks
 from georeg.connectors.library import ConnectionStore, MemoryConnectionStore
+from georeg.connectors.online_heights import HeightsError, OnlineHeights
 from georeg.connectors.vault import Vault
 from georeg.coordinator import chips, gcp_files, review
 from georeg.coordinator.auth import COOKIE, MAX_S, Sessions, Throttle, User
@@ -58,6 +59,7 @@ from georeg.coordinator.delivery import DeliveryService, DeliveryStore, MemoryDe
 from georeg.coordinator.delivery_api import mount_delivery
 from georeg.coordinator.find_images import find_images, previews_among
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
+from georeg.coordinator.height_source import image_area, mount_height_source
 from georeg.coordinator.image_search import DownloadsFolder, mount_image_search
 from georeg.coordinator.leader import AlwaysLeads, Leader
 from georeg.coordinator.mcp_jobs import JobSources, RefusedError
@@ -89,7 +91,7 @@ from georeg.gcp_library import (
     LibraryPoint,
     MemoryGcpLibrary,
 )
-from georeg.gcp_proposals import image_proposals, proposals_csv
+from georeg.gcp_proposals import NeedsDemError, image_proposals, proposals_csv
 from georeg.jobs.memory import MemoryOrchestrator
 from georeg.jobs.mission import (
     IMAGE_NAME_PATTERN,
@@ -120,7 +122,7 @@ from georeg.jobs.storage import MAX_STORED, StorageError, StorageRoots, split
 from georeg.own_folders import OwnFolders, PickBusyError, PickError, What
 from georeg.qa import pdf
 from georeg.settings import ChangedBy, MemorySettings, Settings, SettingsStore
-from georeg.transforms import HeightShare, TransformError
+from georeg.transforms import HeightShare, NoHeightsError, TransformError
 from georeg.watch import MemoryWatchStore, WatchService, WatchStore
 
 #: Host names a request may carry (TrustedHostMiddleware compares them without the port).
@@ -814,25 +816,48 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     refs = References(links, vault, roots, reference_cache, site=site, past=past_folders,
                       chosen=lambda: store.get().reference_folder,
                       own_jobs_only=isinstance(orchestrator, MemoryOrchestrator))  # fmt: skip
+    online = OnlineHeights(roots, lambda: refs.folder)
 
     def with_heights(mission: Mission, bounds: Callable[[], Bounds]) -> Mission:
         """``mission`` with DEM tiles and their geoid from the height share over its
         images (``bounds``), when it names none (FR-DEM: the share is the site's
-        terrain)."""
+        terrain); or fetched online, when an administrator turned that on and there is
+        no share, or none of it is there (a share that covers a part is never bypassed)."""
         if mission.dem:
             return mission
         if mission.geoid is not None:
             raise MissionRefusedError("a geoid is named without DEM tiles: name both, or "
                                       "neither to take them from the height share")  # fmt: skip
-        try:
-            tiles, geoid = share.mission_dem(bounds())
-        except TransformError as exc:
-            raise MissionRefusedError(str(exc)) from None
+        tiles, geoid = site_heights(mission.owner, [(i.path, i.rpc) for i in mission.images],
+                                    bounds)  # fmt: skip
         if len(tiles) > MAX_DEM_TILES:
             raise MissionRefusedError(f"the height share has {len(tiles)} tiles over the "
                                       f"images, more than a mission takes ({MAX_DEM_TILES}): "
                                       "name the DEM tiles")  # fmt: skip
         return mission.model_copy(update={"dem": tiles, "geoid": geoid})
+
+    def site_heights(
+        owner: str, images: Sequence[tuple[str, str | None]], bounds: Callable[[], Bounds]
+    ) -> tuple[tuple[str, ...], str | None]:
+        """The DEM tiles and geoid over ``images`` (each its stored path and its RPC's, if
+        apart) that no user named: the height share's over ``bounds``, or the online ones,
+        fetched now. MissionRefusedError when neither has them."""
+        use_online = site is None and store.get().height_source is not None
+        if share.terrain or not use_online:
+            try:
+                return share.mission_dem(bounds())
+            except NoHeightsError as exc:
+                if not use_online:
+                    raise MissionRefusedError(str(exc)) from None
+            except TransformError as exc:
+                raise MissionRefusedError(str(exc)) from None
+        try:
+            got = online.mission_dem([image_area(i, rpc, roots) for i, rpc in images])
+        except HeightsError as exc:
+            raise MissionRefusedError(str(exc)) from None
+        log.record(owner, "heights.fetch",
+                   detail={"tiles": len(got.tiles), "downloaded": got.downloaded})  # fmt: skip
+        return got.tiles, got.geoid
 
     def with_reference(
         mission: Mission, bounds: Callable[[], Bounds]
@@ -997,8 +1022,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                 raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
         store.put(change.settings, change.by)
         log.record(change.by, "settings.change",
-                   detail={k: {"from": old.get(k), "to": v} for k, v in new.items()
-                           if old.get(k) != v})  # fmt: skip
+                   detail={k: {"from": old.get(k), "to": new.get(k)} for k in old | new
+                           if old.get(k) != new.get(k)})  # fmt: skip
         return {"settings": change.settings, "defaults": Settings()}
 
     @app.get("/settings/history")
@@ -1261,6 +1286,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                       is_admin=lambda r: sees_all(user_of(r)), actor=actor,
                       site=site)  # fmt: skip
     mount_service_tiles(app, ServiceTiles(refs, site))
+    mount_height_source(app, online, log, settings=store, offered=site is None,
+                        admin_only=admin_only, actor=actor)  # fmt: skip
 
     # Watch folders (SRS 4.1): deliveries picked up from folders on the shares.
     def ended(job_id: str) -> str | None:
@@ -1364,8 +1391,13 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         request: Request,
     ) -> Response:
         readable(request, image, geoid, *(dem or []))
+
+        def heights() -> tuple[tuple[str, ...], str | None]:
+            return site_heights(actor(request), [(image, None)],
+                                lambda: image_area(image, None, roots))  # fmt: skip
+
         response, found = _proposals(gcps, roots, area, image, csv_as=csv_as, dem=dem or [],
-                                     geoid=geoid)  # fmt: skip
+                                     geoid=geoid, heights=heights)  # fmt: skip
         log.record(actor(request), "gcp.propose",
                    subject={"area": area, "image": image.rsplit("/", 1)[-1]},
                    detail={"points": found, "as": "csv" if csv_as else "json"})  # fmt: skip
@@ -1495,9 +1527,11 @@ def _file(roots: StorageRoots, stored: str) -> Path:
 def _proposals(
     library: GcpLibrary, roots: StorageRoots, area: str, image: str, *,
     csv_as: str | None, dem: list[str], geoid: str | None,
+    heights: Callable[[], tuple[tuple[str, ...], str | None]],
 ) -> tuple[Response, int]:  # fmt: skip
     """The library points ``image`` (root:path) sees: JSON, or a GCP file for ``csv_as``;
-    ``dem`` and ``geoid`` (root:path) give the heights the library lacks."""
+    ``dem`` and ``geoid`` (root:path) give the heights the library lacks; without them,
+    ``heights()`` does, when it can."""
     if len(dem) > MAX_DEM_TILES:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                             f"at most {MAX_DEM_TILES} DEM tiles")  # fmt: skip
@@ -1505,7 +1539,16 @@ def _proposals(
     tiles = [_file(roots, t) for t in dem]
     geoid_path = _file(roots, geoid) if geoid else None
     try:
-        found = image_proposals(library, area, path, tiles, geoid_path)
+        try:
+            found = image_proposals(library, area, path, tiles, geoid_path)
+        except NeedsDemError as needs:
+            try:
+                dem_paths, geoid = heights()
+            except MissionRefusedError as exc:
+                raise ValueError(f"{needs} ({exc})") from exc
+            tiles = [_file(roots, t) for t in dem_paths]
+            found = image_proposals(library, area, path, tiles,
+                                    _file(roots, geoid) if geoid else None)  # fmt: skip
     except ValueError as exc:  # no usable RPC, no DEM (messages name files, not folders)
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"{image}: {exc}") from exc
     except (RasterioError, OSError) as exc:  # their messages carry this machine's folders

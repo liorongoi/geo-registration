@@ -1,7 +1,13 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AdminService, LayersOffered, OfferedLayer } from "../api";
+import type {
+  AdminService,
+  HeightSource,
+  LayersOffered,
+  OfferedLayer,
+  ReferenceFolder,
+} from "../api";
 import {
   emptyForm,
   fromService,
@@ -57,6 +63,8 @@ const saved: AdminService = {
 let services: AdminService[] = [];
 let sent: { method: string; url: string; body: unknown }[] = [];
 let layersFail = "";
+let heightsProblem: string | null = null;
+let heightsFail = "";
 
 function fakeFetch(url: string, init?: RequestInit): Promise<Response> {
   const method = init?.method ?? "GET";
@@ -71,6 +79,10 @@ function fakeFetch(url: string, init?: RequestInit): Promise<Response> {
     services = [saved];
     return json({ ...saved, test: { ok: false, error: "no layer 'x'" } });
   }
+  if (url === "/height-source")
+    return heightsFail
+      ? json({ detail: heightsFail }, 409)
+      : json({ ...(body as object), offered: true, problem: heightsProblem });
   if (url.endsWith("/acknowledge-terms")) {
     services = [{ ...saved, terms_acknowledged: true }];
     return json(services[0]);
@@ -78,9 +90,14 @@ function fakeFetch(url: string, init?: RequestInit): Promise<Response> {
   return json({}, 404);
 }
 
-const folder = { folder: "out:refs", fixed: false, lasting: true };
-const open = () =>
-  render(<MapServices folder={folder} onChanged={() => undefined} onClose={() => undefined} />);
+const folder: ReferenceFolder = { folder: "out:refs", fixed: false, lasting: true };
+const open = (heights: HeightSource = { source: null, offered: true }, at = folder) => {
+  const changed = vi.fn();
+  render(
+    <MapServices folder={at} heights={heights} onChanged={changed} onClose={() => undefined} />,
+  );
+  return changed;
+};
 
 describe("a map service's address", () => {
   it("is taken apart into its fields", () => {
@@ -174,6 +191,8 @@ describe("the map services", () => {
     services = [];
     sent = [];
     layersFail = "";
+    heightsProblem = null;
+    heightsFail = "";
     vi.stubGlobal("fetch", vi.fn(fakeFetch));
     HTMLDialogElement.prototype.showModal = function (this: HTMLDialogElement) {
       this.open = true;
@@ -279,5 +298,39 @@ describe("the map services", () => {
     await userEvent.click(screen.getByRole("button", { name: "Show layers" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("was refused");
     expect(sent.at(-1)?.body).toMatchObject({ saved: CID });
+  });
+
+  it("turns online heights on for every mission, and tried at once", async () => {
+    const user = userEvent.setup();
+    const changed = open();
+    await user.click(screen.getByRole("radio", { name: "Copernicus GLO-30" }));
+    expect(await screen.findByText(/^It works/)).toBeInTheDocument();
+    expect(sent.at(-1)).toEqual({
+      method: "PUT",
+      url: "/height-source",
+      body: { source: "glo30" },
+    });
+    expect(changed).toHaveBeenCalled();
+  });
+
+  it("says why the online heights do not answer, or why the choice was refused", async () => {
+    const user = userEvent.setup();
+    heightsProblem = "cdn.proj.org cannot be reached from this server";
+    open();
+    await user.click(screen.getByRole("radio", { name: "Copernicus GLO-30" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Saved, but .*cdn\.proj\.org/);
+    heightsFail = "for administrators only";
+    await user.click(screen.getByRole("radio", { name: "Copernicus GLO-30" }));
+    expect(await screen.findByText("for administrators only")).toBeInTheDocument();
+  });
+
+  it("asks for the folder for online heights, turns them off, and offers none in restricted mode", async () => {
+    const user = userEvent.setup();
+    open({ source: "glo30", offered: true }, { ...folder, folder: null });
+    expect(screen.getByText(/choose the folder for fetched files, above/)).toBeInTheDocument();
+    await user.click(screen.getByRole("radio", { name: "None" }));
+    await waitFor(() => expect(sent.at(-1)?.body).toEqual({ source: null }));
+    open({ source: null, offered: false });
+    expect(screen.getByText(/restricted mode/)).toBeInTheDocument();
   });
 });
