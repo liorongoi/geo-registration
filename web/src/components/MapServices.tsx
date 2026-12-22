@@ -102,6 +102,7 @@ export function MapServices({ folder, heights, onChanged, onClose }: Props) {
     if (!window.confirm(t("svc.confirmRemove", { name: s.name }))) return;
     void change(s.id, () => serviceApi.remove(s.id));
   };
+  const noFolder = folder !== null && !folder.folder;
   const close = () => {
     dialog.current?.close();
     onClose();
@@ -218,13 +219,9 @@ export function MapServices({ folder, heights, onChanged, onClose }: Props) {
                 </button>
               )}
             </div>
-            <p className={folder && !folder.folder ? "note" : "hint"}>{t("svc.folder.hint")}</p>
+            <p className={noFolder ? "note" : "hint"}>{t("svc.folder.hint")}</p>
             {heights && (
-              <OnlineHeights
-                heights={heights}
-                noFolder={folder !== null && !folder.folder}
-                onChanged={onChanged}
-              />
+              <OnlineHeights heights={heights} noFolder={noFolder} onChanged={onChanged} />
             )}
           </div>
           <div className="dlg-foot">

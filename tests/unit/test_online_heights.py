@@ -194,8 +194,6 @@ def test_the_finest_tile_gives_the_grid(tmp_path: Path) -> None:
     got = _online(tmp_path, sites).mission_dem([(10.4, -50.1, 10.6, -49.9)])
     assert "_S50_" in got.tiles[0]
     assert "_S51_" in got.tiles[1]
-    with pytest.raises(HeightsError, match="antimeridian"):
-        online_heights.cells([(179.9, 1.0, 180.1, 1.1)])
 
 
 def test_a_broken_sea_tile_is_not_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -228,7 +226,7 @@ def test_the_area_holds_what_the_worker_reads(tmp_path: Path) -> None:
     given = image_area("in:raw.tif", "in:raw.RPB", roots)
     assert given == pytest.approx(area, abs=1e-6)
     (tmp_path / "bad.tif").write_bytes(b"no image")
-    with pytest.raises(HeightsError, match=r"in:bad\.tif: no outline"):
+    with pytest.raises(HeightsError, match=r"in:bad\.tif: cannot be read"):
         image_area("in:bad.tif", None, roots)
 
 
@@ -305,6 +303,7 @@ def test_a_share_that_covers_a_part_is_never_bypassed(
             raise self.error
 
     share = Share(None, StorageRoots(), None)
+    monkeypatch.setattr(HeightShare, "terrain", True)
     a = App(tmp_path, monkeypatch, heights=share)
     a.client.put("/height-source", json={"source": "glo30"})
     a.sites.asked.clear()

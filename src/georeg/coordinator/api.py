@@ -49,7 +49,7 @@ from georeg.aoi_library import Aoi, AoiLibrary, MemoryAoiLibrary
 from georeg.audit import MAX_READ, AuditLog, MemoryAuditLog, Outcome
 from georeg.connectors.inside import Networks, local_or_in, networks
 from georeg.connectors.library import ConnectionStore, MemoryConnectionStore
-from georeg.connectors.online_heights import Heights, HeightsError, OnlineHeights
+from georeg.connectors.online_heights import HeightsError, OnlineHeights
 from georeg.connectors.vault import Vault
 from georeg.coordinator import chips, gcp_files, review
 from georeg.coordinator.auth import COOKIE, MAX_S, Sessions, Throttle, User
@@ -815,31 +815,36 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         if mission.geoid is not None:
             raise MissionRefusedError("a geoid is named without DEM tiles: name both, or "
                                       "neither to take them from the height share")  # fmt: skip
-        try:
-            tiles, geoid = share.mission_dem(bounds())
-        except TransformError as exc:
-            if isinstance(exc, NoHeightsError) and online_heights_on():
-                got = fetch_heights(mission.owner, [(i.path, i.rpc) for i in mission.images])
-                return mission.model_copy(update={"dem": got.tiles, "geoid": got.geoid})
-            raise MissionRefusedError(str(exc)) from None
+        tiles, geoid = site_heights(mission.owner, [(i.path, i.rpc) for i in mission.images],
+                                    bounds)  # fmt: skip
         if len(tiles) > MAX_DEM_TILES:
             raise MissionRefusedError(f"the height share has {len(tiles)} tiles over the "
                                       f"images, more than a mission takes ({MAX_DEM_TILES}): "
                                       "name the DEM tiles")  # fmt: skip
         return mission.model_copy(update={"dem": tiles, "geoid": geoid})
 
-    def online_heights_on() -> bool:
-        return site is None and store.get().height_source is not None
-
-    def fetch_heights(owner: str, images: Sequence[tuple[str, str | None]]) -> Heights:
-        """The online heights over ``images``: each its stored path and its RPC's, if apart."""
+    def site_heights(
+        owner: str, images: Sequence[tuple[str, str | None]], bounds: Callable[[], Bounds]
+    ) -> tuple[tuple[str, ...], str | None]:
+        """The DEM tiles and geoid over ``images`` (each its stored path and its RPC's, if
+        apart) that no user named: the height share's over ``bounds``, or the online ones,
+        fetched now. MissionRefusedError when neither has them."""
+        use_online = site is None and store.get().height_source is not None
+        if share.terrain or not use_online:
+            try:
+                return share.mission_dem(bounds())
+            except NoHeightsError as exc:
+                if not use_online:
+                    raise MissionRefusedError(str(exc)) from None
+            except TransformError as exc:
+                raise MissionRefusedError(str(exc)) from None
         try:
             got = online.mission_dem([image_area(i, rpc, roots) for i, rpc in images])
         except HeightsError as exc:
             raise MissionRefusedError(str(exc)) from None
         log.record(owner, "heights.fetch",
                    detail={"tiles": len(got.tiles), "downloaded": got.downloaded})  # fmt: skip
-        return got
+        return got.tiles, got.geoid
 
     def with_reference(
         mission: Mission, bounds: Callable[[], Bounds]
@@ -1331,18 +1336,13 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         request: Request,
     ) -> Response:
         readable(request, image, geoid, *(dem or []))
-        make = partial(_proposals, gcps, roots, area, image, csv_as=csv_as)
-        try:
-            response, found = make(dem=dem or [], geoid=geoid)
-        except NeedsDemError as exc:
-            if not online_heights_on():
-                raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
-                                    f"{image}: {exc}") from exc  # fmt: skip
-            try:
-                got = fetch_heights(actor(request), [(image, None)])
-            except MissionRefusedError as no:
-                raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, no.detail) from no
-            response, found = make(dem=list(got.tiles), geoid=got.geoid)
+
+        def heights() -> tuple[tuple[str, ...], str | None]:
+            return site_heights(actor(request), [(image, None)],
+                                lambda: image_area(image, None, roots))  # fmt: skip
+
+        response, found = _proposals(gcps, roots, area, image, csv_as=csv_as, dem=dem or [],
+                                     geoid=geoid, heights=heights)  # fmt: skip
         log.record(actor(request), "gcp.propose",
                    subject={"area": area, "image": image.rsplit("/", 1)[-1]},
                    detail={"points": found, "as": "csv" if csv_as else "json"})  # fmt: skip
@@ -1472,10 +1472,11 @@ def _file(roots: StorageRoots, stored: str) -> Path:
 def _proposals(
     library: GcpLibrary, roots: StorageRoots, area: str, image: str, *,
     csv_as: str | None, dem: list[str], geoid: str | None,
+    heights: Callable[[], tuple[tuple[str, ...], str | None]],
 ) -> tuple[Response, int]:  # fmt: skip
     """The library points ``image`` (root:path) sees: JSON, or a GCP file for ``csv_as``;
-    ``dem`` and ``geoid`` (root:path) give the heights the library lacks (NeedsDemError
-    when they are needed and not given)."""
+    ``dem`` and ``geoid`` (root:path) give the heights the library lacks; without them,
+    ``heights()`` does, when it can."""
     if len(dem) > MAX_DEM_TILES:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                             f"at most {MAX_DEM_TILES} DEM tiles")  # fmt: skip
@@ -1483,9 +1484,16 @@ def _proposals(
     tiles = [_file(roots, t) for t in dem]
     geoid_path = _file(roots, geoid) if geoid else None
     try:
-        found = image_proposals(library, area, path, tiles, geoid_path)
-    except NeedsDemError:
-        raise
+        try:
+            found = image_proposals(library, area, path, tiles, geoid_path)
+        except NeedsDemError as needs:
+            try:
+                dem_paths, geoid = heights()
+            except MissionRefusedError as exc:
+                raise ValueError(f"{needs} ({exc})") from exc
+            tiles = [_file(roots, t) for t in dem_paths]
+            found = image_proposals(library, area, path, tiles,
+                                    _file(roots, geoid) if geoid else None)  # fmt: skip
     except ValueError as exc:  # no usable RPC, no DEM (messages name files, not folders)
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"{image}: {exc}") from exc
     except (RasterioError, OSError) as exc:  # their messages carry this machine's folders

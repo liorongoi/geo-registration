@@ -19,7 +19,7 @@ import shutil
 import threading
 import uuid
 from collections.abc import Callable, Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -86,8 +86,6 @@ def cells(areas: Iterable[Bounds]) -> list[Cell]:
     """The one-degree squares under ``areas`` (W, S, E, N degrees), sorted."""
     out: set[Cell] = set()
     for w, s, e, n in areas:
-        if w < -180.0 or e > 180.0 or e - w > 180.0:
-            raise HeightsError("the images cross the antimeridian: choose DEM tiles")
         lats = range(max(math.floor(s - _PAD_DEG), -90), min(math.floor(n + _PAD_DEG), 89) + 1)
         lons = range(max(math.floor(w - _PAD_DEG), -180), min(math.floor(e + _PAD_DEG), 179) + 1)
         if len(out) + len(lats) * len(lons) > MAX_TILES * 4:  # refused whatever overlaps
@@ -140,15 +138,14 @@ class OnlineHeights:
         try:
             base = self._roots.resolve(stored) / SUBFOLDER
             have = self._here(base, wanted)
-            missing = [c for c in wanted if c not in have]
             geoid = base / self._geoid.filename
             downloaded = 0
-            if missing or not geoid.exists():
+            if len(have) < len(wanted) or not geoid.exists():
                 if not self._lock.acquire(timeout=WAIT_S):  # not all the server's threads
                     raise HeightsError("heights are being downloaded for another mission: "
                                        "try again in a minute")  # fmt: skip
                 try:
-                    downloaded = self._fetch(base, geoid, missing)
+                    downloaded = self._fetch(base, geoid, wanted)
                 finally:
                     self._lock.release()
                 have = self._here(base, wanted)
@@ -191,39 +188,38 @@ class OnlineHeights:
                     break
         return found
 
-    def _fetch(self, base: Path, geoid: Path, missing: Sequence[Cell]) -> int:
+    def _fetch(self, base: Path, geoid: Path, wanted: Sequence[Cell]) -> int:
         """Download what ``base`` still lacks; the number of files downloaded."""
         base.mkdir(parents=True, exist_ok=True)
+        have = self._here(base, wanted)  # again: the mission waited for may have fetched some
         # Whole files are moved into place, so no worker reads half of one and a second
         # coordinator on the same folder does no harm.
         part = base / f".part-{uuid.uuid4().hex}"
         part.mkdir()
         try:
             with self._connect() as http, ThreadPoolExecutor(WORKERS) as pool:
-                jobs = [pool.submit(self._get_geoid, http, part, geoid)]
-                jobs += [pool.submit(self._get_tile, http, part, base, c) for c in missing]
+                jobs = [pool.submit(self._get_tile, http, part, base, c)
+                        for c in wanted if c not in have]  # fmt: skip
                 try:
-                    return sum(j.result() for j in jobs)
+                    count = sum(j.result() for j in as_completed(jobs))
                 except BaseException:
-                    pool.shutdown(cancel_futures=True)
+                    pool.shutdown(wait=False, cancel_futures=True)
                     raise
+                # Last: a mission refused for its tiles does not wait for its 80 MB.
+                if not geoid.exists():
+                    _place(fetch_item(http, self._geoid, part / geoid.name, retries=RETRIES).path,
+                           geoid)  # fmt: skip
+                    count += 1
+                return count
         except (httpx.HTTPError, FetchError) as exc:
             raise HeightsError(f"{_plain(exc)}: try again, or choose DEM tiles") from None
         finally:
             shutil.rmtree(part, ignore_errors=True)
 
-    def _get_geoid(self, http: httpx.Client, part: Path, dest: Path) -> bool:
-        if dest.exists():
-            return False
-        got = fetch_item(http, self._geoid, part / dest.name, retries=RETRIES)
-        _place(got.path, dest)
-        return True
-
     @staticmethod
     def _get_tile(http: httpx.Client, part: Path, base: Path, cell: Cell) -> bool:
+        """Fetch ``cell``'s tile, or write its zeros; whether anything was downloaded."""
         dest, sea = _tile_path(base, cell), _sea_path(base, cell)
-        if dest.exists() or sea.exists():  # fetched while this mission waited
-            return False
         item = Item(id=cell_name(cell), role=Role.DSM, url=tile_url(cell), licence=LICENCE,
                     source="Copernicus DEM on AWS Open Data")  # fmt: skip
         try:

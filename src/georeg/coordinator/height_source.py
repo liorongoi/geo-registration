@@ -7,7 +7,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Final
 
-import numpy as np
 from fastapi import FastAPI, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict
 from rasterio._err import CPLE_BaseError
@@ -15,8 +14,8 @@ from rasterio.errors import RasterioError
 
 from georeg.audit import AuditLog
 from georeg.connectors.online_heights import HeightsError, OnlineHeights
+from georeg.gcp_proposals import footprint_box
 from georeg.geometry.height import Bounds
-from georeg.geometry.rpc import corners_to_ground
 from georeg.jobs.storage import StorageRoots
 from georeg.parsers.rpc import open_image, read_rpc
 from georeg.parsers.rpc_write import read_rpc_file
@@ -37,14 +36,13 @@ def image_area(image: str, rpc: str | None, roots: StorageRoots) -> Bounds:
             size = (src.height, src.width)
             model = read_rpc(path, src) if rpc is None else read_rpc_file(
                 roots.resolve(rpc))  # fmt: skip
-        h, dh = model.height_off, model.height_scale
-        lon, lat = corners_to_ground(model, size, [h - dh, h + dh], edges=True)
-    except (ValueError, OSError, RasterioError, CPLE_BaseError):
-        raise HeightsError(f"{image}: no outline from its RPC, so its heights cannot be "
-                           "fetched") from None  # fmt: skip
-    x, y = (_MARGIN * float(np.ptp(v)) for v in (lon, lat))
-    return (float(lon.min()) - x, float(lat.min()) - y,
-            float(lon.max()) + x, float(lat.max()) + y)  # fmt: skip
+        w, s, e, n = footprint_box(model, size)
+    except ValueError as exc:  # its messages name files, not folders
+        raise HeightsError(f"{image}: {exc}: choose DEM tiles") from None
+    except (OSError, RasterioError, CPLE_BaseError):
+        raise HeightsError(f"{image}: cannot be read, so its heights cannot be fetched") from None
+    x, y = _MARGIN * (e - w), _MARGIN * (n - s)
+    return w - x, s - y, e + x, n + y
 
 
 class HeightSourceIn(BaseModel):
