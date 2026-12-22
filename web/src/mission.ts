@@ -90,11 +90,36 @@ export function areaName(name: string): string {
   return fixed.endsWith(".") ? `${fixed.slice(0, -1)}_` : fixed;
 }
 
+/** Names for images whose file names repeat (a delivery's P001/image.tif and P002/image.tif):
+ *  the server names an image after its file and refuses two of one name, ignoring case.
+ *  The folder goes before the file's name; undefined for the others. */
+export function imageNames(paths: string[]): (string | undefined)[] {
+  const stems = paths.map((p) => base(p).replace(/(?<=.)\.[^.]*$/, ""));
+  const key = (s: string) => s.toLowerCase();
+  const count = new Map<string, number>();
+  for (const s of stems) count.set(key(s), (count.get(key(s)) ?? 0) + 1);
+  const taken = new Set(stems.map(key).filter((s) => count.get(s) === 1));
+  return paths.map((p, i) => {
+    const stem = stems[i] ?? "";
+    if (count.get(key(stem)) === 1) return undefined;
+    const folder = base(parent(p)).replace(/:$/, "");
+    const wanted = Array.from(`${folder}_${stem}`.replace(/[^\p{L}\p{N}_ .@+-]/gu, "_"))
+      .slice(0, 190)
+      .join("")
+      .replace(/^[^\p{L}\p{N}_]|[ .]$/gu, "_");
+    let name = wanted;
+    for (let n = 2; taken.has(key(name)); n++) name = `${wanted}_${n}`;
+    taken.add(key(name));
+    return name;
+  });
+}
+
 /** The mission for a complete draft; ``aoi``, the picked AOI, when its extent is an AOI. */
 export function toMission(d: Draft, aoi?: { name: string; polygons: Polygons }): MissionBody {
+  const names = imageNames(d.images);
   const body: MissionBody = {
     owner: d.owner.trim(),
-    images: d.images.map((path) => ({ path })),
+    images: d.images.map((path, i) => (names[i] ? { path, name: names[i] } : { path })),
     ortho: d.ortho ?? null,
     dem: d.dem,
     output: d.output ?? "",

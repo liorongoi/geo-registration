@@ -874,6 +874,30 @@ dialog::backdrop {
 .dlg-head h2 {
   font-size: 18px;
 }
+.dlg-pc {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 0 20px 10px;
+}
+.dlg-head select {
+  max-width: 420px;
+}
+.crumbs .find {
+  margin-inline-start: auto;
+  font-weight: 600;
+}
+.entries th {
+  text-align: start;
+  padding: 8px 10px;
+  background: var(--sunk);
+}
+.entries th small {
+  color: var(--muted);
+  font-weight: 400;
+  margin-inline-start: 8px;
+}
 .crumbs {
   display: flex;
   align-items: center;

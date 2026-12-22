@@ -47,6 +47,45 @@ function Save-Screen([string]$File) {
   } catch { Write-Warning "no screenshot ($_)" }
 }
 
+# Windows' file window, by messages to its controls: keystrokes go to whatever has the focus.
+Add-Type @"
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class Dialog {
+  [StructLayout(LayoutKind.Sequential)] struct Rect { public int L, T, R, B; }
+  [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
+  delegate bool Each(IntPtr w, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string cls, string title);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr w, out Rect r);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr w, uint flags);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr w);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr w, Each f, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr w);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageW(IntPtr w, uint m, IntPtr a, string b);
+  [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr w, uint m, IntPtr a, IntPtr b);
+  [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr w, int id);
+  static string Class(IntPtr w) { var s = new StringBuilder(64); GetClassNameW(w, s, 64); return s.ToString(); }
+  public static IntPtr Find(string title) { return FindWindowW("#32770", title); }
+  public static bool OnTop(IntPtr w) {
+    Rect r; GetWindowRect(w, out r);
+    var p = new Point { X = (r.L + r.R) / 2, Y = (r.T + r.B) / 2 };
+    return GetAncestor(WindowFromPoint(p), 2) == w;
+  }
+  public static bool Answer(IntPtr w, string file) {
+    IntPtr name = IntPtr.Zero;  // the visible Edit in a ComboBox: "File name"
+    EnumChildWindows(w, (c, l) => {
+      if (Class(c) == "Edit" && IsWindowVisible(c) && Class(GetParent(c)) == "ComboBox") { name = c; return false; }
+      return true;
+    }, IntPtr.Zero);
+    IntPtr open = GetDlgItem(w, 1);
+    if (name == IntPtr.Zero || open == IntPtr.Zero) return false;
+    SendMessageW(name, 0x000C, IntPtr.Zero, file);           // WM_SETTEXT
+    return PostMessageW(open, 0x00F5, IntPtr.Zero, IntPtr.Zero);  // BM_CLICK
+  }
+}
+"@
+
 function Wait-For([string]$What, [int]$Seconds, [scriptblock]$Test) {
   $end = (Get-Date).AddSeconds($Seconds)
   while (-not (& $Test)) {
@@ -123,6 +162,22 @@ try {
       layer = @{ kind = "xyz"; template = "{z}/{x}/{y}.png" } } } | ConvertTo-Json -Depth 5
   $saved = Invoke-RestMethod "$($first.url)connections" -Method Post -ContentType "application/json" -Body $service
 
+  # "Browse this PC" in the web app: Windows' own file window opens above the rest, and a
+  # file picked in a folder georeg did not know brings that folder with it.
+  New-Item -ItemType Directory -Force "$Shared\Delivery 7" | Out-Null
+  Set-Content "$Shared\Delivery 7\scene.tif" "not read here"
+  $pick = Start-ThreadJob { param($url) Invoke-RestMethod "$($url)storage/pick" -Method Post -ContentType "application/json" -Body '{"what": "ortho", "start": "work:"}' } -ArgumentList $first.url
+  Wait-For "Windows' file window opens" 60 { [Dialog]::Find("Choose the orthophoto") -ne [IntPtr]::Zero }
+  Start-Sleep -Seconds 3  # its list fills
+  Save-Screen "4-browse-this-pc"
+  $window = [Dialog]::Find("Choose the orthophoto")
+  Assert ([Dialog]::OnTop($window)) "it is above the browser"
+  Assert ([Dialog]::Answer($window, "$Shared\Delivery 7\scene.tif")) "it takes a file name"
+  Wait-For "the pick is answered" 60 { $pick.State -ne "Running" }
+  $paths = @((Receive-Job $pick -ErrorAction Stop).paths)
+  Assert ($paths.Count -eq 1 -and $paths[0] -eq "delivery-7:scene.tif") "the picked file is named under its folder"
+  Assert ((Invoke-RestMethod "$($first.url)storage").folders."delivery-7" -eq "$Shared\Delivery 7") "its folder is georeg's to use at once"
+
   # What a PC without Visual C++ lacks must come from the install itself.
   $programs = @(Get-Process -Id $first.pid) + @(Get-Process postgres)
   $runtime = $programs | ForEach-Object { $_.Modules } |
@@ -145,6 +200,7 @@ try {
   Invoke-AsUser "$App\python\pythonw.exe" "-I -X utf8 -m georeg.deploy.desktop --minimized"
   Wait-For "georeg answers after the upgrade" 600 { Get-Running }
   $again = Get-Running
+  Assert ((Invoke-RestMethod "$($again.url)storage").roots -contains "delivery-7") "the folder added in the web app is still there"
   Assert ((Invoke-RestMethod "$($again.url)connections/$($saved.id)").name -eq "Kept service") "the saved map service is still there"
   # The test opens the stored password with the key: it fails with an error if it cannot.
   Assert ((Invoke-WebRequest "$($again.url)connections/$($saved.id)/test" -Method Post).StatusCode -eq 200) "its password still opens"
