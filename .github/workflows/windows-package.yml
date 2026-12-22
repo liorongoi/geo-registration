@@ -1,9 +1,11 @@
-name: Windows MSI
+name: Windows installers
 
 # Builds the georeg MSI (ADR 0007) on a hosted Windows runner, installs it as a site would
 # (msiexec /qn), checks that PostgreSQL, the coordinator and its API come up as Windows
-# services, and uninstalls it. The MSI is kept as a build artifact. It is signed only
-# when the repository holds a certificate (secrets WINDOWS_SIGN_PFX, base64, and
+# services, and uninstalls it. Then a standard user, with no administrator's rights and a
+# Hebrew name, installs the per-user setup.exe (ADR 0020), starts georeg from its window,
+# upgrades and uninstalls it (packaging/windows/check-user-setup.ps1). Both are kept as
+# build artifacts. They are signed only when the repository holds a certificate (secrets WINDOWS_SIGN_PFX, base64, and
 # WINDOWS_SIGN_PASSWORD); no secret is ever available to a pull request from a fork.
 #
 # With the gate (by hand with gate=true, or on a pull request labelled "gate"), the
@@ -39,11 +41,11 @@ concurrency:
 
 jobs:
   msi:
-    name: Build, install and uninstall the MSI
+    name: Build, install and uninstall the installers
     if: github.event.action != 'labeled' || github.event.label.name == 'gate'
     runs-on: windows-latest
     # The gate's condition, twice (timeout-minutes cannot read env): keep the two alike.
-    timeout-minutes: ${{ (inputs.gate || contains(github.event.pull_request.labels.*.name, 'gate')) && 300 || 60 }}
+    timeout-minutes: ${{ (inputs.gate || contains(github.event.pull_request.labels.*.name, 'gate')) && 330 || 90 }}
     env:
       GATE: ${{ (inputs.gate || contains(github.event.pull_request.labels.*.name, 'gate')) && 'C:\gate' || '' }}
     defaults:
@@ -159,6 +161,8 @@ jobs:
           if (-not (Test-Path C:\ProgramData\georeg\pgdata\PG_VERSION)) {
             throw "uninstalling must keep the site's data"
           }
+      - name: Install, run, upgrade and uninstall the per-user setup, with no administrator
+        run: pwsh packaging/windows/check-user-setup.ps1 -Setup (Get-Item build/windows/georeg-*-user-setup.exe).FullName -Out user-setup-check
       - name: Service logs
         if: ${{ always() }}
         run: Get-ChildItem C:\ProgramData\georeg\logs -ErrorAction SilentlyContinue | ForEach-Object { "== $($_.Name)"; Get-Content $_.FullName -Tail 50 }
@@ -172,4 +176,17 @@ jobs:
             install.log
             uninstall.log
             ${{ runner.temp }}/gate-report.json
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        with:
+          # As it is, not in a zip: a user downloads it and runs it.
+          path: build/windows/georeg-*-user-setup.exe
+          archive: false
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() }}
+        with:
+          name: user-setup-check
+          path: |
+            build/windows/georeg-*-user-setup.exe.sha256
+            user-setup-check
           if-no-files-found: ignore

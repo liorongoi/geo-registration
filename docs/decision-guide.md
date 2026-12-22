@@ -16,6 +16,9 @@ Does the site run OpenShift, and will its DevOps team host georeg there?
                         (with a PostgreSQL or Patroni cluster of the site's own)
 ```
 
+**One person, one Windows PC, no administrator?** Then skip the rest of this page: run
+`georeg-<version>-user-setup.exe` ([below](#one-windows-pc-with-no-administrator)).
+
 There is one coordinator per site, with standbys if you want them (ADR 0013).
 
 ## 2. Which machines process images?
@@ -56,6 +59,18 @@ gives a cache size (`CACHEGB`) instead and fetches its inputs from the coordinat
 A machine with an NVIDIA GPU runs GPU and CPU tasks; one without runs CPU tasks. A GPU
 needs only its NVIDIA driver (in a container, the NVIDIA container toolkit too): the
 CUDA libraries come with georeg.
+
+## One Windows PC, with no administrator
+
+`georeg-<version>-user-setup.exe` installs everything on one PC, for the user who runs it:
+the web app, the database and the processing. It asks for a work folder, and it needs no
+administrator, no service account and no internet. georeg then opens from an icon on the desktop or in the Start
+menu, in a window that must stay open (minimised is fine) while it works.
+
+It is not for a site: it serves only this PC, with no sign-in, runs only while the user is
+signed in, and has no backups of its own. It processes on the CPU, as the MSI does. It
+needs 64-bit Windows 10 or later and about 3 GB of disk.
+[Windows operations](windows-operations.md#the-per-user-install) has the rest.
 
 ## The install checks
 
