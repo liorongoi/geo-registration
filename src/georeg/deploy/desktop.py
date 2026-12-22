@@ -698,6 +698,9 @@ class Window:  # pragma: no cover (a screen is needed: the Windows CI runs it)
             return
         try:
             check_port(port)
+            if port != self.site.port and free_port(port) != port:
+                raise DesktopError(f"another program on this PC uses port {port}: "
+                                   "choose another")  # fmt: skip
             ask = "georeg restarts on the new port, and they go on after it. Restart now?"
             if not self._may_stop(ask, self.root) or self.stop.is_set():
                 return  # an installer may be stopping georeg meanwhile

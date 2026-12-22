@@ -73,18 +73,34 @@ public static class Dialog {
     return GetAncestor(WindowFromPoint(p), 2) == w;
   }
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageW(IntPtr w, uint m, IntPtr a, StringBuilder b);
-  public static bool Press(IntPtr w) {  // its default button: Next
-    IntPtr b = GetDlgItem(w, 1);
+  public static bool Press(IntPtr w, int id = 1) {  // 1: Next, 7: No
+    IntPtr b = GetDlgItem(w, id);
     return b != IntPtr.Zero && PostMessageW(b, 0x00F5, IntPtr.Zero, IntPtr.Zero);
+  }
+  static IntPtr Combo(IntPtr w) {
+    IntPtr combo = IntPtr.Zero;
+    EnumChildWindows(w, (c, l) => {
+      if (Class(c) != "ComboBox" || !IsWindowVisible(c)) return true;
+      combo = c;
+      return false;
+    }, IntPtr.Zero);
+    return combo;
   }
   public static string ComboText(IntPtr w) {
     var s = new StringBuilder(64);
-    EnumChildWindows(w, (c, l) => {
-      if (Class(c) != "ComboBox" || !IsWindowVisible(c)) return true;
-      SendMessageW(c, 0x000D, new IntPtr(64), s);  // WM_GETTEXT
-      return false;
-    }, IntPtr.Zero);
+    SendMessageW(Combo(w), 0x000D, new IntPtr(64), s);  // WM_GETTEXT
     return s.ToString();
+  }
+  public static void SetCombo(IntPtr w, string text) { SendMessageW(Combo(w), 0x000C, IntPtr.Zero, text); }
+  public static string ComboList(IntPtr w) {
+    var all = new System.Collections.Generic.List<string>();
+    int n = (int)SendMessageW(Combo(w), 0x0146, IntPtr.Zero, (string)null);  // CB_GETCOUNT
+    for (int i = 0; i < n; i++) {
+      var s = new StringBuilder(64);
+      SendMessageW(Combo(w), 0x0148, new IntPtr(i), s);  // CB_GETLBTEXT
+      all.Add(s.ToString());
+    }
+    return string.Join(" ", all);
   }
   public static bool Answer(IntPtr w, string file) {
     IntPtr name = IntPtr.Zero;  // the visible Edit in a ComboBox: "File name"
@@ -141,6 +157,10 @@ $Icon = "$UserHome\Desktop\georeg.lnk"
 Write-Host "installing into $App"
 
 try {
+  # Two programs that have georeg's first ports: one on this PC only, one on every address.
+  $others = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 8420),
+            [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Any, 8520)
+  $others | ForEach-Object { $_.Start() }
   # Its screens up to the port's, then the same install without screens.
   Invoke-AsUser "$Shared\setup.exe" ""
   Start-Sleep -Seconds 15
@@ -151,7 +171,17 @@ try {
     Start-Sleep -Seconds 3
   }
   Save-Screen "1-setup-port"
-  Assert ([Dialog]::ComboText($setup) -eq "8420") "the port page offers georeg's usual port ($([Dialog]::ComboText($setup)))"
+  $offered = [Dialog]::ComboList($setup)
+  Assert ($offered -eq "8620 8720 8820 9420 9520 9620") "the port page lists only free ports ($offered)"
+  Assert ([Dialog]::ComboText($setup) -eq "8620") "it has chosen the first of them ($([Dialog]::ComboText($setup)))"
+  [Dialog]::SetCombo($setup, "8420")
+  Assert ([Dialog]::Press($setup)) "Next with a port that is taken"
+  Wait-For "the warning opens" 20 { [Dialog]::Find("georeg Setup") -notin [IntPtr]::Zero, $setup }
+  Save-Screen "1-setup-port-taken"
+  Assert ([Dialog]::Press([Dialog]::Find("georeg Setup"), 7)) "No to it"
+  Start-Sleep -Seconds 2
+  Assert ([Dialog]::ComboText($setup) -eq "8420") "the port page is still there"
+  $others | ForEach-Object { $_.Stop() }
   Get-Process | Where-Object Path -eq "$Shared\setup.exe" | Stop-Process -Force
   Start-Sleep -Seconds 2
 

@@ -117,7 +117,8 @@ It needs no administrator. The sections above are about the MSI and do not apply
   replaces the programs.
 - **Uninstall:** Settings > Apps > georeg (this user). It keeps `%LOCALAPPDATA%\georeg` and
   the work folder; delete them by hand if they are not wanted.
-- **The port:** the one chosen in the installer (8420 unless changed), or the next free one
+- **The port:** the one chosen in the installer, which lists only ports that are free then
+  (8420 first) and warns of a typed one that is taken; or the next free one
   when something else uses it as georeg starts. The window shows the address, and its
   **Port...** button changes the port. Silent: `/PORT=8620`. A new port is a new address for
   the browser, so the name, theme and unsent mission it kept for the old one start afresh;

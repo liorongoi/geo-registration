@@ -29,6 +29,8 @@ ManifestDPIAware true
 !include "LogicLib.nsh"
 !include "x64.nsh"
 !include "nsDialogs.nsh"
+!include "StrFunc.nsh"
+${Using:StrFunc} StrStr
 
 !define UNINSTALL "Software\Microsoft\Windows\CurrentVersion\Uninstall\georeg-user"
 !define SETTINGS "Software\georeg-user"
@@ -181,29 +183,111 @@ Function KeptPort
   ${EndIf}
 FunctionEnd
 
+; Pops a port; pushes 1 when nothing on this PC uses it now, else 0. georeg itself, still
+; running at an upgrade, does not count: it is stopped before the new one starts.
+Function PortIsFree
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  StrCpy $4 0
+  ClearErrors
+  FileOpen $1 "$LOCALAPPDATA\georeg\running.json" r ; there while georeg runs, with its address
+  ${IfNot} ${Errors}
+    FileRead $1 $2
+    FileClose $1
+    ${StrStr} $3 $2 "://127.0.0.1:$0/"
+    ${If} $3 != ""
+      StrCpy $4 1
+    ${EndIf}
+  ${EndIf}
+  ${If} $4 == 0
+    ; Bound for itself alone on every address: refused when any program has the port, on one
+    ; address or all, and when Windows keeps it (Hyper-V, WSL). Nothing listens, so the
+    ; firewall asks nothing.
+    System::Alloc 512
+    Pop $1
+    System::Call 'ws2_32::WSAStartup(i 0x202, p r1) i .r2'
+    System::Free $1
+    ${If} $2 != 0
+      StrCpy $4 1 ; it cannot be told: georeg looks again when it starts
+    ${Else}
+      System::Call 'ws2_32::socket(i 2, i 1, i 6) p .r1'
+      System::Call 'ws2_32::setsockopt(p r1, i 0xFFFF, i -5, *i 1, i 4)' ; SO_EXCLUSIVEADDRUSE
+      System::Call 'ws2_32::htons(i r0) i .r2'
+      System::Call '*(&i2 2, &i2 r2, &i4 0, &i8 0) p .r3' ; sockaddr_in
+      System::Call 'ws2_32::bind(p r1, p r3, i 16) i .r2'
+      System::Free $3
+      System::Call 'ws2_32::closesocket(p r1)'
+      System::Call 'ws2_32::WSACleanup()'
+      ${If} $2 == 0
+        StrCpy $4 1
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 $4
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Adds PORT to the page's list when it is free, and chooses it when none is chosen yet.
+!macro OfferPort PORT
+  Push ${PORT}
+  Call PortIsFree
+  Pop $0
+  ${If} $0 == 1
+    ${NSD_CB_AddString} $PortBox "${PORT}"
+    ${If} $Port == ""
+      StrCpy $Port ${PORT}
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 ; The port of georeg's page. Shown at an upgrade too: it is the way to change it.
 Function PortPage
   ${If} $Port == ""
     Call KeptPort
+    Push $Port
+    Call PortIsFree
+    Pop $0
+    ${If} $0 == 0
+      StrCpy $Port "" ; the first free one of the list
+    ${EndIf}
   ${EndIf}
-  !insertmacro MUI_HEADER_TEXT "Choose georeg's port" "The number in its address on this PC, such as http://127.0.0.1:$Port"
+  !insertmacro MUI_HEADER_TEXT "Choose georeg's port" "The number in its address on this PC, such as http://127.0.0.1:${USUAL_PORT}"
   nsDialogs::Create 1018
   Pop $0
   ${If} $0 == error
     Abort
   ${EndIf}
-  ${NSD_CreateLabel} 0 0 100% 36u "Two programs cannot use the same port at the same time. If another program on this PC uses this one, pick another from the list, or type any number from 7000 to 65535."
+  ${NSD_CreateLabel} 0 0 100% 36u "Two programs cannot use the same port at the same time. The list has only ports that are free now. A program that is not open now is not seen: open the ones you use beside georeg first. You can also type a number from 7000 to 65535."
   Pop $0
   ${NSD_CreateLabel} 0 46u 30u 12u "Port:"
   Pop $0
   ${NSD_CreateComboBox} 32u 44u 70u 90u ""
   Pop $PortBox
-  ${NSD_CB_AddString} $PortBox "8420"
-  ${NSD_CB_AddString} $PortBox "8520"
-  ${NSD_CB_AddString} $PortBox "8620"
-  ${NSD_CB_AddString} $PortBox "8720"
-  ${NSD_CB_AddString} $PortBox "9420"
-  ${NSD_CB_AddString} $PortBox "8000"
+  !insertmacro OfferPort 8420
+  !insertmacro OfferPort 8520
+  !insertmacro OfferPort 8620
+  !insertmacro OfferPort 8720
+  !insertmacro OfferPort 8820
+  !insertmacro OfferPort 9420
+  !insertmacro OfferPort 9520
+  !insertmacro OfferPort 9620
+  SendMessage $PortBox ${CB_FINDSTRINGEXACT} -1 "STR:$Port" $0
+  ${If} $0 = -1 ; one kept or typed before
+  ${AndIf} $Port != ""
+    Push $Port
+    Call PortIsFree
+    Pop $0
+    ${If} $0 == 1
+      ${NSD_CB_AddString} $PortBox $Port
+    ${EndIf}
+  ${EndIf}
   ${NSD_SetText} $PortBox $Port
   ${NSD_CreateLabel} 0 70u 100% 36u "You can change it later with the Port... button in georeg's window. If the port is taken when georeg starts, georeg uses the next free one and says so."
   Pop $0
@@ -217,6 +301,14 @@ Function PortPageLeave
   ${If} $0 == 0
     MessageBox MB_OK|MB_ICONEXCLAMATION "Choose a port from 7000 to 65535, but not 10080, which browsers do not open, or 55433, which georeg's database uses."
     Abort
+  ${EndIf}
+  Push $Port
+  Call PortIsFree
+  Pop $0
+  ${If} $0 == 0
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "Another program on this PC uses port $Port now. georeg cannot use it while that program is open.$\r$\n$\r$\nUse $Port all the same?" IDYES keep
+    Abort
+    keep:
   ${EndIf}
 FunctionEnd
 
