@@ -21,7 +21,7 @@ from georeg.connectors.library import MemoryConnectionStore, SavedConnection, ne
 from georeg.connectors.reference import Area, Reference, ReferenceSource
 from georeg.connectors.vault import Vault
 from georeg.coordinator import api, references
-from georeg.coordinator.references import UNCLAIMED_S, References
+from georeg.coordinator.references import ELSEWHERE_S, UNCLAIMED_S, References
 from georeg.geometry.rpc import gsd_m
 from georeg.geometry.synthetic import open_rpc_image
 from georeg.jobs.memory import MemoryOrchestrator
@@ -120,7 +120,7 @@ def test_without_a_reference_folder_a_connection_is_refused(
     a.links.acknowledge(a.cid, "admin")
     r = a.submit()
     assert r.status_code == 422
-    assert "--reference-cache" in r.text
+    assert "administrator chooses the folder" in r.text
     assert a.fake.calls == []
 
 
@@ -137,12 +137,15 @@ def test_a_file_that_may_not_be_kept_goes_with_its_job(
     folder = a.roots.resolve(stored).parent
     assert (folder / "job").read_text() == job_id
     refs = References(a.links, a.vault, a.roots, "in:refs")
+    theirs = a.roots.resolve("in:refs/once/survey")  # a user's own, in a folder chosen later
+    theirs.mkdir()
+    os.utime(theirs, (0, 0))
     assert refs.sweep(lambda j: False) == 0  # still there: it may be re-run
     assert folder.exists()
     assert a.client.delete(f"/jobs/{job_id}").status_code == 204
     assert not folder.exists()  # gone with its job
     # A fetch no job claimed (its mission refused afterwards) goes after a while.
-    orphan = a.roots.resolve("in:refs/once/abc")
+    orphan = a.roots.resolve("in:refs/once/" + "c" * 32)
     orphan.mkdir(parents=True)
     (orphan / "ref-1.tif").write_bytes(b"x")
     assert refs.sweep(lambda j: True) == 0
@@ -150,6 +153,24 @@ def test_a_file_that_may_not_be_kept_goes_with_its_job(
     os.utime(orphan, (old, old))
     assert refs.sweep(lambda j: True) == 1
     assert not orphan.exists()
+    assert theirs.exists()
+
+
+def test_another_servers_file_is_not_taken_for_left_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch, cache=False)  # its queue, in memory, knows its jobs only
+    a.links.acknowledge(a.cid, "admin")
+    job_id = a.submit().json()["job_id"]
+    other = a.roots.resolve("in:refs/once/" + "d" * 32)
+    other.mkdir()
+    (other / "job").write_text("another-servers-job")
+    a.client.delete(f"/jobs/{job_id}").raise_for_status()
+    assert other.exists()
+    old = other.stat().st_mtime - ELSEWHERE_S - 1
+    os.utime(other, (old, old))
+    a.client.delete(f"/jobs/{a.submit().json()['job_id']}").raise_for_status()
+    assert not other.exists()
 
 
 def test_refusals_say_what_to_fix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -53,6 +53,7 @@ export interface MissionBody {
   owner: string;
   images: { path: string }[];
   ortho: string | null;
+  ortho_connection?: string; // a saved map service, instead of an orthophoto file
   dem: string[];
   geoid?: string;
   output: string;
@@ -183,6 +184,7 @@ export interface Basemap {
   name: string;
   url: string;
   attribution: string;
+  max_zoom: number;
 }
 
 export type Footprint = { ring: [number, number][] } | { error: string };
@@ -469,3 +471,96 @@ export const searchApi = {
     }),
   downloads: () => call<ImageDownload[]>("/image-search/downloads"),
 };
+
+// Map services (FR-CON-001 to 007): a WMS or WMTS missions take their orthophoto from.
+
+/** A saved connection as every user sees it: no address, no sign-in. */
+export interface MapService {
+  id: string;
+  name: string;
+  kind: string;
+  terms_acknowledged: boolean;
+  changed_at: number;
+}
+
+export interface ServiceConnection {
+  url: string;
+  auth: { kind: string; username?: string; password?: string } | null;
+  add_ons: Record<string, string>; // the text after the address: name, value
+}
+
+export interface ServiceLayer {
+  kind: string;
+  layer?: string;
+  style?: string;
+  format?: string;
+  crs?: string; // WMS
+  version?: string; // WMS
+  max_piece_px?: number; // WMS
+  tile_matrix_set?: string; // WMTS
+}
+
+export interface NewService {
+  name: string;
+  source: { connection: ServiceConnection; layer: ServiceLayer };
+  terms_url: string | null;
+  cache_allowed: boolean;
+  test_point: [number, number] | null;
+}
+
+/** A saved connection as an administrator sees it, each secret hidden. */
+export interface AdminService extends NewService, MapService {
+  request_url: string;
+}
+
+export type ServiceTest =
+  | { ok: false; error: string }
+  | { ok: true; open_ms: number; tile_ms: number; first_tile_png: string | null };
+
+export interface OfferedLayer {
+  name: string;
+  title: string;
+  styles: string[];
+  crs?: string[]; // WMS
+  formats?: string[]; // WMTS
+  tile_matrix_sets?: string[]; // WMTS
+}
+
+export interface LayersOffered {
+  version?: string; // WMS
+  formats?: string[]; // WMS
+  max_size?: [number | null, number | null]; // WMS: the largest picture, pixels
+  layers: OfferedLayer[];
+  tile_matrix_sets?: Record<string, string>; // WMTS: name, CRS
+}
+
+/** Where missions' orthophotos from map services are fetched to. */
+export interface ReferenceFolder {
+  folder: string | null;
+  fixed: boolean; // set on the server's command line
+  lasting: boolean; // saved services outlast a restart
+}
+
+type Saved = AdminService & { test: ServiceTest | null };
+const send = (method: string, body: unknown) => ({ method, body: JSON.stringify(body) });
+
+export const serviceApi = {
+  list: () => call<MapService[]>("/connections"),
+  all: () => call<AdminService[]>("/connections"), // for administrators
+  add: (s: NewService) => call<Saved>("/connections", send("POST", s)),
+  change: (id: string, s: NewService) => call<Saved>(`/connections/${id}`, send("PUT", s)),
+  remove: (id: string) => call<undefined>(`/connections/${id}`, { method: "DELETE" }),
+  test: (id: string) => call<ServiceTest>(`/connections/${id}/test`, { method: "POST" }),
+  acknowledge: (id: string) =>
+    call<AdminService>(`/connections/${id}/acknowledge-terms`, { method: "POST" }),
+  layers: (connection: ServiceConnection, kind: string, saved?: string) =>
+    call<LayersOffered>("/connection-layers", send("POST", { connection, kind, saved })),
+  folder: () => call<ReferenceFolder>("/reference-folder"),
+  setFolder: (folder: string) =>
+    call<ReferenceFolder>("/reference-folder", send("PUT", { folder })),
+};
+
+/** A web-map tile URL template for a saved map service, through the coordinator; a changed
+ *  service has another, so the browser shows none it kept of the old one. */
+export const serviceTiles = (s: MapService) =>
+  `/connections/${s.id}/tiles/{z}/{x}/{y}.png?v=${s.changed_at}`;

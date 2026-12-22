@@ -1,8 +1,9 @@
-"""The saved-connection store, in memory and in PostgreSQL: the same behaviour."""
+"""The saved-connection store, in memory, in a file and in PostgreSQL: the same behaviour."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -10,16 +11,21 @@ import georeg.connectors.library as lib
 from georeg.connectors.library import (
     MAX_CONNECTIONS,
     ConnectionStore,
+    LocalConnectionStore,
     MemoryConnectionStore,
     PostgresConnectionStore,
     new_id,
 )
+from georeg.localfile import LocalFile
 
 
-@pytest.fixture(params=["memory", "postgres"])
-def store(request: pytest.FixtureRequest) -> Iterator[ConnectionStore]:
+@pytest.fixture(params=["memory", "file", "postgres"])
+def store(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[ConnectionStore]:
     if request.param == "memory":
         yield MemoryConnectionStore(lambda: 1000.0)
+        return
+    if request.param == "file":
+        yield LocalConnectionStore(LocalFile(tmp_path / "s.sqlite3"), lambda: 1000.0)
         return
     connect, schema = request.getfixturevalue("pg_schema")
     s = PostgresConnectionStore(connect, schema, lambda: 1000.0)

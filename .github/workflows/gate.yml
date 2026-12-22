@@ -68,7 +68,7 @@ jobs:
           uv run georeg gate make "$GATE" --images "$IMAGES"
       - name: Start the coordinator with this machine's workers
         run: |
-          nohup uv run georeg serve --port 8700 --workers auto \
+          nohup uv run georeg serve --port 8700 --workers auto --state "$RUNNER_TEMP/state" \
             --root inputs="$GATE/inputs" --root refs="$GATE/refs" \
             --root height="$GATE/height" --root outputs="$GATE/outputs" \
             > "$RUNNER_TEMP/serve.log" 2>&1 &

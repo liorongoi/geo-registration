@@ -46,6 +46,10 @@ describe("the mission draft", () => {
 
   it("allows no orthophoto only for two or more images adjusted together", () => {
     expect(missing({ ...complete, ortho: null })).toEqual([]);
+    const orthoService = { id: "a".repeat(32), name: "Site" };
+    const served = { ...complete, ortho: undefined, orthoService };
+    expect(missing(served)).toEqual([]);
+    expect(toMission(served)).toMatchObject({ ortho: null, ortho_connection: orthoService.id });
     expect(missing({ ...complete, ortho: null, images: ["inputs:a.tif"] })).toEqual([
       "need.ortho.none",
     ]);

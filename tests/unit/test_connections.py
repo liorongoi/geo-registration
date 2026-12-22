@@ -11,6 +11,7 @@ import stat
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY
 
 import httpx
 import numpy as np
@@ -305,7 +306,7 @@ def test_users_see_names_only_and_cannot_change(
     cid = client.post("/connections", json=NEW).json()["id"]
     _sign_in(client, "dana")
     assert client.get("/connections").json() == [
-        {"id": cid, "name": "Ortho", "kind": "wmts", "terms_acknowledged": False}
+        {"id": cid, "name": "Ortho", "kind": "wmts", "terms_acknowledged": False, "changed_at": ANY}
     ]
     assert client.get(f"/connections/{cid}").status_code == 403
     assert client.post("/connections", json=NEW).status_code == 403

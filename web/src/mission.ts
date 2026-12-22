@@ -9,6 +9,7 @@ export interface Draft {
   owner: string;
   images: string[]; // stored paths
   ortho: string | null | undefined; // undefined: not chosen yet; null: run without one
+  orthoService: { id: string; name: string } | undefined; // the orthophoto's map service, if from one
   dem: string[];
   geoid: string | undefined;
   output: string | undefined;
@@ -26,6 +27,7 @@ export const emptyDraft = (owner = ""): Draft => ({
   owner,
   images: [],
   ortho: undefined,
+  orthoService: undefined,
   dem: [],
   geoid: undefined,
   output: undefined,
@@ -44,12 +46,15 @@ export const emptyDraft = (owner = ""): Draft => ({
 const W = String.raw`\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}`;
 const OWNER = new RegExp(`^[${W}][${W} .:@+-]{0,199}$`, "u");
 
+/** Whether where the orthophoto comes from is settled: a file, a map service, or none. */
+export const orthoChosen = (d: Draft) => d.ortho !== undefined || d.orthoService !== undefined;
+
 /** What the draft still needs before it can run, as message keys, in the form's order. */
 export function missing(d: Draft): Key[] {
   const out: Key[] = [];
   if (!OWNER.test(d.owner.trim())) out.push("need.owner");
   if (!d.images.length) out.push("need.images");
-  if (d.ortho === undefined) out.push("need.ortho");
+  if (!orthoChosen(d)) out.push("need.ortho");
   else if (
     d.ortho === null &&
     d.extent !== "aoi" && // an AOI mission needs one outright (need.aoi.ortho below)
@@ -96,6 +101,7 @@ export function toMission(d: Draft, aoi?: { name: string; polygons: Polygons }):
     target_ce90_m: d.target,
     vendor_ce90_m: Number(d.vendorCe90),
   };
+  if (d.orthoService) body.ortho_connection = d.orthoService.id;
   if (d.geoid) body.geoid = d.geoid;
   if (d.adjustment !== "auto") body.adjustment = d.adjustment;
   if (d.exportCrs) body.ortho_export = { crs: d.exportCrs };

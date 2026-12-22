@@ -19,11 +19,12 @@ import io
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Annotated, Any, Final
 
 import numpy as np
 import rasterio
 import rasterio.warp
+from fastapi import Path as PathParam
 from PIL import Image
 from rasterio.crs import CRS
 from rasterio.enums import ColorInterp
@@ -59,6 +60,10 @@ def _clear() -> bytes:
 
 #: A tile with nothing on it.
 EMPTY_TILE: Final = _clear()
+
+
+TileZ = Annotated[int, PathParam(ge=0, le=MAX_ZOOM)]
+TileXY = Annotated[int, PathParam(ge=0)]
 
 
 def tile_bounds(z: int, x: int, y: int) -> tuple[float, float, float, float]:

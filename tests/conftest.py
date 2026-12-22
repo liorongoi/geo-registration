@@ -1,12 +1,22 @@
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 
 import pytest
 
 from georeg.compute import select_device
 from georeg.matching import learned
 from georeg.matching import route as route_mod
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Servers the tests start keep their state in a folder of this run, never in the
+    account's own."""
+    folder = tempfile.mkdtemp(prefix="georeg-tests-")
+    os.environ["XDG_DATA_HOME"] = os.environ["LOCALAPPDATA"] = folder
+    config.add_cleanup(lambda: shutil.rmtree(folder, ignore_errors=True))
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:

@@ -4,7 +4,7 @@ import { api, type FileKind, type Listing } from "../api";
 import { size } from "../format";
 import { t, type Key } from "../i18n";
 
-export type Purpose = "images" | "ortho" | "dem" | "geoid" | "output" | "gcp" | "qa";
+export type Purpose = "images" | "ortho" | "dem" | "geoid" | "output" | "gcp" | "qa" | "reference";
 
 export const WANTS: Record<Purpose, { kinds: FileKind[]; many: boolean; folder: boolean }> = {
   images: { kinds: ["raw", "image"], many: true, folder: false },
@@ -12,6 +12,7 @@ export const WANTS: Record<Purpose, { kinds: FileKind[]; many: boolean; folder: 
   dem: { kinds: ["dem", "image"], many: true, folder: false },
   geoid: { kinds: ["dem", "image", "other"], many: false, folder: false },
   output: { kinds: [], many: false, folder: true },
+  reference: { kinds: [], many: false, folder: true },
   gcp: { kinds: ["gcp"], many: false, folder: false },
   qa: { kinds: ["other"], many: false, folder: false },
 };

@@ -618,6 +618,11 @@ def _decode(r: httpx.Response, piece: Piece, client: ServiceClient) -> NDArray[n
     return np.ascontiguousarray(rgba.transpose(2, 0, 1))
 
 
+def fetch_piece(client: ServiceClient, piece: Piece) -> NDArray[np.uint8] | None:
+    """``piece`` as (4, height, width) RGBA, or None where the service has none (404)."""
+    return _decode(client.get(piece.url, piece.params), piece, client)
+
+
 def _bounded(
     pool: ThreadPoolExecutor,
     fn: Callable[[Piece], NDArray[np.uint8] | None],
@@ -699,6 +704,18 @@ def fetch_with(client: ServiceClient, provider: Provider, area: Area, folder: Pa
     return Reference(out, cached, g, plan.level, len(plan.pieces), missing, client.quota_remaining)
 
 
+def on_grid(
+    piece: Piece, rgba: NDArray[np.uint8], grid: Grid
+) -> tuple[slice, slice, NDArray[np.uint8]]:
+    """The rows and columns of ``grid`` that ``piece`` covers, and its pixels there (none
+    when it lies outside)."""
+    r0, c0 = max(piece.row, 0), max(piece.col, 0)
+    r1 = max(r0, min(piece.row + piece.height, grid.height))
+    c1 = max(c0, min(piece.col + piece.width, grid.width))
+    part = rgba[:, r0 - piece.row : r1 - piece.row, c0 - piece.col : c1 - piece.col]
+    return slice(r0, r1), slice(c0, c1), part
+
+
 def _mosaic(client: ServiceClient, plan: Plan, path: Path, tags: dict[str, str]) -> int:
     """Fetch every piece into an uncompressed tiled RGBA GeoTIFF at ``path`` (a piece is
     written as soon as it arrives), tagged with ``tags`` and the count of pieces the
@@ -729,7 +746,7 @@ def _mosaic(client: ServiceClient, plan: Plan, path: Path, tags: dict[str, str])
         ds.colorinterp = (ColorInterp.red, ColorInterp.green, ColorInterp.blue, ColorInterp.alpha)
         fetched = _bounded(
             pool,
-            lambda p: _decode(client.get(p.url, p.params), p, client),
+            lambda p: fetch_piece(client, p),
             plan.pieces,
             workers * _QUEUE_PER_WORKER,
         )
@@ -737,12 +754,9 @@ def _mosaic(client: ServiceClient, plan: Plan, path: Path, tags: dict[str, str])
             if rgba is None:
                 missing += 1
                 continue
-            c0, r0 = max(piece.col, 0), max(piece.row, 0)
-            c1 = min(piece.col + piece.width, g.width)
-            r1 = min(piece.row + piece.height, g.height)
-            if c1 > c0 and r1 > r0:
-                part = rgba[:, r0 - piece.row : r1 - piece.row, c0 - piece.col : c1 - piece.col]
-                ds.write(part, window=Window(c0, r0, c1 - c0, r1 - r0))
+            rows, cols, part = on_grid(piece, rgba, g)
+            if part.size:
+                ds.write(part, window=Window.from_slices(rows, cols))
         tags = tags | {"missing_pieces": str(missing)}
         ds.update_tags(**{f"GEOREG_{k.upper()}": v for k, v in tags.items()})
     return missing
@@ -757,7 +771,8 @@ def describe_service(client: ServiceClient, layer: Layer) -> dict[str, Any]:
     match layer:
         case WmsLayer():
             caps = wms_capabilities(client, layer.version)
-            return {"formats": caps.formats, "max_size": [caps.max_width, caps.max_height],
+            return {"version": caps.version, "formats": caps.formats,
+                    "max_size": [caps.max_width, caps.max_height],
                     "layers": [{"name": lyr.name, "title": lyr.title, "styles": lyr.styles,
                                 "crs": lyr.crs, "bbox": lyr.wgs84_bbox}
                                for lyr in caps.layers]}  # fmt: skip
@@ -843,7 +858,7 @@ def probe(source: ReferenceSource, point: tuple[float, float] | None = None, *,
         plan = provider.plan(area)
         piece = plan.pieces[0]
         t_tile = time.perf_counter()
-        rgba = _decode(client.get(piece.url, piece.params), piece, client)
+        rgba = fetch_piece(client, piece)
         t2 = time.perf_counter()
         png = None
         if rgba is not None:
