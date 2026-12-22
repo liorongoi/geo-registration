@@ -72,6 +72,20 @@ public static class Dialog {
     var p = new Point { X = (r.L + r.R) / 2, Y = (r.T + r.B) / 2 };
     return GetAncestor(WindowFromPoint(p), 2) == w;
   }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageW(IntPtr w, uint m, IntPtr a, StringBuilder b);
+  public static bool Press(IntPtr w) {  // its default button: Next
+    IntPtr b = GetDlgItem(w, 1);
+    return b != IntPtr.Zero && PostMessageW(b, 0x00F5, IntPtr.Zero, IntPtr.Zero);
+  }
+  public static string ComboText(IntPtr w) {
+    var s = new StringBuilder(64);
+    EnumChildWindows(w, (c, l) => {
+      if (Class(c) != "ComboBox" || !IsWindowVisible(c)) return true;
+      SendMessageW(c, 0x000D, new IntPtr(64), s);  // WM_GETTEXT
+      return false;
+    }, IntPtr.Zero);
+    return s.ToString();
+  }
   public static bool Answer(IntPtr w, string file) {
     IntPtr name = IntPtr.Zero;  // the visible Edit in a ComboBox: "File name"
     EnumChildWindows(w, (c, l) => {
@@ -127,14 +141,21 @@ $Icon = "$UserHome\Desktop\georeg.lnk"
 Write-Host "installing into $App"
 
 try {
-  # Its first screen, then the same install without screens.
+  # Its screens up to the port's, then the same install without screens.
   Invoke-AsUser "$Shared\setup.exe" ""
   Start-Sleep -Seconds 15
   Save-Screen "1-setup"
+  $setup = [Dialog]::Find("georeg Setup")
+  foreach ($page in "welcome", "install folder", "work folder") {
+    Assert ([Dialog]::Press($setup)) "Next on the $page page"
+    Start-Sleep -Seconds 3
+  }
+  Save-Screen "1-setup-port"
+  Assert ([Dialog]::ComboText($setup) -eq "8420") "the port page offers georeg's usual port ($([Dialog]::ComboText($setup)))"
   Get-Process | Where-Object Path -eq "$Shared\setup.exe" | Stop-Process -Force
   Start-Sleep -Seconds 2
 
-  $took = Measure-Command { $script:code = Invoke-AsUser "$Shared\setup.exe" "/S /WORK=$Shared\images" 20 }
+  $took = Measure-Command { $script:code = Invoke-AsUser "$Shared\setup.exe" "/S /WORK=$Shared\images /PORT=8620" 20 }
   Assert ($code -eq 0) "the install ends well ($code) in $([math]::Round($took.TotalSeconds)) s"
   Assert (Test-Path $StartMenu) "georeg is in the Start menu"
   Assert (Test-Path $Icon) "georeg has an icon on the desktop"
@@ -152,6 +173,7 @@ try {
   $first = Get-Running
   Start-Sleep -Seconds 5
   Save-Screen "3-running"
+  Assert ($first.url -eq "http://127.0.0.1:8620/") "it is on the port chosen ($($first.url))"
   Assert ((Invoke-WebRequest "$($first.url)app/").Content -match "<div id=") "the web app is served"
   # As text: Invoke-RestMethod gives an empty list as one object.
   Assert ((Invoke-WebRequest "$($first.url)jobs").Content -eq "[]") "the queue answers"
@@ -200,6 +222,7 @@ try {
   Invoke-AsUser "$App\python\pythonw.exe" "-I -X utf8 -m georeg.deploy.desktop --minimized"
   Wait-For "georeg answers after the upgrade" 600 { Get-Running }
   $again = Get-Running
+  Assert ($again.url -eq $first.url) "the port is kept"
   Assert ((Invoke-RestMethod "$($again.url)storage").roots -contains "delivery-7") "the folder added in the web app is still there"
   Assert ((Invoke-RestMethod "$($again.url)connections/$($saved.id)").name -eq "Kept service") "the saved map service is still there"
   # The test opens the stored password with the key: it fails with an error if it cannot.

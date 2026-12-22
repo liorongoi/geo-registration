@@ -10,7 +10,7 @@
 ; It registers no service, writes nothing outside the user's profile and HKCU, and never asks
 ; for an administrator. georeg.deploy.desktop starts and stops what a service would run.
 ;
-; Silent: georeg-setup.exe /S [/WORK=<folder>] [/D=<install folder>] (/D last, no quotes).
+; Silent: georeg-setup.exe /S [/WORK=<folder>] [/PORT=<number>] [/D=<install folder>] (/D last, no quotes).
 ; Uninstalling keeps the user's data (%LOCALAPPDATA%\georeg) and the work folder.
 
 Unicode true
@@ -28,6 +28,7 @@ ManifestDPIAware true
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
 !include "x64.nsh"
+!include "nsDialogs.nsh"
 
 !define UNINSTALL "Software\Microsoft\Windows\CurrentVersion\Uninstall\georeg-user"
 !define SETTINGS "Software\georeg-user"
@@ -47,6 +48,10 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "georeg"
 
 Var WorkDir
+Var Port ; empty: the one kept, or georeg's usual one
+Var PortBox
+
+!define USUAL_PORT 8420 ; georeg.deploy.desktop: DEFAULT_PORT, PORTS
 
 !define MUI_ICON "georeg.ico"
 !define MUI_UNICON "georeg.ico"
@@ -67,6 +72,8 @@ Var WorkDir
 !define MUI_DIRECTORYPAGE_VARIABLE $WorkDir
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipWorkOnUpgrade
 !insertmacro MUI_PAGE_DIRECTORY
+
+Page custom PortPage PortPageLeave
 
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
@@ -131,6 +138,77 @@ Function .onInit
   ${GetOptions} $0 "/WORK=" $1
   ${IfNot} ${Errors}
     StrCpy $WorkDir $1
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $0 "/PORT=" $1
+  ${IfNot} ${Errors}
+    StrCpy $Port $1
+    Call PortIsGood
+    Pop $1
+    ${If} $1 == 0
+      MessageBox MB_OK|MB_ICONSTOP "/PORT=$Port: choose a port from 7000 to 65535, but not 10080." /SD IDOK
+      SetErrorLevel 3
+      Abort
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+; The port of georeg's page. Shown at an upgrade too: it is the way to change it.
+Function PortPage
+  ${If} $Port == ""
+    StrCpy $Port ${USUAL_PORT}
+    ${If} ${FileExists} "$INSTDIR\python\Lib\site-packages\georeg\own_folders.py"
+      nsExec::ExecToStack '"$INSTDIR\python\python.exe" ${DESKTOP} --show-port'
+      Pop $0
+      Pop $1
+      ${If} $0 == 0 ; else an older georeg, which kept none
+        StrCpy $Port $1
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  !insertmacro MUI_HEADER_TEXT "Choose georeg's port" "The number in its address on this PC, such as http://127.0.0.1:$Port"
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateLabel} 0 0 100% 36u "Two programs cannot use the same port at the same time. If another program on this PC uses this one, pick another from the list, or type any number from 7000 to 65535."
+  Pop $0
+  ${NSD_CreateLabel} 0 46u 30u 12u "Port:"
+  Pop $0
+  ${NSD_CreateComboBox} 32u 44u 70u 90u ""
+  Pop $PortBox
+  ${NSD_CB_AddString} $PortBox "8420"
+  ${NSD_CB_AddString} $PortBox "8520"
+  ${NSD_CB_AddString} $PortBox "8620"
+  ${NSD_CB_AddString} $PortBox "8720"
+  ${NSD_CB_AddString} $PortBox "9420"
+  ${NSD_CB_AddString} $PortBox "8000"
+  ${NSD_SetText} $PortBox $Port
+  ${NSD_CreateLabel} 0 70u 100% 36u "You can change it later with the Port... button in georeg's window. If the port is taken when georeg starts, georeg uses the next free one and says so."
+  Pop $0
+  nsDialogs::Show
+FunctionEnd
+
+Function PortPageLeave
+  ${NSD_GetText} $PortBox $Port
+  Call PortIsGood
+  Pop $0
+  ${If} $0 == 0
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Choose a port from 7000 to 65535, but not 10080, which browsers do not open."
+    Abort
+  ${EndIf}
+FunctionEnd
+
+Function PortIsGood ; of $Port; pushes 1 or 0
+  IntOp $0 $Port + 0
+  ${If} $0 S== $Port ; digits only
+  ${AndIf} $0 >= 7000
+  ${AndIf} $0 <= 65535
+  ${AndIf} $0 != 10080
+    Push 1
+  ${Else}
+    Push 0
   ${EndIf}
 FunctionEnd
 
@@ -210,6 +288,9 @@ Section "georeg (required)" Required
   StrCpy $1 ""
   ${IfNot} ${FileExists} "$LOCALAPPDATA\georeg\desktop.json"
     StrCpy $1 '--work "$WorkDir\."' ; "\.": a drive's own "D:\" would swallow the quote
+  ${EndIf}
+  ${If} $Port != ""
+    StrCpy $1 '$1 --port $Port'
   ${EndIf}
   nsExec::ExecToStack '"$INSTDIR\python\python.exe" ${DESKTOP} --setup $1'
   Pop $0

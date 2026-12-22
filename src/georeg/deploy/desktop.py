@@ -54,7 +54,11 @@ from georeg.jobs.postgres import PostgresOrchestrator, connect_from_dsn, read_pa
 from georeg.own_folders import root_name
 from georeg.qa.report import atomic_write
 
-DEFAULT_PORT: Final = 8000
+#: Not 8000, which many other programs that open in the browser use too (Lior, 22 Dec 2026).
+DEFAULT_PORT: Final = 8420
+#: The ports a user may choose. Below are many programs' own, and browsers refuse to open 10080.
+PORTS: Final = range(7000, 65536)
+_REFUSED_PORT: Final = 10080
 #: The storage root of the folder chosen in the installer.
 WORK: Final = "work"
 #: How long georeg's page may take to answer, in seconds: the first start compiles the
@@ -89,6 +93,26 @@ def load_roots(layout: Layout) -> dict[str, str]:
         raise DesktopError(str(exc)) from exc
 
 
+def check_port(port: int) -> int:
+    if port not in PORTS or port == _REFUSED_PORT:
+        raise DesktopError(f"port {port}: choose one from {PORTS[0]} to {PORTS[-1]}, but not "
+                           f"{_REFUSED_PORT}, which browsers do not open")  # fmt: skip
+    return port
+
+
+def load_port(layout: Layout) -> int:
+    """The port the user chose for georeg's page, or the usual one."""
+    try:
+        kept = json.loads(settings_file(layout).read_text(encoding="utf-8"))
+        return check_port(int(kept.get("port", DEFAULT_PORT)))
+    except (OSError, ValueError, TypeError, AttributeError, DesktopError):
+        return DEFAULT_PORT  # nothing kept, or not to be read: load_roots says so
+
+
+def save_port(layout: Layout, port: int) -> None:
+    own_folders.save_setting(settings_file(layout), "port", check_port(port))
+
+
 def save_roots(layout: Layout, roots: dict[str, str]) -> None:
     own_folders.save_roots(settings_file(layout), roots)
 
@@ -121,7 +145,9 @@ def _run(argv: Sequence[str]) -> None:
             raise DesktopError(f"{Path(argv[0]).name} failed ({done.returncode}): {said}")
 
 
-def prepare(layout: Layout, work: Path | None = None, run: Run = _run) -> None:
+def prepare(
+    layout: Layout, work: Path | None = None, run: Run = _run, port: int | None = None
+) -> None:
     """Makes what georeg needs under ``layout.data``: the folders, the database with a
     random password, the key that seals map-service passwords, and the ``work`` folder as
     the first storage root. Done again (an upgrade), it keeps what is there."""
@@ -143,6 +169,8 @@ def prepare(layout: Layout, work: Path | None = None, run: Run = _run) -> None:
     if work is not None:
         work.mkdir(parents=True, exist_ok=True)
         save_roots(layout, load_roots(layout) | {WORK: str(work)})
+    if port is not None:
+        save_port(layout, port)
 
 
 def _move(source: Path, to: Path, tries: int = 20) -> None:
@@ -300,10 +328,12 @@ class Site:
     """georeg's programs on this PC: :meth:`start` them, :meth:`stop` them. After a start,
     ``url`` is georeg's page."""
 
-    def __init__(self, layout: Layout, *, port: int = DEFAULT_PORT,
+    def __init__(self, layout: Layout, *, port: int | None = None,
                  pg_port: int = DEFAULT_PG_PORT, run: Run = _run) -> None:  # fmt: skip
         self.layout, self.run = layout, run
-        self.port, self.pg_port = port, pg_port
+        self.fixed_port = port  # None: the user's, read at each start
+        self.wanted = port or load_port(layout)
+        self.port, self.pg_port = self.wanted, pg_port
         self.process: subprocess.Popen[bytes] | None = None
         self._job: object = None  # Windows' job object: open as long as this process
 
@@ -355,7 +385,8 @@ class Site:
         return [*argv, "--own-folders", str(settings_file(layout))]
 
     def _start_coordinator(self) -> None:
-        self.port = free_port(self.port, avoid=(self.pg_port,))
+        self.wanted = self.fixed_port or load_port(self.layout)
+        self.port = free_port(self.wanted, avoid=(self.pg_port,))
         rotate(self.log)
         with self.log.open("ab") as log:
             self.process = subprocess.Popen(  # noqa: S603 (our own python)
@@ -529,16 +560,19 @@ class Window:  # pragma: no cover (a screen is needed: the Windows CI runs it)
         frame = ttk.Frame(root, padding=20)
         frame.grid()
         self.title = ttk.Label(frame, font=("Segoe UI", 14, "bold"))
-        self.title.grid(row=0, column=0, columnspan=4, sticky="w")
+        self.title.grid(row=0, column=0, columnspan=5, sticky="w")
         self.text = ttk.Label(frame, font=("Segoe UI", 10), wraplength=460, justify="left")
-        self.text.grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 14))
+        self.text.grid(row=1, column=0, columnspan=5, sticky="w", pady=(6, 14))
         self.bar = ttk.Progressbar(frame, mode="indeterminate", length=460)
-        self.bar.grid(row=2, column=0, columnspan=4, pady=(0, 14))
+        self.bar.grid(row=2, column=0, columnspan=5, pady=(0, 14))
         self.open_button = ttk.Button(frame, text="Open georeg", command=self.open)
         self.folders_button = ttk.Button(frame, text="Folders...", command=self.folders)
+        self.port_button = ttk.Button(frame, text="Port...", command=self.change_port)
         logs = ttk.Button(frame, text="Logs", command=lambda: _open_folder(layout.logs))
         self.stop_button = ttk.Button(frame, text="Stop and close", command=self.close)
-        for i, b in enumerate((self.open_button, self.folders_button, logs, self.stop_button)):
+        for i, b in enumerate(
+            (self.open_button, self.folders_button, self.port_button, logs, self.stop_button)
+        ):
             b.grid(row=3, column=i, sticky="ew", padx=(0, 6))
         if minimized:
             root.iconify()
@@ -555,7 +589,8 @@ class Window:  # pragma: no cover (a screen is needed: the Windows CI runs it)
             self.bar.stop()
             self.bar.grid_remove()
         self.open_button.configure(state="normal" if self.up else "disabled")
-        self.folders_button.configure(state="disabled" if busy else "normal")
+        for b in (self.folders_button, self.port_button):
+            b.configure(state="disabled" if busy else "normal")
 
     def _background(self, work: Callable[[], None],
                     after: Callable[[Exception | None], None]) -> None:  # fmt: skip
@@ -583,7 +618,10 @@ class Window:  # pragma: no cover (a screen is needed: the Windows CI runs it)
             self.root.deiconify()
             return
         self.up = True
-        self._say("georeg is running", f"It is at {self.site.url} on this PC. Keep this "
+        moved = "" if self.site.port == self.site.wanted else (
+            f"Port {self.site.wanted} is used by another program, so georeg took "
+            f"{self.site.port} this time. ")  # fmt: skip
+        self._say("georeg is running", f"It is at {self.site.url} on this PC. {moved}Keep this "
                   "window open (you can minimise it) while georeg works; closing it stops "
                   "georeg.", busy=False)  # fmt: skip
         if self.browse:
@@ -642,6 +680,29 @@ class Window:  # pragma: no cover (a screen is needed: the Windows CI runs it)
             self.after = finish
         else:
             finish()
+
+    def change_port(self) -> None:
+        """Another port for georeg's page; a change restarts it."""
+        from tkinter import messagebox, simpledialog  # noqa: PLC0415
+
+        layout = self.site.layout
+        port = simpledialog.askinteger(
+            "georeg's port", "Two programs cannot use one port at the same time. If another "
+            f"program needs georeg's, give georeg another, from {PORTS[0]} to {PORTS[-1]}:",
+            parent=self.root, initialvalue=load_port(layout))  # fmt: skip
+        if port is None or port == load_port(layout):
+            return
+        try:
+            check_port(port)
+            if not self._may_stop("georeg restarts on the new port, and they go on after it. "
+                                  "Restart now?", self.root):  # fmt: skip
+                return
+            save_port(layout, port)
+        except (DesktopError, OSError) as exc:
+            messagebox.showerror("georeg", str(exc), parent=self.root)
+            return
+        self.browse = True  # the page that is open is at the old address
+        self.start()
 
     def folders(self) -> None:
         """The folders georeg may use: add one, take one away; a change restarts it."""
@@ -764,11 +825,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--work", type=Path, metavar="FOLDER",
                    help="with --setup: the folder georeg works in (an upgrade gives none and "
                         "keeps it)")  # fmt: skip
+    p.add_argument("--port", type=int, help="with --setup: the port of georeg's page (default: "
+                   "the one kept)")  # fmt: skip
+    p.add_argument("--show-port", action="store_true",
+                   help="print the port kept, for the installer's page")  # fmt: skip
     p.add_argument("--quit", action="store_true",
                    help="stop the running georeg and wait until it has")  # fmt: skip
     args = p.parse_args(argv)
     usual = default_layout()
     layout = Layout(args.home or usual.home, args.data or usual.data)
+    if args.show_port:
+        print(load_port(layout), end="")
+        return 0
     if args.quit:
         try:
             if quit_running(layout):
@@ -781,7 +849,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.setup:
         return show_window(layout, minimized=args.minimized)
     try:
-        prepare(layout, args.work)
+        if args.port is not None:
+            check_port(args.port)  # before the database is made
+        prepare(layout, args.work, port=args.port)
     except (DesktopError, OSError, ValueError) as exc:
         _note(layout, exc)
         print(f"error: {exc}", file=sys.stderr)
