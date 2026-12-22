@@ -289,7 +289,7 @@ export function MapView(props: Props) {
       ...online,
       // The satellite basemap let as an orthophoto is among the online ones already.
       ...props.services
-        .filter((s) => !s.basemap || !online.length)
+        .filter((s) => !s.basemap)
         .map((s) => ({
           id: `service:${s.id}`,
           name: s.name,

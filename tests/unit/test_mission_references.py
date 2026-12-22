@@ -20,9 +20,16 @@ from tests.unit.test_mcp import MODEL, _dem
 from georeg.audit import MemoryAuditLog
 from georeg.connectors.http import ServiceClient
 from georeg.connectors.library import MemoryConnectionStore, SavedConnection, new_id, seal
-from georeg.connectors.reference import Area, Reference, ReferenceSource, open_provider
+from georeg.connectors.reference import (
+    Area,
+    AreaTooLargeError,
+    Reference,
+    ReferenceSource,
+    open_provider,
+)
 from georeg.connectors.vault import Vault
 from georeg.coordinator import api, references
+from georeg.coordinator.basemap_reference import SATELLITE, fetch_satellite
 from georeg.coordinator.references import ELSEWHERE_S, UNCLAIMED_S, References
 from georeg.geometry.rpc import gsd_m
 from georeg.geometry.synthetic import open_rpc_image
@@ -125,6 +132,7 @@ def test_a_service_with_no_picture_there_is_refused_at_once(
     r = a.submit()
     assert r.status_code == 422
     assert "Ortho: it has no picture of the images' area" in r.text
+    assert not list((tmp_path / "refs").rglob("*.tif"))  # asked again next time
     a.fake.missing = 3
     assert a.submit().status_code == 201
 
@@ -155,10 +163,47 @@ def test_the_satellite_basemap_gives_an_orthophoto_once_its_warning_is_accepted(
         r"/tile/18/\d+/\d+\?blankTile=false", plan.pieces[0].url)  # fmt: skip
 
 
-def test_without_basemaps_the_satellite_map_is_not_let(tmp_path: Path) -> None:
-    app = api.create_app(MemoryOrchestrator(), StorageRoots({"in": tmp_path}), basemaps=False)
-    r = TestClient(app, base_url="http://127.0.0.1:8000").post("/basemap-reference")
-    assert r.status_code == 409
+def test_without_basemaps_the_satellite_map_is_not_let(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    saved = a.client.post("/basemap-reference").json()
+    # The same server, started again with --no-basemap.
+    app = api.create_app(a.orchestrator, a.roots, connections=(a.links, a.vault),
+                         reference_cache="in:refs", basemaps=False)  # fmt: skip
+    a.client = TestClient(app, base_url="http://127.0.0.1:8000")
+    assert a.client.post("/basemap-reference").status_code == 409
+    assert [c["id"] for c in a.client.get("/connections").json()] == [a.cid]
+    r = a.submit(ortho_connection=saved["id"])
+    assert r.status_code == 422
+    assert "online basemaps are off" in r.text
+    assert a.fake.calls == []
+
+
+@pytest.mark.parametrize(
+    ("missing", "zoom"),
+    [({18: 0}, 18), ({18: 4, 17: 1}, 17), ({18: 3, 17: 4, 16: 4}, 18), ({17: 0}, 17)],
+)
+def test_the_satellite_map_steps_up_a_level_where_it_must(
+    tmp_path: Path, missing: dict[int, int], zoom: int
+) -> None:
+    """``missing``: of 4 pieces at each level; a level not named is too large to fetch."""
+
+    def fetch(source: ReferenceSource, _: Area, folder: Path) -> Reference:
+        z = source.layer.max_zoom  # type: ignore[union-attr]
+        if z not in missing:
+            raise AreaTooLargeError("too large")
+        path = folder / f"{z}.tif"
+        path.touch()
+        return Reference(path, False, None, str(z), 4, missing[z], None)  # type: ignore[arg-type]
+
+    area = Area(34.0, 32.0, 34.1, 32.1, 0.3)
+    ref = fetch_satellite(fetch, SATELLITE.source, area, tmp_path)
+    assert ref.level == str(zoom)
+    assert ref.path.exists()
+    missing.clear()
+    with pytest.raises(AreaTooLargeError):
+        fetch_satellite(fetch, SATELLITE.source, area, tmp_path)
 
 
 def test_without_a_reference_folder_a_connection_is_refused(

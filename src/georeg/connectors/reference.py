@@ -96,6 +96,10 @@ _MERCATOR_HALF: Final = 20037508.342789244
 _MERCATOR_Z0_SCALE: Final = 559082264.0287178
 
 
+class AreaTooLargeError(ConnectorError):
+    """The area holds more pixels, at the level chosen, than one fetch may write."""
+
+
 class WmsLayer(_Model):
     kind: Literal["wms"] = "wms"
     layer: str = Field(min_length=1)
@@ -290,7 +294,7 @@ def _snapped_grid(info: CrsInfo, area: Area, res: float) -> tuple[Affine, int, i
 
 def _check_size(width: int, height: int, level: str) -> None:
     if width * height > MAX_PIXELS:
-        raise ConnectorError(
+        raise AreaTooLargeError(
             f"the area needs {width} x {height} pixels at {level}, more than the "
             f"{MAX_PIXELS / 1e9:g} billion one fetch may write; use a smaller area"
         )

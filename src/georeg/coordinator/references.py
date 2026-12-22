@@ -37,6 +37,7 @@ from georeg.connectors.inside import Networks
 from georeg.connectors.library import ConnectionStore, SavedConnection, unseal
 from georeg.connectors.reference import Area, Reference, ReferenceSource, fetch_reference
 from georeg.connectors.vault import Vault, VaultError
+from georeg.coordinator.basemap_reference import SATELLITE_ID, fetch_satellite
 from georeg.coordinator.footprints import footprints
 from georeg.geometry.rpc import gsd_m
 from georeg.jobs.mission import MissionImage
@@ -114,6 +115,7 @@ class References:
     path every worker reads), or refuses when no folder is set up; services only on the
     ``site`` networks, when given (restricted mode). ``chosen`` gives the folder chosen in
     the app, used when ``folder`` is None, and ``past`` those chosen before it.
+    ``basemaps``: the site uses the online basemaps, the satellite one as an orthophoto too.
     ``own_jobs_only``: the queue knows only this process's jobs (it is in memory)."""
 
     def __init__(
@@ -126,6 +128,7 @@ class References:
         chosen: Callable[[], str | None] = lambda: None,
         past: Callable[[], Iterable[str]] = tuple,
         site: Networks | None = None,
+        basemaps: bool = True,
         own_jobs_only: bool = False,
         fetch: Fetch | None = None,
         wall: Callable[[], float] = time.time,
@@ -133,7 +136,7 @@ class References:
         self.store, self.vault, self.roots = store, vault, roots
         self.fixed, self._chosen, self._past = folder, chosen, past
         self._fetch: Fetch = fetch or functools.partial(fetch_reference, site=site)
-        self.wall = wall
+        self.wall, self.basemaps = wall, basemaps
         self._claimed: set[str] | None = set() if own_jobs_only else None
 
     @property
@@ -162,6 +165,8 @@ class References:
     def usable(self, cid: str) -> tuple[SavedConnection, float]:
         """:meth:`connection`, and when it was last changed."""
         kept = self.store.get(cid)
+        if cid == SATELLITE_ID and not self.basemaps:
+            raise OrthoRefusedError("this server's online basemaps are off")
         if kept is None:
             raise OrthoRefusedError(f"no saved connection {cid}")
         if kept.terms_acknowledged_by is None:
@@ -184,7 +189,10 @@ class References:
         once = not saved.cache_allowed
         folder = base / ONCE / uuid.uuid4().hex if once else base / "services" / cid
         try:
-            ref = self._fetch(saved.source, area, folder)
+            if cid == SATELLITE_ID:
+                ref = fetch_satellite(self._fetch, saved.source, area, folder)
+            else:
+                ref = self._fetch(saved.source, area, folder)
         except (ConnectorError, ValueError) as exc:
             raise OrthoRefusedError(f"{saved.name}: {exc}") from None
         except (OSError, RasterioError, CPLE_BaseError) as exc:  # the folder: full, say
@@ -193,6 +201,8 @@ class References:
                 f"{saved.name}: the orthophoto could not be written ({type(exc).__name__})"
             ) from None
         if ref.pieces and ref.missing >= ref.pieces:
+            with contextlib.suppress(OSError):  # not kept: the service may have it later
+                ref.path.unlink(missing_ok=True)
             raise OrthoRefusedError(f"{saved.name}: it has no picture of the images' area")
         return Fetched(self.roots.store(ref.path), ref, once)
 

@@ -8,15 +8,28 @@ then on it is used, listed and removed like any map service.
 
 from __future__ import annotations
 
-from typing import Any, Final
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import Final
 
+from georeg.connectors.http import ConnectorError
 from georeg.connectors.library import SavedConnection
+from georeg.connectors.reference import (
+    Area,
+    AreaTooLargeError,
+    Reference,
+    ReferenceSource,
+    XyzLayer,
+)
 from georeg.coordinator.web import BASEMAPS
 
 #: The deepest level fetched, about 0.5 m on the ground at 32 degrees north. One level deeper
 #: is four times the tiles, and a full satellite scene would pass the largest reference one
 #: fetch writes, for a map whose position is good to metres.
 MAX_ZOOM: Final = 18
+#: How many levels up are tried where the deepest does not suit the area.
+COARSER: Final = 2
 #: Requests at once: fewer than for a site's own service.
 CONCURRENCY: Final = 4
 
@@ -35,9 +48,42 @@ SATELLITE: Final = SavedConnection.model_validate({
 })  # fmt: skip
 
 
-def basemap_of(body: dict[str, Any]) -> bool:
-    """Whether a saved connection's JSON is the satellite basemap's."""
-    return bool(
-        body["source"]["layer"]["kind"] == "xyz"
-        and body["source"]["connection"]["url"] == str(SATELLITE.source.connection.url)
-    )
+#: Its connection's id, on every server.
+SATELLITE_ID: Final = uuid.uuid5(uuid.NAMESPACE_URL, _BASE).hex
+
+
+def fetch_satellite(
+    fetch: Callable[[ReferenceSource, Area, Path], Reference],
+    source: ReferenceSource,
+    area: Area,
+    folder: Path,
+) -> Reference:
+    """``fetch`` from the map's deepest level that suits ``area``: up to :data:`COARSER`
+    levels up where that one is too large to fetch, or lacks most of the area (the map is
+    less deep away from towns). The fullest one when all lack most of it."""
+    layer = source.layer
+    if not isinstance(layer, XyzLayer):  # changed through the API: as any service
+        return fetch(source, area, folder)
+    best: Reference | None = None
+    too_large: AreaTooLargeError | None = None
+    for up in range(COARSER + 1):
+        level = layer.model_copy(update={"max_zoom": max(layer.max_zoom - up, layer.min_zoom)})
+        try:
+            ref = fetch(source.model_copy(update={"layer": level}), area, folder)
+        except AreaTooLargeError as e:
+            too_large = e
+            continue
+        if best is not None and _lacking(best) <= _lacking(ref):
+            continue
+        if best is not None and best.path != ref.path:
+            best.path.unlink(missing_ok=True)
+        best = ref
+        if _lacking(best) <= 0.5:
+            break
+    if best is None:
+        raise too_large or ConnectorError("the map has no level for this area")
+    return best
+
+
+def _lacking(ref: Reference) -> float:
+    return ref.missing / max(ref.pieces, 1)

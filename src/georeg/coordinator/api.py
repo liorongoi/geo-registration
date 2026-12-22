@@ -800,6 +800,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     refs = References(links, vault, roots, reference_cache, site=site, past=past_folders,
                       chosen=lambda: store.get().reference_folder,
+                      basemaps=basemaps and restricted is None,
                       own_jobs_only=isinstance(orchestrator, MemoryOrchestrator))  # fmt: skip
 
     def with_heights(mission: Mission, bounds: Callable[[], Bounds]) -> Mission:
@@ -1204,7 +1205,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     mount_connections(app, links, vault, log, refs=refs, settings=store,
                       admin_only=admin_only,
                       is_admin=lambda r: sees_all(user_of(r)), actor=actor,
-                      site=site, basemaps=basemaps and restricted is None)  # fmt: skip
+                      site=site)  # fmt: skip
     mount_service_tiles(app, ServiceTiles(refs, site))
 
     # Watch folders (SRS 4.1): deliveries picked up from folders on the shares.
