@@ -113,6 +113,15 @@ h3 {
   font-size: 13px;
   padding-block-start: 3px;
 }
+.top .services {
+  margin-inline-start: auto;
+  background: transparent;
+  color: var(--brand-ink);
+  border-color: #ffffff33;
+}
+.top .services + .theme {
+  margin-inline-start: 0;
+}
 .top .theme {
   margin-inline-start: auto;
   border-color: #ffffff33;
@@ -1554,4 +1563,63 @@ dl.evidence dd {
 }
 .downloads small {
   flex: 1;
+}
+
+/* ---------------------------------------------------------------- map services */
+dialog.svc {
+  height: auto;
+  max-height: min(760px, calc(100vh - 32px));
+}
+.svc-form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.svc-body {
+  overflow: auto;
+  padding: 4px 20px 8px;
+}
+.svc-body h3 {
+  font-size: 15px;
+  margin-block: 16px 8px;
+}
+.svc-body .field.inline {
+  grid-template-columns: 116px minmax(0, 1fr);
+}
+.svc-body .check {
+  align-items: start;
+  margin-block-start: 10px;
+  font-size: 14px;
+}
+.svc-body .check input {
+  flex: none;
+}
+.svc-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.svc-list li {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.svc-list .path {
+  overflow-wrap: anywhere;
+}
+.svc-test {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.svc-test img {
+  width: 96px;
+  height: 96px;
+  object-fit: cover;
+  border-radius: 6px;
+  background: var(--sunk);
 }

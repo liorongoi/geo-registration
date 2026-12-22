@@ -1,9 +1,20 @@
 // The one screen (SRS NFR-UI-002): the mission on the left, the map in the middle, the
 // queue with live progress on the right; nothing important behind a menu or a tab.
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { aoiApi, type Box, type FoundImage, type Me, type Polygons, type SavedAoi } from "./api";
+import {
+  aoiApi,
+  serviceApi,
+  type Box,
+  type FoundImage,
+  type MapService,
+  type Me,
+  type Polygons,
+  type ReferenceFolder,
+  type SavedAoi,
+} from "./api";
 import { ImageSearch } from "./components/ImageSearch";
 import { AreaStep } from "./components/AreaStep";
+import { MapServices } from "./components/MapServices";
 import { MapView } from "./components/MapView";
 import { MissionForm } from "./components/MissionForm";
 import { PointEditor, type Spot } from "./components/PointEditor";
@@ -19,6 +30,8 @@ import { useJobs } from "./useJobs";
 
 const OWNER_KEY = "georeg.owner";
 const NO_AOIS: SavedAoi[] = [];
+// The connections that give an orthophoto; the others are image catalogues.
+const ORTHO_KINDS = ["wms", "wmts", "xyz", "arcgis"];
 const NO_FOUND: FoundImage[] = [];
 
 interface Props {
@@ -74,6 +87,20 @@ export function App({ user = null, onSignOut }: Props) {
   useEffect(() => {
     void reloadAois();
   }, [reloadAois]);
+  // The site's map services: set up by an administrator, or anyone without sign-in.
+  const admin = user === null || user.admin;
+  const [services, setServices] = useState<MapService[]>([]);
+  const [folder, setFolder] = useState<ReferenceFolder | null>(null);
+  const [settingUp, setSettingUp] = useState(false);
+  const reloadServices = useCallback(() => {
+    const usable = (s: MapService) => s.terms_acknowledged && ORTHO_KINDS.includes(s.kind);
+    serviceApi.list().then(
+      (all) => setServices(all.filter(usable)),
+      () => undefined,
+    );
+    serviceApi.folder().then(setFolder, () => undefined);
+  }, []);
+  useEffect(reloadServices, [reloadServices]);
   const pick = (aoiId: string | undefined) => setDraft((d) => ({ ...d, aoiId }));
   const takeSketch = (s: Polygons | null) => {
     setSketch(s);
@@ -87,6 +114,11 @@ export function App({ user = null, onSignOut }: Props) {
       <header className="top">
         <h1>{t("app.title")}</h1>
         <p>{t("app.subtitle")}</p>
+        {admin && (
+          <button type="button" className="btn small services" onClick={() => setSettingUp(true)}>
+            {t("svc.title")}
+          </button>
+        )}
         <div className="seg theme" role="radiogroup" aria-label={t("theme.label")}>
           {THEMES.map((v) => (
             <label key={v}>
@@ -170,6 +202,9 @@ export function App({ user = null, onSignOut }: Props) {
                 }}
               />
             }
+            services={services}
+            noFolder={folder !== null && !folder.folder}
+            onSetUp={admin ? () => setSettingUp(true) : undefined}
             draft={draft}
             setDraft={setDraft}
             onFind={() => {
@@ -197,6 +232,7 @@ export function App({ user = null, onSignOut }: Props) {
           <MapView
             images={draft.images}
             ortho={draft.ortho}
+            services={services}
             aois={aoiMode ? aois : NO_AOIS}
             aoiId={draft.aoiId}
             sketch={aoiMode ? sketch : null}
@@ -242,6 +278,7 @@ export function App({ user = null, onSignOut }: Props) {
             <PointEditor
               images={draft.images}
               ortho={draft.ortho}
+              fromService={draft.orthoService !== undefined}
               dem={draft.dem}
               output={draft.output}
               owner={draft.owner}
@@ -268,6 +305,13 @@ export function App({ user = null, onSignOut }: Props) {
           />
         </section>
       </main>
+      {settingUp && (
+        <MapServices
+          folder={folder}
+          onChanged={reloadServices}
+          onClose={() => setSettingUp(false)}
+        />
+      )}
     </div>
   );
 }

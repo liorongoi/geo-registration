@@ -637,6 +637,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
     from georeg.audit import FileAuditLog, MemoryAuditLog, PostgresAuditLog  # noqa: PLC0415
     from georeg.connectors.library import (  # noqa: PLC0415
         ConnectionStore,
+        LocalConnectionStore,
         PostgresConnectionStore,
     )
     from georeg.connectors.vault import Vault, VaultError, load_or_create_key  # noqa: PLC0415
@@ -660,7 +661,13 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
         MemoryNodeStore,
         PostgresNodeStore,
     )
-    from georeg.settings import MemorySettings, PostgresSettings, SettingsStore  # noqa: PLC0415
+    from georeg.localfile import LocalFile, default_folder  # noqa: PLC0415
+    from georeg.settings import (  # noqa: PLC0415
+        LocalSettings,
+        MemorySettings,
+        PostgresSettings,
+        SettingsStore,
+    )
     from georeg.watch import PostgresWatchStore, WatchStore  # noqa: PLC0415
 
     access = _access(args)  # before connecting to anything
@@ -685,6 +692,9 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
     nodes: NodeStore = MemoryNodeStore()
     deliveries: DeliveryStore | None = None
     if args.dsn:
+        if args.state is not None:
+            raise ValueError("--state is for a server without --dsn: the database keeps the "
+                             "settings and the map services")  # fmt: skip
         orchestrator = _queue(args)
         settings = _pg_store(args, PostgresSettings, "settings")  # kept with the queue
         library = _pg_store(args, PostgresGcpLibrary, "GCP library")
@@ -706,12 +716,23 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
                   "targets are kept in memory and a restart empties them",
                   file=sys.stderr)  # fmt: skip
     else:
-        print("warning: no --dsn: the queue, the settings, the libraries and the watch "
-              "folders are in memory and a restart empties them", file=sys.stderr)  # fmt: skip
-        if args.secret_key_file is not None:
-            print("warning: --secret-key-file is used with --dsn only: saved map-service "
-                  "connections are kept in memory", file=sys.stderr)  # fmt: skip
+        print("warning: no --dsn: the queue, the libraries and the watch folders are in "
+              "memory and a restart empties them", file=sys.stderr)  # fmt: skip
         orchestrator, settings = MemoryOrchestrator(), MemorySettings()
+        try:
+            state = args.state or default_folder()
+            file = LocalFile(state / "state.sqlite3")
+            key = load_or_create_key(args.secret_key_file or state / "connections.key")
+            settings, connections = LocalSettings(file), (LocalConnectionStore(file), Vault(key))
+            print(f"settings and map services: kept in {state}", file=sys.stderr)
+        except VaultError as exc:
+            raise ValueError(str(exc)) from None
+        except (OSError, RuntimeError) as exc:  # not writable, or an account with no home
+            if args.state is not None:
+                raise ValueError(f"--state {args.state}: {exc}") from None
+            print(f"warning: the settings and map services are in memory too, and a restart "
+                  f"empties them ({exc}): name a folder for them with --state",
+                  file=sys.stderr)  # fmt: skip
         library, aois = MemoryGcpLibrary(), MemoryAoiLibrary()
         audit = (
             FileAuditLog(args.audit_file, max_bytes=int(args.audit_file_mb * 1e6))
@@ -974,10 +995,14 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one statement p
     sp.add_argument("--audit-file", type=Path, metavar="PATH",
                     help="without --dsn: keep the audit log in this JSON-lines file "
                          "(default: in memory)")  # fmt: skip
+    sp.add_argument("--state", type=Path, metavar="FOLDER",
+                    help="without --dsn: where the settings and the saved map services are "
+                         "kept (default: georeg-server in this account's data folder). It "
+                         "holds their key too: name one only this account can open")  # fmt: skip
     sp.add_argument("--secret-key-file", type=Path, metavar="PATH",
-                    help="with --dsn: the key that encrypts map-service passwords in the "
-                         "database (made, readable by this account only, if missing); "
-                         "keep it outside the database and its backups")  # fmt: skip
+                    help="the key that encrypts map-service passwords (made, readable by this "
+                         "account only, if missing); keep it outside the database and its "
+                         "backups (default without --dsn: in the --state folder)")  # fmt: skip
     sp.add_argument("--audit-file-mb", type=float, default=10.0, metavar="MB",
                     help="a full audit file is renamed _1, _2... and a new one begun; none "
                          "is deleted (default: 10 MB)")  # fmt: skip

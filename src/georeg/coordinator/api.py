@@ -70,6 +70,7 @@ from georeg.coordinator.references import (
     References,
     images_bounds,
 )
+from georeg.coordinator.service_tiles import ServiceTiles, mount_service_tiles
 from georeg.coordinator.tokens import McpToken, MemoryTokenStore, Tokens, TokenStore
 from georeg.coordinator.watch_api import mount_watch
 from georeg.coordinator.web import mount_web
@@ -88,6 +89,7 @@ from georeg.gcp_library import (
     MemoryGcpLibrary,
 )
 from georeg.gcp_proposals import image_proposals, proposals_csv
+from georeg.jobs.memory import MemoryOrchestrator
 from georeg.jobs.mission import (
     IMAGE_NAME_PATTERN,
     MAX_DEM_TILES,
@@ -196,8 +198,6 @@ _PARTS: Final = re.compile(r"[\\/:]")
 StoredQuery = Annotated[str, Query(description="a file, as root:path", max_length=MAX_STORED)]
 OptionalStored = Annotated[str | None, Query(max_length=MAX_STORED)]
 DemQuery = Annotated[list[str], Query(max_length=MAX_DEM_TILES)]
-TileZ = Annotated[int, PathParam(ge=0, le=review.MAX_ZOOM)]
-TileXY = Annotated[int, PathParam(ge=0)]
 #: Tiles are drawn from files a re-run may write again: a browser keeps them a short while.
 _TILE_HEADERS: Final = {"cache-control": "private, max-age=300"}
 Coord = Annotated[float, Query(ge=-1e7, le=1e7, allow_inf_nan=False)]
@@ -792,7 +792,15 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     share = heights or HeightShare(None, roots, None)
     links, vault = connections or (MemoryConnectionStore(), Vault.ephemeral())
     site = None if restricted is None else restricted.networks()  # map services: only there
-    refs = References(links, vault, roots, reference_cache, site=site)
+
+    def past_folders() -> set[str]:
+        """The folders for fetched orthophotos chosen in the app until now."""
+        kept = (c.settings.reference_folder for c in store.history(1000))
+        return {f for f in kept if f is not None}
+
+    refs = References(links, vault, roots, reference_cache, site=site, past=past_folders,
+                      chosen=lambda: store.get().reference_folder,
+                      own_jobs_only=isinstance(orchestrator, MemoryOrchestrator))  # fmt: skip
 
     def with_heights(mission: Mission, bounds: Callable[[], Bounds]) -> Mission:
         """``mission`` with DEM tiles and their geoid from the height share over its
@@ -968,6 +976,12 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         admin_only(request)
         change = change.model_copy(update={"by": actor(request, change.by)})
         old, new = store.get().model_dump(mode="json"), change.settings.model_dump(mode="json")
+        folder = change.settings.reference_folder
+        if folder is not None and folder != old["reference_folder"]:
+            try:
+                refs.check_folder(folder)
+            except OrthoRefusedError as exc:
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
         store.put(change.settings, change.by)
         log.record(change.by, "settings.change",
                    detail={k: {"from": old.get(k), "to": v} for k, v in new.items()
@@ -1163,8 +1177,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                                  "cache-control": "private, no-cache"})  # fmt: skip
 
     @app.get("/tiles/image/{z}/{x}/{y}.png")
-    def image_tile(z: TileZ, x: TileXY, y: TileXY, *, image: StoredQuery, dem: DemQuery,
-                   request: Request, rpc: OptionalStored = None, geoid: OptionalStored = None,
+    def image_tile(z: review.TileZ, x: review.TileXY, y: review.TileXY, *,
+                   image: StoredQuery, dem: DemQuery, request: Request,
+                   rpc: OptionalStored = None, geoid: OptionalStored = None,
                    whole: OptionalStored = None) -> Response:  # fmt: skip
         """A tile of ``image`` orthorectified through ``rpc`` (its own RPC if not given) over
         the DEM; ``whole``, the image a clip was cut from, sets its stretch."""
@@ -1179,14 +1194,18 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         return _tile(png)
 
     @app.get("/tiles/geo/{z}/{x}/{y}.png")
-    def geo_tile(z: TileZ, x: TileXY, y: TileXY, path: StoredQuery, request: Request) -> Response:
+    def geo_tile(
+        z: review.TileZ, x: review.TileXY, y: review.TileXY, path: StoredQuery, request: Request
+    ) -> Response:
         """A tile of a georeferenced file: the orthophoto."""
         readable(request, path)
         return _tile(_read_file(roots, path, review.geo_tile, z, x, y))
 
-    mount_connections(app, links, vault, log, admin_only=admin_only,
+    mount_connections(app, links, vault, log, refs=refs, settings=store,
+                      admin_only=admin_only,
                       is_admin=lambda r: sees_all(user_of(r)), actor=actor,
                       site=site)  # fmt: skip
+    mount_service_tiles(app, ServiceTiles(refs, site))
 
     # Watch folders (SRS 4.1): deliveries picked up from folders on the shares.
     def ended(job_id: str) -> str | None:

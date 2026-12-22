@@ -15,6 +15,9 @@ const routes = [
   "/footprints",
   "/web-config",
   "/aois",
+  "/connections",
+  "/connection-layers",
+  "/reference-folder",
 ];
 
 export default defineConfig({
