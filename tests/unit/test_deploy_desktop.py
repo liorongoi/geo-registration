@@ -107,7 +107,7 @@ def test_the_set_up_makes_the_database_once_and_keeps_the_work_folder(
         "work": str(tmp_path / "elsewhere"), "dem": str(tmp_path)}  # fmt: skip
 
 
-@pytest.mark.parametrize("text", ["", "[]", "{}", '{"roots": {"Work": "/a"}}',
+@pytest.mark.parametrize("text", ["", "[]", '{"roots": {"Work": "/a"}}',
                                   '{"roots": {"work": "a"}}', '{"roots": 3}'])  # fmt: skip
 def test_a_broken_settings_file_says_what_to_do(layout: Layout, text: str) -> None:
     layout.data.mkdir(parents=True)
@@ -333,3 +333,81 @@ def test_big_logs_start_anew(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 
 def _folders(layout: Layout) -> list[str]:
     return ["--home", str(layout.home), "--data", str(layout.data)]
+
+
+def test_the_port_is_kept_beside_the_folders(layout: Layout, tmp_path: Path) -> None:
+    run = Postgres(layout)
+    assert desktop.load_port(layout) == desktop.DEFAULT_PORT != 8000
+    prepare(layout, tmp_path / "work", run, port=8620)
+    prepare(layout, None, run)  # an upgrade that names none
+    desktop.save_roots(layout, {"work": str(tmp_path)})
+    assert desktop.load_port(layout) == 8620
+    assert desktop.load_roots(layout) == {"work": str(tmp_path)}
+    assert Site(layout).port == 8620
+
+
+@pytest.mark.parametrize("port", [80, 6999, 10080, 55433, 65536])
+def test_a_port_a_browser_or_windows_refuses_is_not_kept(layout: Layout, port: int) -> None:
+    with pytest.raises(DesktopError, match="choose one from 7000 to 65535"):
+        desktop.save_port(layout, port)
+    layout.data.mkdir(parents=True)
+    desktop.settings_file(layout).write_text(json.dumps({"port": port}))
+    assert desktop.load_port(layout) == desktop.DEFAULT_PORT
+
+
+def test_the_installer_sets_the_port(layout: Layout, capsys: pytest.CaptureFixture[str]) -> None:
+    where = ["--home", str(layout.home), "--data", str(layout.data)]
+    assert desktop.main([*where, "--setup", "--port", "80"]) == 1
+    assert "choose one from" in capsys.readouterr().err
+    assert not layout.pgdata.exists()
+    layout.data.mkdir(parents=True, exist_ok=True)
+    desktop.save_port(layout, 9420)
+    desktop.save_roots(layout, {"work": str(layout.data)})
+    # The installer reads it from this very line (georeg.nsi, KeptPort).
+    assert ' "port": 9420' in desktop.settings_file(layout).read_text()[:40]
+
+
+def test_a_port_never_costs_the_folders(layout: Layout) -> None:
+    layout.data.mkdir(parents=True)
+    desktop.save_port(layout, 9420)
+    assert desktop.load_roots(layout) == {}  # a port alone is no broken file
+    broken = '{"roots": {"work": "C:/a"},}'
+    desktop.settings_file(layout).write_text(broken)
+    with pytest.raises(ValueError, match="cannot be read"):
+        desktop.save_port(layout, 8620)
+    assert desktop.settings_file(layout).read_text() == broken
+
+
+def test_the_search_for_a_port_ends_at_the_last(monkeypatch: pytest.MonkeyPatch) -> None:
+    tried: list[int] = []
+    monkeypatch.setattr(desktop, "_bound", lambda port: tried.append(port) or (port or 9999))
+    monkeypatch.setattr(desktop, "_answers", lambda port: port > 65000)
+    assert desktop.free_port(65530) == 9999
+    assert max(tried) == 65535
+
+
+def test_a_taken_port_is_left_until_the_next_start(
+    layout: Layout, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(Site, "argv", lambda self: [sys.executable, "-c", STAND_IN, str(self.port)])
+    prepare(layout, tmp_path / "work", Postgres(layout))
+    wanted = _free()
+    while wanted not in desktop.PORTS or wanted in {10080, 55433}:
+        wanted = _free()
+    desktop.save_port(layout, wanted)
+    site = Site(layout, pg_port=_free(), run=Postgres(layout))
+    try:
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", wanted))
+            taken.listen()
+            site.start(timeout=60)
+            assert site.port != site.wanted == wanted
+            took = site.port
+        site.restart()  # folders added: the page that is open stays where it is
+        assert site.port == took
+        site.stop()
+        site = Site(layout, pg_port=_free(), run=Postgres(layout))
+        site.start(timeout=60)
+        assert site.port == wanted
+    finally:
+        site.stop()

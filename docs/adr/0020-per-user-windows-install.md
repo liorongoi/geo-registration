@@ -25,6 +25,8 @@ source, no firewall rule and no Visual C++ redistributable.
   ends the coordinator if the window dies, and the next start takes over a database left
   running.
 - **Only localhost**, so no firewall question. The ports move on when they are taken.
+- **The user chooses the page's port** (Lior, 22 Dec: other programs on the PC needed 8000), in
+  the installer or later in the window. The usual one is 8420, not 8000.
 - **Folders are added in the web app, through Windows' own file window** (Lior, 22 Dec: an
   empty work folder left no way to add images). `georeg serve --own-folders FILE` opens the
   window on the PC's screen (`georeg.own_folders`); what the user picks there becomes a

@@ -68,7 +68,7 @@ def load_roots(file: Path) -> dict[str, str]:
     if not file.exists():
         return {}
     try:
-        roots = json.loads(file.read_text(encoding="utf-8"))["roots"]
+        roots = json.loads(file.read_text(encoding="utf-8")).get("roots", {})
         StorageRoots(roots)  # its rules: names, absolute folders
         return {str(name): str(folder) for name, folder in roots.items()}
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -77,8 +77,19 @@ def load_roots(file: Path) -> dict[str, str]:
 
 
 def save_roots(file: Path, roots: dict[str, str]) -> None:
+    """Keeps ``roots`` in ``file``, beside whatever else it holds."""
     StorageRoots(roots)
-    text = json.dumps({"roots": roots}, indent=1, ensure_ascii=False)
+    save_setting(file, "roots", roots)
+
+
+def save_setting(file: Path, name: str, value: object) -> None:
+    """Keeps ``value`` in ``file``; :class:`ValueError` when what is there cannot be read,
+    rather than losing it."""
+    kept: dict[str, object] = {}
+    if file.exists():
+        load_roots(file)
+        kept = json.loads(file.read_text(encoding="utf-8"))
+    text = json.dumps({**kept, name: value}, indent=1, ensure_ascii=False)
     atomic_write(file, lambda p: p.write_text(text, encoding="utf-8"))
 
 

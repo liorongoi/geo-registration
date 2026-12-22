@@ -67,10 +67,70 @@ public static class Dialog {
   [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr w, int id);
   static string Class(IntPtr w) { var s = new StringBuilder(64); GetClassNameW(w, s, 64); return s.ToString(); }
   public static IntPtr Find(string title) { return FindWindowW("#32770", title); }
+  [DllImport("user32.dll")] static extern bool EnumWindows(Each f, IntPtr l);
+  static string Text(IntPtr w) {
+    var s = new StringBuilder(256);
+    SendMessageW(w, 0x000D, new IntPtr(256), s);  // WM_GETTEXT
+    return s.ToString();
+  }
+  // A question of the same program has the same title as its window: told by its No button.
+  public static IntPtr Question(string title) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((w, l) => {
+      if (Class(w) != "#32770" || !IsWindowVisible(w) || GetDlgItem(w, 7) == IntPtr.Zero || Text(w) != title) return true;
+      found = w;
+      return false;
+    }, IntPtr.Zero);
+    return found;
+  }
+  public static string Open() {  // every open dialog and what it says, for a failure's log
+    var all = new StringBuilder();
+    EnumWindows((w, l) => {
+      if (Class(w) != "#32770" || !IsWindowVisible(w)) return true;
+      all.AppendLine(w + " " + Text(w));
+      EnumChildWindows(w, (c, m) => {
+        if (IsWindowVisible(c)) all.AppendLine("    " + Class(c) + ": " + Text(c));
+        return true;
+      }, IntPtr.Zero);
+      return true;
+    }, IntPtr.Zero);
+    return all.ToString();
+  }
   public static bool OnTop(IntPtr w) {
     Rect r; GetWindowRect(w, out r);
     var p = new Point { X = (r.L + r.R) / 2, Y = (r.T + r.B) / 2 };
     return GetAncestor(WindowFromPoint(p), 2) == w;
+  }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageW(IntPtr w, uint m, IntPtr a, StringBuilder b);
+  public static bool Press(IntPtr w, int id = 1) {  // 1: Next, 7: No
+    IntPtr b = GetDlgItem(w, id);
+    // WM_COMMAND, not a click: in a window behind others, that only takes the focus from the list.
+    return b != IntPtr.Zero && PostMessageW(w, 0x0111, new IntPtr(id), b);
+  }
+  static IntPtr Combo(IntPtr w) {
+    IntPtr combo = IntPtr.Zero;
+    EnumChildWindows(w, (c, l) => {
+      if (Class(c) != "ComboBox" || !IsWindowVisible(c)) return true;
+      combo = c;
+      return false;
+    }, IntPtr.Zero);
+    return combo;
+  }
+  public static string ComboText(IntPtr w) {
+    var s = new StringBuilder(64);
+    SendMessageW(Combo(w), 0x000D, new IntPtr(64), s);  // WM_GETTEXT
+    return s.ToString();
+  }
+  public static void SetCombo(IntPtr w, string text) { SendMessageW(Combo(w), 0x000C, IntPtr.Zero, text); }
+  public static string ComboList(IntPtr w) {
+    var all = new System.Collections.Generic.List<string>();
+    int n = (int)SendMessageW(Combo(w), 0x0146, IntPtr.Zero, (string)null);  // CB_GETCOUNT
+    for (int i = 0; i < n; i++) {
+      var s = new StringBuilder(64);
+      SendMessageW(Combo(w), 0x0148, new IntPtr(i), s);  // CB_GETLBTEXT
+      all.Add(s.ToString());
+    }
+    return string.Join(" ", all);
   }
   public static bool Answer(IntPtr w, string file) {
     IntPtr name = IntPtr.Zero;  // the visible Edit in a ComboBox: "File name"
@@ -89,7 +149,7 @@ public static class Dialog {
 function Wait-For([string]$What, [int]$Seconds, [scriptblock]$Test) {
   $end = (Get-Date).AddSeconds($Seconds)
   while (-not (& $Test)) {
-    if ((Get-Date) -gt $end) { Save-Screen "failed"; throw "$What did not happen in $Seconds s" }
+    if ((Get-Date) -gt $end) { Save-Screen "failed"; Write-Host ([Dialog]::Open()); throw "$What did not happen in $Seconds s" }
     Start-Sleep -Milliseconds 500
   }
   Write-Host "ok: $What"
@@ -127,20 +187,47 @@ $Icon = "$UserHome\Desktop\georeg.lnk"
 Write-Host "installing into $App"
 
 try {
-  # Its first screen, then the same install without screens.
+  # Two programs that have georeg's first ports: one on this PC only, one on every address.
+  $others = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 8420),
+            [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Any, 8520)
+  $others | ForEach-Object { $_.Start() }
+  # Its screens up to the port's, then the same install without screens.
   Invoke-AsUser "$Shared\setup.exe" ""
   Start-Sleep -Seconds 15
   Save-Screen "1-setup"
+  $setup = [Dialog]::Find("georeg Setup")
+  foreach ($page in "welcome", "install folder", "work folder") {
+    Assert ([Dialog]::Press($setup)) "Next on the $page page"
+    Start-Sleep -Seconds 3
+  }
+  Save-Screen "1-setup-port"
+  $offered = [Dialog]::ComboList($setup)
+  Assert ($offered -eq "8620 8720 8820 9420 9520 9620") "the port page lists only free ports ($offered)"
+  Assert ([Dialog]::ComboText($setup) -eq "8620") "it has chosen the first of them ($([Dialog]::ComboText($setup)))"
+  [Dialog]::SetCombo($setup, "8420")
+  Assert ([Dialog]::ComboText($setup) -eq "8420") "another port can be typed"
+  Assert ([Dialog]::Press($setup)) "Next with a port that is taken"
+  Wait-For "the warning opens" 20 { [Dialog]::Question("georeg Setup") -ne [IntPtr]::Zero }
+  Save-Screen "1-setup-port-taken"
+  Assert ([Dialog]::Press([Dialog]::Question("georeg Setup"), 7)) "No to it"
+  Start-Sleep -Seconds 2
+  Assert ([Dialog]::ComboText($setup) -eq "8420") "the port page is still there"
+  $others | ForEach-Object { $_.Stop() }
   Get-Process | Where-Object Path -eq "$Shared\setup.exe" | Stop-Process -Force
   Start-Sleep -Seconds 2
 
-  $took = Measure-Command { $script:code = Invoke-AsUser "$Shared\setup.exe" "/S /WORK=$Shared\images" 20 }
+  $took = Measure-Command { $script:code = Invoke-AsUser "$Shared\setup.exe" "/S /WORK=$Shared\images /PORT=8620" 20 }
   Assert ($code -eq 0) "the install ends well ($code) in $([math]::Round($took.TotalSeconds)) s"
   Assert (Test-Path $StartMenu) "georeg is in the Start menu"
   Assert (Test-Path $Icon) "georeg has an icon on the desktop"
   Assert (Test-Path "$Data\pgdata\PG_VERSION") "the database is made"
   Assert ((Get-Content "$Data\desktop.json" -Raw | ConvertFrom-Json).roots.work -eq "$Shared\images") "the work folder is kept"
   Assert (-not (Get-Service "georeg*")) "no service is registered"
+
+  $env:GEOREG_WEIGHTS = "$App\weights"
+  & "$App\python\python.exe" -I -B -X utf8 "$PSScriptRoot\..\..\tools\check_contents.py" --per-user | Write-Host
+  Assert ($LASTEXITCODE -eq 0) "every feature is in it"
+  Remove-Item Env:GEOREG_WEIGHTS
 
   $took = Measure-Command {
     Invoke-AsUser "$env:SystemRoot\System32\cmd.exe" "/c start `"`" `"$Icon`""
@@ -152,6 +239,7 @@ try {
   $first = Get-Running
   Start-Sleep -Seconds 5
   Save-Screen "3-running"
+  Assert ($first.url -eq "http://127.0.0.1:8620/") "it is on the port chosen ($($first.url))"
   Assert ((Invoke-WebRequest "$($first.url)app/").Content -match "<div id=") "the web app is served"
   # As text: Invoke-RestMethod gives an empty list as one object.
   Assert ((Invoke-WebRequest "$($first.url)jobs").Content -eq "[]") "the queue answers"
@@ -200,6 +288,7 @@ try {
   Invoke-AsUser "$App\python\pythonw.exe" "-I -X utf8 -m georeg.deploy.desktop --minimized"
   Wait-For "georeg answers after the upgrade" 600 { Get-Running }
   $again = Get-Running
+  Assert ($again.url -eq $first.url) "the port is kept"
   Assert ((Invoke-RestMethod "$($again.url)storage").roots -contains "delivery-7") "the folder added in the web app is still there"
   Assert ((Invoke-RestMethod "$($again.url)connections/$($saved.id)").name -eq "Kept service") "the saved map service is still there"
   # The test opens the stored password with the key: it fails with an error if it cannot.
