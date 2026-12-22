@@ -1,0 +1,169 @@
+<#
+.SYNOPSIS
+  Checks the per-user installer (ADR 0020) as its users meet it: a standard Windows account,
+  in no administrators' group and with a Hebrew name, installs it, starts georeg from its
+  Start menu entry, starts it twice, upgrades it while it runs, and uninstalls it.
+
+.DESCRIPTION
+  For a throwaway machine (CI), run as an administrator: it makes the account and leaves it.
+  -Out gets screenshots and georeg's logs.
+#>
+param([Parameter(Mandatory)][string]$Setup, [Parameter(Mandatory)][string]$Out)
+$ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+New-Item -ItemType Directory -Force $Out | Out-Null
+
+$Name = [string]::new([char[]](0x05DE, 0x05E9, 0x05EA, 0x05DE, 0x05E9))  # "user", in Hebrew
+$Password = ConvertTo-SecureString ("Aa1!" + [guid]::NewGuid()) -AsPlainText -Force
+New-LocalUser $Name -Password $Password | Out-Null
+Add-LocalGroupMember -SID "S-1-5-32-545" -Member $Name  # Users, and nothing more
+$Login = [pscredential]::new("$env:COMPUTERNAME\$Name", $Password)
+
+# A place the account may read and run from.
+$Shared = "C:\georeg-user-check"
+New-Item -ItemType Directory -Force $Shared | Out-Null
+icacls $Shared /grant "*S-1-5-32-545:(OI)(CI)M" | Out-Null
+Copy-Item $Setup "$Shared\setup.exe"
+
+function Invoke-AsUser([string]$Program, [string]$Arguments, [int]$Minutes = 0) {
+  # Its exit code after at most $Minutes; 0 minutes: started, not waited for.
+  $given = @{ FilePath = $Program; Credential = $Login; LoadUserProfile = $true
+              WorkingDirectory = $Shared; PassThru = $true; Environment = $UserEnvironment }
+  if ($Arguments) { $given.ArgumentList = $Arguments }
+  $p = Start-Process @given
+  $null = $p.Handle  # kept open, or the exit code is lost
+  if (-not $Minutes) { return }
+  if (-not $p.WaitForExit($Minutes * 60000)) { throw "$Program $Arguments still runs after $Minutes minutes" }
+  $p.ExitCode
+}
+
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+function Save-Screen([string]$File) {
+  try {
+    $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $image = [System.Drawing.Bitmap]::new($b.Width, $b.Height)
+    [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+    $image.Save((Join-Path (Resolve-Path $Out) "$File.png"))
+  } catch { Write-Warning "no screenshot ($_)" }
+}
+
+function Wait-For([string]$What, [int]$Seconds, [scriptblock]$Test) {
+  $end = (Get-Date).AddSeconds($Seconds)
+  while (-not (& $Test)) {
+    if ((Get-Date) -gt $end) { Save-Screen "failed"; throw "$What did not happen in $Seconds s" }
+    Start-Sleep -Milliseconds 500
+  }
+  Write-Host "ok: $What"
+}
+
+function Get-Running {
+  # Where georeg says it runs, once it answers there.
+  if (-not (Test-Path $Running)) { return }
+  try {
+    $r = Get-Content $Running -Raw | ConvertFrom-Json
+    if ((Invoke-RestMethod "$($r.url)health" -TimeoutSec 5).status -eq "ok") { return $r }
+  } catch { }
+}
+
+function Assert([bool]$Ok, [string]$What) {
+  if (-not $Ok) { throw "not so: $What" }
+  Write-Host "ok: $What"
+}
+
+$UserEnvironment = @{}  # until its profile is there
+# The account's own answer, so that this check cannot pass as an administrator.
+Invoke-AsUser "$env:SystemRoot\System32\cmd.exe" "/c whoami /groups > $Shared\groups.txt" 5 | Out-Null
+Assert (-not (Select-String -Path "$Shared\groups.txt" -Pattern "S-1-5-32-544" -Quiet)) "the account is no administrator"
+$UserHome = (Get-CimInstance Win32_UserProfile |
+  Where-Object SID -eq (Get-LocalUser $Name).SID.Value).LocalPath
+# Start-Process passes this administrator's variables on: give it the account's, as at sign-in.
+$UserEnvironment = @{ USERNAME = $Name; USERPROFILE = $UserHome; HOMEPATH = $UserHome.Substring(2)
+                      APPDATA = "$UserHome\AppData\Roaming"; LOCALAPPDATA = "$UserHome\AppData\Local"
+                      TEMP = "$UserHome\AppData\Local\Temp"; TMP = "$UserHome\AppData\Local\Temp" }
+$App = "$UserHome\AppData\Local\Programs\georeg"
+$Data = "$UserHome\AppData\Local\georeg"
+$Running = "$Data\running.json"
+$StartMenu = "$UserHome\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\georeg.lnk"
+$Icon = "$UserHome\Desktop\georeg.lnk"
+Write-Host "installing into $App"
+
+try {
+  # Its first screen, then the same install without screens.
+  Invoke-AsUser "$Shared\setup.exe" ""
+  Start-Sleep -Seconds 15
+  Save-Screen "1-setup"
+  Get-Process | Where-Object Path -eq "$Shared\setup.exe" | Stop-Process -Force
+  Start-Sleep -Seconds 2
+
+  $took = Measure-Command { $script:code = Invoke-AsUser "$Shared\setup.exe" "/S /WORK=$Shared\images" 20 }
+  Assert ($code -eq 0) "the install ends well ($code) in $([math]::Round($took.TotalSeconds)) s"
+  Assert (Test-Path $StartMenu) "georeg is in the Start menu"
+  Assert (Test-Path $Icon) "georeg has an icon on the desktop"
+  Assert (Test-Path "$Data\pgdata\PG_VERSION") "the database is made"
+  Assert ((Get-Content "$Data\desktop.json" -Raw | ConvertFrom-Json).roots.work -eq "$Shared\images") "the work folder is kept"
+  Assert (-not (Get-Service "georeg*")) "no service is registered"
+
+  $took = Measure-Command {
+    Invoke-AsUser "$env:SystemRoot\System32\cmd.exe" "/c start `"`" `"$Icon`""
+    Start-Sleep -Seconds 5
+    Save-Screen "2-starting"
+    Wait-For "georeg answers" 600 { Get-Running }
+  }
+  Write-Host "the first start took $([math]::Round($took.TotalSeconds)) s"
+  $first = Get-Running
+  Start-Sleep -Seconds 5
+  Save-Screen "3-running"
+  Assert ((Invoke-WebRequest "$($first.url)app/").Content -match "<div id=") "the web app is served"
+  # As text: Invoke-RestMethod gives an empty list as one object.
+  Assert ((Invoke-WebRequest "$($first.url)jobs").Content -eq "[]") "the queue answers"
+
+  # A map service with a password, which must outlive the upgrade below. Nothing answers there.
+  $service = @{ name = "Kept service"; source = @{
+      connection = @{ url = "http://127.0.0.1:9/wmts"; auth = @{ kind = "basic"; username = "me"; password = "not-a-secret" } }
+      layer = @{ kind = "xyz"; template = "{z}/{x}/{y}.png" } } } | ConvertTo-Json -Depth 5
+  $saved = Invoke-RestMethod "$($first.url)connections" -Method Post -ContentType "application/json" -Body $service
+
+  # What a PC without Visual C++ lacks must come from the install itself.
+  $programs = @(Get-Process -Id $first.pid) + @(Get-Process postgres)
+  $runtime = $programs | ForEach-Object { $_.Modules } |
+    Where-Object ModuleName -match "^(msvcp|vcruntime|concrt)140" | ForEach-Object FileName | Sort-Object -Unique
+  $runtime | Write-Host
+  Assert (@($runtime).Count -gt 0 -and -not ($runtime | Where-Object { $_ -match "\\Windows\\" })) "the C++ runtime is the install's own"
+  $open = Get-NetTCPConnection -State Listen | Where-Object OwningProcess -in $programs.Id
+  Assert (-not ($open | Where-Object LocalAddress -notin "127.0.0.1", "::1")) "it listens on this PC only"
+
+  Invoke-AsUser "$env:SystemRoot\System32\cmd.exe" "/c start `"`" `"$Icon`""
+  Start-Sleep -Seconds 10
+  Assert (@(Get-Process pythonw).Count -eq 1) "pressing the icon again opens no second window"
+
+  # An upgrade while it runs: it stops georeg, replaces the programs and keeps the data.
+  $key = (Get-FileHash "$Data\secrets\connections.key").Hash
+  $code = Invoke-AsUser "$Shared\setup.exe" "/S" 20
+  Assert ($code -eq 0) "the upgrade ends well ($code)"
+  Assert (-not (Get-Process pythonw, postgres -ErrorAction SilentlyContinue)) "it stopped georeg first"
+  Assert ((Get-FileHash "$Data\secrets\connections.key").Hash -eq $key) "it keeps the data"
+  Invoke-AsUser "$App\python\pythonw.exe" "-I -X utf8 -m georeg.deploy.desktop --minimized"
+  Wait-For "georeg answers after the upgrade" 600 { Get-Running }
+  $again = Get-Running
+  Assert ((Invoke-RestMethod "$($again.url)connections/$($saved.id)").name -eq "Kept service") "the saved map service is still there"
+  # The test opens the stored password with the key: it fails with an error if it cannot.
+  Assert ((Invoke-WebRequest "$($again.url)connections/$($saved.id)/test" -Method Post).StatusCode -eq 200) "its password still opens"
+
+  # Ended by force: the coordinator goes with the window, and the database it leaves behind
+  # does not keep the uninstaller from its files.
+  Stop-Process -Name pythonw -Force
+  Wait-For "the coordinator ends with its window" 30 { -not (Get-Process python -ErrorAction SilentlyContinue | Where-Object Path -like "$App\*") }
+  Assert ([bool](Get-Process postgres -ErrorAction SilentlyContinue)) "the database is left"
+
+  # _?=: run in place, so that it can be waited for (it then cannot delete itself).
+  $code = Invoke-AsUser "$App\uninstall.exe" "/S _?=$App" 10
+  Assert ($code -eq 0) "the uninstall ends well ($code)"
+  Assert (-not (Get-Process pythonw, postgres -ErrorAction SilentlyContinue)) "nothing runs"
+  Assert (-not (Test-Path "$App\python") -and -not (Test-Path $StartMenu) -and -not (Test-Path $Icon)) "the programs are gone"
+  Assert ((Test-Path "$Data\pgdata\PG_VERSION") -and (Test-Path "$Shared\images")) "the user's data stays"
+} finally {
+  Get-Content "$App\setup-error.txt" -ErrorAction SilentlyContinue
+  Copy-Item "$Data\logs" $Out -Recurse -Force -ErrorAction SilentlyContinue
+  Get-ChildItem "$Out\logs" -File -ErrorAction SilentlyContinue |
+    ForEach-Object { "== $($_.Name)"; Get-Content $_.FullName -Tail 40 }
+}
