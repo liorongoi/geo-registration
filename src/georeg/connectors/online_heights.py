@@ -55,6 +55,8 @@ MAX_TILES: Final = 100
 WORKERS: Final = 4
 #: Someone is waiting for the answer: a few seconds of retries, not minutes.
 RETRIES: Final = 2
+#: How long a mission waits for another one's downloads.
+WAIT_S: Final = 10.0
 TIMEOUT: Final = httpx.Timeout(30.0, connect=10.0)
 #: Added around each area, degrees: GLO-30's tiles start half a post off the whole degree.
 _PAD_DEG: Final = 0.001
@@ -84,6 +86,8 @@ def cells(areas: Iterable[Bounds]) -> list[Cell]:
     """The one-degree squares under ``areas`` (W, S, E, N degrees), sorted."""
     out: set[Cell] = set()
     for w, s, e, n in areas:
+        if w < -180.0 or e > 180.0 or e - w > 180.0:
+            raise HeightsError("the images cross the antimeridian: choose DEM tiles")
         lats = range(max(math.floor(s - _PAD_DEG), -90), min(math.floor(n + _PAD_DEG), 89) + 1)
         lons = range(max(math.floor(w - _PAD_DEG), -180), min(math.floor(e + _PAD_DEG), 179) + 1)
         if len(out) + len(lats) * len(lons) > MAX_TILES * 4:  # refused whatever overlaps
@@ -140,10 +144,17 @@ class OnlineHeights:
             geoid = base / self._geoid.filename
             downloaded = 0
             if missing or not geoid.exists():
-                with self._lock:
+                if not self._lock.acquire(timeout=WAIT_S):  # not all the server's threads
+                    raise HeightsError("heights are being downloaded for another mission: "
+                                       "try again in a minute")  # fmt: skip
+                try:
                     downloaded = self._fetch(base, geoid, missing)
+                finally:
+                    self._lock.release()
                 have = self._here(base, wanted)
-            # Land first: its first tile gives the grid the others are read on.
+            # The first tile gives the grid the others are read on: land before sea, and
+            # nearest the equator first, where GLO-30's posts are closest in longitude.
+            wanted.sort(key=lambda c: min(abs(c[0]), abs(c[0] + 1)))
             land = [have[c] for c in wanted if not _is_sea(have[c])]
             if not land:
                 raise HeightsError("the online heights have only sea under the images: choose "
@@ -226,6 +237,7 @@ class OnlineHeights:
                 raise HeightsError(f"Copernicus does not publish its 30 m heights for the square "
                                    f"{cell_name(cell)}: choose DEM tiles") from None  # fmt: skip
             _write_sea(part / sea.name, cell)
+            _check_tile(part / sea.name, cell, 1 / _SEA_POSTS_PER_DEG)  # a full disk, say
             _place(part / sea.name, sea)
             return False
         _check_tile(got.path, cell)
@@ -265,20 +277,22 @@ def _write_sea(path: Path, cell: Cell) -> None:
         dst.write(np.zeros((1, n, n), np.float32))
 
 
-def _check_tile(path: Path, cell: Cell) -> None:
+def _check_tile(path: Path, cell: Cell, border: float = 0.0) -> None:
     """HeightsError unless ``path`` is a height tile over ``cell`` (a hotel's or a
-    company's sign-in page also answers with success)."""
+    company's sign-in page also answers with success), and ``border`` degrees around it."""
     lat, lon = cell
     try:
         with open_raster(path, driver="GTiff") as src:
             check_geographic(src.crs, path.name)
-            good = np.allclose(src.bounds, (lon, lat, lon + 1, lat + 1), atol=_PAD_DEG)
+            box = (lon - border, lat - border, lon + 1 + border, lat + 1 + border)
+            good = np.allclose(src.bounds, box, rtol=0, atol=_PAD_DEG)
+            src.read(1, window=((src.height - 1, src.height), (0, src.width)))  # its last row
     except (RasterioError, ValueError):
         good = False
     if not good:
         raise HeightsError(
-            "the online heights' site sent something that is not a height tile "
-            f"for {cell_name(cell)}: check this server's internet access"
+            f"what was fetched for {cell_name(cell)} is not a height tile: check this server's "
+            "internet access and free disk space"
         )
 
 

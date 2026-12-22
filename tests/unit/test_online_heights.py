@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -23,10 +24,17 @@ from georeg.audit import MemoryAuditLog
 from georeg.connectors import online_heights
 from georeg.connectors.online_heights import GEOID, GLO30, GLO90, HeightsError, OnlineHeights
 from georeg.coordinator import api
+from georeg.coordinator.height_source import image_area
+from georeg.gcp_library import MemoryGcpLibrary
 from georeg.geometry.height import Bounds, HeightService
 from georeg.geometry.synthetic import open_rpc_image
 from georeg.jobs.memory import MemoryOrchestrator
+from georeg.jobs.mission import MissionImage
 from georeg.jobs.storage import StorageRoots
+from georeg.parsers.rpc_write import rpc_to_rpb
+from georeg.pipeline import footprint_bounds
+from georeg.settings import Settings
+from georeg.transforms import HeightShare, NoHeightsError, TransformError
 
 POSTS = 60  # per degree: small tiles, laid out as GLO-30's
 UNDULATION = 20.0
@@ -182,6 +190,49 @@ def test_another_answer_than_not_found_is_no_sea(
         online.mission_dem([(34.4, 31.4, 34.6, 31.6)])
 
 
+def test_the_finest_tile_gives_the_grid(tmp_path: Path) -> None:
+    sites = Sites(tmp_path, {(-51, 10): 1.0, (-50, 10): 2.0})
+    got = _online(tmp_path, sites).mission_dem([(10.4, -50.1, 10.6, -49.9)])
+    assert "_S50_" in got.tiles[0]
+    assert "_S51_" in got.tiles[1]
+    with pytest.raises(HeightsError, match="antimeridian"):
+        online_heights.cells([(179.9, 1.0, 180.1, 1.1)])
+
+
+def test_a_broken_sea_tile_is_not_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sites = Sites(tmp_path, {(32, 35): 50.0})
+    monkeypatch.setattr(online_heights, "_write_sea", lambda path, _: path.write_bytes(b"II*"))
+    with pytest.raises(HeightsError, match="free disk space"):
+        _online(tmp_path, sites).mission_dem([(34.5, 32.4, 35.5, 32.6)])
+    assert not list((tmp_path / "share/refs/heights").glob("sea_*"))
+
+
+def test_a_mission_does_not_wait_long_for_anothers_downloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    online = _online(tmp_path, Sites(tmp_path, {(31, 34): 1.0}))
+    monkeypatch.setattr(online_heights, "WAIT_S", 0.01)
+    with online._lock, pytest.raises(HeightsError, match="another mission"):
+        online.mission_dem([(34.4, 31.4, 34.6, 31.6)])
+
+
+def test_the_area_holds_what_the_worker_reads(tmp_path: Path) -> None:
+    with open_rpc_image(tmp_path / "raw.tif", MODEL, np.zeros((1, 1000, 1000), np.uint16)) as src:
+        w, s, e, n = footprint_bounds(src, MODEL)
+    roots = StorageRoots({"in": tmp_path})
+    area = image_area(MissionImage(path="in:raw.tif"), roots)
+    assert area[0] < w
+    assert area[1] < s
+    assert area[2] > e
+    assert area[3] > n
+    (tmp_path / "raw.RPB").write_text(rpc_to_rpb(MODEL))
+    given = image_area(MissionImage(path="in:raw.tif", rpc="in:raw.RPB"), roots)
+    assert given == pytest.approx(area, abs=1e-6)
+    (tmp_path / "bad.tif").write_bytes(b"no image")
+    with pytest.raises(HeightsError, match=r"in:bad\.tif: no outline"):
+        image_area(MissionImage(path="in:bad.tif"), roots)
+
+
 def test_a_copy_open_elsewhere_is_used(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def in_use(_src: object, _dest: object) -> None:
         raise PermissionError(13, "in use")
@@ -243,6 +294,54 @@ def test_missions_take_online_heights_once_turned_on(
     assert a.submit().status_code == 201  # the tiles are here
     assert a.client.put("/height-source", json={"source": None}).json()["problem"] is None
     assert a.submit().status_code == 422
+
+
+def test_a_share_that_covers_a_part_is_never_bypassed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Share(HeightShare):
+        error: TransformError = TransformError("the height share covers 99% of the area")
+
+        def mission_dem(self, bounds: Bounds) -> tuple[tuple[str, ...], str | None]:
+            raise self.error
+
+    share = Share(None, StorageRoots(), None)
+    a = App(tmp_path, monkeypatch, heights=share)
+    a.client.put("/height-source", json={"source": "glo30"})
+    a.sites.asked.clear()
+    r = a.submit()
+    assert r.status_code == 422
+    assert "covers 99%" in r.text
+    assert not a.sites.asked
+    share.error = NoHeightsError("the height share has no tiles over the images")
+    assert a.submit().status_code == 201
+
+
+def test_proposed_points_take_online_heights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = MemoryGcpLibrary()
+    a = App(tmp_path, monkeypatch, library=library)
+    point = {"name": "p", "lon": MODEL.lon_off, "lat": MODEL.lat_off, "source": "gnss",
+             "accuracy_m": 0.1}  # fmt: skip
+    added = a.client.post("/gcp-library/site", json={"by": "dana", "points": [point]})
+    assert added.status_code == 201, added.text
+    ask = lambda: a.client.get("/gcp-library/site/proposals", params={"image": "in:raw.tif"})  # noqa: E731
+    off = ask()
+    assert off.status_code == 422
+    assert "give the DEM" in off.text
+    a.client.put("/height-source", json={"source": "glo30"})
+    [found] = ask().json()
+    assert found["height_used"] == pytest.approx(700.0 + UNDULATION)
+    a.sites.offline = True
+    shutil.rmtree(tmp_path / "share/refs")
+    assert "cannot be reached" in ask().text
+
+
+def test_settings_stay_readable_to_the_version_before() -> None:
+    assert "height_source" not in Settings().model_dump_json()
+    on = Settings(height_source="glo30")
+    assert Settings.model_validate_json(on.model_dump_json()) == on
 
 
 def test_a_failed_fetch_refuses_the_mission(

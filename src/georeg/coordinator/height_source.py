@@ -5,14 +5,46 @@ Every signed-in user sees the choice; administrators make it, under Map services
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Final
 
+import numpy as np
 from fastapi import FastAPI, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict
+from rasterio._err import CPLE_BaseError
+from rasterio.errors import RasterioError
 
 from georeg.audit import AuditLog
-from georeg.connectors.online_heights import OnlineHeights
+from georeg.connectors.online_heights import HeightsError, OnlineHeights
+from georeg.geometry.height import Bounds
+from georeg.geometry.rpc import corners_to_ground
+from georeg.jobs.mission import MissionImage
+from georeg.jobs.storage import StorageRoots
+from georeg.parsers.rpc import open_image, read_rpc
+from georeg.parsers.rpc_write import read_rpc_file
 from georeg.settings import HeightSourceName, SettingsStore
+
+#: Around an image's outline, as a share of its size: more than the worker's own margin.
+_MARGIN: Final = 0.06
+
+
+def image_area(image: MissionImage, roots: StorageRoots) -> Bounds:
+    """The box (W, S, E, N degrees) the image can see over its RPC's height range, with
+    room to spare: what its worker reads the heights over
+    (:func:`georeg.pipeline.footprint_bounds`) lies inside it."""
+    path = roots.resolve(image.path)
+    try:
+        with open_image(path) as src:
+            size = (src.height, src.width)
+            model = read_rpc(path, src) if image.rpc is None else read_rpc_file(
+                roots.resolve(image.rpc))  # fmt: skip
+        h, dh = model.height_off, model.height_scale
+        lon, lat = corners_to_ground(model, size, [h - dh, h + dh], edges=True)
+    except (ValueError, OSError, RasterioError, CPLE_BaseError):
+        raise HeightsError(f"{image.path}: no outline from its RPC, so its heights cannot be "
+                           "fetched") from None  # fmt: skip
+    x, y = (_MARGIN * float(np.ptp(v)) for v in (lon, lat))
+    return (float(lon.min()) - x, float(lat.min()) - y,
+            float(lon.max()) + x, float(lat.max()) + y)  # fmt: skip
 
 
 class HeightSourceIn(BaseModel):

@@ -53,13 +53,18 @@ class OrthoDefaults(_Section):
     format: OrthoFormat = "COG"
 
 
+def _unset(value: object) -> bool:
+    return value is None
+
+
 class Settings(_Section):
     ortho_export: OrthoDefaults = OrthoDefaults()
     #: The stored folder that orthophotos fetched from map services go to, chosen in the
     #: app (georeg.coordinator.references); ``serve --reference-cache`` goes before it.
     reference_folder: Annotated[str, AfterValidator(normalize)] | None = None
     #: None: heights are never fetched online; an administrator turns it on in the app.
-    height_source: HeightSourceName | None = None
+    #: Left out while None, so a coordinator of the version before can read the settings.
+    height_source: Annotated[HeightSourceName | None, Field(exclude_if=_unset)] = None
 
 
 @dataclass(frozen=True, slots=True)

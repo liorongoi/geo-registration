@@ -35,14 +35,17 @@ export function OnlineHeights({ heights, noFolder, onChanged }: Props) {
       <h3>{t("heights.title")}</h3>
       {heights.offered ? (
         <>
-          <Seg
-            name="heights"
-            label={t("heights.label")}
-            options={["off", "glo30"] as const}
-            value={heights.source ?? "off"}
-            text={(v) => t(`heights.${v}`)}
-            onChange={(v) => void change(v)}
-          />
+          {/* One change at a time: the server saves, then tries the source. */}
+          <fieldset className="plain" disabled={busy}>
+            <Seg
+              name="heights"
+              label={t("heights.label")}
+              options={["off", "glo30"] as const}
+              value={heights.source ?? "off"}
+              text={(v) => t(`heights.${v}`)}
+              onChange={(v) => void change(v)}
+            />
+          </fieldset>
           {busy && <p className="hint">{t("heights.busy")}</p>}
           {result && (
             <p className={`msg ${result.ok ? "ok" : "bad"}`} role={result.ok ? "status" : "alert"}>
