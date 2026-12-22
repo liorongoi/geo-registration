@@ -58,7 +58,8 @@ from georeg.qa.report import atomic_write
 DEFAULT_PORT: Final = 8420
 #: The ports a user may choose. Below are many programs' own, and browsers refuse to open 10080.
 PORTS: Final = range(7000, 65536)
-_REFUSED_PORT: Final = 10080
+#: The other is the database's own.
+_REFUSED_PORTS: Final = (10080, DEFAULT_PG_PORT)
 #: The storage root of the folder chosen in the installer.
 WORK: Final = "work"
 #: How long georeg's page may take to answer, in seconds: the first start compiles the
@@ -94,9 +95,10 @@ def load_roots(layout: Layout) -> dict[str, str]:
 
 
 def check_port(port: int) -> int:
-    if port not in PORTS or port == _REFUSED_PORT:
+    if port not in PORTS or port in _REFUSED_PORTS:
         raise DesktopError(f"port {port}: choose one from {PORTS[0]} to {PORTS[-1]}, but not "
-                           f"{_REFUSED_PORT}, which browsers do not open")  # fmt: skip
+                           "10080, which browsers do not open, or "
+                           f"{DEFAULT_PG_PORT}, the database's own")  # fmt: skip
     return port
 
 
@@ -289,7 +291,7 @@ def free_port(preferred: int, avoid: Iterable[int] = ()) -> int:
     services), else a free port near it, else any: Windows can keep a whole range of ports
     for Hyper-V, WSL or Docker."""
     skip = set(avoid)
-    for port in [*range(preferred, preferred + 100), *[0] * 10]:  # 0: one Windows picks
+    for port in [*range(preferred, min(preferred + 100, 65536)), *[0] * 10]:  # 0: one Windows picks
         found = _bound(port)
         # Windows lets 127.0.0.1 be bound beside a program that listens on every address.
         if found is not None and found not in skip and not _answers(found):
@@ -385,8 +387,10 @@ class Site:
         return [*argv, "--own-folders", str(settings_file(layout))]
 
     def _start_coordinator(self) -> None:
-        self.wanted = self.fixed_port or load_port(self.layout)
-        self.port = free_port(self.wanted, avoid=(self.pg_port,))
+        wanted = self.fixed_port or load_port(self.layout)
+        if wanted != self.wanted:  # else the one it had: the page that is open is there
+            self.wanted = self.port = wanted
+        self.port = free_port(self.port, avoid=(self.pg_port, *_REFUSED_PORTS))
         rotate(self.log)
         with self.log.open("ab") as log:
             self.process = subprocess.Popen(  # noqa: S603 (our own python)
@@ -690,15 +694,20 @@ class Window:  # pragma: no cover (a screen is needed: the Windows CI runs it)
             "georeg's port", "Two programs cannot use one port at the same time. If another "
             f"program needs georeg's, give georeg another, from {PORTS[0]} to {PORTS[-1]}:",
             parent=self.root, initialvalue=load_port(layout))  # fmt: skip
-        if port is None or port == load_port(layout):
+        if self.stop.is_set() or port is None or port == load_port(layout):
             return
         try:
             check_port(port)
-            if not self._may_stop("georeg restarts on the new port, and they go on after it. "
-                                  "Restart now?", self.root):  # fmt: skip
-                return
+            if (
+                not self._may_stop(
+                    "georeg restarts on the new port, and they go on after it. Restart now?",
+                    self.root,
+                )
+                or self.stop.is_set()
+            ):
+                return  # an installer may be stopping georeg meanwhile
             save_port(layout, port)
-        except (DesktopError, OSError) as exc:
+        except (DesktopError, OSError, ValueError) as exc:
             messagebox.showerror("georeg", str(exc), parent=self.root)
             return
         self.browse = True  # the page that is open is at the old address
@@ -827,16 +836,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "keeps it)")  # fmt: skip
     p.add_argument("--port", type=int, help="with --setup: the port of georeg's page (default: "
                    "the one kept)")  # fmt: skip
-    p.add_argument("--show-port", action="store_true",
-                   help="print the port kept, for the installer's page")  # fmt: skip
     p.add_argument("--quit", action="store_true",
                    help="stop the running georeg and wait until it has")  # fmt: skip
     args = p.parse_args(argv)
     usual = default_layout()
     layout = Layout(args.home or usual.home, args.data or usual.data)
-    if args.show_port:
-        print(load_port(layout), end="")
-        return 0
     if args.quit:
         try:
             if quit_running(layout):

@@ -146,25 +146,45 @@ Function .onInit
     Call PortIsGood
     Pop $1
     ${If} $1 == 0
-      MessageBox MB_OK|MB_ICONSTOP "/PORT=$Port: choose a port from 7000 to 65535, but not 10080." /SD IDOK
+      MessageBox MB_OK|MB_ICONSTOP "/PORT=$Port: choose a port from 7000 to 65535, but not 10080 or 55433." /SD IDOK
       SetErrorLevel 3
       Abort
     ${EndIf}
   ${EndIf}
 FunctionEnd
 
+; $Port as an earlier install left it, or the usual one. georeg writes the file with one
+; setting to a line (georeg.own_folders.save_setting): ' "port": 8620'.
+Function KeptPort
+  StrCpy $Port ${USUAL_PORT}
+  ClearErrors
+  FileOpen $0 "$LOCALAPPDATA\georeg\desktop.json" r
+  ${If} ${Errors}
+    Return
+  ${EndIf}
+  ${Do}
+    FileRead $0 $1
+    ${If} ${Errors}
+      ${Break}
+    ${EndIf}
+    StrCpy $2 $1 9
+    ${If} $2 == ' "port": '
+      StrCpy $1 $1 5 9
+      IntOp $Port $1 + 0
+    ${EndIf}
+  ${Loop}
+  FileClose $0
+  Call PortIsGood
+  Pop $0
+  ${If} $0 == 0
+    StrCpy $Port ${USUAL_PORT}
+  ${EndIf}
+FunctionEnd
+
 ; The port of georeg's page. Shown at an upgrade too: it is the way to change it.
 Function PortPage
   ${If} $Port == ""
-    StrCpy $Port ${USUAL_PORT}
-    ${If} ${FileExists} "$INSTDIR\python\Lib\site-packages\georeg\own_folders.py"
-      nsExec::ExecToStack '"$INSTDIR\python\python.exe" ${DESKTOP} --show-port'
-      Pop $0
-      Pop $1
-      ${If} $0 == 0 ; else an older georeg, which kept none
-        StrCpy $Port $1
-      ${EndIf}
-    ${EndIf}
+    Call KeptPort
   ${EndIf}
   !insertmacro MUI_HEADER_TEXT "Choose georeg's port" "The number in its address on this PC, such as http://127.0.0.1:$Port"
   nsDialogs::Create 1018
@@ -195,7 +215,7 @@ Function PortPageLeave
   Call PortIsGood
   Pop $0
   ${If} $0 == 0
-    MessageBox MB_OK|MB_ICONEXCLAMATION "Choose a port from 7000 to 65535, but not 10080, which browsers do not open."
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Choose a port from 7000 to 65535, but not 10080, which browsers do not open, or 55433, which georeg's database uses."
     Abort
   ${EndIf}
 FunctionEnd
@@ -206,6 +226,7 @@ Function PortIsGood ; of $Port; pushes 1 or 0
   ${AndIf} $0 >= 7000
   ${AndIf} $0 <= 65535
   ${AndIf} $0 != 10080
+  ${AndIf} $0 != 55433 ; the database's
     Push 1
   ${Else}
     Push 0
