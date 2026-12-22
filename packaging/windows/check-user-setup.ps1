@@ -104,7 +104,8 @@ public static class Dialog {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageW(IntPtr w, uint m, IntPtr a, StringBuilder b);
   public static bool Press(IntPtr w, int id = 1) {  // 1: Next, 7: No
     IntPtr b = GetDlgItem(w, id);
-    return b != IntPtr.Zero && PostMessageW(b, 0x00F5, IntPtr.Zero, IntPtr.Zero);
+    // WM_COMMAND, not a click: in a window behind others, that only takes the focus from the list.
+    return b != IntPtr.Zero && PostMessageW(w, 0x0111, new IntPtr(id), b);
   }
   static IntPtr Combo(IntPtr w) {
     IntPtr combo = IntPtr.Zero;
