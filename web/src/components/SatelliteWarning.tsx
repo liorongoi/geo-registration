@@ -1,7 +1,7 @@
 // What to know before the map's satellite basemap is a mission's orthophoto: shown until an
 // administrator accepts it, once for the site.
 import { useEffect, useRef, useState } from "react";
-import { ApiError, serviceApi, type MapService } from "../api";
+import { serviceApi, why, type MapService } from "../api";
 import { t } from "../i18n";
 
 export function SatelliteWarning(props: {
@@ -24,7 +24,7 @@ export function SatelliteWarning(props: {
       const saved = await serviceApi.useBasemap();
       if (shown.current) props.onAccepted(saved); // else another orthophoto was chosen
     } catch (e) {
-      setError(e instanceof ApiError ? e.details.join("; ") : String(e));
+      setError(why(e));
       setBusy(false);
     }
   };
@@ -38,7 +38,7 @@ export function SatelliteWarning(props: {
           {error}
         </p>
       )}
-      <div className="caution-actions">
+      <div className="row">
         <button type="button" className="btn small" disabled={busy} onClick={() => void accept()}>
           {t("sat.accept")}
         </button>

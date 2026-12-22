@@ -22,14 +22,12 @@ from georeg.connectors.http import ServiceClient
 from georeg.connectors.library import MemoryConnectionStore, SavedConnection, new_id, seal
 from georeg.connectors.reference import (
     Area,
-    AreaTooLargeError,
     Reference,
     ReferenceSource,
     open_provider,
 )
 from georeg.connectors.vault import Vault
 from georeg.coordinator import api, references
-from georeg.coordinator.basemap_reference import SATELLITE, fetch_satellite
 from georeg.coordinator.references import ELSEWHERE_S, UNCLAIMED_S, References
 from georeg.geometry.rpc import gsd_m
 from georeg.geometry.synthetic import open_rpc_image
@@ -44,7 +42,6 @@ class Fake:
     def __init__(self) -> None:
         self.calls: list[tuple[ReferenceSource, Area, Path]] = []
         self.error: Exception | None = None
-        self.missing = 0
 
     def __call__(self, source: ReferenceSource, area: Area, folder: Path, **_: object) -> Reference:
         self.calls.append((source, area, folder))
@@ -56,7 +53,7 @@ class Fake:
         with rasterio.open(path, "w", driver="GTiff", width=8, height=8, count=1,
                            dtype="uint8", crs="EPSG:4326", transform=at) as dst:  # fmt: skip
             dst.write(np.zeros((1, 8, 8), np.uint8))
-        return Reference(path, False, None, "z18", 4, self.missing, None)  # type: ignore[arg-type]
+        return Reference(path, False, None, "z18", 4, 0, None)  # type: ignore[arg-type]
 
 
 class App:
@@ -123,20 +120,6 @@ def test_a_mission_takes_its_orthophoto_from_a_saved_connection(
     assert "no saved connection" in unknown.text
 
 
-def test_a_service_with_no_picture_there_is_refused_at_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    a = App(tmp_path, monkeypatch)
-    a.links.acknowledge(a.cid, "admin")
-    a.fake.missing = 4
-    r = a.submit()
-    assert r.status_code == 422
-    assert "Ortho: it has no picture of the images' area" in r.text
-    assert not list((tmp_path / "refs").rglob("*.tif"))  # asked again next time
-    a.fake.missing = 3
-    assert a.submit().status_code == 201
-
-
 def test_the_satellite_basemap_gives_an_orthophoto_once_its_warning_is_accepted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -178,32 +161,6 @@ def test_without_basemaps_the_satellite_map_is_not_let(
     assert r.status_code == 422
     assert "online basemaps are off" in r.text
     assert a.fake.calls == []
-
-
-@pytest.mark.parametrize(
-    ("missing", "zoom"),
-    [({18: 0}, 18), ({18: 4, 17: 1}, 17), ({18: 3, 17: 4, 16: 4}, 18), ({17: 0}, 17)],
-)
-def test_the_satellite_map_steps_up_a_level_where_it_must(
-    tmp_path: Path, missing: dict[int, int], zoom: int
-) -> None:
-    """``missing``: of 4 pieces at each level; a level not named is too large to fetch."""
-
-    def fetch(source: ReferenceSource, _: Area, folder: Path) -> Reference:
-        z = source.layer.max_zoom  # type: ignore[union-attr]
-        if z not in missing:
-            raise AreaTooLargeError("too large")
-        path = folder / f"{z}.tif"
-        path.touch()
-        return Reference(path, False, None, str(z), 4, missing[z], None)  # type: ignore[arg-type]
-
-    area = Area(34.0, 32.0, 34.1, 32.1, 0.3)
-    ref = fetch_satellite(fetch, SATELLITE.source, area, tmp_path)
-    assert ref.level == str(zoom)
-    assert ref.path.exists()
-    missing.clear()
-    with pytest.raises(AreaTooLargeError):
-        fetch_satellite(fetch, SATELLITE.source, area, tmp_path)
 
 
 def test_without_a_reference_folder_a_connection_is_refused(

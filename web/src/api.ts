@@ -558,7 +558,7 @@ export const serviceApi = {
   layers: (connection: ServiceConnection, kind: string, saved?: string) =>
     call<LayersOffered>("/connection-layers", send("POST", { connection, kind, saved })),
   /** Lets missions use the satellite basemap: its warning was accepted. */
-  useBasemap: () => call<AdminService>("/basemap-reference", { method: "POST" }),
+  useBasemap: () => call<MapService>("/basemap-reference", { method: "POST" }),
   folder: () => call<ReferenceFolder>("/reference-folder"),
   setFolder: (folder: string) =>
     call<ReferenceFolder>("/reference-folder", send("PUT", { folder })),

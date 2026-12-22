@@ -321,9 +321,7 @@ h3 {
 .caution p {
   margin: 6px 0 0;
 }
-.caution-actions {
-  display: flex;
-  gap: 8px;
+.caution .row {
   margin-block-start: 10px;
 }
 

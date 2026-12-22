@@ -106,6 +106,9 @@ export function MissionForm(props: Props) {
     if (state.s !== "sending") setState({ s: "idle" });
   };
 
+  const takeFrom = (s: MapService) =>
+    set({ orthoService: { id: s.id, name: s.name, basemap: s.basemap } });
+
   const picked = (paths: string[]) => {
     const first = paths[0];
     if (browsing && first) keepFolder(browsing, browsing === "output" ? first : parent(first));
@@ -254,7 +257,7 @@ export function MissionForm(props: Props) {
                 onChange={(e) => {
                   if (e.target.value === SATELLITE) setWarning(true);
                   const s = services.find((x) => x.id === e.target.value);
-                  if (s) set({ orthoService: { id: s.id, name: s.name, basemap: s.basemap } });
+                  if (s) takeFrom(s);
                 }}
               >
                 <option value="">{t("ortho.service.pick")}</option>
@@ -270,10 +273,7 @@ export function MissionForm(props: Props) {
               <SatelliteWarning
                 onAccepted={(s) => {
                   setWarning(false);
-                  set({
-                    ortho: undefined,
-                    orthoService: { id: s.id, name: s.name, basemap: true },
-                  });
+                  takeFrom(s);
                   props.onServices();
                 }}
                 onCancel={() => setWarning(false)}

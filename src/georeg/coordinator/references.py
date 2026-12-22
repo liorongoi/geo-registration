@@ -37,7 +37,7 @@ from georeg.connectors.inside import Networks
 from georeg.connectors.library import ConnectionStore, SavedConnection, unseal
 from georeg.connectors.reference import Area, Reference, ReferenceSource, fetch_reference
 from georeg.connectors.vault import Vault, VaultError
-from georeg.coordinator.basemap_reference import SATELLITE_ID, fetch_satellite
+from georeg.coordinator.basemap_reference import SATELLITE_ID
 from georeg.coordinator.footprints import footprints
 from georeg.geometry.rpc import gsd_m
 from georeg.jobs.mission import MissionImage
@@ -189,10 +189,7 @@ class References:
         once = not saved.cache_allowed
         folder = base / ONCE / uuid.uuid4().hex if once else base / "services" / cid
         try:
-            if cid == SATELLITE_ID:
-                ref = fetch_satellite(self._fetch, saved.source, area, folder)
-            else:
-                ref = self._fetch(saved.source, area, folder)
+            ref = self._fetch(saved.source, area, folder)
         except (ConnectorError, ValueError) as exc:
             raise OrthoRefusedError(f"{saved.name}: {exc}") from None
         except (OSError, RasterioError, CPLE_BaseError) as exc:  # the folder: full, say
@@ -200,10 +197,6 @@ class References:
             raise OrthoRefusedError(
                 f"{saved.name}: the orthophoto could not be written ({type(exc).__name__})"
             ) from None
-        if ref.pieces and ref.missing >= ref.pieces:
-            with contextlib.suppress(OSError):  # not kept: the service may have it later
-                ref.path.unlink(missing_ok=True)
-            raise OrthoRefusedError(f"{saved.name}: it has no picture of the images' area")
         return Fetched(self.roots.store(ref.path), ref, once)
 
     def claim(self, fetched: Fetched, job_id: str) -> None:

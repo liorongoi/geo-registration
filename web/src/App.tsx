@@ -5,6 +5,7 @@ import {
   aoiApi,
   mapApi,
   serviceApi,
+  type Basemap,
   type Box,
   type FoundImage,
   type MapService,
@@ -92,10 +93,10 @@ export function App({ user = null, onSignOut }: Props) {
   const admin = user === null || user.admin;
   const [services, setServices] = useState<MapService[]>([]);
   const [folder, setFolder] = useState<ReferenceFolder | null>(null);
-  const [satellite, setSatellite] = useState(false); // the map has one missions may use
+  const [online, setOnline] = useState<Basemap[]>([]); // the map's online basemaps
   useEffect(() => {
     mapApi.config().then(
-      (c) => setSatellite(c.basemaps.some((b) => b.reference)),
+      (c) => setOnline(c.basemaps),
       () => undefined,
     );
   }, []);
@@ -213,7 +214,7 @@ export function App({ user = null, onSignOut }: Props) {
             services={services}
             noFolder={folder !== null && !folder.folder}
             onSetUp={admin ? () => setSettingUp(true) : undefined}
-            satellite={admin && satellite && !services.some((s) => s.basemap)}
+            satellite={admin && online.some((b) => b.reference) && !services.some((s) => s.basemap)}
             onServices={reloadServices}
             draft={draft}
             setDraft={setDraft}
@@ -242,6 +243,7 @@ export function App({ user = null, onSignOut }: Props) {
           <MapView
             images={draft.images}
             ortho={draft.ortho}
+            online={online}
             services={services}
             aois={aoiMode ? aois : NO_AOIS}
             aoiId={draft.aoiId}

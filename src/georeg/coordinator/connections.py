@@ -92,11 +92,6 @@ def user_view(kept: Kept) -> dict[str, Any]:
             "basemap": kept.id == SATELLITE_ID}  # fmt: skip
 
 
-def admin_view(kept: Kept) -> dict[str, Any]:
-    """A saved connection as an administrator sees it."""
-    return {**public_view(kept), "basemap": kept.id == SATELLITE_ID}
-
-
 def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
     app: FastAPI,
     store: ConnectionStore,
@@ -132,8 +127,10 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
 
     @app.get("/connections")
     def connection_list(request: Request) -> list[dict[str, Any]]:
-        view = admin_view if is_admin(request) else user_view
-        return [view(k) for k in store.all() if refs.basemaps or k.id != SATELLITE_ID]
+        shown = [k for k in store.all() if refs.basemaps or k.id != SATELLITE_ID]
+        if is_admin(request):
+            return [{**user_view(k), **public_view(k)} for k in shown]
+        return [user_view(k) for k in shown]
 
     @app.post("/connections", status_code=status.HTTP_201_CREATED)
     def connection_add(body: SavedConnection, request: Request) -> dict[str, Any]:
@@ -169,7 +166,7 @@ def mount_connections(  # noqa: PLR0915 (the routes, a few statements each)
             store.acknowledge(cid, by)
             log.record(by, "connection.acknowledge_terms", subject={"connection_id": cid},
                        detail={"basemap_warning": "accepted"})  # fmt: skip
-        return admin_view(kept(cid))
+        return user_view(kept(cid))
 
     @app.get("/connections/{cid}")
     def connection_get(cid: ConnectionId, request: Request) -> dict[str, Any]:
