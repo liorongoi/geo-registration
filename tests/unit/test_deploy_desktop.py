@@ -21,7 +21,7 @@ from georeg.jobs.postgres import read_password
 
 #: A coordinator that answers /health and /jobs as georeg's does.
 STAND_IN = """
-import http.server, json, socketserver, sys
+import http.server, json, os, socketserver, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = {"/health": {"status": "ok"}, "/jobs": [
@@ -30,6 +30,8 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 print("up", flush=True)
 # Not HTTPServer: it looks its own name up, which takes a Mac without DNS half a minute.
+# Like the real one, it takes a port whose last connections are still closing.
+socketserver.TCPServer.allow_reuse_address = os.name == "posix"
 socketserver.TCPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 """
 
