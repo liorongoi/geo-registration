@@ -34,6 +34,7 @@ import xml.etree.ElementTree as ET
 import xml.parsers.expat  # nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
 from collections.abc import Callable, Generator, Mapping
 from email.utils import parsedate_to_datetime
+from http import HTTPStatus
 from pathlib import Path
 from typing import Annotated, BinaryIO, Final, Literal
 from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit, urlunsplit
@@ -62,6 +63,19 @@ _QUOTA_HEADERS: Final = ("x-ratelimit-remaining", "ratelimit-remaining", "x-quot
 
 class ConnectorError(RuntimeError):
     """A service refused, failed or answered with something that is not what was asked."""
+
+
+class UnreachableError(ConnectorError):
+    """The service was not reached, or failed for now: it may answer later."""
+
+
+#: Told how much of a download is done, 0 to 1; what it raises ends the download.
+Progress = Callable[[float], None]
+
+
+def passing_status(code: int) -> bool:
+    """Whether an answer of HTTP status ``code`` may be another one later."""
+    return code == HTTPStatus.TOO_MANY_REQUESTS or code >= HTTPStatus.INTERNAL_SERVER_ERROR
 
 
 class _Model(BaseModel):
@@ -326,7 +340,7 @@ class ServiceClient:
                 r = self._http.request(method, url, params=query or None, json=body, auth=auth)
             except httpx.RequestError as e:
                 if attempt == self._retries or isinstance(e, httpx.TooManyRedirects):
-                    raise ConnectorError(f"{where}: {_plain(e)}") from None
+                    raise UnreachableError(f"{where}: {_plain(e)}") from None
                 self._sleep(BACKOFF_BASE_S * 2**attempt)
                 continue
             self._note_quota(r)
@@ -341,7 +355,8 @@ class ServiceClient:
                 continue
             if r.status_code in {200, 404}:
                 return r
-            raise ConnectorError(f"{where}: {_status_words(r.status_code)}")
+            failed = UnreachableError if passing_status(r.status_code) else ConnectorError
+            raise failed(f"{where}: {_status_words(r.status_code)}")
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _prepare(

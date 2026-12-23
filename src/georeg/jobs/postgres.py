@@ -51,6 +51,7 @@ from georeg.jobs.model import (
     QueueStats,
     Resource,
     TaskState,
+    check_payload,
     check_worker_resource,
     machine_of,
 )
@@ -135,6 +136,9 @@ CREATE INDEX IF NOT EXISTS tasks_by_image ON {s}.tasks (job_id, image_idx, stage
 CREATE INDEX IF NOT EXISTS tasks_ready ON {s}.tasks (job_id, image_idx, ready_seq)
     WHERE state = 'ready';
 CREATE INDEX IF NOT EXISTS tasks_leased ON {s}.tasks (expires_at) WHERE state = 'leased';
+-- The coordinator's tasks left to run: a queued job with some is not admitted.
+CREATE INDEX IF NOT EXISTS tasks_coordinator ON {s}.tasks (job_id, image_idx)
+    WHERE resource = 'coordinator' AND state IN ('ready', 'leased');
 -- The tasks a straggler's copy may be taken from: an idle worker's claim looks here.
 CREATE INDEX IF NOT EXISTS tasks_spares ON {s}.tasks (job_id, image_idx)
     WHERE state = 'leased' AND spares;
@@ -177,18 +181,18 @@ CREATE TABLE IF NOT EXISTS {s}.workers (
 _SEEN_EVERY = 4
 
 #: A claim: pick the first ready task this worker takes, lease it and mark its image
-#: running. ``{seen}`` and ``{takes}`` are filled per worker resource below. Within a job,
-#: an image the worker's machine started comes first, then one no machine has started,
-#: then the rest: an image's tasks keep to one machine while it has workers free
-#: (``node``, set by the image's first claim).
+#: running. ``{seen}``, ``{takes}``, ``{admitted}`` and ``{first}`` are filled per worker
+#: resource below. Within a job, an image the worker's machine started comes first, then
+#: one no machine has started, then the rest: an image's tasks keep to one machine while
+#: it has workers free (``node``, set by the image's first claim).
 _CLAIM = (
     # The image first (a job has far fewer images than ready tasks), then its next task.
     "WITH {seen}im AS (SELECT i.job_id, i.idx, i.stage FROM {{s}}.images i "
     "JOIN {{s}}.jobs j ON j.id = i.job_id "
-    "WHERE j.state = 'running' AND i.state IN ('waiting', 'running') AND EXISTS "
+    "WHERE {admitted} AND i.state IN ('waiting', 'running') AND EXISTS "
     "(SELECT 1 FROM {{s}}.tasks tk WHERE tk.job_id = i.job_id AND tk.image_idx = i.idx "
     "AND tk.state = 'ready' AND tk.stage = i.stage AND {takes}) "
-    "ORDER BY j.seq, CASE WHEN i.node = :m THEN 0 WHEN i.node IS NULL THEN 1 ELSE 2 END, "
+    "ORDER BY {first}j.seq, CASE WHEN i.node = :m THEN 0 WHEN i.node IS NULL THEN 1 ELSE 2 END, "
     "i.idx LIMIT 1), "
     "picked AS (SELECT tk.id FROM im JOIN {{s}}.tasks tk ON tk.job_id = im.job_id "
     "AND tk.image_idx = im.idx WHERE tk.state = 'ready' AND tk.stage = im.stage AND {takes} "
@@ -207,19 +211,32 @@ _CLAIM = (
 #: A GPU worker takes GPU and GPU-preferred tasks; at most _SEEN_EVERY times a lease, its
 #: claim also notes it on line (the rest of the time the claim writes nothing more).
 _GPU_TAKES = "tk.resource IN ('gpu', 'gpu-preferred')"
-_CLAIM_GPU = _CLAIM.format(seen="", takes=_GPU_TAKES)
+_ADMITTED = "j.state = 'running'"
+_CLAIM_GPU = _CLAIM.format(seen="", takes=_GPU_TAKES, admitted=_ADMITTED, first="")
 _CLAIM_GPU_SEEN = _CLAIM.format(
     seen="seen AS (INSERT INTO {s}.workers (name, resource, last_seen) "
     "VALUES (:w, 'gpu', :now) ON CONFLICT (name) DO UPDATE "
     "SET resource = 'gpu', last_seen = EXCLUDED.last_seen), ",
     takes=_GPU_TAKES,
+    admitted=_ADMITTED,
+    first="",
 )
 #: A CPU worker takes CPU tasks, and GPU-preferred ones while no GPU worker is on line.
 _CPU_TAKES = (
     "(tk.resource = 'cpu' OR (tk.resource = 'gpu-preferred' AND NOT EXISTS "
     "(SELECT 1 FROM {s}.workers WHERE resource = 'gpu' AND last_seen >= :since)))"
 )
-_CLAIM_CPU = _CLAIM.format(seen="", takes=_CPU_TAKES)
+_CLAIM_CPU = _CLAIM.format(seen="", takes=_CPU_TAKES, admitted=_ADMITTED, first="")
+#: The coordinator's own tasks settle no machine (its ``:m`` is null): a worker's first does.
+#: They need no admission, and a job that has one behind it goes before the others: its
+#: files are here, so the rest of its tasks take no time.
+_CLAIM_COORDINATOR = _CLAIM.format(
+    seen="",
+    takes="tk.resource = 'coordinator'",
+    admitted="(j.state = 'running' OR (j.state = 'queued' AND NOT j.paused))",
+    first="(NOT EXISTS (SELECT 1 FROM {s}.images d WHERE d.job_id = i.job_id "
+    "AND d.stage > i.stage)), ",
+)
 
 #: With nothing ready for it, a worker takes a second copy of a task of a spare stage that
 #: has run SPARE_AFTER times the median of its stage's finished tasks (at least
@@ -263,10 +280,24 @@ _RENEW_SPARE = (
 #: A GPU worker's renewal also notes it on line, at most _SEEN_EVERY times a lease.
 _RENEW_SEEN = "WITH seen AS (UPDATE {s}.workers SET last_seen = :now WHERE name = :w) "
 
+#: Whether queued job ``q`` waits for the coordinator's tasks (its downloads): some are left
+#: to run, or only paused ones are and no other image could use a place.
+_DOWNLOADS = (
+    "EXISTS (SELECT 1 "
+    "FROM {s}.tasks tk JOIN {s}.images i ON i.job_id = tk.job_id AND i.idx = tk.image_idx "
+    "WHERE tk.job_id = q.id AND tk.resource = 'coordinator' AND tk.state IN ('ready', 'leased') "
+    "AND (i.state IN ('waiting', 'running') OR (i.state = 'paused' AND NOT EXISTS (SELECT 1 "
+    "FROM {s}.images d WHERE d.job_id = q.id "
+    "AND d.state IN ('waiting', 'running', 'needs-input')))))"
+)
+
 #: The queued jobs to admit, in order, into the slots that admitted jobs leave free; a job
-#: whose every image not ended asks the user (needs-input) holds none.
+#: whose every image not ended asks the user (needs-input) holds none, and one the
+#: coordinator still has tasks of to run (its downloads) waits for them.
 _ADMIT = (
-    "SELECT id, paused FROM {s}.jobs WHERE state = 'queued' ORDER BY seq "
+    "SELECT id, paused FROM {s}.jobs q WHERE state = 'queued' AND NOT "  # noqa: S608 (constant)
+    + _DOWNLOADS
+    + " ORDER BY seq "
     "LIMIT GREATEST(:n - (SELECT count(*) FROM {s}.jobs j WHERE j.state IN ('running', "
     "'paused') AND NOT (EXISTS (SELECT 1 FROM {s}.images w WHERE w.job_id = j.id "
     "AND w.state = 'needs-input') AND NOT EXISTS (SELECT 1 FROM {s}.images w "
@@ -391,9 +422,12 @@ class PostgresOrchestrator:
 
     # ------------------------------------------------------------------ submit and admit
 
-    def submit(self, spec: JobSpec) -> str:
+    def submit(self, spec: JobSpec, job_id: str | None = None) -> str:
         with self._txn() as t:
-            job_id = uuid.uuid4().hex
+            if job_id is None:
+                job_id = uuid.uuid4().hex
+            elif t.run("SELECT 1 FROM {s}.jobs WHERE id = :id", id=job_id):
+                return job_id
             seq = t.one("SELECT nextval('{s}.job_seq')")
             t.run(
                 "INSERT INTO {s}.jobs (id, owner, seq, submitted_at, state, payload) "
@@ -464,7 +498,7 @@ class PostgresOrchestrator:
     # ------------------------------------------------------------------------- workers
 
     def claim(self, worker: str, resource: Resource) -> Lease | None:
-        resource = check_worker_resource(resource)
+        resource = check_worker_resource(resource, coordinator=True)
         with self._txn() as t:
             self._expire(t)
             # Jobs start running when admitted (_admit); one waiting only on answers gives
@@ -474,14 +508,19 @@ class PostgresOrchestrator:
             more = {"since": t.now - self.lease_s} if resource is Resource.CPU else {}
             if resource is Resource.CPU:
                 sql = _CLAIM_CPU
+            elif resource is Resource.COORDINATOR:
+                sql = _CLAIM_COORDINATOR
             elif self._due(worker, t.now):
                 sql = _CLAIM_GPU_SEEN
             else:
                 sql = _CLAIM_GPU
-            until, machine = t.now + self.lease_s, machine_of(worker)
+            until = t.now + self.lease_s
+            machine = None if resource is Resource.COORDINATOR else machine_of(worker)
             rows = t.run(sql, w=worker, m=machine, until=until, now=t.now, **more)
             if rows:
                 return self._to_lease(rows[0])
+            if machine is None:
+                return None
             spare = _SPARE_CPU if resource is Resource.CPU else _SPARE_GPU
             found = t.run(spare, m=machine, now=t.now, min_s=self.spare_min_s,
                           after=SPARE_AFTER, min_done=SPARE_MIN_DONE, **more)  # fmt: skip
@@ -623,6 +662,8 @@ class PostgresOrchestrator:
             if left == 0:
                 if stage + 1 < n_stages:
                     _next_stage(t, job_id, image, stage + 1)
+                    if lease.resource is Resource.COORDINATOR:  # its downloads may all be there
+                        self._admit(t)
                 else:
                     self._end_image(t, job_id, image, ImageState.SUCCEEDED, "succeeded")
 
@@ -893,7 +934,8 @@ class PostgresOrchestrator:
         ):
             t.event(job_id, "done")
             self._admit(t)
-        elif open_images and asking == open_images:  # the rest wait for the user: a free slot
+        elif open_images and (asking == open_images or self._job(t, job_id) == "queued"):
+            # The rest wait for the user (a free slot), or have downloaded.
             self._admit(t)
 
     # ------------------------------------------------------------------------- control
@@ -956,7 +998,8 @@ class PostgresOrchestrator:
                     i=idx,
                 )
                 t.event(job_id, f"{name}: {verb}")
-                if new is ImageState.ASKING:  # the job may now wait only on answers
+                # The job may now wait only on answers, or on no download that is not paused.
+                if new is ImageState.ASKING or state == "queued":
                     self._admit(t)
                 return
             t.run(
@@ -1046,10 +1089,16 @@ class PostgresOrchestrator:
                 raise UnknownJobError(f"no job {job_id}")
             return str(rows[0][0])
 
+    def set_payload(self, lease: Lease, payload: str) -> None:
+        check_payload(payload)
+        with self._holding(lease) as (t, job_id, _, _, _):
+            t.run("UPDATE {s}.jobs SET payload = :p WHERE id = :id", p=payload, id=job_id)
+
     def status(self, job_id: str) -> JobStatus:
         with self._txn(write=False) as t:
             rows = t.run(
-                "SELECT id, owner, state, submitted_at, seq FROM {s}.jobs WHERE id = :id", id=job_id
+                "SELECT id, owner, state, submitted_at, seq, paused FROM {s}.jobs WHERE id = :id",
+                id=job_id,
             )
             if not rows:
                 raise UnknownJobError(f"no job {job_id}")
@@ -1061,15 +1110,18 @@ class PostgresOrchestrator:
     def queue_stats(self) -> QueueStats:
         with self._txn(write=False) as t:
             # The jobs not yet ended, by their partial index (jobs_active).
-            jobs = t.run("SELECT state, count(*), min(submitted_at) FILTER "
-                         "(WHERE state = 'queued') FROM {s}.jobs WHERE state IN "
+            jobs = t.run("SELECT state, count(*), min(submitted_at) FILTER "  # noqa: S608 (constant)
+                         "(WHERE state = 'queued' AND NOT paused AND NOT " + _DOWNLOADS +
+                         ") FROM {s}.jobs q WHERE state IN "
                          "('queued', 'running', 'paused') GROUP BY state")  # fmt: skip
             # The admitted jobs' tasks, one query for each partial index (tasks_ready,
             # tasks_leased): a scrape reads only the tasks in play, never the done ones.
             tasks = [(state, resource, n) for state in (TaskState.READY, TaskState.LEASED)
                      for resource, n in t.run(
                          "SELECT tk.resource, count(*) FROM {s}.tasks tk JOIN {s}.jobs j "
-                         "ON j.id = tk.job_id WHERE tk.state = :st AND j.state = 'running' "
+                         "ON j.id = tk.job_id WHERE tk.state = :st AND (j.state = 'running' "
+                         "OR (tk.resource = 'coordinator' AND j.state = 'queued' "
+                         "AND NOT j.paused)) "
                          "GROUP BY tk.resource", st=state.value)]  # fmt: skip
         oldest = [float(at) for _, _, at in jobs if at is not None]
         wait = self._wall() - oldest[0] if oldest else 0.0
@@ -1079,7 +1131,9 @@ class PostgresOrchestrator:
 
     def jobs(self) -> list[JobStatus]:
         with self._txn(write=False) as t:
-            rows = t.run("SELECT id, owner, state, submitted_at, seq FROM {s}.jobs ORDER BY seq")
+            rows = t.run(
+                "SELECT id, owner, state, submitted_at, seq, paused FROM {s}.jobs ORDER BY seq"
+            )
             active = [row[0] for row in rows if row[2] in _ACTIVE]  # in order: their places
             places = {job_id: n for n, job_id in enumerate(active)}
             return _statuses(t, rows, places)
@@ -1273,7 +1327,7 @@ def _status(
     running: dict[int, float],
     events: list[str],
 ) -> JobStatus:
-    job_id, owner, state, submitted_at, _ = row
+    job_id, owner, state, submitted_at, _, paused = row
     images = []
     for idx, name, n_stages, image_state, at_stage, left, last_message, *counts in image_rows:
         total, done, in_stage, kind = counts
@@ -1287,5 +1341,12 @@ def _status(
             ImageStatus(name, ImageState(image_state), stage, done, total, progress, message)
         )
     return JobStatus(
-        job_id, owner, JobState(state), submitted_at, position, tuple(images), tuple(events)
+        job_id,
+        owner,
+        JobState(state),
+        submitted_at,
+        position,
+        tuple(images),
+        tuple(events),
+        paused,
     )

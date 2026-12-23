@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -18,7 +20,7 @@ from rasterio.transform import from_origin
 from tests.unit.test_mcp import MODEL, _dem
 
 from georeg.audit import MemoryAuditLog
-from georeg.connectors.http import ServiceClient
+from georeg.connectors.http import ServiceClient, UnreachableError
 from georeg.connectors.library import MemoryConnectionStore, SavedConnection, new_id, seal
 from georeg.connectors.reference import (
     Area,
@@ -27,12 +29,13 @@ from georeg.connectors.reference import (
     open_provider,
 )
 from georeg.connectors.vault import Vault
-from georeg.coordinator import api, references
+from georeg.coordinator import api, fetching, references
 from georeg.coordinator.references import ELSEWHERE_S, UNCLAIMED_S, References
 from georeg.geometry.rpc import gsd_m
 from georeg.geometry.synthetic import open_rpc_image
-from georeg.jobs.memory import MemoryOrchestrator
+from georeg.jobs.memory import MAX_ATTEMPTS, MemoryOrchestrator
 from georeg.jobs.mission import MissionImage
+from georeg.jobs.model import ImageSpec, JobSpec, Resource, StageSpec
 from georeg.jobs.storage import StorageRoots
 
 
@@ -43,8 +46,11 @@ class Fake:
         self.calls: list[tuple[ReferenceSource, Area, Path]] = []
         self.error: Exception | None = None
 
-    def __call__(self, source: ReferenceSource, area: Area, folder: Path, **_: object) -> Reference:
+    def __call__(self, source: ReferenceSource, area: Area, folder: Path, **kw: Any) -> Reference:
         self.calls.append((source, area, folder))
+        return self.answer(source, area, folder, **kw)
+
+    def answer(self, _: ReferenceSource, area: Area, folder: Path, **_kw: Any) -> Reference:
         if self.error is not None:
             raise self.error
         folder.mkdir(parents=True, exist_ok=True)
@@ -83,11 +89,20 @@ class App:
                              reference_cache=folder)  # fmt: skip
         self.client = TestClient(app, base_url="http://127.0.0.1:8000")
 
+    def fetch(self) -> None:
+        """Run the queue's downloads, as the coordinator's thread does."""
+        worker = self.client.app.state.fetcher.worker()  # type: ignore[attr-defined]
+        while worker.run_once():
+            pass
+        worker.close()
+
     def submit(self, **over: Any) -> Any:
+        key = over.pop("key", None)
         body = {"owner": "dana", "images": [{"path": "in:raw.tif"}], "ortho": None,
                 "ortho_connection": self.cid, "dem": ["in:dem.tif"], "output": "in:out",
                 "vendor_ce90_m": 5} | over  # fmt: skip
-        return self.client.post("/missions", json=body)
+        headers = {} if key is None else {"Idempotency-Key": key}
+        return self.client.post("/missions", json=body, headers=headers)
 
 
 def test_a_mission_takes_its_orthophoto_from_a_saved_connection(
@@ -100,6 +115,12 @@ def test_a_mission_takes_its_orthophoto_from_a_saved_connection(
     a.links.acknowledge(a.cid, "admin")
     r = a.submit()
     assert r.status_code == 201, r.text
+    assert a.fake.calls == []  # queued at once, before anything is downloaded
+    assert a.orchestrator.claim("w/cpu", Resource.CPU) is None  # nothing for a worker yet
+    a.fetch()
+    lease = a.orchestrator.claim("w/cpu", Resource.CPU)
+    assert lease is not None
+    assert lease.kind == "register"
     queued = json.loads(a.orchestrator.payload(r.json()["job_id"]))
     assert queued["ortho"] == f"in:refs/services/{a.cid}/ref-1.tif"
     assert queued["ortho_connection"] == a.cid
@@ -136,6 +157,7 @@ def test_the_satellite_basemap_gives_an_orthophoto_once_its_warning_is_accepted(
     assert entry.detail == {"basemap_warning": "accepted"}
     r = a.submit(ortho_connection=saved["id"])
     assert r.status_code == 201, r.text
+    a.fetch()
     [(source, _, folder)] = a.fake.calls
     assert folder.parent.name == "once"  # no copy outlives its job
     with ServiceClient(source.connection) as client:
@@ -182,6 +204,7 @@ def test_a_file_that_may_not_be_kept_goes_with_its_job(
     r = a.submit()
     assert r.status_code == 201, r.text
     job_id = r.json()["job_id"]
+    a.fetch()
     stored = json.loads(a.orchestrator.payload(job_id))["ortho"]
     assert stored.startswith("in:refs/once/")
     folder = a.roots.resolve(stored).parent
@@ -212,6 +235,7 @@ def test_another_servers_file_is_not_taken_for_left_over(
     a = App(tmp_path, monkeypatch, cache=False)  # its queue, in memory, knows its jobs only
     a.links.acknowledge(a.cid, "admin")
     job_id = a.submit().json()["job_id"]
+    a.fetch()
     other = a.roots.resolve("in:refs/once/" + "d" * 32)
     other.mkdir()
     (other / "job").write_text("another-servers-job")
@@ -232,8 +256,105 @@ def test_refusals_say_what_to_fix(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
     a.fake.error = OSError(28, "No space left on device")  # the reference folder full
     r = a.submit()
-    assert r.status_code == 422
-    assert "could not be written (OSError)" in r.text
+    assert r.status_code == 201
+    a.fetch()
+    [image] = a.orchestrator.status(r.json()["job_id"]).images
+    assert image.state == "failed"
+    assert "fetch failed: Ortho: the orthophoto could not be written (OSError)" in image.message
+
+
+def _two_images(a: App, root: Path) -> str:
+    shutil.copy(root / "raw.tif", root / "raw2.tif")
+    r = a.submit(images=[{"path": "in:raw.tif"}, {"path": "in:raw2.tif"}])
+    assert r.status_code == 201, r.text
+    return str(r.json()["job_id"])
+
+
+def test_a_jobs_images_share_one_download_and_its_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    a.links.acknowledge(a.cid, "admin")
+    a.fake.error = OSError(28, "No space left on device")
+    job_id = _two_images(a, tmp_path)
+    a.fetch()
+    status = a.orchestrator.status(job_id)
+    assert [i.state for i in status.images] == ["failed", "failed"]
+    assert len(a.fake.calls) == 1
+    a.fake.error = None  # room was made: run again
+    a.orchestrator.rerun(job_id)
+    a.fetch()
+    assert [i.stage for i in a.orchestrator.status(job_id).images] == [1, 1]
+    assert len(a.fake.calls) == 2
+
+
+def test_a_download_ends_when_its_job_is_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    a.links.acknowledge(a.cid, "admin")
+    monkeypatch.setattr(fetching, "TELL_S", 0.02)
+    told: list[str] = []
+
+    def slow(*args: Any, progress: Any, **_: object) -> Reference:
+        progress(0.4)
+        time.sleep(0.5)  # the heartbeat sends it
+        [image] = a.orchestrator.status(job_id).images
+        told.append(image.message)
+        a.orchestrator.stop(job_id)
+        time.sleep(0.5)
+        progress(0.5)
+        raise AssertionError("it was stopped")
+
+    monkeypatch.setattr(a.fake, "answer", slow)
+    job_id = a.submit().json()["job_id"]
+    a.fetch()
+    assert told == ["fetching the orthophoto from Ortho (40%)"]
+    assert a.orchestrator.status(job_id).state == "stopped"
+    assert json.loads(a.orchestrator.payload(job_id))["ortho"] is None
+
+
+def test_a_mission_sent_again_with_its_key_is_one_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    a.links.acknowledge(a.cid, "admin")
+    first, again, other = (a.submit(key=k * 32).json()["job_id"] for k in "aab")
+    assert first == again != other
+    theirs = a.submit(key="a" * 32, owner="noa").json()["job_id"]
+    changed = a.submit(key="a" * 32, vendor_ce90_m=6).json()["job_id"]
+    assert len({first, other, theirs, changed}) == 4
+    assert len(a.orchestrator.jobs()) == 4
+    assert len(a.log.entries(action="mission.submit")) == 4
+    assert a.submit(key="no spaces allowed").status_code == 422
+
+
+def test_the_fetcher_runs_until_stopped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    a = App(tmp_path, monkeypatch)
+    a.links.acknowledge(a.cid, "admin")
+    job_id = a.submit().json()["job_id"]
+    fetcher = a.client.app.state.fetcher  # type: ignore[attr-defined]
+    fetcher.start()
+    fetcher.start()  # already on
+    try:
+        for _ in range(200):
+            if a.orchestrator.status(job_id).images[0].stage == 1:
+                break
+            time.sleep(0.05)
+    finally:
+        fetcher.stop()
+        fetcher.stop()
+    assert a.orchestrator.status(job_id).images[0].stage == 1
+
+
+def test_a_job_that_is_no_mission_has_nothing_to_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    stages = (StageSpec("fetch", Resource.COORDINATOR),)
+    job_id = a.orchestrator.submit(JobSpec("dana", (ImageSpec("a", stages),)))
+    a.fetch()
+    assert "carries no mission" in a.orchestrator.status(job_id).images[0].message
 
 
 def test_images_across_the_antimeridian_are_refused(tmp_path: Path) -> None:
@@ -244,3 +365,104 @@ def test_images_across_the_antimeridian_are_refused(tmp_path: Path) -> None:
         pytest.raises(references.OrthoRefusedError, match="antimeridian"),
     ):
         references.images_bounds([MissionImage(path="in:a.tif")], roots)  # type: ignore[call-arg]
+
+
+def test_a_service_out_of_reach_is_tried_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    a.links.acknowledge(a.cid, "admin")
+    monkeypatch.setattr(fetching, "RETRY_S", 0.0)
+    a.fake.error = UnreachableError("wmts.test: cannot be reached")
+    job_id = _two_images(a, tmp_path)
+    worker = a.client.app.state.fetcher.worker()  # type: ignore[attr-defined]
+    assert worker.run_once()
+    assert a.orchestrator.status(job_id).images[0].state != "failed"
+    a.fake.error = None
+    a.fetch()
+    assert [i.stage for i in a.orchestrator.status(job_id).images] == [1, 1]
+    a.fake.error, a.fake.calls = UnreachableError("wmts.test: cannot be reached"), []
+    job_id = _two_images(a, tmp_path)
+    a.fetch()
+    assert [i.state for i in a.orchestrator.status(job_id).images] == ["failed", "failed"]
+    assert len(a.fake.calls) <= 2 * MAX_ATTEMPTS - 1
+
+
+def test_a_refusal_some_images_missed_does_not_outlive_a_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    a.links.acknowledge(a.cid, "admin")
+    a.fake.error = OSError(28, "No space left on device")
+    job_id = _two_images(a, tmp_path)
+    worker = a.client.app.state.fetcher.worker()  # type: ignore[attr-defined]
+    assert worker.run_once()
+    a.orchestrator.stop(job_id)  # before the second image is told
+    a.fake.error = None
+    a.orchestrator.rerun(job_id)
+    a.fetch()
+    assert [i.stage for i in a.orchestrator.status(job_id).images] == [1, 1]
+
+
+def test_a_file_whose_job_was_deleted_meanwhile_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch, cache=False)
+    a.links.acknowledge(a.cid, "admin")
+    answer = a.fake.answer
+
+    def deleted(*args: Any, **kw: Any) -> Reference:
+        made = answer(*args, **kw)
+        a.orchestrator.delete(job_id)
+        return made
+
+    monkeypatch.setattr(a.fake, "answer", deleted)
+    job_id = a.submit().json()["job_id"]
+    a.fetch()
+    assert a.fake.calls
+    assert not list((tmp_path / "refs/once").iterdir())
+
+
+def test_a_download_outlasts_a_queue_out_of_reach_but_not_the_fetchers_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    a.links.acknowledge(a.cid, "admin")
+    monkeypatch.setattr(fetching, "TELL_S", 0.02)
+    fetcher = a.client.app.state.fetcher  # type: ignore[attr-defined]
+    renew, seen = a.orchestrator.renew, []
+
+    def slow(*args: Any, progress: Any, **_: object) -> Reference:
+        monkeypatch.setattr(a.orchestrator, "renew", down)
+        progress(0.4)
+        time.sleep(0.2)
+        progress(0.4)
+        monkeypatch.setattr(a.orchestrator, "renew", renew)
+        seen.append("went on")
+        fetcher._closing.set()
+        progress(0.5)
+        raise AssertionError("the fetcher was stopped")
+
+    def down(*_: object) -> None:
+        raise ConnectionError("the database restarts")
+
+    monkeypatch.setattr(a.fake, "answer", slow)
+    job_id = a.submit().json()["job_id"]
+    assert fetcher.worker().run_once()
+    assert seen == ["went on"]
+    assert a.orchestrator.status(job_id).images[0].state == "running"  # queued again
+
+
+def test_downloads_cut_off_are_cleared_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    a = App(tmp_path, monkeypatch)
+    refs = References(a.links, a.vault, a.roots, "in:refs")
+    old = [tmp_path / "refs/services/x/.ref-1.a.part.tif", tmp_path / "refs/heights/.part-1/a.tif"]
+    kept = [tmp_path / "refs/services/x/ref-1.tif", tmp_path / "refs/services/y/.ref-2.b.part.tif"]
+    for f in (*old, *kept):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"x")
+    for f in (old[0], old[1].parent, kept[0]):
+        os.utime(f, (0, 0))
+    refs.sweep_parts()
+    assert not any(f.exists() for f in old)
+    assert all(f.exists() for f in kept)

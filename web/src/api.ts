@@ -25,6 +25,7 @@ export interface JobStatus {
   owner: string | null; // null: another user's job, shown without its owner
   anonymous?: boolean;
   state: JobState;
+  paused?: boolean; // by a user: a queued job so paused stays queued until it is resumed
   submitted_at: number; // seconds since the epoch
   position: number | null;
   progress: number;
@@ -195,8 +196,13 @@ export const api = {
     ),
   folder: (root: string, path = "") =>
     call<Listing>(`/storage/${encodeURIComponent(root)}?path=${encodeURIComponent(path)}`),
-  submit: (m: MissionBody) =>
-    call<{ job_id: string }>("/missions", { method: "POST", body: JSON.stringify(m) }),
+  /** ``key``: sent again with the same one, a mission whose answer was lost is not queued twice. */
+  submit: (m: MissionBody, key: string) =>
+    call<{ job_id: string }>("/missions", {
+      method: "POST",
+      body: JSON.stringify(m),
+      headers: { "idempotency-key": key },
+    }),
   control: (jobId: string, action: "pause" | "resume" | "stop" | "rerun", image?: string) =>
     call<undefined>(
       `/jobs/${encodeURIComponent(jobId)}/${action}` +

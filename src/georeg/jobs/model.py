@@ -31,18 +31,24 @@ class Resource(StrEnum):
 
     A worker runs ``GPU`` or ``CPU`` tasks. A ``GPU_PREFERRED`` task goes to a GPU worker
     when any is on line, and to a CPU worker when none is (Lior, 12 Dec: the run adapts to
-    the hardware there is at the time, and to GPU machines that join later)."""
+    the hardware there is at the time, and to GPU machines that join later). A
+    ``COORDINATOR`` task runs in the coordinator itself, never on a worker: a mission's
+    downloads, which need the map services' passwords and a way out to them."""
 
     GPU = "gpu"
     CPU = "cpu"
     GPU_PREFERRED = "gpu-preferred"
+    COORDINATOR = "coordinator"
 
 
-def check_worker_resource(resource: Resource | str) -> Resource:
-    """``resource`` as a worker's: GPU or CPU."""
+def check_worker_resource(resource: Resource | str, *, coordinator: bool = False) -> Resource:
+    """``resource`` as a worker's: GPU or CPU, or (``coordinator``: the caller is within the
+    coordinator) the coordinator's own."""
     if resource is Resource.GPU or resource is Resource.CPU:
         return resource  # the usual case, without a lookup
     r = Resource(resource)
+    if r is Resource.COORDINATOR and not coordinator:
+        raise ValueError("a worker runs gpu or cpu tasks; the coordinator runs its own")
     if r is Resource.GPU_PREFERRED:
         raise ValueError("a worker runs gpu or cpu tasks; gpu-preferred is for tasks")
     return r
@@ -65,12 +71,15 @@ def machine_of(worker: str) -> str:
 _GPU_TAKES = frozenset((Resource.GPU, Resource.GPU_PREFERRED))
 _CPU_TAKES = frozenset((Resource.CPU,))
 _CPU_TAKES_ALONE = frozenset((Resource.CPU, Resource.GPU_PREFERRED))
+_COORDINATOR_TAKES = frozenset((Resource.COORDINATOR,))
 
 
 def takes(worker: Resource, gpu_on_line: bool) -> frozenset[Resource]:
     """The task resources a ``worker`` of this resource claims (a set: one lookup per task)."""
     if worker is Resource.GPU:
         return _GPU_TAKES
+    if worker is Resource.COORDINATOR:
+        return _COORDINATOR_TAKES
     return _CPU_TAKES if gpu_on_line else _CPU_TAKES_ALONE
 
 
@@ -163,6 +172,11 @@ class ImageSpec:
             raise ValueError(f"image {self.name}: the first stage cannot wait for the job")
 
 
+def check_payload(payload: str) -> None:
+    if len(payload.encode()) > MAX_PAYLOAD_BYTES:
+        raise ValueError(f"a job's payload may hold at most {MAX_PAYLOAD_BYTES} bytes")
+
+
 @dataclass(frozen=True, slots=True)
 class JobSpec:
     """What a user (or the MCP connector, as the user who authorized it) submits.
@@ -184,8 +198,7 @@ class JobSpec:
             raise ValueError(f"a job may hold at most {MAX_IMAGES} images")
         if sum(s.tasks for i in self.images for s in i.stages) > MAX_TASKS:
             raise ValueError(f"a job may hold at most {MAX_TASKS} tasks")
-        if len(self.payload.encode()) > MAX_PAYLOAD_BYTES:
-            raise ValueError(f"a job's payload may hold at most {MAX_PAYLOAD_BYTES} bytes")
+        check_payload(self.payload)
         names = [i.name for i in self.images]
         if len(set(names)) < len(names):
             raise ValueError("image names must be unique within a job")
@@ -317,6 +330,8 @@ class JobStatus:
     images: tuple[ImageStatus, ...]
     #: The decisions and warnings logged for the job, oldest first (FR-PRG-004).
     events: tuple[str, ...]
+    #: Whether a user paused it: a queued job so paused stays queued, and downloads nothing.
+    paused: bool = False
 
     @property
     def progress(self) -> float:
@@ -331,9 +346,10 @@ class QueueStats:
 
     ``jobs``: how many jobs not yet ended are in each :class:`JobState` (its value).
     ``tasks``: how many tasks of the admitted (running) jobs are ready or leased, by
-    (:class:`TaskState` value, :class:`Resource` value): the work workers can take now.
+    (:class:`TaskState` value, :class:`Resource` value): the work workers can take now;
+    with the coordinator's own, which queued jobs run too.
     ``wait_s``: how long the longest-waiting queued job has waited, by the queue's own
-    clock (0 when none waits).
+    clock (0 when none waits); one that is paused, or still downloads, waits for no place.
     """
 
     jobs: dict[str, int]

@@ -36,6 +36,11 @@ export function actions(state: string, image: boolean): Action[] {
   return can;
 }
 
+/** The state a job shows: one paused in the queue is paused, and can be resumed. */
+export function shown(job: JobStatus): JobStatus["state"] {
+  return job.state === "queued" && job.paused ? "paused" : job.state;
+}
+
 function Controls(props: {
   job: JobStatus;
   image?: ImageStatus;
@@ -59,7 +64,7 @@ function Controls(props: {
   const who = image ? image.name : job.job_id.slice(0, 8);
   return (
     <span className="acts">
-      {actions(image ? image.state : job.state, !!image).map((a) => (
+      {actions(image ? image.state : shown(job), !!image).map((a) => (
         <button
           key={a}
           type="button"
@@ -115,7 +120,12 @@ function Result({ jobId, unit }: { jobId: string; unit: string }) {
 
 const Job = memo(function Job({ job, first, onError, onReview }: JobProps) {
   const [open, setOpen] = useState<boolean | null>(null);
-  const showImages = open ?? (job.state === "running" || job.state === "paused");
+  // A queued job's images run too: their downloads need no place among the running jobs.
+  const showImages =
+    open ??
+    (job.state === "running" ||
+      job.state === "paused" ||
+      job.images.some((i) => i.state === "running"));
   const done = job.images.filter((i) => i.state === "succeeded").length;
   const failed = job.images.filter((i) => i.state === "failed").length;
   const asking = job.images.filter((i) => i.state === "needs-input").length;
@@ -130,7 +140,7 @@ const Job = memo(function Job({ job, first, onError, onReview }: JobProps) {
       <div className="head">
         <strong>{other ? t("queue.other") : job.owner}</strong>
         {!other && <span className="id">{short}</span>}
-        <span className={`chip ${job.state}`}>{t(`state.${job.state}` as Key)}</span>
+        <span className={`chip ${shown(job)}`}>{t(`state.${shown(job)}` as Key)}</span>
         {!other && <Controls job={job} onError={onError} />}
         <b className="pct">{percent(job.progress)}</b>
       </div>
