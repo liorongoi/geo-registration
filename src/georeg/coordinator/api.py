@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Annotated, Any, Concatenate, Final, Literal
 from urllib.parse import quote, urlsplit
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response, status
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi import Path as PathParam
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -57,6 +57,7 @@ from georeg.coordinator.browse import list_folder
 from georeg.coordinator.connections import mount_connections, user_view
 from georeg.coordinator.delivery import DeliveryService, DeliveryStore, MemoryDeliveryStore
 from georeg.coordinator.delivery_api import mount_delivery
+from georeg.coordinator.fetching import MissionFetcher
 from georeg.coordinator.find_images import find_images, previews_among
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
 from georeg.coordinator.height_source import image_area, mount_height_source
@@ -68,7 +69,6 @@ from georeg.coordinator.mcp_server import Sources, build_server, mount_mcp, moun
 from georeg.coordinator.nodes_api import mount_nodes
 from georeg.coordinator.references import (
     Bounds,
-    Fetched,
     OrthoRefusedError,
     References,
     images_bounds,
@@ -822,20 +822,39 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     def with_heights(mission: Mission, bounds: Callable[[], Bounds]) -> Mission:
         """``mission`` with DEM tiles and their geoid from the height share over its
         images (``bounds``), when it names none (FR-DEM: the share is the site's
-        terrain); or fetched online, when an administrator turned that on and there is
-        no share, or none of it is there (a share that covers a part is never bypassed)."""
+        terrain); or as it is when they come from the online source, which its job asks
+        first (:mod:`georeg.coordinator.fetching`)."""
         if mission.dem:
             return mission
         if mission.geoid is not None:
             raise MissionRefusedError("a geoid is named without DEM tiles: name both, or "
                                       "neither to take them from the height share")  # fmt: skip
-        tiles, geoid = site_heights(mission.owner, [(i.path, i.rpc) for i in mission.images],
-                                    bounds)  # fmt: skip
+        if (found := share_heights(bounds)) is None:
+            online.plan([image_area(i.path, i.rpc, roots) for i in mission.images])
+            return mission
+        tiles, geoid = found
         if len(tiles) > MAX_DEM_TILES:
             raise MissionRefusedError(f"the height share has {len(tiles)} tiles over the "
                                       f"images, more than a mission takes ({MAX_DEM_TILES}): "
                                       "name the DEM tiles")  # fmt: skip
         return mission.model_copy(update={"dem": tiles, "geoid": geoid})
+
+    def share_heights(bounds: Callable[[], Bounds]) -> tuple[tuple[str, ...], str | None] | None:
+        """The height share's DEM tiles and geoid over ``bounds``; None when an
+        administrator turned the online heights on and there is no share, or none of it is
+        there (a share that covers a part is never bypassed). MissionRefusedError when
+        neither has them."""
+        use_online = site is None and store.get().height_source is not None
+        if not share.terrain and use_online:
+            return None
+        try:
+            return share.mission_dem(bounds())
+        except NoHeightsError as exc:
+            if use_online:
+                return None
+            raise MissionRefusedError(str(exc)) from None
+        except TransformError as exc:
+            raise MissionRefusedError(str(exc)) from None
 
     def site_heights(
         owner: str, images: Sequence[tuple[str, str | None]], bounds: Callable[[], Bounds]
@@ -843,15 +862,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         """The DEM tiles and geoid over ``images`` (each its stored path and its RPC's, if
         apart) that no user named: the height share's over ``bounds``, or the online ones,
         fetched now. MissionRefusedError when neither has them."""
-        use_online = site is None and store.get().height_source is not None
-        if share.terrain or not use_online:
-            try:
-                return share.mission_dem(bounds())
-            except NoHeightsError as exc:
-                if not use_online:
-                    raise MissionRefusedError(str(exc)) from None
-            except TransformError as exc:
-                raise MissionRefusedError(str(exc)) from None
+        if (found := share_heights(bounds)) is not None:
+            return found
         try:
             got = online.mission_dem([image_area(i, rpc, roots) for i, rpc in images])
         except HeightsError as exc:
@@ -860,26 +872,12 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                    detail={"tiles": len(got.tiles), "downloaded": got.downloaded})  # fmt: skip
         return got.tiles, got.geoid
 
-    def with_reference(
-        mission: Mission, bounds: Callable[[], Bounds]
-    ) -> tuple[Mission, Fetched | None]:
-        """``mission`` with its orthophoto fetched from the saved connection it names, if
-        it names one (FR-CON-001: at submission, on the coordinator; Lior, 14 Dec)."""
-        if (cid := mission.ortho_connection) is None:
-            return mission, None
-        if mission.ortho is not None:
-            raise MissionRefusedError("name an orthophoto file or a saved connection, not "
-                                      "both")  # fmt: skip
-        got = refs.fetch(cid, mission.images, bounds())
-        r = got.reference
-        log.record(mission.owner, "reference.fetch", subject={"connection": cid},
-                   detail={"path": got.stored, "cached": r.cached, "level": r.level,
-                           "pieces": r.pieces, "missing": r.missing,
-                           "kept": not got.once})  # fmt: skip
-        return mission.model_copy(update={"ortho": got.stored}), got
+    app.state.fetcher = MissionFetcher(orchestrator, roots, refs, online, log)
 
-    def queue_mission(mission: Mission) -> str:
-        """Check ``mission``'s files and limits, queue it and log it; returns its job id."""
+    def queue_mission(mission: Mission, job_id: str | None = None) -> str:
+        """Check ``mission``'s files and limits, queue it and log it; returns its job id
+        (``job_id``, if given). What it needs from a map service or the online heights is
+        checked here as far as it can be without them, and downloaded by its job."""
         mission = mission.model_copy(update={"marking": restricted and restricted.marking,
                                              "match_batches": match_batches})  # fmt: skip
         if not mission.dem or mission.ortho_connection:  # the images are read for them:
@@ -891,32 +889,47 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         bounds = functools.cache(lambda: images_bounds(mission.images, roots))  # read once
         try:
             mission = with_heights(mission, bounds)
-            mission, fetched = with_reference(mission, bounds)
-        except (OrthoRefusedError, StorageError) as exc:
+            if (cid := mission.ortho_connection) is not None:
+                if mission.ortho is not None:
+                    raise MissionRefusedError("name an orthophoto file or a saved connection, "
+                                              "not both")  # fmt: skip
+                refs.plan(cid, mission.images, bounds)
+        except (HeightsError, OrthoRefusedError, StorageError) as exc:
             raise MissionRefusedError(str(exc)) from None
         if problems := missing_files(mission, roots):
             raise MissionRefusedError(problems[:50])
         try:
-            spec = mission.with_settings(store.get()).job_spec()
+            spec = mission.with_settings(store.get()).job_spec(fetch=True)
         except ValueError as exc:  # the model's rules (limits)
             raise MissionRefusedError(str(exc)) from exc
-        job_id = orchestrator.submit(spec)
-        if fetched is not None:
-            refs.claim(fetched, job_id)
+        job_id = orchestrator.submit(spec, job_id)
         log.record(mission.owner, "mission.submit", subject={"job_id": job_id},
                    detail={"images": [i.name for i in mission.images],
                            "adjustment": mission.adjustment,
-                           "orthophoto": mission.ortho is not None,
+                           "orthophoto": mission.has_ortho,
                            "gcps": mission.gcps.mode if mission.gcps else None})  # fmt: skip
         return job_id
 
     @app.post("/missions", status_code=status.HTTP_201_CREATED)
-    def submit_mission(mission: Mission, request: Request) -> dict[str, str]:
+    def submit_mission(
+        mission: Mission,
+        request: Request,
+        idempotency_key: Annotated[str | None, Header(pattern=r"^[\w-]{16,64}$")] = None,
+    ) -> dict[str, str]:
+        """Queue a mission. With an ``Idempotency-Key`` header, a request sent again with
+        the same key (its answer was lost) gives the job it made, and makes no other."""
         readable(request, *mission.inputs())
         if (user := user_of(request)) is not None:
             mission = mission.model_copy(update={"owner": user.name})
+        job_id = None
+        if idempotency_key is not None:
+            # With the owner in it, no user's key finds another's job.
+            made = hashlib.sha256(f"{mission.owner}\n{idempotency_key}".encode()).hexdigest()
+            job_id = made[:32]
+            with contextlib.suppress(UnknownJobError):
+                return {"job_id": orchestrator.status(job_id).job_id}
         try:
-            return {"job_id": queue_mission(mission)}
+            return {"job_id": queue_mission(mission, job_id)}
         except MissionRefusedError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, exc.detail) from exc
 
@@ -1655,10 +1668,12 @@ def serve(
     def leads() -> None:
         app.state.watch.start()  # scans the watch folders that are due
         app.state.delivery.start()  # sends results to MCP targets, when client mode is on
+        app.state.fetcher.start()  # downloads what queued missions need
 
     def follows() -> None:
         app.state.watch.stop()
         app.state.delivery.stop()
+        app.state.fetcher.stop()
 
     app.state.leader = (lead or AlwaysLeads)(leads, follows)
     app.state.leader.start()

@@ -1,11 +1,12 @@
 """A mission's orthophoto from a saved map-service connection (SRS FR-CON-001, 008).
 
 A mission may name a saved connection (``ortho_connection``) instead of an orthophoto file.
-The coordinator fetches the images' area from it when the mission is submitted (Lior, 14
-Dec: the service's passwords stay on the coordinator, and workers need no route to the
-service), as a COG in the reference folder (``serve --reference-cache``), and queues the
-mission with that file as its orthophoto. Without ``--reference-cache``, an administrator
-chooses the folder in the app (:attr:`georeg.settings.Settings.reference_folder`).
+The coordinator fetches the images' area from it as the job's first stage
+(:mod:`georeg.coordinator.fetching`; Lior, 14 Dec: the service's passwords stay on the
+coordinator, and workers need no route to the service), as a COG in the reference folder
+(``serve --reference-cache``), and queues the mission with that file as its orthophoto.
+Without ``--reference-cache``, an administrator chooses the folder in the app
+(:attr:`georeg.settings.Settings.reference_folder`).
 
 The area is the images' outlines with a margin, at the finest image's ground pixel size:
 a WMTS or XYZ service gives the level closest to it that is not coarser (Lior, 14 Dec), a
@@ -35,7 +36,7 @@ from rasterio.errors import RasterioError
 from georeg.connectors.http import ConnectorError
 from georeg.connectors.inside import Networks
 from georeg.connectors.library import ConnectionStore, SavedConnection, unseal
-from georeg.connectors.reference import Area, Reference, ReferenceSource, fetch_reference
+from georeg.connectors.reference import Area, Progress, Reference, fetch_reference
 from georeg.connectors.vault import Vault, VaultError
 from georeg.coordinator.basemap_reference import SATELLITE_ID
 from georeg.coordinator.footprints import footprints
@@ -60,7 +61,6 @@ _ONCE_NAME: Final = re.compile(r"[0-9a-f]{32}")
 _log = logging.getLogger(__name__)
 
 Bounds = tuple[float, float, float, float]
-Fetch = Callable[[ReferenceSource, Area, Path], Reference]
 
 
 class OrthoRefusedError(ValueError):
@@ -130,12 +130,12 @@ class References:
         site: Networks | None = None,
         basemaps: bool = True,
         own_jobs_only: bool = False,
-        fetch: Fetch | None = None,
+        fetch: Callable[..., Reference] | None = None,
         wall: Callable[[], float] = time.time,
     ) -> None:
         self.store, self.vault, self.roots = store, vault, roots
         self.fixed, self._chosen, self._past = folder, chosen, past
-        self._fetch: Fetch = fetch or functools.partial(fetch_reference, site=site)
+        self._fetch = fetch or functools.partial(fetch_reference, site=site)
         self.wall, self.basemaps = wall, basemaps
         self._claimed: set[str] | None = set() if own_jobs_only else None
 
@@ -177,19 +177,29 @@ class References:
         except VaultError as exc:
             raise OrthoRefusedError(str(exc)) from None
 
-    def fetch(self, cid: str, images: Sequence[MissionImage], bounds: Bounds) -> Fetched:
-        """The orthophoto over ``bounds`` (around ``images``) from connection ``cid``."""
+    def plan(
+        self, cid: str, images: Sequence[MissionImage], bounds: Callable[[], Bounds]
+    ) -> tuple[str, SavedConnection, Area]:
+        """The stored folder, the connection and the area a fetch over ``bounds()`` (around
+        ``images``) from connection ``cid`` takes; :class:`OrthoRefusedError` when it is not
+        to be made. Nothing is downloaded."""
         if (stored := self.folder) is None:
             raise OrthoRefusedError("map services cannot give a mission's orthophoto yet: an "
                                     "administrator chooses the folder it is fetched to, "
                                     "under Map services (or serve --reference-cache)")  # fmt: skip
         saved = self.connection(cid)
-        area = Area(*bounds, finest_gsd(images, self.roots))
+        return stored, saved, Area(*bounds(), finest_gsd(images, self.roots))
+
+    def fetch(self, cid: str, images: Sequence[MissionImage], bounds: Bounds,
+              progress: Progress = lambda _: None) -> Fetched:  # fmt: skip
+        """The orthophoto over ``bounds`` (around ``images``) from connection ``cid``;
+        ``progress`` as :func:`~georeg.connectors.reference.fetch_reference`'s."""
+        stored, saved, area = self.plan(cid, images, lambda: bounds)
         base = self.roots.resolve(stored)
         once = not saved.cache_allowed
         folder = base / ONCE / uuid.uuid4().hex if once else base / "services" / cid
         try:
-            ref = self._fetch(saved.source, area, folder)
+            ref = self._fetch(saved.source, area, folder, progress=progress)
         except (ConnectorError, ValueError) as exc:
             raise OrthoRefusedError(f"{saved.name}: {exc}") from None
         except (OSError, RasterioError, CPLE_BaseError) as exc:  # the folder: full, say

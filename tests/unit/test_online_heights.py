@@ -259,6 +259,13 @@ class App:
                              **({"reference_cache": "in:refs"} | over))  # fmt: skip
         self.client = TestClient(app, base_url="http://127.0.0.1:8000")
 
+    def fetch(self) -> None:
+        """Run the queue's downloads, as the coordinator's thread does."""
+        worker = self.client.app.state.fetcher.worker()  # type: ignore[attr-defined]
+        while worker.run_once():
+            pass
+        worker.close()
+
     def submit(self, **over: Any) -> Any:
         return self.client.post("/missions", json={
             "owner": "dana", "images": [{"path": "in:raw.tif"}], "ortho": "in:ortho.tif",
@@ -278,6 +285,7 @@ def test_missions_take_online_heights_once_turned_on(
     assert on.json() == {"source": "glo30", "offered": True, "problem": None}
     r = a.submit()
     assert r.status_code == 201, r.text
+    a.fetch()
     queued = json.loads(a.orchestrator.payload(r.json()["job_id"]))
     assert queued["geoid"] == "in:refs/heights/us_nga_egm08_25.tif"
     assert all(t.startswith("in:refs/heights/Copernicus_DSM") for t in queued["dem"])
@@ -342,15 +350,16 @@ def test_settings_stay_readable_to_the_version_before() -> None:
     assert Settings.model_validate_json(on.model_dump_json()) == on
 
 
-def test_a_failed_fetch_refuses_the_mission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_failed_fetch_fails_the_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     a = App(tmp_path, monkeypatch)
     a.client.put("/height-source", json={"source": "glo30"})
     a.sites.offline = True
     r = a.submit()
-    assert r.status_code == 422
-    assert "cannot be reached from this server" in r.text
+    assert r.status_code == 201, r.text  # queued: the download is its job's
+    a.fetch()
+    [image] = a.orchestrator.status(r.json()["job_id"]).images
+    assert image.state == "failed"
+    assert "cannot be reached from this server" in image.message
 
 
 def test_restricted_mode_offers_no_online_heights(

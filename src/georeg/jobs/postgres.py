@@ -51,6 +51,7 @@ from georeg.jobs.model import (
     QueueStats,
     Resource,
     TaskState,
+    check_payload,
     check_worker_resource,
     machine_of,
 )
@@ -220,6 +221,8 @@ _CPU_TAKES = (
     "(SELECT 1 FROM {s}.workers WHERE resource = 'gpu' AND last_seen >= :since)))"
 )
 _CLAIM_CPU = _CLAIM.format(seen="", takes=_CPU_TAKES)
+#: The coordinator's own tasks settle no machine (its ``:m`` is null): a worker's first does.
+_CLAIM_COORDINATOR = _CLAIM.format(seen="", takes="tk.resource = 'coordinator'")
 
 #: With nothing ready for it, a worker takes a second copy of a task of a spare stage that
 #: has run SPARE_AFTER times the median of its stage's finished tasks (at least
@@ -391,9 +394,12 @@ class PostgresOrchestrator:
 
     # ------------------------------------------------------------------ submit and admit
 
-    def submit(self, spec: JobSpec) -> str:
+    def submit(self, spec: JobSpec, job_id: str | None = None) -> str:
         with self._txn() as t:
-            job_id = uuid.uuid4().hex
+            if job_id is None:
+                job_id = uuid.uuid4().hex
+            elif t.run("SELECT 1 FROM {s}.jobs WHERE id = :id", id=job_id):
+                return job_id
             seq = t.one("SELECT nextval('{s}.job_seq')")
             t.run(
                 "INSERT INTO {s}.jobs (id, owner, seq, submitted_at, state, payload) "
@@ -464,7 +470,7 @@ class PostgresOrchestrator:
     # ------------------------------------------------------------------------- workers
 
     def claim(self, worker: str, resource: Resource) -> Lease | None:
-        resource = check_worker_resource(resource)
+        resource = check_worker_resource(resource, coordinator=True)
         with self._txn() as t:
             self._expire(t)
             # Jobs start running when admitted (_admit); one waiting only on answers gives
@@ -474,14 +480,19 @@ class PostgresOrchestrator:
             more = {"since": t.now - self.lease_s} if resource is Resource.CPU else {}
             if resource is Resource.CPU:
                 sql = _CLAIM_CPU
+            elif resource is Resource.COORDINATOR:
+                sql = _CLAIM_COORDINATOR
             elif self._due(worker, t.now):
                 sql = _CLAIM_GPU_SEEN
             else:
                 sql = _CLAIM_GPU
-            until, machine = t.now + self.lease_s, machine_of(worker)
+            until = t.now + self.lease_s
+            machine = None if resource is Resource.COORDINATOR else machine_of(worker)
             rows = t.run(sql, w=worker, m=machine, until=until, now=t.now, **more)
             if rows:
                 return self._to_lease(rows[0])
+            if machine is None:
+                return None
             spare = _SPARE_CPU if resource is Resource.CPU else _SPARE_GPU
             found = t.run(spare, m=machine, now=t.now, min_s=self.spare_min_s,
                           after=SPARE_AFTER, min_done=SPARE_MIN_DONE, **more)  # fmt: skip
@@ -1045,6 +1056,11 @@ class PostgresOrchestrator:
             if not rows:
                 raise UnknownJobError(f"no job {job_id}")
             return str(rows[0][0])
+
+    def set_payload(self, lease: Lease, payload: str) -> None:
+        check_payload(payload)
+        with self._holding(lease) as (t, job_id, _, _, _):
+            t.run("UPDATE {s}.jobs SET payload = :p WHERE id = :id", p=payload, id=job_id)
 
     def status(self, job_id: str) -> JobStatus:
         with self._txn(write=False) as t:

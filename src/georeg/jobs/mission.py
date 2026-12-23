@@ -21,6 +21,11 @@ image runs two or three stages,
    image, also a copy of the image carrying the corrected one; and when the mission asks
    for it, an orthorectified copy of the image (:mod:`georeg.geometry.ortho_export`).
 
+A mission whose orthophoto or heights are still to be downloaded (a saved map service, the
+online heights) is queued at once, and first runs a ``fetch`` stage, on the coordinator
+(:mod:`georeg.coordinator.fetching`): it downloads them once for the whole job and puts
+their paths in the job's mission, which the stages after it read.
+
 With the coordinator's ``--match-batches`` above 1, an image registered against an
 orthophoto, with no AOI and no GCPs-alone fit, first runs a ``match`` stage: its tiles,
 split into that many batches, each a task any worker may run, matched and kept in the
@@ -65,6 +70,7 @@ _WINDOWS_RESERVED: Final = re.compile(r"(?i)con|prn|aux|nul|com[0-9¹²³]|lpt[0
 #: The DEM tiles one mission may name.
 MAX_DEM_TILES: Final = 10_000
 
+FETCH: Final = "fetch"
 MATCH: Final = "match"
 REGISTER: Final = "register"
 #: The most tile batches one image's matching is split into.
@@ -256,11 +262,12 @@ class Mission(MissionModel):
     #: best and marked as not checked against an orthophoto (Lior, 12 Dec).
     ortho: StoredPath | None
     #: A saved map-service connection to fetch the orthophoto from, instead of naming a
-    #: file: the coordinator fetches the images' area when the mission is submitted and
-    #: sets ``ortho`` to it (Lior, 14 Dec).
+    #: file: the coordinator fetches the images' area as the job's first stage and sets
+    #: ``ortho`` to it (Lior, 14 Dec).
     ortho_connection: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")] | None = None
     #: The DEM tiles. Left out (empty), the coordinator takes them, and their geoid, from
-    #: the height share over the images (serve --height); a job is never queued without.
+    #: the height share over the images (serve --height), or downloads them as the job's
+    #: first stage; no worker runs a mission without.
     dem: Annotated[tuple[StoredPath, ...], Field(max_length=MAX_DEM_TILES)] = ()
     #: The geoid grid, when the DEM's heights are above the geoid.
     geoid: StoredPath | None = None
@@ -411,11 +418,25 @@ class Mission(MissionModel):
                     StageSpec(EXPORT, Resource.CPU, whole_job=True))  # fmt: skip
         return StageSpec(REGISTER, where), StageSpec(EXPORT, Resource.CPU)
 
-    def job_spec(self) -> JobSpec:
-        """The queue's job for this mission, carrying the mission as its payload."""
-        if not self.dem:  # the coordinator fills them from the height share first
+    @property
+    def lacks_ortho(self) -> bool:
+        """Whether its orthophoto is still to be fetched from its saved connection."""
+        return self.ortho is None and self.ortho_connection is not None
+
+    def payload(self) -> str:
+        """The mission as its job carries it. Every field, defaults included: a worker of a
+        later version reads the same mission. But match_batches only when it splits the
+        images: a worker of the version before reads the rest, and at 1 it changes nothing."""
+        return self.model_dump_json(exclude={"match_batches"} if self.match_batches == 1 else None)
+
+    def job_spec(self, *, fetch: bool = False) -> JobSpec:
+        """The queue's job for this mission, carrying the mission as its payload. ``fetch``:
+        the coordinator downloads the heights and the orthophoto it lacks, as a first
+        stage; without, a mission that lacks them is refused."""
+        fetch = fetch and (not self.dem or self.lacks_ortho)
+        if not self.dem and not fetch:  # the coordinator fills them from the height share
             raise ValueError("the mission names no DEM tiles")
-        if self.ortho is None and self.ortho_connection is not None:  # nor fetched it
+        if self.lacks_ortho and not fetch:
             raise ValueError("the mission's orthophoto is not fetched yet")
         where = _WHERE.get(self.route, Resource.GPU_PREFERRED)
         stages = self._stages(where)
@@ -423,9 +444,7 @@ class Mission(MissionModel):
             # A batch's tie points are the same whichever copy writes them: a straggler
             # may run twice.
             stages = (StageSpec(MATCH, where, tasks=n, spare=True), *stages)
+        if fetch:
+            stages = (StageSpec(FETCH, Resource.COORDINATOR), *stages)
         images = tuple(ImageSpec(u.name, stages) for u in self.units())
-        # Every field, defaults included: a worker of a later version reads the same mission.
-        # But match_batches only when the images are split: a worker of the version before
-        # reads the rest, and unsplit the field changes nothing.
-        unset = {"match_batches"} if n == 1 else None
-        return JobSpec(self.owner, images, self.model_dump_json(exclude=unset))
+        return JobSpec(self.owner, images, self.model_copy(update={"match_batches": n}).payload())

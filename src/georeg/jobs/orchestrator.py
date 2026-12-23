@@ -79,12 +79,14 @@ class Orchestrator(Protocol):
     """Submit, admit, assign tasks and report progress. Times are seconds on the
     orchestrator's clock."""
 
-    def submit(self, spec: JobSpec) -> str:
-        """Queue a job; returns its id."""
+    def submit(self, spec: JobSpec, job_id: str | None = None) -> str:
+        """Queue a job; returns its id. ``job_id`` gives it (None: a new one); when there is
+        a job of that id already, nothing is queued, so a request sent twice is one job."""
         ...
 
     def claim(self, worker: str, resource: Resource) -> Lease | None:
-        """The next task for ``worker``, which runs ``resource`` tasks (GPU or CPU), leased
+        """The next task for ``worker``, which runs ``resource`` tasks (GPU or CPU, or the
+        coordinator's own, which leave an image's machine to be chosen), leased
         to it; None when no admitted job has one ready. A GPU worker also takes
         GPU-preferred tasks; a CPU worker takes them only while no GPU worker is on line:
         none has claimed or renewed within ``lease_s``. Every claim and renewal counts as
@@ -167,6 +169,11 @@ class Orchestrator(Protocol):
 
     def payload(self, job_id: str) -> str:
         """The payload the job was submitted with (see :class:`JobSpec`)."""
+        ...
+
+    def set_payload(self, lease: Lease, payload: str) -> None:
+        """Replace the payload of ``lease``'s job, for the stages after it (what a mission
+        named is now downloaded). Raises :class:`LeaseLostError` as :meth:`renew` does."""
         ...
 
     def status(self, job_id: str) -> JobStatus: ...

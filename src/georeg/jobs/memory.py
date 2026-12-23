@@ -16,7 +16,7 @@ import time
 import uuid
 from collections import Counter, deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from georeg.jobs.model import (
     IMAGE_ENDED,
@@ -167,10 +167,12 @@ class MemoryOrchestrator:
 
     # ------------------------------------------------------------------ submit and admit
 
-    def submit(self, spec: JobSpec) -> str:
+    def submit(self, spec: JobSpec, job_id: str | None = None) -> str:
         with self._lock:
+            if job_id in self._jobs:
+                return self._jobs[job_id].id
             job = _Job(
-                uuid.uuid4().hex,
+                job_id or uuid.uuid4().hex,
                 spec,
                 next(self._order),
                 self._wall(),
@@ -207,7 +209,7 @@ class MemoryOrchestrator:
     # ------------------------------------------------------------------------- workers
 
     def claim(self, worker: str, resource: Resource) -> Lease | None:
-        resource = check_worker_resource(resource)
+        resource = check_worker_resource(resource, coordinator=True)
         with self._lock:
             self._expire()
             now = self._clock()
@@ -215,7 +217,8 @@ class MemoryOrchestrator:
                 self._gpus.add(worker)
                 self._gpu_seen = now
             wanted = takes(resource, self._gpu_seen >= now - self.lease_s)
-            node = machine_of(worker)
+            # The coordinator's tasks settle no machine: a worker's first one does.
+            node = None if resource is Resource.COORDINATOR else machine_of(worker)
             for job in self._active:
                 if job.state is not JobState.RUNNING:
                     continue
@@ -242,7 +245,7 @@ class MemoryOrchestrator:
                     if best.node is None:
                         best.node = node
                     return self._lease(job, best, task)
-            return self._spare(worker, node, wanted, now)
+            return None if node is None else self._spare(worker, node, wanted, now)
 
     def _spare(
         self, worker: str, node: str, wanted: frozenset[Resource], now: float
@@ -639,6 +642,11 @@ class MemoryOrchestrator:
     def payload(self, job_id: str) -> str:
         with self._lock:
             return self._job(job_id).spec.payload
+
+    def set_payload(self, lease: Lease, payload: str) -> None:
+        with self._lock:
+            job, _, _ = self._held(lease)
+            job.spec = replace(job.spec, payload=payload)
 
     def status(self, job_id: str) -> JobStatus:
         with self._lock:

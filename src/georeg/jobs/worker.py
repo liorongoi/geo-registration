@@ -129,7 +129,7 @@ class Worker:
             raise ValueError(f"poll_s must be positive, got {poll_s}")
         self.orchestrator = orchestrator
         self.name = name
-        self.resource = check_worker_resource(resource)
+        self.resource = check_worker_resource(resource, coordinator=True)
         self.handlers = dict(handlers)
         self.poll_s = poll_s
         self.audit: AuditLog = audit or NullAuditLog()

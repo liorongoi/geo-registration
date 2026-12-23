@@ -128,20 +128,28 @@ class OnlineHeights:
         self._roots, self._folder, self._connect, self._geoid = roots, folder, connect, geoid
         self._lock = threading.Lock()  # one mission downloads; the next finds its files
 
-    def mission_dem(self, areas: Sequence[Bounds]) -> Heights:
-        """The tiles over ``areas`` (one per image) and their geoid, fetched when they are
-        not here yet; HeightsError when they cannot be had."""
+    def plan(self, areas: Sequence[Bounds]) -> tuple[str, list[Cell]]:
+        """The stored folder the tiles go to and the squares under ``areas``; HeightsError
+        when they are not to be asked for. Nothing is downloaded."""
         if (stored := self._folder()) is None:
             raise HeightsError("online heights have nowhere to go yet: an administrator chooses "
                                "the folder for fetched files, under Map services")  # fmt: skip
-        wanted = cells(areas)
+        return stored, cells(areas)
+
+    def mission_dem(self, areas: Sequence[Bounds], *, patient: bool = False) -> Heights:
+        """The tiles over ``areas`` (one per image) and their geoid, fetched when they are
+        not here yet; HeightsError when they cannot be had. ``patient``: wait for as long as
+        another download takes, rather than :data:`WAIT_S`."""
+        stored, wanted = self.plan(areas)
         try:
             base = self._roots.resolve(stored) / SUBFOLDER
             have = self._here(base, wanted)
             geoid = base / self._geoid.filename
             downloaded = 0
             if len(have) < len(wanted) or not geoid.exists():
-                if not self._lock.acquire(timeout=WAIT_S):  # not all the server's threads
+                if not self._lock.acquire(
+                    timeout=-1 if patient else WAIT_S
+                ):  # not all the server's threads
                     raise HeightsError("heights are being downloaded for another mission: "
                                        "try again in a minute")  # fmt: skip
                 try:

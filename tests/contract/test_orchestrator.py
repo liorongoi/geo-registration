@@ -1122,3 +1122,39 @@ def test_a_worker_asks_and_reads_the_answer(make: Factory) -> None:
     w.close()
     assert seen == [None, "3,2,1"]
     assert q.status(jid).state is JobState.DONE
+
+
+def test_a_given_id_is_one_job(make: Factory) -> None:
+    q = make()
+    first = q.submit(job(scene("a")), "a" * 32)
+    assert first == "a" * 32
+    assert q.submit(job(scene("a")), "a" * 32) == first
+    assert len(q.jobs()) == 1
+    assert q.submit(job(scene("a"))) != first
+
+
+def test_the_coordinators_tasks_go_to_it_alone(make: Factory) -> None:
+    q = make()
+    stages = (StageSpec("fetch", Resource.COORDINATOR), StageSpec("register", Resource.CPU))
+    job_id = q.submit(JobSpec("dana", (ImageSpec("a", stages), ImageSpec("b", stages)), "before"))
+    if isinstance(q, _RemoteWorkers):  # another machine never gets them
+        with pytest.raises(Exception, match="coordinator runs its own"):
+            q.claim("m1/cpu", Resource.COORDINATOR)
+        return
+    assert q.claim("m1/cpu", Resource.CPU) is None
+    assert q.claim("m1/gpu", Resource.GPU) is None
+    lease = q.claim("server/coordinator", Resource.COORDINATOR)
+    assert lease is not None
+    assert lease.kind == "fetch"
+    q.set_payload(lease, "after")
+    q.complete(lease)
+    assert q.payload(job_id) == "after"
+    with pytest.raises(LeaseLostError):
+        q.set_payload(lease, "late")
+    second = q.claim("server/coordinator", Resource.COORDINATOR)
+    assert second is not None
+    q.complete(second)
+    assert q.claim("server/coordinator", Resource.COORDINATOR) is None
+    # The images are not the coordinator's machine's: two machines take one each, in order.
+    got = [q.claim(w, Resource.CPU) for w in ("m1/cpu", "server/cpu")]
+    assert [lease.image for lease in got if lease] == ["a", "b"]
