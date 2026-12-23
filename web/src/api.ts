@@ -25,6 +25,7 @@ export interface JobStatus {
   owner: string | null; // null: another user's job, shown without its owner
   anonymous?: boolean;
   state: JobState;
+  paused?: boolean; // by a user: a queued job so paused stays queued until it is resumed
   submitted_at: number; // seconds since the epoch
   position: number | null;
   progress: number;

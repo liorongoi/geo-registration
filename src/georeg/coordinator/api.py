@@ -261,7 +261,7 @@ def _status(s: JobStatus) -> dict[str, Any]:
             "images": [{"name": i.name, "state": i.state, "stage": i.stage,
                         "tasks_done": i.tasks_done, "tasks_total": i.tasks_total,
                         "progress": i.progress, "message": i.message} for i in s.images],
-            "events": list(s.events)}  # fmt: skip
+            "events": list(s.events), "paused": s.paused}  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)

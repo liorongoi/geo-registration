@@ -10,7 +10,9 @@ The rules every implementation keeps:
 * **Order** (FR-JOB-005): jobs run strictly in submission order, with no priorities. At most
   ``max_admitted`` jobs are admitted at once; a worker is given a task of the earliest
   admitted job that has one ready for its resource, so later jobs only use what the head
-  job cannot.
+  job cannot. The coordinator's own tasks (a mission's downloads) need no admission: a job
+  runs them while it is queued, and is admitted once none is left, so jobs that only
+  download hold none of the ``max_admitted`` places.
 * **Leases** (FR-JOB-007, NFR on node failure): a task handed to a worker is leased for
   ``lease_s`` seconds, and the worker reports with that lease: a report from an earlier
   try of the task is refused. The worker renews the lease while it works (reporting its progress)

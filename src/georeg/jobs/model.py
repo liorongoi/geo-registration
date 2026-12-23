@@ -330,6 +330,8 @@ class JobStatus:
     images: tuple[ImageStatus, ...]
     #: The decisions and warnings logged for the job, oldest first (FR-PRG-004).
     events: tuple[str, ...]
+    #: Whether a user paused it: a queued job so paused stays queued, and downloads nothing.
+    paused: bool = False
 
     @property
     def progress(self) -> float:
@@ -344,9 +346,10 @@ class QueueStats:
 
     ``jobs``: how many jobs not yet ended are in each :class:`JobState` (its value).
     ``tasks``: how many tasks of the admitted (running) jobs are ready or leased, by
-    (:class:`TaskState` value, :class:`Resource` value): the work workers can take now.
+    (:class:`TaskState` value, :class:`Resource` value): the work workers can take now;
+    with the coordinator's own, which queued jobs run too.
     ``wait_s``: how long the longest-waiting queued job has waited, by the queue's own
-    clock (0 when none waits).
+    clock (0 when none waits); one that is paused, or still downloads, waits for no place.
     """
 
     jobs: dict[str, int]

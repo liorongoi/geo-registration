@@ -9,6 +9,9 @@ downloads them here, in the coordinator, which holds the services' passwords and
 to them (workers need neither). As any task it shows its progress, can be stopped, and is
 taken up again after a restart.
 
+A job downloads while it is queued, and takes a place among the running ones only once its
+files are here, so missions that wait for downloads do not hold up one that is ready.
+
 Every image of the job has the stage, as every image waits for it. The first to run it
 downloads for them all and puts the paths in the job's mission; the others then find them
 there. One mission downloads at a time, on the coordinator that leads.
