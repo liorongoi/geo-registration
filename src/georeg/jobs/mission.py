@@ -423,6 +423,11 @@ class Mission(MissionModel):
         """Whether its orthophoto is still to be fetched from its saved connection."""
         return self.ortho is None and self.ortho_connection is not None
 
+    @property
+    def to_fetch(self) -> bool:
+        """Whether its heights or its orthophoto are still to be downloaded."""
+        return not self.dem or self.lacks_ortho
+
     def payload(self) -> str:
         """The mission as its job carries it. Every field, defaults included: a worker of a
         later version reads the same mission. But match_batches only when it splits the
@@ -433,18 +438,16 @@ class Mission(MissionModel):
         """The queue's job for this mission, carrying the mission as its payload. ``fetch``:
         the coordinator downloads the heights and the orthophoto it lacks, as a first
         stage; without, a mission that lacks them is refused."""
-        fetch = fetch and (not self.dem or self.lacks_ortho)
-        if not self.dem and not fetch:  # the coordinator fills them from the height share
-            raise ValueError("the mission names no DEM tiles")
-        if self.lacks_ortho and not fetch:
-            raise ValueError("the mission's orthophoto is not fetched yet")
+        if self.to_fetch and not fetch:
+            raise ValueError("the mission's orthophoto is not fetched yet" if self.dem
+                             else "the mission names no DEM tiles")  # fmt: skip
         where = _WHERE.get(self.route, Resource.GPU_PREFERRED)
         stages = self._stages(where)
-        if (n := self.match_batches_of(more=int(fetch))) > 1:
+        if (n := self.match_batches_of(more=int(self.to_fetch))) > 1:
             # A batch's tie points are the same whichever copy writes them: a straggler
             # may run twice.
             stages = (StageSpec(MATCH, where, tasks=n, spare=True), *stages)
-        if fetch:
+        if self.to_fetch:
             stages = (StageSpec(FETCH, Resource.COORDINATOR), *stages)
         images = tuple(ImageSpec(u.name, stages) for u in self.units())
         return JobSpec(self.owner, images, self.model_copy(update={"match_batches": n}).payload())

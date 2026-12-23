@@ -4,7 +4,7 @@ Every signed-in user sees the choice; administrators make it, under Map services
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any, Final
 
 from fastapi import FastAPI, HTTPException, Request, status
@@ -13,7 +13,8 @@ from rasterio._err import CPLE_BaseError
 from rasterio.errors import RasterioError
 
 from georeg.audit import AuditLog
-from georeg.connectors.online_heights import HeightsError, OnlineHeights
+from georeg.connectors.http import Progress
+from georeg.connectors.online_heights import Heights, HeightsError, OnlineHeights
 from georeg.gcp_proposals import footprint_box
 from georeg.geometry.height import Bounds
 from georeg.jobs.storage import StorageRoots
@@ -43,6 +44,25 @@ def image_area(image: str, rpc: str | None, roots: StorageRoots) -> Bounds:
         raise HeightsError(f"{image}: cannot be read, so its heights cannot be fetched") from None
     x, y = _MARGIN * (e - w), _MARGIN * (n - s)
     return w - x, s - y, e + x, n + y
+
+
+def fetch_heights(
+    online: OnlineHeights,
+    roots: StorageRoots,
+    log: AuditLog,
+    owner: str,
+    images: Iterable[tuple[str, str | None]],
+    *,
+    job_id: str | None = None,
+    tell: Progress | None = None,
+) -> Heights:
+    """The online heights over ``images`` (each its stored path and its RPC's, if apart),
+    downloaded for ``owner`` (for ``job_id``) and logged; HeightsError when they cannot be
+    had. ``tell`` as :meth:`OnlineHeights.mission_dem`'s."""
+    got = online.mission_dem([image_area(i, rpc, roots) for i, rpc in images], tell)
+    log.record(owner, "heights.fetch", subject=None if job_id is None else {"job_id": job_id},
+               detail={"tiles": len(got.tiles), "downloaded": got.downloaded})  # fmt: skip
+    return got
 
 
 class HeightSourceIn(BaseModel):

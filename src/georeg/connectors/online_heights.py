@@ -30,6 +30,7 @@ import rasterio
 from rasterio.errors import RasterioError
 from rasterio.transform import from_origin
 
+from georeg.connectors.http import Progress, passing_status
 from georeg.data.fetch import USER_AGENT, FetchError, fetch_item
 from georeg.data.manifest import Item, Role
 from georeg.geometry.height import Bounds, check_geographic
@@ -64,15 +65,13 @@ _SEA_POSTS_PER_DEG: Final = 120
 _NOT_FOUND: Final = 404
 
 Cell = tuple[int, int]  # the south and west edges, whole degrees
-Tell = Callable[[float], None]
 
 
 class HeightsError(ValueError):
-    """The heights cannot be fetched: why, in words a user can act on."""
+    """The heights cannot be fetched: why, in words a user can act on. ``passing``: their
+    site was not reached, or failed for now, and may answer later."""
 
-
-class HeightsUnreachableError(HeightsError):
-    """Their site was not reached, or failed for now: it may answer later."""
+    passing = False
 
 
 def cell_name(cell: Cell) -> str:
@@ -141,7 +140,7 @@ class OnlineHeights:
                                "the folder for fetched files, under Map services")  # fmt: skip
         return stored, cells(areas)
 
-    def mission_dem(self, areas: Sequence[Bounds], tell: Tell | None = None) -> Heights:
+    def mission_dem(self, areas: Sequence[Bounds], tell: Progress | None = None) -> Heights:
         """The tiles over ``areas`` (one per image) and their geoid, fetched when they are
         not here yet; HeightsError when they cannot be had. ``tell``: told the share of
         the files here (0 to 1) as they come, and what it raises ends the fetch; with it,
@@ -189,7 +188,7 @@ class OnlineHeights:
             return _plain(exc)
         return None
 
-    def _turn(self, tell: Tell | None) -> bool:
+    def _turn(self, tell: Progress | None) -> bool:
         """Wait for the running download, if any, to end; whether it did."""
         if tell is None:
             return self._lock.acquire(timeout=WAIT_S)
@@ -208,7 +207,7 @@ class OnlineHeights:
                     break
         return found
 
-    def _fetch(self, base: Path, geoid: Path, wanted: Sequence[Cell], tell: Tell) -> int:
+    def _fetch(self, base: Path, geoid: Path, wanted: Sequence[Cell], tell: Progress) -> int:
         """Download what ``base`` still lacks; the number of files downloaded."""
         base.mkdir(parents=True, exist_ok=True)
         have = self._here(base, wanted)  # again: the mission waited for may have fetched some
@@ -235,8 +234,9 @@ class OnlineHeights:
                     count += 1
                 return count
         except (httpx.HTTPError, FetchError) as exc:
-            failed = HeightsUnreachableError if _passing(exc) else HeightsError
-            raise failed(f"{_plain(exc)}: try again, or choose DEM tiles") from None
+            failed = HeightsError(f"{_plain(exc)}: try again, or choose DEM tiles")
+            failed.passing = _passing(exc)
+            raise failed from None
         finally:
             shutil.rmtree(part, ignore_errors=True)
 
@@ -319,7 +319,7 @@ def _check_tile(path: Path, cell: Cell, border: float = 0.0) -> None:
 def _passing(exc: Exception) -> bool:
     """Whether trying later may do: the site was not reached, or failed for now."""
     if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code >= 500 or exc.response.status_code == 429
+        return passing_status(exc.response.status_code)
     return isinstance(exc, httpx.RequestError)
 
 

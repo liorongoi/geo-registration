@@ -16,24 +16,21 @@ there. One mission downloads at a time, on the coordinator that leads.
 
 from __future__ import annotations
 
-import logging
-import math
 import os
 import socket
 import threading
-import time
 from collections.abc import Callable
 from typing import Final
 
 from pydantic import ValidationError
 
 from georeg.audit import AuditLog
-from georeg.connectors.online_heights import HeightsError, HeightsUnreachableError, OnlineHeights
-from georeg.coordinator.height_source import image_area
+from georeg.connectors.http import Progress
+from georeg.connectors.online_heights import HeightsError, OnlineHeights
+from georeg.coordinator.height_source import fetch_heights
 from georeg.coordinator.references import (
     Fetched,
     OrthoRefusedError,
-    OrthoUnreachableError,
     References,
     images_bounds,
 )
@@ -43,8 +40,6 @@ from georeg.jobs.model import Resource
 from georeg.jobs.orchestrator import LeaseLostError, Orchestrator
 from georeg.jobs.storage import StorageError, StorageRoots
 from georeg.jobs.worker import PermanentTaskError, TaskCancelledError, TaskContext, Worker
-
-log = logging.getLogger(__name__)
 
 #: How often a download tells the queue how far it is (and hears that it was stopped).
 TELL_S: Final = 2.0
@@ -78,7 +73,7 @@ class MissionFetcher:
     def worker(self) -> Worker:
         name = f"{socket.gethostname()}/coordinator-{os.getpid()}"
         return Worker(self.orchestrator, name, Resource.COORDINATOR, {FETCH: self.fetch},
-                      audit=self.log)  # fmt: skip
+                      audit=self.log, beat_s=TELL_S)  # fmt: skip
 
     def start(self) -> None:
         if self._thread is None:
@@ -111,12 +106,11 @@ class MissionFetcher:
             mission = Mission.model_validate_json(self.orchestrator.payload(job_id))
         except ValidationError:
             raise PermanentTaskError("the job carries no mission") from None
-        if not mission.dem or mission.lacks_ortho:
+        if mission.to_fetch:
             try:
                 self._download(mission, ctx)
             except (HeightsError, OrthoRefusedError, StorageError) as exc:
-                passing = isinstance(exc, HeightsUnreachableError | OrthoUnreachableError)
-                if passing and ctx.lease.attempt < MAX_ATTEMPTS:
+                if getattr(exc, "passing", False) and ctx.lease.attempt < MAX_ATTEMPTS:
                     self._closing.wait(RETRY_S)
                     raise
                 self._refused = job_id, str(exc), {u.name for u in mission.units()} - {image}
@@ -135,29 +129,18 @@ class MissionFetcher:
         except LeaseLostError:
             if got is not None:  # no one else knows of the file
                 self.refs.drop(got)
-            raise _lost(ctx) from None
+            ctx.cancelled.set()
+            raise TaskCancelledError(ctx.lease.task_id) from None
 
-    def _teller(self, ctx: TaskContext, what: str) -> Callable[[float], None]:
-        """Tells the queue ``what`` is under way now, and how far it is at most every
-        :data:`TELL_S`; ends the task once it was stopped, or this fetcher was."""
-        told = -math.inf
+    def _teller(self, ctx: TaskContext, what: str) -> Progress:
+        """Reports ``what`` is under way and how far it is, for the worker's heartbeat to
+        send; ends the task once it was stopped, or this fetcher was."""
 
         def tell(share: float) -> None:
-            nonlocal told
             ctx.check()
             if self._closing.is_set():
                 raise TaskCancelledError(ctx.lease.task_id)
-            if time.monotonic() - told < TELL_S:
-                return
-            told = time.monotonic()
-            message = f"{what} ({share:.0%})" if share else what
-            ctx.report(share, message)
-            try:
-                self.orchestrator.renew(ctx.lease, share, message)
-            except LeaseLostError:
-                raise _lost(ctx) from None
-            except Exception:  # the queue is out of reach: the download goes on meanwhile
-                log.warning("could not report a download's progress", exc_info=True)
+            ctx.report(share, f"{what} ({share:.0%})" if share else what)
 
         return tell
 
@@ -166,10 +149,9 @@ class MissionFetcher:
             raise HeightsError("the online heights were turned off: choose DEM tiles")
         tell = self._teller(ctx, "fetching the heights")
         tell(0.0)
-        areas = [image_area(i.path, i.rpc, self.roots) for i in mission.images]
-        got = self.online.mission_dem(areas, tell)
-        self.log.record(mission.owner, "heights.fetch", subject={"job_id": ctx.lease.job_id},
-                        detail={"tiles": len(got.tiles), "downloaded": got.downloaded})  # fmt: skip
+        got = fetch_heights(self.online, self.roots, self.log, mission.owner,
+                            [(i.path, i.rpc) for i in mission.images],
+                            job_id=ctx.lease.job_id, tell=tell)  # fmt: skip
         return mission.model_copy(update={"dem": got.tiles, "geoid": got.geoid})
 
     def _with_ortho(self, mission: Mission, ctx: TaskContext) -> tuple[Mission, Fetched]:
@@ -187,9 +169,3 @@ class MissionFetcher:
                                 "pieces": r.pieces, "missing": r.missing,
                                 "kept": not got.once})  # fmt: skip
         return mission.model_copy(update={"ortho": got.stored}), got
-
-
-def _lost(ctx: TaskContext) -> TaskCancelledError:
-    """The task is no longer this worker's: it was stopped, deleted, or timed out."""
-    ctx.cancelled.set()
-    return TaskCancelledError(ctx.lease.task_id)

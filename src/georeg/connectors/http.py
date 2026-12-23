@@ -34,6 +34,7 @@ import xml.etree.ElementTree as ET
 import xml.parsers.expat  # nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
 from collections.abc import Callable, Generator, Mapping
 from email.utils import parsedate_to_datetime
+from http import HTTPStatus
 from pathlib import Path
 from typing import Annotated, BinaryIO, Final, Literal
 from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit, urlunsplit
@@ -66,6 +67,15 @@ class ConnectorError(RuntimeError):
 
 class UnreachableError(ConnectorError):
     """The service was not reached, or failed for now: it may answer later."""
+
+
+#: Told how much of a download is done, 0 to 1; what it raises ends the download.
+Progress = Callable[[float], None]
+
+
+def passing_status(code: int) -> bool:
+    """Whether an answer of HTTP status ``code`` may be another one later."""
+    return code == HTTPStatus.TOO_MANY_REQUESTS or code >= HTTPStatus.INTERNAL_SERVER_ERROR
 
 
 class _Model(BaseModel):
@@ -345,8 +355,7 @@ class ServiceClient:
                 continue
             if r.status_code in {200, 404}:
                 return r
-            passing = r.status_code == 429 or r.status_code >= 500
-            failed = UnreachableError if passing else ConnectorError
+            failed = UnreachableError if passing_status(r.status_code) else ConnectorError
             raise failed(f"{where}: {_status_words(r.status_code)}")
         raise AssertionError("unreachable")  # pragma: no cover
 

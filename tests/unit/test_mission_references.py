@@ -293,14 +293,16 @@ def test_a_download_ends_when_its_job_is_stopped(
 ) -> None:
     a = App(tmp_path, monkeypatch)
     a.links.acknowledge(a.cid, "admin")
-    monkeypatch.setattr(fetching, "TELL_S", 0.0)
+    monkeypatch.setattr(fetching, "TELL_S", 0.02)
     told: list[str] = []
 
     def slow(*args: Any, progress: Any, **_: object) -> Reference:
         progress(0.4)
+        time.sleep(0.5)  # the heartbeat sends it
         [image] = a.orchestrator.status(job_id).images
         told.append(image.message)
         a.orchestrator.stop(job_id)
+        time.sleep(0.5)
         progress(0.5)
         raise AssertionError("it was stopped")
 
@@ -426,12 +428,14 @@ def test_a_download_outlasts_a_queue_out_of_reach_but_not_the_fetchers_stop(
 ) -> None:
     a = App(tmp_path, monkeypatch)
     a.links.acknowledge(a.cid, "admin")
-    monkeypatch.setattr(fetching, "TELL_S", 0.0)
+    monkeypatch.setattr(fetching, "TELL_S", 0.02)
     fetcher = a.client.app.state.fetcher  # type: ignore[attr-defined]
     renew, seen = a.orchestrator.renew, []
 
     def slow(*args: Any, progress: Any, **_: object) -> Reference:
         monkeypatch.setattr(a.orchestrator, "renew", down)
+        progress(0.4)
+        time.sleep(0.2)
         progress(0.4)
         monkeypatch.setattr(a.orchestrator, "renew", renew)
         seen.append("went on")

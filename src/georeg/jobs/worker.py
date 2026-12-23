@@ -107,7 +107,8 @@ class Worker:
     worker to one GPU of several (``cuda:1``); ``hold`` gives a reason not to take a task
     now (its machine is short of memory: :class:`~georeg.jobs.nodes.Headroom`), or "";
     the workers of a machine share ``gate``, so that they check, and count each other as
-    busy, one at a time: idle workers do not all pass a check together."""
+    busy, one at a time: idle workers do not all pass a check together.
+    ``beat_s``: the heartbeat's interval, if not a third of the lease."""
 
     def __init__(
         self,
@@ -122,6 +123,7 @@ class Worker:
         device: str | None = None,
         hold: Callable[[], str] = lambda: "",
         gate: AbstractContextManager[object] | None = None,
+        beat_s: float | None = None,
     ) -> None:
         if not name:
             raise ValueError("a worker needs a name")
@@ -137,6 +139,7 @@ class Worker:
         self.speeds = speeds or Speeds()
         self.device = device
         self._hold = hold
+        self._beat_s = beat_s
         self._gate = gate or contextlib.nullcontext()
         self._busy = False
         self._held = ""  # the reason last logged, so that a long hold is logged once
@@ -302,7 +305,7 @@ class Worker:
                 ctx = self._ctx
                 if ctx is None:  # closing
                     return
-                self._cv.wait(ctx.lease.lease_s / 3)
+                self._cv.wait(self._beat_s or ctx.lease.lease_s / 3)
                 if self._ctx is not ctx or ctx.cancelled.is_set() or self._closing:
                     continue  # the task ended, or a new one started: time it afresh
             # Renewed outside the lock, so a slow database does not hold up the task's

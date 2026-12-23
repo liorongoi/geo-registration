@@ -57,7 +57,14 @@ from rasterio.warp import transform_bounds
 from rasterio.windows import Window
 
 from georeg.connectors import inside
-from georeg.connectors.http import Connection, ConnectorError, ServiceClient, _Model, redact
+from georeg.connectors.http import (
+    Connection,
+    ConnectorError,
+    Progress,
+    ServiceClient,
+    _Model,
+    redact,
+)
 from georeg.connectors.inside import Networks
 from georeg.connectors.ogc import (
     CrsInfo,
@@ -668,10 +675,6 @@ def request_key(provider: Provider, plan: Plan, connection: Connection) -> str:
         "size": [g.width, g.height],
     }
     return hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:32]
-
-
-#: Told how much of a fetch is done, 0 to 1.
-Progress = Callable[[float], None]
 
 
 def fetch_reference(

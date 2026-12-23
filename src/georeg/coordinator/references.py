@@ -34,11 +34,11 @@ from typing import Final
 from rasterio._err import CPLE_BaseError
 from rasterio.errors import RasterioError
 
-from georeg.connectors.http import ConnectorError, UnreachableError
+from georeg.connectors.http import ConnectorError, Progress, UnreachableError
 from georeg.connectors.inside import Networks
 from georeg.connectors.library import ConnectionStore, SavedConnection, unseal
 from georeg.connectors.online_heights import SUBFOLDER as HEIGHTS
-from georeg.connectors.reference import Area, Progress, Reference, fetch_reference
+from georeg.connectors.reference import Area, Reference, fetch_reference
 from georeg.connectors.vault import Vault, VaultError
 from georeg.coordinator.basemap_reference import SATELLITE_ID
 from georeg.coordinator.footprints import footprints
@@ -68,11 +68,10 @@ Bounds = tuple[float, float, float, float]
 
 
 class OrthoRefusedError(ValueError):
-    """The orthophoto cannot be fetched: why, in words a user can act on."""
+    """The orthophoto cannot be fetched: why, in words a user can act on. ``passing``: its
+    service was not reached, or failed for now, and may answer later."""
 
-
-class OrthoUnreachableError(OrthoRefusedError):
-    """Its service was not reached, or failed for now: it may answer later."""
+    passing = False
 
 
 def images_bounds(images: Sequence[MissionImage], roots: StorageRoots) -> Bounds:
@@ -209,10 +208,9 @@ class References:
         try:
             ref = self._fetch(saved.source, area, folder, progress=progress)
         except (ConnectorError, ValueError) as exc:
-            failed = (
-                OrthoUnreachableError if isinstance(exc, UnreachableError) else OrthoRefusedError
-            )
-            raise failed(f"{saved.name}: {exc}") from None
+            failed = OrthoRefusedError(f"{saved.name}: {exc}")
+            failed.passing = isinstance(exc, UnreachableError)
+            raise failed from None
         except (OSError, RasterioError, CPLE_BaseError) as exc:  # the folder: full, say
             _log.exception("orthophoto from %s not written", cid)
             raise OrthoRefusedError(
@@ -225,11 +223,15 @@ class References:
         if fetched.once:
             shutil.rmtree(self.roots.resolve(fetched.stored).parent, ignore_errors=True)
 
+    def _folders(self) -> set[str]:
+        """The stored folders orthophotos are, or were, fetched into."""
+        return {f for f in (self.folder, *self._past()) if f is not None}
+
     def sweep_parts(self) -> None:
         """Remove what downloads cut off with their process left half made, once it is
         :data:`PART_S` old: they can be gigabytes. (Those under ``once/``: :meth:`sweep`.)"""
         old = self.wall() - PART_S
-        for stored in {f for f in (self.folder, *self._past()) if f is not None}:
+        for stored in self._folders():
             with contextlib.suppress(OSError, StorageError):
                 base = self.roots.resolve(stored)
                 for part in (*base.glob("services/*/.ref-*.part.tif"),
@@ -260,7 +262,7 @@ class References:
         removed = 0
         folders: list[Path] = []
         # Also in the folders used before: their files stay there.
-        for stored in {f for f in (self.folder, *self._past()) if f is not None}:
+        for stored in self._folders():
             with contextlib.suppress(OSError, StorageError):  # none yet, or its root is gone
                 folders.extend((self.roots.resolve(stored) / ONCE).iterdir())
         for d in folders:

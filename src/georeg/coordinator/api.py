@@ -60,7 +60,7 @@ from georeg.coordinator.delivery_api import mount_delivery
 from georeg.coordinator.fetching import MissionFetcher
 from georeg.coordinator.find_images import find_images, previews_among
 from georeg.coordinator.footprints import MAX_FOOTPRINTS, footprints
-from georeg.coordinator.height_source import image_area, mount_height_source
+from georeg.coordinator.height_source import fetch_heights, image_area, mount_height_source
 from georeg.coordinator.image_search import DownloadsFolder, mount_image_search
 from georeg.coordinator.leader import AlwaysLeads, Leader
 from georeg.coordinator.mcp_jobs import JobSources, RefusedError
@@ -868,11 +868,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         if (found := share_heights(bounds)) is not None:
             return found
         try:
-            got = online.mission_dem([image_area(i, rpc, roots) for i, rpc in images])
+            got = fetch_heights(online, roots, log, owner, images)
         except HeightsError as exc:
             raise MissionRefusedError(str(exc)) from None
-        log.record(owner, "heights.fetch",
-                   detail={"tiles": len(got.tiles), "downloaded": got.downloaded})  # fmt: skip
         return got.tiles, got.geoid
 
     app.state.fetcher = MissionFetcher(orchestrator, roots, refs, online, log,
