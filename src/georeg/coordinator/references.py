@@ -23,6 +23,7 @@ import functools
 import logging
 import math
 import re
+import shutil
 import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
@@ -33,9 +34,10 @@ from typing import Final
 from rasterio._err import CPLE_BaseError
 from rasterio.errors import RasterioError
 
-from georeg.connectors.http import ConnectorError
+from georeg.connectors.http import ConnectorError, UnreachableError
 from georeg.connectors.inside import Networks
 from georeg.connectors.library import ConnectionStore, SavedConnection, unseal
+from georeg.connectors.online_heights import SUBFOLDER as HEIGHTS
 from georeg.connectors.reference import Area, Progress, Reference, fetch_reference
 from georeg.connectors.vault import Vault, VaultError
 from georeg.coordinator.basemap_reference import SATELLITE_ID
@@ -53,6 +55,8 @@ MARGIN_DEG: Final = 0.01
 ONCE: Final = "once"
 #: An uncached file no job claimed (its submission failed) is removed after this long.
 UNCLAIMED_S: Final = 3600.0
+#: A half-made download untouched for this long is no running one's.
+PART_S: Final = 86400.0
 #: With a queue in memory, a job another server of this account may still run is unknown
 #: here: its file is taken for left over only after this long.
 ELSEWHERE_S: Final = 7 * 86400.0
@@ -65,6 +69,10 @@ Bounds = tuple[float, float, float, float]
 
 class OrthoRefusedError(ValueError):
     """The orthophoto cannot be fetched: why, in words a user can act on."""
+
+
+class OrthoUnreachableError(OrthoRefusedError):
+    """Its service was not reached, or failed for now: it may answer later."""
 
 
 def images_bounds(images: Sequence[MissionImage], roots: StorageRoots) -> Bounds:
@@ -201,13 +209,37 @@ class References:
         try:
             ref = self._fetch(saved.source, area, folder, progress=progress)
         except (ConnectorError, ValueError) as exc:
-            raise OrthoRefusedError(f"{saved.name}: {exc}") from None
+            failed = (
+                OrthoUnreachableError if isinstance(exc, UnreachableError) else OrthoRefusedError
+            )
+            raise failed(f"{saved.name}: {exc}") from None
         except (OSError, RasterioError, CPLE_BaseError) as exc:  # the folder: full, say
             _log.exception("orthophoto from %s not written", cid)
             raise OrthoRefusedError(
                 f"{saved.name}: the orthophoto could not be written ({type(exc).__name__})"
             ) from None
         return Fetched(self.roots.store(ref.path), ref, once)
+
+    def drop(self, fetched: Fetched) -> None:
+        """Remove an uncached file whose job went away while it was fetched."""
+        if fetched.once:
+            shutil.rmtree(self.roots.resolve(fetched.stored).parent, ignore_errors=True)
+
+    def sweep_parts(self) -> None:
+        """Remove what downloads cut off with their process left half made, once it is
+        :data:`PART_S` old: they can be gigabytes. (Those under ``once/``: :meth:`sweep`.)"""
+        old = self.wall() - PART_S
+        for stored in {f for f in (self.folder, *self._past()) if f is not None}:
+            with contextlib.suppress(OSError, StorageError):
+                base = self.roots.resolve(stored)
+                for part in (*base.glob("services/*/.ref-*.part.tif"),
+                             *base.glob(f"{HEIGHTS}/.part-*")):  # fmt: skip
+                    if part.is_symlink() or part.stat().st_mtime > old:
+                        continue
+                    if part.is_dir():
+                        shutil.rmtree(part, ignore_errors=True)
+                    else:
+                        part.unlink(missing_ok=True)
 
     def claim(self, fetched: Fetched, job_id: str) -> None:
         """Mark an uncached file as ``job_id``'s, so :meth:`sweep` removes it once that

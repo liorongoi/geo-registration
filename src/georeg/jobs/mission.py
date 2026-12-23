@@ -400,12 +400,12 @@ class Mission(MissionModel):
         return (self.has_ortho and self.aoi is None
                 and (self.gcps is None or self.gcps.mode != "only"))  # fmt: skip
 
-    def match_batches_of(self) -> int:
+    def match_batches_of(self, more: int = 0) -> int:
         """The tile batches each image's matching runs in (1: within ``register``): as
-        many as asked, within the job's task limit."""
+        many as asked, within the job's task limit, ``more`` other tasks an image counted."""
         if not self.tiled:
             return 1
-        per_image = MAX_TASKS // len(self._by_name) - len(self._stages(Resource.CPU))
+        per_image = MAX_TASKS // len(self._by_name) - len(self._stages(Resource.CPU)) - more
         return max(1, min(self.match_batches, per_image))
 
     def _stages(self, where: Resource) -> tuple[StageSpec, ...]:
@@ -440,7 +440,7 @@ class Mission(MissionModel):
             raise ValueError("the mission's orthophoto is not fetched yet")
         where = _WHERE.get(self.route, Resource.GPU_PREFERRED)
         stages = self._stages(where)
-        if (n := self.match_batches_of()) > 1:
+        if (n := self.match_batches_of(more=int(fetch))) > 1:
             # A batch's tie points are the same whichever copy writes them: a straggler
             # may run twice.
             stages = (StageSpec(MATCH, where, tasks=n, spare=True), *stages)

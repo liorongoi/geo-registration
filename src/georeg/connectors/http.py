@@ -64,6 +64,10 @@ class ConnectorError(RuntimeError):
     """A service refused, failed or answered with something that is not what was asked."""
 
 
+class UnreachableError(ConnectorError):
+    """The service was not reached, or failed for now: it may answer later."""
+
+
 class _Model(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -326,7 +330,7 @@ class ServiceClient:
                 r = self._http.request(method, url, params=query or None, json=body, auth=auth)
             except httpx.RequestError as e:
                 if attempt == self._retries or isinstance(e, httpx.TooManyRedirects):
-                    raise ConnectorError(f"{where}: {_plain(e)}") from None
+                    raise UnreachableError(f"{where}: {_plain(e)}") from None
                 self._sleep(BACKOFF_BASE_S * 2**attempt)
                 continue
             self._note_quota(r)
@@ -341,7 +345,9 @@ class ServiceClient:
                 continue
             if r.status_code in {200, 404}:
                 return r
-            raise ConnectorError(f"{where}: {_status_words(r.status_code)}")
+            passing = r.status_code == 429 or r.status_code >= 500
+            failed = UnreachableError if passing else ConnectorError
+            raise failed(f"{where}: {_status_words(r.status_code)}")
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _prepare(

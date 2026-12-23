@@ -20,7 +20,7 @@ from rasterio.transform import from_origin
 from tests.unit.test_mcp import MODEL, _dem
 
 from georeg.audit import MemoryAuditLog
-from georeg.connectors.http import ServiceClient
+from georeg.connectors.http import ServiceClient, UnreachableError
 from georeg.connectors.library import MemoryConnectionStore, SavedConnection, new_id, seal
 from georeg.connectors.reference import (
     Area,
@@ -33,7 +33,7 @@ from georeg.coordinator import api, fetching, references
 from georeg.coordinator.references import ELSEWHERE_S, UNCLAIMED_S, References
 from georeg.geometry.rpc import gsd_m
 from georeg.geometry.synthetic import open_rpc_image
-from georeg.jobs.memory import MemoryOrchestrator
+from georeg.jobs.memory import MAX_ATTEMPTS, MemoryOrchestrator
 from georeg.jobs.mission import MissionImage
 from georeg.jobs.model import ImageSpec, JobSpec, Resource, StageSpec
 from georeg.jobs.storage import StorageRoots
@@ -320,9 +320,10 @@ def test_a_mission_sent_again_with_its_key_is_one_job(
     first, again, other = (a.submit(key=k * 32).json()["job_id"] for k in "aab")
     assert first == again != other
     theirs = a.submit(key="a" * 32, owner="noa").json()["job_id"]
-    assert theirs not in (first, other)
-    assert len(a.orchestrator.jobs()) == 3
-    assert len(a.log.entries(action="mission.submit")) == 3
+    changed = a.submit(key="a" * 32, vendor_ce90_m=6).json()["job_id"]
+    assert len({first, other, theirs, changed}) == 4
+    assert len(a.orchestrator.jobs()) == 4
+    assert len(a.log.entries(action="mission.submit")) == 4
     assert a.submit(key="no spaces allowed").status_code == 422
 
 
@@ -362,3 +363,102 @@ def test_images_across_the_antimeridian_are_refused(tmp_path: Path) -> None:
         pytest.raises(references.OrthoRefusedError, match="antimeridian"),
     ):
         references.images_bounds([MissionImage(path="in:a.tif")], roots)  # type: ignore[call-arg]
+
+
+def test_a_service_out_of_reach_is_tried_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    a.links.acknowledge(a.cid, "admin")
+    monkeypatch.setattr(fetching, "RETRY_S", 0.0)
+    a.fake.error = UnreachableError("wmts.test: cannot be reached")
+    job_id = _two_images(a, tmp_path)
+    worker = a.client.app.state.fetcher.worker()  # type: ignore[attr-defined]
+    assert worker.run_once()
+    assert a.orchestrator.status(job_id).images[0].state != "failed"
+    a.fake.error = None
+    a.fetch()
+    assert [i.stage for i in a.orchestrator.status(job_id).images] == [1, 1]
+    a.fake.error, a.fake.calls = UnreachableError("wmts.test: cannot be reached"), []
+    job_id = _two_images(a, tmp_path)
+    a.fetch()
+    assert [i.state for i in a.orchestrator.status(job_id).images] == ["failed", "failed"]
+    assert len(a.fake.calls) <= 2 * MAX_ATTEMPTS - 1
+
+
+def test_a_refusal_some_images_missed_does_not_outlive_a_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    a.links.acknowledge(a.cid, "admin")
+    a.fake.error = OSError(28, "No space left on device")
+    job_id = _two_images(a, tmp_path)
+    worker = a.client.app.state.fetcher.worker()  # type: ignore[attr-defined]
+    assert worker.run_once()
+    a.orchestrator.stop(job_id)  # before the second image is told
+    a.fake.error = None
+    a.orchestrator.rerun(job_id)
+    a.fetch()
+    assert [i.stage for i in a.orchestrator.status(job_id).images] == [1, 1]
+
+
+def test_a_file_whose_job_was_deleted_meanwhile_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch, cache=False)
+    a.links.acknowledge(a.cid, "admin")
+    answer = a.fake.answer
+
+    def deleted(*args: Any, **kw: Any) -> Reference:
+        made = answer(*args, **kw)
+        a.orchestrator.delete(job_id)
+        return made
+
+    monkeypatch.setattr(a.fake, "answer", deleted)
+    job_id = a.submit().json()["job_id"]
+    a.fetch()
+    assert a.fake.calls
+    assert not list((tmp_path / "refs/once").iterdir())
+
+
+def test_a_download_outlasts_a_queue_out_of_reach_but_not_the_fetchers_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    a.links.acknowledge(a.cid, "admin")
+    monkeypatch.setattr(fetching, "TELL_S", 0.0)
+    fetcher = a.client.app.state.fetcher  # type: ignore[attr-defined]
+    renew, seen = a.orchestrator.renew, []
+
+    def slow(*args: Any, progress: Any, **_: object) -> Reference:
+        monkeypatch.setattr(a.orchestrator, "renew", down)
+        progress(0.4)
+        monkeypatch.setattr(a.orchestrator, "renew", renew)
+        seen.append("went on")
+        fetcher._closing.set()
+        progress(0.5)
+        raise AssertionError("the fetcher was stopped")
+
+    def down(*_: object) -> None:
+        raise ConnectionError("the database restarts")
+
+    monkeypatch.setattr(a.fake, "answer", slow)
+    job_id = a.submit().json()["job_id"]
+    assert fetcher.worker().run_once()
+    assert seen == ["went on"]
+    assert a.orchestrator.status(job_id).images[0].state == "running"  # queued again
+
+
+def test_downloads_cut_off_are_cleared_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    a = App(tmp_path, monkeypatch)
+    refs = References(a.links, a.vault, a.roots, "in:refs")
+    old = [tmp_path / "refs/services/x/.ref-1.a.part.tif", tmp_path / "refs/heights/.part-1/a.tif"]
+    kept = [tmp_path / "refs/services/x/ref-1.tif", tmp_path / "refs/services/y/.ref-2.b.part.tif"]
+    for f in (*old, *kept):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"x")
+    for f in (old[0], old[1].parent, kept[0]):
+        os.utime(f, (0, 0))
+    refs.sweep_parts()
+    assert not any(f.exists() for f in old)
+    assert all(f.exists() for f in kept)

@@ -819,6 +819,9 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                       own_jobs_only=isinstance(orchestrator, MemoryOrchestrator))  # fmt: skip
     online = OnlineHeights(roots, lambda: refs.folder)
 
+    def online_heights_on() -> bool:
+        return site is None and store.get().height_source is not None
+
     def with_heights(mission: Mission, bounds: Callable[[], Bounds]) -> Mission:
         """``mission`` with DEM tiles and their geoid from the height share over its
         images (``bounds``), when it names none (FR-DEM: the share is the site's
@@ -844,7 +847,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         administrator turned the online heights on and there is no share, or none of it is
         there (a share that covers a part is never bypassed). MissionRefusedError when
         neither has them."""
-        use_online = site is None and store.get().height_source is not None
+        use_online = online_heights_on()
         if not share.terrain and use_online:
             return None
         try:
@@ -872,7 +875,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                    detail={"tiles": len(got.tiles), "downloaded": got.downloaded})  # fmt: skip
         return got.tiles, got.geoid
 
-    app.state.fetcher = MissionFetcher(orchestrator, roots, refs, online, log)
+    app.state.fetcher = MissionFetcher(orchestrator, roots, refs, online, log,
+                                       heights_on=online_heights_on)  # fmt: skip
 
     def queue_mission(mission: Mission, job_id: str | None = None) -> str:
         """Check ``mission``'s files and limits, queue it and log it; returns its job id
@@ -916,16 +920,17 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         request: Request,
         idempotency_key: Annotated[str | None, Header(pattern=r"^[\w-]{16,64}$")] = None,
     ) -> dict[str, str]:
-        """Queue a mission. With an ``Idempotency-Key`` header, a request sent again with
-        the same key (its answer was lost) gives the job it made, and makes no other."""
+        """Queue a mission. With an ``Idempotency-Key`` header, the same mission sent again
+        with the same key (its answer was lost) gives the job it made, and makes no other."""
         readable(request, *mission.inputs())
         if (user := user_of(request)) is not None:
             mission = mission.model_copy(update={"owner": user.name})
         job_id = None
         if idempotency_key is not None:
-            # With the owner in it, no user's key finds another's job.
-            made = hashlib.sha256(f"{mission.owner}\n{idempotency_key}".encode()).hexdigest()
-            job_id = made[:32]
+            # The id is made from the mission, its owner in it, and the key: no user's key
+            # finds another's job, nor another mission's.
+            sent = f"{idempotency_key}\n{mission.model_dump_json()}"
+            job_id = hashlib.sha256(sent.encode()).hexdigest()[:32]
             with contextlib.suppress(UnknownJobError):
                 return {"job_id": orchestrator.status(job_id).job_id}
         try:

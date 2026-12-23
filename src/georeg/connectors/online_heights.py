@@ -64,10 +64,15 @@ _SEA_POSTS_PER_DEG: Final = 120
 _NOT_FOUND: Final = 404
 
 Cell = tuple[int, int]  # the south and west edges, whole degrees
+Tell = Callable[[float], None]
 
 
 class HeightsError(ValueError):
     """The heights cannot be fetched: why, in words a user can act on."""
+
+
+class HeightsUnreachableError(HeightsError):
+    """Their site was not reached, or failed for now: it may answer later."""
 
 
 def cell_name(cell: Cell) -> str:
@@ -136,10 +141,11 @@ class OnlineHeights:
                                "the folder for fetched files, under Map services")  # fmt: skip
         return stored, cells(areas)
 
-    def mission_dem(self, areas: Sequence[Bounds], *, patient: bool = False) -> Heights:
+    def mission_dem(self, areas: Sequence[Bounds], tell: Tell | None = None) -> Heights:
         """The tiles over ``areas`` (one per image) and their geoid, fetched when they are
-        not here yet; HeightsError when they cannot be had. ``patient``: wait for as long as
-        another download takes, rather than :data:`WAIT_S`."""
+        not here yet; HeightsError when they cannot be had. ``tell``: told the share of
+        the files here (0 to 1) as they come, and what it raises ends the fetch; with it,
+        another download is waited for as long as it takes, rather than :data:`WAIT_S`."""
         stored, wanted = self.plan(areas)
         try:
             base = self._roots.resolve(stored) / SUBFOLDER
@@ -147,13 +153,11 @@ class OnlineHeights:
             geoid = base / self._geoid.filename
             downloaded = 0
             if len(have) < len(wanted) or not geoid.exists():
-                if not self._lock.acquire(
-                    timeout=-1 if patient else WAIT_S
-                ):  # not all the server's threads
+                if not self._turn(tell):  # not all the server's threads
                     raise HeightsError("heights are being downloaded for another mission: "
                                        "try again in a minute")  # fmt: skip
                 try:
-                    downloaded = self._fetch(base, geoid, wanted)
+                    downloaded = self._fetch(base, geoid, wanted, tell or (lambda _: None))
                 finally:
                     self._lock.release()
                 have = self._here(base, wanted)
@@ -185,6 +189,14 @@ class OnlineHeights:
             return _plain(exc)
         return None
 
+    def _turn(self, tell: Tell | None) -> bool:
+        """Wait for the running download, if any, to end; whether it did."""
+        if tell is None:
+            return self._lock.acquire(timeout=WAIT_S)
+        while not self._lock.acquire(timeout=1.0):
+            tell(0.0)
+        return True
+
     @staticmethod
     def _here(base: Path, wanted: Iterable[Cell]) -> dict[Cell, Path]:
         """The file kept for each of ``wanted``, where there is one."""
@@ -196,7 +208,7 @@ class OnlineHeights:
                     break
         return found
 
-    def _fetch(self, base: Path, geoid: Path, wanted: Sequence[Cell]) -> int:
+    def _fetch(self, base: Path, geoid: Path, wanted: Sequence[Cell], tell: Tell) -> int:
         """Download what ``base`` still lacks; the number of files downloaded."""
         base.mkdir(parents=True, exist_ok=True)
         have = self._here(base, wanted)  # again: the mission waited for may have fetched some
@@ -209,7 +221,10 @@ class OnlineHeights:
                 jobs = [pool.submit(self._get_tile, http, part, base, c)
                         for c in wanted if c not in have]  # fmt: skip
                 try:
-                    count = sum(j.result() for j in as_completed(jobs))
+                    count = 0
+                    for n, j in enumerate(as_completed(jobs), start=1):
+                        count += j.result()
+                        tell(n / (len(jobs) + 1))  # the geoid after them
                 except BaseException:
                     pool.shutdown(wait=False, cancel_futures=True)
                     raise
@@ -220,7 +235,8 @@ class OnlineHeights:
                     count += 1
                 return count
         except (httpx.HTTPError, FetchError) as exc:
-            raise HeightsError(f"{_plain(exc)}: try again, or choose DEM tiles") from None
+            failed = HeightsUnreachableError if _passing(exc) else HeightsError
+            raise failed(f"{_plain(exc)}: try again, or choose DEM tiles") from None
         finally:
             shutil.rmtree(part, ignore_errors=True)
 
@@ -298,6 +314,13 @@ def _check_tile(path: Path, cell: Cell, border: float = 0.0) -> None:
             f"what was fetched for {cell_name(cell)} is not a height tile: check this server's "
             "internet access and free disk space"
         )
+
+
+def _passing(exc: Exception) -> bool:
+    """Whether trying later may do: the site was not reached, or failed for now."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code >= 500 or exc.response.status_code == 429
+    return isinstance(exc, httpx.RequestError)
 
 
 def _plain(exc: Exception) -> str:
