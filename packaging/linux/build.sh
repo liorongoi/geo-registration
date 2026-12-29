@@ -36,8 +36,8 @@ NAME="georeg-$VERSION-linux-x86_64"
 mkdir -p "$OUT"
 WORK="$(mktemp -d "$OUT/work.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-STAGE="$WORK/stage" PACKAGE="$WORK/$NAME" CACHE="$OUT/downloads"
-mkdir -p "$STAGE" "$PACKAGE" "$CACHE"
+STAGE="$WORK/stage" PACKAGE="$WORK/$NAME"
+mkdir -p "$STAGE" "$PACKAGE"
 
 echo "1/6 Python 3.12 (a relocatable CPython build, through uv)"
 uv python install 3.12 --install-dir "$WORK/uv-python" --no-bin
@@ -61,12 +61,12 @@ echo "4/6 The matcher weights and PostgreSQL, checked against their SHA-256"
 for m in src/georeg/matching/weights.toml packaging/linux/downloads.toml; do
   [[ "$(uv run --frozen georeg-data validate "$m")" = *"(frozen,"* ]] ||
     { echo "$m is not frozen, so its downloads would not be checked" >&2; exit 2; }
-  uv run --frozen georeg-data fetch "$m" --root "$CACHE"
+  uv run --frozen georeg-data fetch "$m" --root "$WORK/fetched"
 done
 # GEOREG_WEIGHTS names a fetch root: <root>/weights/<item>/<file>.
 mkdir -p "$STAGE/weights" "$STAGE/pgsql"
-cp -R "$CACHE/weights" "$STAGE/weights/"
-"$PYTHON" -I - "$CACHE"/linux-bundle/postgresql/*.jar "$STAGE/pgsql" <<'EOF'
+mv "$WORK/fetched/weights" "$STAGE/weights/"
+"$PYTHON" -I - "$WORK"/fetched/linux-bundle/postgresql/*.jar "$STAGE/pgsql" <<'EOF'
 import io, sys, tarfile, zipfile
 with zipfile.ZipFile(sys.argv[1]) as jar:
     inner = jar.read("postgres-linux-x86_64.txz")
@@ -75,7 +75,19 @@ with tarfile.open(fileobj=io.BytesIO(inner)) as tar:
 EOF
 "$STAGE/pgsql/bin/postgres" --version | sed 's/^.*) \([0-9]*\).*$/\1/' > "$STAGE/pgsql/PG_MAJOR"
 
+# pip's commands name this build's folder in their first line, gone when it ends: georeg's
+# own runs from wherever it is unpacked, and the others are not needed.
+grep -lIF "$WORK" "$STAGE"/python/bin/* | xargs -r rm -f
+install -D -m 755 /dev/stdin "$STAGE/bin/georeg" <<'EOF'
+#!/bin/sh
+# georeg's command line (georeg --help).
+home="$(dirname "$(dirname "$(readlink -f "$0")")")"
+export GEOREG_WEIGHTS="${GEOREG_WEIGHTS:-$home/weights}"
+exec "$home/python/bin/python3.12" -I -X utf8 -m georeg.cli "$@"
+EOF
+
 echo "5/6 Checking the bundle"
+"$STAGE/bin/georeg" --help >/dev/null
 # What only compiles C or C++ against the packages: size.
 rm -rf "$STAGE"/python/lib/python3.12/site-packages/torch/{include,share} "$STAGE"/python/include
 rm -f "$STAGE"/pgsql/lib/*.a

@@ -39,6 +39,8 @@ step "installs"
 [ "$(stat -c %a "$DATA")" = 700 ] || bad "the data folder is open to others"
 key="$(sha256sum "$DATA/secrets/connections.key")"
 
+"$AT/bin/georeg" --help >/dev/null || bad "the georeg command does not run"
+
 step "only this machine can reach it"
 listens="$({ cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true; } | awk '$4 == "0A" && $2 ~ /:(20E4|D889)$/ {print $2}' | sort -u)"
 [ "$listens" = "$(printf '0100007F:20E4\n0100007F:D889')" ] || bad "it listens on: $listens"
@@ -79,5 +81,6 @@ get http://127.0.0.1:8421/health >/dev/null || bad "the kept port was lost"
 "$AT/uninstall.sh" --yes --purge
 stopped || bad "still running"
 [ ! -e "$AT" ] && [ ! -e "$DATA" ] || bad "purge left files"
+! getent passwd georeg >/dev/null || bad "the account georeg is still there"
 [ "$(cat "$IMAGES/keep.txt")" = mine ] || bad "the images folder was touched"
 step "all passed"

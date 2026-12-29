@@ -57,8 +57,8 @@ fi
 
 # ------------------------------------------------------------- unpack beside the old one
 NEW="$HOME_DIR.new" OLD="$HOME_DIR.old" WORK="" SCRATCH="" SWAPPED=0 STOPPED=0 MADE_ACCOUNT=0
-# A run that stopped half way through a swap: the old programs go back first.
-if [ -e "$OLD/install.conf" ] && [ ! -e "$HOME_DIR" ]; then mv "$OLD" "$HOME_DIR"; fi
+# A run cut off half way through its swap: the old programs go back first.
+if [ -e "$OLD/install.conf" ] && [ ! -e "$HOME_DIR" ]; then mv "$OLD" "$HOME_DIR"; CONF="$HOME_DIR/install.conf"; fi
 
 undo() {
   local code=$?
@@ -107,9 +107,12 @@ fi
 # ------------------------------------------------------------------- the account, the data
 if [ $MODE = system ]; then
   if ! getent passwd "$ACCOUNT" >/dev/null; then
-    useradd --system --user-group --home-dir "$DATA" --no-create-home \
+    group=(--user-group)
+    ! getent group "$ACCOUNT" >/dev/null || group=(--gid "$ACCOUNT")
+    # The comment tells uninstall.sh --purge that the account is georeg's to remove.
+    useradd --system "${group[@]}" --home-dir "$DATA" --no-create-home --comment "made by georeg install.sh" \
       --shell "$(command -v nologin || echo /sbin/nologin)" "$ACCOUNT"
-    ACCOUNT_CREATED=yes MADE_ACCOUNT=1
+    MADE_ACCOUNT=1
   fi
   if [ ! -d "$DATA" ]; then
     mkdir -p "$(dirname "$DATA")"
@@ -134,6 +137,8 @@ fi
 # --------------------------------------------------------------- swap, set up and start
 say "4/4 Setting up the database and the services"
 WORK="$(mktemp -d)"
+# Written before the swap: a power cut after it still leaves the choices.
+printf 'version=%s\nbuild=%s\ndata=%s\naccount=%s\n' "$VERSION" "$BUILD" "$DATA" "$ACCOUNT" > "$RUN/install.conf"
 if [ -n "$INSTALLED" ]; then
   STOPPED=1
   "${SYSTEMCTL[@]}" stop georeg georeg-postgres 2>/dev/null || true
@@ -151,8 +156,6 @@ account=()
 native "$HOME_DIR" units --home "$HOME_DIR" --data "$DATA" --out "$WORK" ${account[@]+"${account[@]}"}
 mkdir -p "$UNITS"
 install -m 644 "$WORK/georeg-postgres.service" "$WORK/georeg.service" "$UNITS/"
-printf 'version=%s\nbuild=%s\ndata=%s\naccount=%s\naccount_created=%s\n' \
-  "$VERSION" "$BUILD" "$DATA" "$ACCOUNT" "$ACCOUNT_CREATED" > "$HOME_DIR/install.conf"
 # SELinux (Red Hat): the labels the system's policy gives these places.
 if [ $MODE = system ] && command -v restorecon >/dev/null; then
   restorecon -R "$HOME_DIR" "$DATA" "$UNITS/georeg.service" "$UNITS/georeg-postgres.service" || true

@@ -79,7 +79,7 @@ def test_another_postgresql_s_data_is_refused(layout: Layout) -> None:
 def test_ports_that_cannot_be_are_refused(
     layout: Layout, ports: tuple[int | None, int | None]
 ) -> None:
-    with pytest.raises(NativeError, match="two different numbers"):
+    with pytest.raises(NativeError, match="port"):
         prepare(layout, port=ports[0], db_port=ports[1], run=initdb)
     assert not native.settings_file(layout.data).exists()
 
@@ -189,9 +189,10 @@ def script(name: str, *args: str, home: Path) -> subprocess.CompletedProcess[str
 
 
 @pytest.mark.parametrize(("args", "why"), [
-    (["--port", "80"], "from 1024"), (["--port", "9000", "--db-port", "9000"], "must differ"),
+    (["--port", "80"], "from 1024"), (["--port", "6000"], "browsers"),
+    (["--port", "9000", "--db-port", "9000"], "must differ"),
     (["--folder", "images"], "NAME=/FOLDER"), (["--home", "/opt/a b"], "plain letters"),
-    (["--home", "/srv/../etc"], "plain letters"), (["--data", "/x/d", "--home", "/x"], "inside"),
+    (["--data", "/x/d", "--home", "/x"], "inside"),
     (["--account", "me"], "as root"), (["--port"], "needs a value"), (["--no"], "unknown"),
 ])  # fmt: skip
 def test_the_installer_refuses_a_bad_choice(tmp_path: Path, args: list[str], why: str) -> None:

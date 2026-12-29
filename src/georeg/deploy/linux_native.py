@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Final
 
 from georeg.connectors.vault import load_or_create_key
+from georeg.deploy.desktop import DEFAULT_PORT, DesktopError, check_port
 from georeg.deploy.windows import (
     DEFAULT_PG_PORT,
     PG_HOST,
@@ -46,8 +47,6 @@ from georeg.deploy.windows import (
 from georeg.jobs.storage import ROOT_NAME, StorageError
 from georeg.own_folders import load_roots, save_roots, save_setting
 
-#: The per-user Windows install's port: 8000 is many other programs' (Lior, 22 Dec 2026).
-DEFAULT_PORT: Final = 8420
 #: The services, as systemd knows them.
 DATABASE: Final = "georeg-postgres"
 SERVER: Final = "georeg"
@@ -119,9 +118,13 @@ def _settings(data: Path, port: int | None, db_port: int | None,
               folders: Mapping[str, str]) -> None:  # fmt: skip
     kept_port, kept_db = ports(data)
     port, db_port = port or kept_port, db_port or kept_db
-    if not all(1024 <= p < 65536 for p in (port, db_port)) or port == db_port:
-        raise NativeError("the ports must be two different numbers from 1024 to 65535, "
-                          f"got {port} and {db_port}")  # fmt: skip
+    try:
+        check_port(port)
+    except DesktopError as exc:
+        raise NativeError(str(exc)) from None
+    if not 1024 <= db_port < 65536 or port == db_port:
+        raise NativeError("the database's port is from 1024 to 65535 and not the page's, "
+                          f"got {db_port}")  # fmt: skip
     file = settings_file(data)
     try:
         save_roots(file, load_roots(file) | dict(folders))
@@ -138,8 +141,8 @@ def _database(layout: Layout, run: Run) -> None:
         share = (layout.home / "pgsql" / "PG_MAJOR").read_text().strip()
         if (have := version.read_text().strip()) != share:
             raise NativeError(f"{layout.pgdata} is PostgreSQL {have}'s, but this package "
-                              f"carries PostgreSQL {share}: move the data with georeg "
-                              "migrate (docs/migration.md)")  # fmt: skip
+                              f"carries PostgreSQL {share}: move the data with "
+                              f"{layout.home}/bin/georeg migrate (docs/migration.md)")  # fmt: skip
         return
     # Made beside its place and moved in whole: one cut off half way is made again.
     new = layout.pgdata.with_name("pgdata.new")

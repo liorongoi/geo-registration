@@ -64,7 +64,7 @@ check_systemd() {
 
 check_processor() {
   local flags cores
-  flags=" $(sed -n 's/^flags[^:]*: //p' /proc/cpuinfo | head -n 1) "
+  flags=" $(sed -n '/^flags/{s/^[^:]*: //p;q}' /proc/cpuinfo) "
   cores="$(getconf _NPROCESSORS_ONLN)"
   if [[ "$flags" != *" sse4_2 "* ]]; then fail "the processor has no SSE4.2" "georeg needs a processor from 2009 or later (a virtual machine may hide it: use the host's processor type)"
   elif [[ "$flags" != *" avx2 "* ]]; then warn "the processor has no AVX2: processing will be slow" "in a virtual machine, choose the host's processor type"
@@ -88,7 +88,8 @@ check_disk() {
   need="$(conf "$HERE/VERSION" installed_mb)"; need=$((${need:-8000} + 500))
   if [ $REPAIR = 0 ] && [ -n "$(conf "$CONF" build)" ] &&
      [ "$(conf "$CONF" build)" = "$(conf "$HERE/VERSION" build)" ]; then need=100; fi  # there already
-  at_home="$(existing "$HOME_DIR")" at_data="$(existing "$DATA")"
+  at_home="$(existing "$(dirname "$HOME_DIR")")"  # unpacked beside it, then renamed
+  at_data="$(existing "$DATA")"
   free="$(df -Pm "$at_home" | awk 'NR==2 {print $4}')"
   if [ "$free" -ge "$need" ]; then ok "disk: $((free / 1024)) GB free for the programs in $HOME_DIR"
   else fail "$free MB free for $HOME_DIR, $need MB needed" "free some space, or choose another place with --home"; fi
@@ -96,6 +97,9 @@ check_disk() {
   [ "$(df -P "$at_home" | awk 'NR==2 {print $6}')" != "$(df -P "$at_data" | awk 'NR==2 {print $6}')" ] || data_free=$((data_free - need))
   if [ "$data_free" -ge 2048 ]; then ok "disk: room for the data in $DATA"
   else warn "little room for the data in $DATA" "2 GB or more is recommended, or choose another place with --data"; fi
+  if [ -d "$HOME_DIR" ] && [ "$(stat -c %m "$HOME_DIR")" = "$HOME_DIR" ]; then
+    fail "$HOME_DIR is a disk of its own (a mount point)" "choose a folder on it: --home $HOME_DIR/georeg"
+  fi
   if [ $MODE = user ] && { [ ! -w "$at_home" ] || [ ! -w "$at_data" ]; }; then
     fail "you cannot write in $at_home or $at_data" "choose folders of your own with --home and --data"
   fi
@@ -123,7 +127,7 @@ check_gpu() {
     case "$(cat "$dev/class" 2>/dev/null)" in 0x0300*|0x0302*) count=$((count + 1)) ;; esac
   done
   if [ $count = 0 ]; then ok "no NVIDIA GPU: georeg will use the processor"; return; fi
-  driver="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n 1)" || driver=""
+  driver="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | sed -n 1p)" || driver=""
   if [ -z "$driver" ]; then warn "$count NVIDIA GPU(s), but no working driver: georeg will use the processor" "install NVIDIA's driver, 580 or later (CUDA itself comes with georeg)"
   elif at_least 580 "$driver"; then ok "$count NVIDIA GPU(s), driver $driver"
   else warn "NVIDIA driver $driver is too old: georeg will use the processor" "install driver 580 or later (CUDA itself comes with georeg)"; fi
@@ -133,7 +137,8 @@ check_folders() {
   local item path
   for item in ${FOLDERS[@]+"${FOLDERS[@]}"}; do
     path="${item#*=}"
-    if [ ! -d "$path" ]; then fail "folder ${item%%=*}: $path is not there" "make it or mount it first"
+    if [ -n "$(hidden "$path")" ]; then fail "folder ${item%%=*}: $path cannot be used, $(hidden "$path")" "choose another folder"
+    elif [ ! -d "$path" ]; then fail "folder ${item%%=*}: $path is not there" "make it or mount it first"
     elif [ $MODE = user ] && { [ ! -r "$path" ] || [ ! -x "$path" ]; }; then fail "folder ${item%%=*}: you cannot read $path" "ask its owner for access"
     else ok "folder ${item%%=*}: $path"; fi
   done
