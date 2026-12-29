@@ -66,6 +66,7 @@ cluster, and the site's own network, AD and share permissions.
   there adds a folder (`own_folders.py`), and only one window opens at a time.
 - The offline Linux package (ADR 0021) has no sign-in either: anyone with an account on the
   machine can reach its page on localhost and act through its service account. Its
-  PostgreSQL carries OpenSSL 1.1 (out of support), with TLS off and only localhost listening.
+  PostgreSQL carries OpenSSL 1.1 (out of support), with TLS off and on no port: only a Unix
+  socket in the data folder, which no other account may enter.
 - The storage roots' own share permissions are the site's: georeg reads and writes what
   its service account can.

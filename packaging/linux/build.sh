@@ -8,8 +8,8 @@
 #   packaging/linux/build.sh             # into build/linux
 #   packaging/linux/build.sh --fast      # packed quickly (a larger file), to try something
 #
-# Every download is checked against a pinned SHA-256 (uv.lock, weights.toml, downloads.toml;
-# npm's lock file for the web app).
+# Every download is checked against a pinned hash (uv.lock, build-requirements.txt,
+# weights.toml, downloads.toml; npm's lock file for the web app).
 set -euo pipefail
 umask 022
 export LC_ALL=C
@@ -54,7 +54,8 @@ uv pip install --quiet --python "$PYTHON" --python-platform "x86_64-manylinux_${
 
 echo "3/6 The web app and georeg itself"
 (cd web && npm ci --no-audit --no-fund && npm run build)
-uv build --quiet --wheel --out-dir "$WORK/wheel"
+uv build --quiet --wheel --out-dir "$WORK/wheel" --require-hashes \
+  --build-constraints packaging/container/build-requirements.txt
 uv pip install --quiet --python "$PYTHON" --no-deps --link-mode copy "$WORK"/wheel/georeg-*.whl
 
 echo "4/6 The matcher weights and PostgreSQL, checked against their SHA-256"
@@ -104,12 +105,15 @@ echo "newest glibc symbol: $newest"
 
 echo "6/6 The package"
 if command -v pigz >/dev/null; then zip=(pigz "-$LEVEL"); else zip=(gzip "-$LEVEL"); fi
-tar -C "$STAGE" --sort=name --owner=0 --group=0 --numeric-owner -cf - . | "${zip[@]}" > "$PACKAGE/payload.tar.gz"
+# Hashed as it is written: it is over 3 GB, and reading it again takes a while.
+SUM="$(tar -C "$STAGE" --sort=name --owner=0 --group=0 --numeric-owner -cf - . | "${zip[@]}" |
+  tee "$PACKAGE/payload.tar.gz" | sha256sum | cut -d ' ' -f 1)"
 for f in install.sh check.sh uninstall.sh; do install -m 755 "packaging/linux/$f" "$PACKAGE/$f"; done
 install -m 644 packaging/linux/common.sh packaging/linux/README.txt "$PACKAGE/"
 printf 'version=%s\ncommit=%s\nbuild=%s\nglibc=%s\ninstalled_mb=%s\n' "$VERSION" "$COMMIT" \
-  "$(sha256sum "$PACKAGE/payload.tar.gz" | cut -c1-16)" "$GLIBC" "$(du -sm "$STAGE" | cut -f1)" > "$PACKAGE/VERSION"
-(cd "$PACKAGE" && sha256sum -- * > "$WORK/SHA256SUMS" && mv "$WORK/SHA256SUMS" .)
-tar -C "$WORK" --owner=0 --group=0 --numeric-owner -cf "$OUT/$NAME.tar" "$NAME"
-(cd "$OUT" && sha256sum "$NAME.tar" > "$NAME.tar.sha256")
+  "${SUM:0:16}" "$GLIBC" "$(du -sm "$STAGE" | cut -f1)" > "$PACKAGE/VERSION"
+(cd "$PACKAGE" && sha256sum -- *.sh README.txt VERSION && echo "$SUM  payload.tar.gz") > "$WORK/SHA256SUMS"
+mv "$WORK/SHA256SUMS" "$PACKAGE/"
+SUM="$(tar -C "$WORK" --owner=0 --group=0 --numeric-owner -cf - "$NAME" | tee "$OUT/$NAME.tar" | sha256sum | cut -d ' ' -f 1)"
+echo "$SUM  $NAME.tar" > "$OUT/$NAME.tar.sha256"
 echo "built $OUT/$NAME.tar ($(du -m "$OUT/$NAME.tar" | cut -f1) MB, georeg $VERSION at $COMMIT)"

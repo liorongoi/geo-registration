@@ -26,12 +26,15 @@ uninstall, of the newest version, to download.
 - **As root or not, by who runs it.** Root: `/opt/georeg`, `/var/lib/georeg`, system services
   under a `georeg` account. Anyone else: folders under `~/.local`, the user's own systemd.
 - **The units hold no settings.** They start `georeg.deploy.linux_native`, which reads the
-  ports and folders from `server.json` and becomes PostgreSQL or `georeg serve`.
+  port and folders from `server.json` and becomes PostgreSQL or `georeg serve`.
 - **An upgrade is unpacked beside the old programs** and swapped in only after it has been
   tested as the service's account. A failure before the services start puts the old ones back.
 - **PostgreSQL is Zonky's build** from Maven Central: one pinned file that runs on glibc 2.25.
   The fuller build we tried (theseus-rs) needs glibc 2.36, which Red Hat 9 lacks.
 - **Only 127.0.0.1**, with no sign-in, as on Windows (threat model).
+- **The database is on a Unix socket** in the closed data folder, on no port. On a port, another
+  local account could listen in its place while it is stopped, ask for the password in clear
+  text and be sent it (pg8000 answers such a request).
 
 ## Consequences
 
@@ -41,7 +44,7 @@ uninstall, of the newest version, to download.
   machines need the containers.
 - Zonky's PostgreSQL has only `initdb`, `pg_ctl` and `postgres`: `georeg backup` needs
   `pg_basebackup`, which it lacks. A backup is a copy of the data folder while georeg is stopped.
-- It carries OpenSSL 1.1, which gets no more fixes. PostgreSQL listens on 127.0.0.1 with TLS
-  off, but a site's scanner will name it.
+- It carries OpenSSL 1.1, which gets no more fixes. PostgreSQL listens on no port and
+  TLS is off, but a site's scanner will name it.
 - SELinux has not been tried: the installer runs `restorecon`, and CI's containers have no
   SELinux. Nor has an NVIDIA GPU.

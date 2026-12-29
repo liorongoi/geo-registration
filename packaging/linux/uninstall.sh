@@ -3,8 +3,10 @@
 # Your image folders and results are never touched.
 set -euo pipefail
 
-say() { printf '%s\n' "$*"; }
-die() { printf 'georeg: %s\n' "$*" >&2; exit 2; }
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=common.sh
+. "$HERE/common.sh"
+
 usage() {
   cat <<'EOF'
 Usage: uninstall.sh [options]   (as root for a machine-wide install, else as yourself)
@@ -14,9 +16,7 @@ Usage: uninstall.sh [options]   (as root for a machine-wide install, else as you
   --home /FOLDER   where georeg is installed, if not in the usual place
 EOF
 }
-conf() { sed -n "/^$1=/{s/^$1=//p;q}" "$HOME_DIR/install.conf"; }
-
-HOME_DIR="" PURGE=0 YES=0
+PURGE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --purge) PURGE=1 ;;
@@ -27,19 +27,12 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [ -n "$HOME_DIR" ] || [ ! -f "$HERE/install.conf" ] || HOME_DIR="$HERE"  # the installed copy
-if [ "$(id -u)" = 0 ]; then
-  usual=/opt/georeg
-  SYSTEMCTL=(systemctl) UNITS=/etc/systemd/system
-else
-  usual="$HOME/.local/opt/georeg"
-  SYSTEMCTL=(systemctl --user) UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-fi
-HOME_DIR="$(readlink -m "${HOME_DIR:-$usual}")"
-[ -f "$HOME_DIR/install.conf" ] && [ -d "$HOME_DIR/python" ] || die "no georeg in $HOME_DIR (another place: --home)"
-[ -O "$HOME_DIR/install.conf" ] || die "$HOME_DIR was installed by $(stat -c %U "$HOME_DIR/install.conf"): run this as that account"
-DATA="$(conf data)" ACCOUNT="$(conf account)"
+locate
+CONF="$HOME_DIR/install.conf"
+[ -f "$CONF" ] && [ -d "$HOME_DIR/python" ] || die "no georeg in $HOME_DIR (another place: --home)"
+[ -O "$CONF" ] || die "$HOME_DIR was installed by $(stat -c %U "$CONF"): run this as that account"
+DATA="$(conf "$CONF" data)" ACCOUNT="$(conf "$CONF" account)"
 [ -n "$DATA" ] || die "$HOME_DIR/install.conf does not name the data folder"
 DATA="$(readlink -m "$DATA")"  # the folder itself, not a link to it
 "${SYSTEMCTL[@]}" show-environment >/dev/null 2>&1 ||
@@ -48,7 +41,7 @@ cd /
 
 if [ $YES = 0 ]; then
   [ -t 0 ] || die "nobody to ask here: add --yes"
-  say "This removes georeg $(conf version) from $HOME_DIR and its services."
+  say "This removes georeg $(conf "$CONF" version) from $HOME_DIR and its services."
   if [ $PURGE = 1 ]; then
     say "It also DELETES $DATA: jobs, settings, saved map services and the audit log, for good."
     read -r -p "Type delete to go on: " answer
@@ -72,7 +65,7 @@ if [ $PURGE = 1 ]; then
   # Only a folder georeg's own set-up made.
   if [ -f "$DATA/server.json" ] && [ -d "$DATA/secrets" ]; then rm -rf "$DATA"
   elif [ -e "$DATA" ]; then say "WARN  $DATA does not look like georeg's data: not deleted"; fi
-  if [ "$(id -u)" = 0 ] && [[ "$(getent passwd "$ACCOUNT")" = *":made by georeg install.sh:"* ]]; then
+  if [ $MODE = system ] && [[ "$(getent passwd "$ACCOUNT")" = *":$ACCOUNT_MARK:"* ]]; then
     userdel "$ACCOUNT" || say "WARN  the account $ACCOUNT was not removed"
   fi
 fi

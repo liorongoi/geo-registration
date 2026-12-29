@@ -26,14 +26,11 @@ parse_options "$@"
 as_account() {
   if [ $MODE = system ]; then (cd / && runuser -u "$ACCOUNT" -- env HOME="$DATA" "$@"); else "$@"; fi
 }
-native() { local home="$1"; shift; "$home/python/bin/python3.12" -I -X utf8 -m georeg.deploy.linux_native "$@"; }
+native=("$HOME_DIR/python/bin/python3.12" -I -X utf8 -m georeg.deploy.linux_native)
+where=(--home "$HOME_DIR" --data "$DATA")
 
 # --------------------------------------------------------------- check, then ask
-again=()
-[ $REPAIR = 0 ] || again=(--repair)
-for f in ${FOLDERS[@]+"${FOLDERS[@]}"}; do again+=(--folder "$f"); done
-[ $MODE = user ] || again+=(--account "$ACCOUNT")
-"$BASH" "$HERE/check.sh" --home "$HOME_DIR" --data "$DATA" --port "$PORT" --db-port "$DB_PORT" ${again[@]+"${again[@]}"} || exit 2
+"$BASH" "$HERE/check.sh" "$@" || exit 2
 
 BUILD="$(conf "$HERE/VERSION" build)"
 VERSION="$(conf "$HERE/VERSION" version)"
@@ -56,14 +53,13 @@ if [ $YES = 0 ]; then
 fi
 
 # ------------------------------------------------------------- unpack beside the old one
-NEW="$HOME_DIR.new" OLD="$HOME_DIR.old" WORK="" SCRATCH="" SWAPPED=0 STOPPED=0 MADE_ACCOUNT=0
+NEW="$HOME_DIR.new" OLD="$HOME_DIR.old" SCRATCH="" SWAPPED=0 STOPPED=0 MADE_ACCOUNT=0
 # A run cut off half way through its swap: the old programs go back first.
 if [ -e "$OLD/install.conf" ] && [ ! -e "$HOME_DIR" ]; then mv "$OLD" "$HOME_DIR"; CONF="$HOME_DIR/install.conf"; fi
 
 undo() {
   local code=$?
   trap - EXIT
-  [ -z "$WORK" ] || rm -rf "$WORK"
   [ -z "$SCRATCH" ] || rm -rf "$SCRATCH"
   if [ $code != 0 ]; then
     if [ $SWAPPED = 1 ]; then
@@ -83,7 +79,7 @@ trap undo EXIT
 trap 'exit 130' INT TERM
 
 FRESH=0
-if [ $REPAIR = 1 ] || [ "$(conf "$CONF" build)" != "$BUILD" ]; then
+if ! same_build; then
   FRESH=1
   say; say "1/4 Checking the package's files"
   (cd "$HERE" && sha256sum --check --quiet --strict SHA256SUMS) ||
@@ -96,8 +92,8 @@ if [ $REPAIR = 1 ] || [ "$(conf "$CONF" build)" != "$BUILD" ]; then
   mkdir -p "$NEW"
   : > "$NEW/install.conf"  # marks the folder as georeg's, for undo and the next run
   tar -xzf "$HERE/payload.tar.gz" -C "$NEW" --no-same-owner
-  cp "$HERE/uninstall.sh" "$NEW/uninstall.sh"
-  chmod 755 "$NEW/uninstall.sh"
+  install -m 755 "$HERE/uninstall.sh" "$NEW/"
+  install -m 644 "$HERE/common.sh" "$NEW/"
   RUN="$NEW"
 else
   say; say "georeg $VERSION is installed already: changing its settings only"
@@ -109,8 +105,7 @@ if [ $MODE = system ]; then
   if ! getent passwd "$ACCOUNT" >/dev/null; then
     group=(--user-group)
     ! getent group "$ACCOUNT" >/dev/null || group=(--gid "$ACCOUNT")
-    # The comment tells uninstall.sh --purge that the account is georeg's to remove.
-    useradd --system "${group[@]}" --home-dir "$DATA" --no-create-home --comment "made by georeg install.sh" \
+    useradd --system "${group[@]}" --home-dir "$DATA" --no-create-home --comment "$ACCOUNT_MARK" \
       --shell "$(command -v nologin || echo /sbin/nologin)" "$ACCOUNT"
     MADE_ACCOUNT=1
   fi
@@ -136,7 +131,6 @@ fi
 
 # --------------------------------------------------------------- swap, set up and start
 say "4/4 Setting up the database and the services"
-WORK="$(mktemp -d)"
 # Written before the swap: a power cut after it still leaves the choices.
 printf 'version=%s\nbuild=%s\ndata=%s\naccount=%s\n' "$VERSION" "$BUILD" "$DATA" "$ACCOUNT" > "$RUN/install.conf"
 if [ -n "$INSTALLED" ]; then
@@ -149,22 +143,21 @@ if [ $FRESH = 1 ]; then
   SWAPPED=1
   mv "$NEW" "$HOME_DIR"
 fi
-as_account "$HOME_DIR/python/bin/python3.12" -I -X utf8 -m georeg.deploy.linux_native prepare \
-  --home "$HOME_DIR" --data "$DATA" --port "$PORT" --db-port "$DB_PORT" ${folders[@]+"${folders[@]}"} >/dev/null
+PORT="$(as_account "${native[@]}" prepare "${where[@]}" ${PORTS[@]+"${PORTS[@]}"} ${folders[@]+"${folders[@]}"})"
 account=()
 [ $MODE = user ] || account=(--account "$ACCOUNT")
-native "$HOME_DIR" units --home "$HOME_DIR" --data "$DATA" --out "$WORK" ${account[@]+"${account[@]}"}
 mkdir -p "$UNITS"
-install -m 644 "$WORK/georeg-postgres.service" "$WORK/georeg.service" "$UNITS/"
+"${native[@]}" units "${where[@]}" --out "$UNITS" ${account[@]+"${account[@]}"}
 # SELinux (Red Hat): the labels the system's policy gives these places.
 if [ $MODE = system ] && command -v restorecon >/dev/null; then
-  restorecon -R "$HOME_DIR" "$DATA" "$UNITS/georeg.service" "$UNITS/georeg-postgres.service" || true
+  [ $FRESH = 0 ] || restorecon -R "$HOME_DIR" "$DATA" || true
+  restorecon "$UNITS/georeg.service" "$UNITS/georeg-postgres.service" || true
 fi
 "${SYSTEMCTL[@]}" daemon-reload
 "${SYSTEMCTL[@]}" enable --quiet georeg-postgres georeg
 SWAPPED=0 STOPPED=0  # from here on the new programs stay
-rm -rf "$OLD"
 "${SYSTEMCTL[@]}" restart georeg-postgres georeg
+rm -rf "$OLD"
 
 if [ $MODE = user ] && ! loginctl enable-linger 2>/dev/null; then
   say "WARN  georeg will run only while you are logged in."
@@ -172,7 +165,7 @@ if [ $MODE = user ] && ! loginctl enable-linger 2>/dev/null; then
 fi
 say "Starting (the first start can take a few minutes)"
 logs="journalctl $([ $MODE = system ] || echo "--user ")-u georeg -u georeg-postgres"
-if ! native "$HOME_DIR" wait --home "$HOME_DIR" --data "$DATA" --port "$PORT"; then
+if ! "${native[@]}" wait "${where[@]}"; then
   say "georeg is installed but does not answer. Its log says why: $logs" >&2
   exit 3
 fi

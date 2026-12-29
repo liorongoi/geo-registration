@@ -8,6 +8,7 @@ import http.server
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -19,8 +20,10 @@ import pytest
 from georeg.cli import build_parser
 from georeg.data import manifest
 from georeg.deploy import linux_native as native
-from georeg.deploy.linux_native import NativeError, prepare
+from georeg.deploy.desktop import DesktopError
+from georeg.deploy.linux_native import prepare
 from georeg.deploy.windows import Layout
+from georeg.jobs import postgres
 from georeg.jobs.postgres import read_password
 from georeg.own_folders import load_roots
 
@@ -47,14 +50,14 @@ def initdb(argv: Sequence[str]) -> None:
 def test_prepare_makes_the_data_folder_and_keeps_it(layout: Layout, tmp_path: Path) -> None:
     prepare(layout, folders={"images": str(tmp_path)}, run=initdb)
     assert layout.data.stat().st_mode & 0o777 == 0o700
-    assert native.ports(layout.data) == (8420, 55433)
+    assert native.page_port(layout.data) == 8420
     password, key = read_password(layout.password_file), layout.secret_key_file.read_bytes()
 
     def never(argv: Sequence[str]) -> None:
         raise AssertionError(argv)
 
     prepare(layout, port=9000, folders={"more": "/srv/more"}, run=never)
-    assert native.ports(layout.data) == (9000, 55433)
+    assert native.page_port(layout.data) == 9000
     assert load_roots(native.settings_file(layout.data)) == {
         "images": str(tmp_path), "more": "/srv/more"}  # fmt: skip
     assert read_password(layout.password_file) == password
@@ -71,36 +74,34 @@ def test_a_database_cut_off_half_way_is_made_again(layout: Layout) -> None:
 def test_another_postgresql_s_data_is_refused(layout: Layout) -> None:
     prepare(layout, run=initdb)
     (layout.home / "pgsql" / "PG_MAJOR").write_text("17\n")
-    with pytest.raises(NativeError, match=r"PostgreSQL 16's, but .* 17"):
+    with pytest.raises(DesktopError, match=r"PostgreSQL 16's, but .* 17"):
         prepare(layout, run=initdb)
 
 
-@pytest.mark.parametrize("ports", [(80, None), (9000, 9000), (None, 70000)])
-def test_ports_that_cannot_be_are_refused(
-    layout: Layout, ports: tuple[int | None, int | None]
-) -> None:
-    with pytest.raises(NativeError, match="port"):
-        prepare(layout, port=ports[0], db_port=ports[1], run=initdb)
+@pytest.mark.parametrize("port", [80, 6000, 10080, 70000])
+def test_ports_that_cannot_be_are_refused(layout: Layout, port: int) -> None:
+    with pytest.raises(DesktopError, match="port"):
+        prepare(layout, port=port, run=initdb)
     assert not native.settings_file(layout.data).exists()
+
+
+def test_a_data_folder_too_long_for_a_socket_is_refused(layout: Layout, tmp_path: Path) -> None:
+    with pytest.raises(DesktopError, match="too long"):
+        prepare(Layout(layout.home, tmp_path / ("d" * 90)), run=initdb)
 
 
 def test_settings_that_cannot_be_read_are_not_lost(layout: Layout) -> None:
     layout.data.mkdir()
     file = native.settings_file(layout.data)
     file.write_text("{broken")
-    with pytest.raises(NativeError, match="correct it by hand"):
+    with pytest.raises(DesktopError, match="correct it by hand"):
         prepare(layout, run=initdb)
     assert file.read_text() == "{broken"
 
 
-def test_a_failed_program_says_why() -> None:
-    with pytest.raises(NativeError, match=r"sh failed \(3\): no room"):
-        native._run(["/bin/sh", "-c", "echo no room >&2; exit 3"])
-
-
 def test_the_programs_the_services_become(layout: Layout, monkeypatch: pytest.MonkeyPatch) -> None:
     prepare(layout, port=9000, folders={"images": "/srv/images"}, run=initdb)
-    monkeypatch.setattr(native, "answers", lambda port: port == 55433)
+    monkeypatch.setattr(native, "database_answers", lambda _: True)
     monkeypatch.setenv("DISPLAY", ":0")
     ran: list[tuple[list[str], Mapping[str, str]]] = []
 
@@ -112,11 +113,12 @@ def test_the_programs_the_services_become(layout: Layout, monkeypatch: pytest.Mo
     native.start("serve", layout, own=False, run=run)
     native.start("serve", layout, own=True, run=run)
     (database, _), (serve, env), (own, _) = ran
-    assert "listen_addresses=127.0.0.1" in database
+    assert "listen_addresses=" in database  # on no port
+    assert f"unix_socket_directories={layout.data}/run" in database
     assert env["GEOREG_WEIGHTS"] == str(layout.home / "weights")
     args = build_parser().parse_args(serve[serve.index("georeg.cli") + 1 :])
     assert (args.host, args.port, args.root) == ("127.0.0.1", 9000, ["images=/srv/images"])
-    assert args.dsn == "georeg@127.0.0.1:55433/postgres"
+    assert postgres.parse_dsn(args.dsn) == ("georeg", f"{layout.data}/run", 5432, "postgres")
     assert args.own_folders is None  # a machine's service has no screen to ask on
     assert own == [*serve, "--own-folders", str(native.settings_file(layout.data))]
 
@@ -137,8 +139,18 @@ def test_the_units(layout: Layout, tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("path", ["/opt/geo reg", "/opt/%h", "opt/georeg", "/opt/$X"])
 def test_a_folder_a_unit_cannot_hold_is_refused(path: str) -> None:
-    with pytest.raises(NativeError, match="full path with no spaces"):
+    with pytest.raises(DesktopError, match="full path with no spaces"):
         native.units(Path(path), Path("/d"), None)
+
+
+def test_whether_the_database_answers(layout: Layout) -> None:
+    folder = native.socket_folder(layout.data)
+    folder.mkdir(parents=True)
+    assert not native.database_answers(layout)
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(f"{folder}/.s.PGSQL.5432")
+        server.listen()
+        assert native.database_answers(layout)
 
 
 def test_the_command_line(layout: Layout, monkeypatch: pytest.MonkeyPatch,
@@ -147,15 +159,15 @@ def test_the_command_line(layout: Layout, monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setattr(native, "_database", lambda *_: None)
     assert native.main(["prepare", *where, "--port", "9001", "--folder", "a=/srv/a"]) == 0
     assert capsys.readouterr().out == "9001\n"
-    with pytest.raises(SystemExit):
-        native.main(["prepare", *where, "--folder", "Not A Name=/srv"])
+    assert native.main(["prepare", *where, "--folder", "Not A Name=/srv"]) == 2
     started: list[tuple[str, bool]] = []
     monkeypatch.setattr(native, "start", lambda c, _, own: started.append((c, own)))
     assert native.main(["serve", *where, "--own"]) == native.main(["database", *where]) == 0
     assert started == [("serve", True), ("database", False)]
 
 
-def test_wait_until_the_page_answers(layout: Layout, capsys: pytest.CaptureFixture[str]) -> None:
+def test_wait_until_the_page_answers(layout: Layout, monkeypatch: pytest.MonkeyPatch,
+                                     capsys: pytest.CaptureFixture[str]) -> None:  # fmt: skip
     class Health(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             self.send_response(200)
@@ -164,14 +176,16 @@ def test_wait_until_the_page_answers(layout: Layout, capsys: pytest.CaptureFixtu
 
         def log_message(self, *args: object) -> None: ...
 
-    where = ["wait", "--home", str(layout.home), "--data", str(layout.data), "--timeout", "0"]
+    layout.data.mkdir()
+    monkeypatch.setattr(native, "START_TIMEOUT_S", 0)
+    where = ["wait", "--home", str(layout.home), "--data", str(layout.data)]
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Health) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         port = server.server_address[1]
-        assert native.answers(port)
-        assert native.main([*where, "--port", str(port)]) == 0
+        native.settings_file(layout.data).write_text(json.dumps({"port": port}))
+        assert native.main(where) == 0
         server.shutdown()
-    assert native.main([*where, "--port", str(port)]) == 2
+    assert native.main(where) == 2
     assert "did not answer" in capsys.readouterr().err
 
 
@@ -189,8 +203,7 @@ def script(name: str, *args: str, home: Path) -> subprocess.CompletedProcess[str
 
 
 @pytest.mark.parametrize(("args", "why"), [
-    (["--port", "80"], "from 1024"), (["--port", "6000"], "browsers"),
-    (["--port", "9000", "--db-port", "9000"], "must differ"),
+    (["--port", "80"], "from 7000"), (["--port", "10080"], "browsers"),
     (["--folder", "images"], "NAME=/FOLDER"), (["--home", "/opt/a b"], "plain letters"),
     (["--data", "/x/d", "--home", "/x"], "inside"),
     (["--account", "me"], "as root"), (["--port"], "needs a value"), (["--no"], "unknown"),

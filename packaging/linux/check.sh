@@ -83,18 +83,20 @@ check_memory() {
 # existing PATH: PATH, or the nearest folder above it that is there
 existing() { local p="$1"; while [ ! -e "$p" ]; do p="$(dirname "$p")"; done; printf '%s' "$p"; }
 
+# df_field PATH N: the Nth field of the disk PATH is on (4: MB free, 6: its mount point)
+df_field() { df -Pm "$1" | awk -v n="$2" 'NR==2 {print $n}'; }
+
 check_disk() {
-  local at_home at_data need free data_free
+  local home_disk at_home at_data need free data_free
   need="$(conf "$HERE/VERSION" installed_mb)"; need=$((${need:-8000} + 500))
-  if [ $REPAIR = 0 ] && [ -n "$(conf "$CONF" build)" ] &&
-     [ "$(conf "$CONF" build)" = "$(conf "$HERE/VERSION" build)" ]; then need=100; fi  # there already
+  if same_build; then need=100; fi  # there already
   at_home="$(existing "$(dirname "$HOME_DIR")")"  # unpacked beside it, then renamed
   at_data="$(existing "$DATA")"
-  free="$(df -Pm "$at_home" | awk 'NR==2 {print $4}')"
+  free="$(df_field "$at_home" 4)" home_disk="$(df_field "$at_home" 6)"
   if [ "$free" -ge "$need" ]; then ok "disk: $((free / 1024)) GB free for the programs in $HOME_DIR"
   else fail "$free MB free for $HOME_DIR, $need MB needed" "free some space, or choose another place with --home"; fi
-  data_free="$(df -Pm "$at_data" | awk 'NR==2 {print $4}')"
-  [ "$(df -P "$at_home" | awk 'NR==2 {print $6}')" != "$(df -P "$at_data" | awk 'NR==2 {print $6}')" ] || data_free=$((data_free - need))
+  data_free="$(df_field "$at_data" 4)"
+  [ "$home_disk" != "$(df_field "$at_data" 6)" ] || data_free=$((data_free - need))
   if [ "$data_free" -ge 2048 ]; then ok "disk: room for the data in $DATA"
   else warn "little room for the data in $DATA" "2 GB or more is recommended, or choose another place with --data"; fi
   if [ -d "$HOME_DIR" ] && [ "$(stat -c %m "$HOME_DIR")" = "$HOME_DIR" ]; then
@@ -103,7 +105,7 @@ check_disk() {
   if [ $MODE = user ] && { [ ! -w "$at_home" ] || [ ! -w "$at_data" ]; }; then
     fail "you cannot write in $at_home or $at_data" "choose folders of your own with --home and --data"
   fi
-  case ",$(awk -v m="$(df -P "$at_home" | awk 'NR==2 {print $6}')" '$2 == m {o = $4} END {print o}' /proc/mounts)," in
+  case ",$(awk -v m="$home_disk" '$2 == m {o = $4} END {print o}' /proc/mounts)," in
     *,noexec,*) fail "programs may not run from $at_home (noexec)" "choose another place with --home" ;;
   esac
 }
@@ -114,10 +116,10 @@ listening() {
   { cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true; } | awk -v p=":$hex" '$4 == "0A" && substr($2, length($2) - 4) == p {found = 1} END {exit !found}'
 }
 
-check_port() {  # PORT KEPT UNIT OPTION
-  if ! listening "$1"; then ok "port $1 is free"
-  elif [ "$1" = "$2" ] && "${SYSTEMCTL[@]}" is-active --quiet "$3"; then ok "port $1 is georeg's own"
-  else fail "another program uses port $1" "choose another with $4"; fi
+check_port() {
+  if ! listening "$PORT"; then ok "port $PORT is free"
+  elif [ "$PORT" = "$(kept_port)" ] && "${SYSTEMCTL[@]}" is-active --quiet georeg; then ok "port $PORT is georeg's own"
+  else fail "another program uses port $PORT" "choose another with --port"; fi
 }
 
 check_gpu() {
@@ -157,9 +159,7 @@ parse_options "$@"
 say "Checking this machine for georeg ($([ $MODE = system ] && echo "machine-wide" || echo "for $(id -un) alone"))"
 check_system; check_tools; check_libraries; check_systemd; check_processor; check_memory
 check_disk; check_data
-check_port "$PORT" "$(kept_port port)" georeg --port
-check_port "$DB_PORT" "$(kept_port db_port)" georeg-postgres --db-port
-check_gpu; check_folders
+check_port; check_gpu; check_folders
 say
 if [ $FAILED -gt 0 ]; then say "$FAILED failed, $WARNED warnings: georeg cannot be installed yet"; exit 2; fi
 say "Everything georeg needs is here ($WARNED warnings)"

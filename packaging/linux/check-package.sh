@@ -27,7 +27,7 @@ cd /
 
 step "refuses what it should, and changes nothing"
 refused "is not there" "$PACKAGE/install.sh" --yes --folder "images=/no/such"
-refused "from 1024" "$PACKAGE/install.sh" --yes --port 80
+refused "from 7000" "$PACKAGE/install.sh" --yes --port 80
 refused "nobody to ask" "$PACKAGE/install.sh" </dev/null
 [ ! -e "$AT" ] && [ ! -e "$DATA" ] || bad "a refused install left files"
 
@@ -41,14 +41,16 @@ key="$(sha256sum "$DATA/secrets/connections.key")"
 
 "$AT/bin/georeg" --help >/dev/null || bad "the georeg command does not run"
 
-step "only this machine can reach it"
-listens="$({ cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true; } | awk '$4 == "0A" && $2 ~ /:(20E4|D889)$/ {print $2}' | sort -u)"
-[ "$listens" = "$(printf '0100007F:20E4\n0100007F:D889')" ] || bad "it listens on: $listens"
+step "only this machine can reach it, and the database only its own account"
+listens="$({ cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true; } | awk '$4 == "0A" && $2 ~ /:20E4$/ {print $2}' | sort -u)"
+[ "$listens" = 0100007F:20E4 ] || bad "it listens on: $listens"
+[ -S "$DATA/run/.s.PGSQL.5432" ] || bad "no database socket"
+! grep -q ':D839\|:1538' /proc/net/tcp || bad "the database listens on a port"
 
 step "comes back when it dies, and after the database restarts"
 "${SYSTEMCTL[@]}" kill --signal=KILL georeg
 sleep 12
-"$AT/python/bin/python3.12" -I -m georeg.deploy.linux_native wait --home "$AT" --data "$DATA" --port 8420
+"$AT/python/bin/python3.12" -I -m georeg.deploy.linux_native wait --home "$AT" --data "$DATA"
 "${SYSTEMCTL[@]}" restart georeg-postgres; sleep 3
 get http://127.0.0.1:8420/jobs >/dev/null || bad "no jobs after the database restarted"
 
