@@ -64,5 +64,8 @@ cluster, and the site's own network, AD and share permissions.
   install folder has whatever access its place gives (`C:\georeg`: every user's).
   They can also make its file window open on the owner's screen, but only the owner's pick
   there adds a folder (`own_folders.py`), and only one window opens at a time.
+- The offline Linux package (ADR 0021) has no sign-in either: anyone with an account on the
+  machine can reach its page on localhost and act through its service account. Its
+  PostgreSQL carries OpenSSL 1.1 (out of support), with TLS off and only localhost listening.
 - The storage roots' own share permissions are the site's: georeg reads and writes what
   its service account can.

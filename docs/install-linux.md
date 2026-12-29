@@ -1,5 +1,7 @@
 # Installing georeg on Linux (the containers)
 
+This is for a site. For one Linux machine on its own, see [linux-offline.md](linux-offline.md).
+
 [The decision guide](decision-guide.md) says which role a machine takes. On Linux each
 role is a rootless Podman container, run by the systemd of a site service account (a
 Quadlet unit in that account's `~/.config/containers/systemd`). `georeg-setup-linux.py`,

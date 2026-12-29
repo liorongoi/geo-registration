@@ -1,0 +1,238 @@
+"""georeg on one Linux machine (georeg.deploy.linux_native) and its package's scripts:
+PostgreSQL's programs are recorded, not run. CI installs the real package
+(.github/workflows/linux-package.yml)."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+import pytest
+
+from georeg.cli import build_parser
+from georeg.data import manifest
+from georeg.deploy import linux_native as native
+from georeg.deploy.linux_native import NativeError, prepare
+from georeg.deploy.windows import Layout
+from georeg.jobs.postgres import read_password
+from georeg.own_folders import load_roots
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux machines only")
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPTS = REPO / "packaging" / "linux"
+
+
+@pytest.fixture
+def layout(tmp_path: Path) -> Layout:
+    layout = Layout(tmp_path / "home", tmp_path / "data")
+    (layout.home / "pgsql").mkdir(parents=True)
+    (layout.home / "pgsql" / "PG_MAJOR").write_text("16\n")
+    return layout
+
+
+def initdb(argv: Sequence[str]) -> None:
+    folder = Path(argv[argv.index("-D") + 1])
+    folder.mkdir()
+    (folder / "PG_VERSION").write_text("16\n")
+
+
+def test_prepare_makes_the_data_folder_and_keeps_it(layout: Layout, tmp_path: Path) -> None:
+    prepare(layout, folders={"images": str(tmp_path)}, run=initdb)
+    assert layout.data.stat().st_mode & 0o777 == 0o700
+    assert native.ports(layout.data) == (8420, 55433)
+    password, key = read_password(layout.password_file), layout.secret_key_file.read_bytes()
+
+    def never(argv: Sequence[str]) -> None:
+        raise AssertionError(argv)
+
+    prepare(layout, port=9000, folders={"more": "/srv/more"}, run=never)
+    assert native.ports(layout.data) == (9000, 55433)
+    assert load_roots(native.settings_file(layout.data)) == {
+        "images": str(tmp_path), "more": "/srv/more"}  # fmt: skip
+    assert read_password(layout.password_file) == password
+    assert layout.secret_key_file.read_bytes() == key
+
+
+def test_a_database_cut_off_half_way_is_made_again(layout: Layout) -> None:
+    (layout.data / "pgdata.new").mkdir(parents=True)
+    prepare(layout, run=initdb)
+    assert (layout.pgdata / "PG_VERSION").exists()
+    assert not (layout.data / "pgdata.new").exists()
+
+
+def test_another_postgresql_s_data_is_refused(layout: Layout) -> None:
+    prepare(layout, run=initdb)
+    (layout.home / "pgsql" / "PG_MAJOR").write_text("17\n")
+    with pytest.raises(NativeError, match=r"PostgreSQL 16's, but .* 17"):
+        prepare(layout, run=initdb)
+
+
+@pytest.mark.parametrize("ports", [(80, None), (9000, 9000), (None, 70000)])
+def test_ports_that_cannot_be_are_refused(
+    layout: Layout, ports: tuple[int | None, int | None]
+) -> None:
+    with pytest.raises(NativeError, match="two different numbers"):
+        prepare(layout, port=ports[0], db_port=ports[1], run=initdb)
+    assert not native.settings_file(layout.data).exists()
+
+
+def test_settings_that_cannot_be_read_are_not_lost(layout: Layout) -> None:
+    layout.data.mkdir()
+    file = native.settings_file(layout.data)
+    file.write_text("{broken")
+    with pytest.raises(NativeError, match="correct it by hand"):
+        prepare(layout, run=initdb)
+    assert file.read_text() == "{broken"
+
+
+def test_a_failed_program_says_why() -> None:
+    with pytest.raises(NativeError, match=r"sh failed \(3\): no room"):
+        native._run(["/bin/sh", "-c", "echo no room >&2; exit 3"])
+
+
+def test_the_programs_the_services_become(layout: Layout, monkeypatch: pytest.MonkeyPatch) -> None:
+    prepare(layout, port=9000, folders={"images": "/srv/images"}, run=initdb)
+    monkeypatch.setattr(native, "answers", lambda port: port == 55433)
+    monkeypatch.setenv("DISPLAY", ":0")
+    ran: list[tuple[list[str], Mapping[str, str]]] = []
+
+    def run(program: str, argv: Sequence[str], env: Mapping[str, str]) -> None:
+        assert program == argv[0]
+        ran.append((list(argv), env))
+
+    native.start("database", layout, own=False, run=run)
+    native.start("serve", layout, own=False, run=run)
+    native.start("serve", layout, own=True, run=run)
+    (database, _), (serve, env), (own, _) = ran
+    assert "listen_addresses=127.0.0.1" in database
+    assert env["GEOREG_WEIGHTS"] == str(layout.home / "weights")
+    args = build_parser().parse_args(serve[serve.index("georeg.cli") + 1 :])
+    assert (args.host, args.port, args.root) == ("127.0.0.1", 9000, ["images=/srv/images"])
+    assert args.dsn == "georeg@127.0.0.1:55433/postgres"
+    assert args.own_folders is None  # a machine's service has no screen to ask on
+    assert own == [*serve, "--own-folders", str(native.settings_file(layout.data))]
+
+
+def test_the_units(layout: Layout, tmp_path: Path) -> None:
+    system = native.units(Path("/opt/georeg"), Path("/var/lib/georeg"), "georeg")
+    assert set(system) == {"georeg.service", "georeg-postgres.service"}
+    assert "User=georeg\n" in system["georeg.service"]
+    assert "WantedBy=multi-user.target" in system["georeg.service"]
+    assert " serve --home /opt/georeg --data /var/lib/georeg\n" in system["georeg.service"]
+    assert "KillSignal=SIGINT" in system["georeg-postgres.service"]
+    assert native.main(["units", "--home", "/h", "--data", "/d", "--out", str(tmp_path)]) == 0
+    own = (tmp_path / "georeg.service").read_text()
+    assert "User=" not in own
+    assert " serve --own " in own
+    assert "WantedBy=default.target" in own
+
+
+@pytest.mark.parametrize("path", ["/opt/geo reg", "/opt/%h", "opt/georeg", "/opt/$X"])
+def test_a_folder_a_unit_cannot_hold_is_refused(path: str) -> None:
+    with pytest.raises(NativeError, match="full path with no spaces"):
+        native.units(Path(path), Path("/d"), None)
+
+
+def test_the_command_line(layout: Layout, monkeypatch: pytest.MonkeyPatch,
+                          capsys: pytest.CaptureFixture[str]) -> None:  # fmt: skip
+    where = ["--home", str(layout.home), "--data", str(layout.data)]
+    monkeypatch.setattr(native, "_database", lambda *_: None)
+    assert native.main(["prepare", *where, "--port", "9001", "--folder", "a=/srv/a"]) == 0
+    assert capsys.readouterr().out == "9001\n"
+    with pytest.raises(SystemExit):
+        native.main(["prepare", *where, "--folder", "Not A Name=/srv"])
+    started: list[tuple[str, bool]] = []
+    monkeypatch.setattr(native, "start", lambda c, _, own: started.append((c, own)))
+    assert native.main(["serve", *where, "--own"]) == native.main(["database", *where]) == 0
+    assert started == [("serve", True), ("database", False)]
+
+
+def test_wait_until_the_page_answers(layout: Layout, capsys: pytest.CaptureFixture[str]) -> None:
+    class Health(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"status": "ok"}).encode())
+
+        def log_message(self, *args: object) -> None: ...
+
+    where = ["wait", "--home", str(layout.home), "--data", str(layout.data), "--timeout", "0"]
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Health) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        assert native.answers(port)
+        assert native.main([*where, "--port", str(port)]) == 0
+        server.shutdown()
+    assert native.main([*where, "--port", str(port)]) == 2
+    assert "did not answer" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------------- the scripts
+
+
+def script(name: str, *args: str, home: Path) -> subprocess.CompletedProcess[str]:
+    if os.geteuid() == 0:
+        pytest.skip("as root the scripts would look at the machine's own install")
+    env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+    bash = shutil.which("bash")
+    assert bash
+    return subprocess.run([bash, str(SCRIPTS / name), *args], env=env, text=True,  # noqa: S603
+                          capture_output=True, check=False, stdin=subprocess.DEVNULL)  # fmt: skip
+
+
+@pytest.mark.parametrize(("args", "why"), [
+    (["--port", "80"], "from 1024"), (["--port", "9000", "--db-port", "9000"], "must differ"),
+    (["--folder", "images"], "NAME=/FOLDER"), (["--home", "/opt/a b"], "plain letters"),
+    (["--home", "/srv/../etc"], "plain letters"), (["--data", "/x/d", "--home", "/x"], "inside"),
+    (["--account", "me"], "as root"), (["--port"], "needs a value"), (["--no"], "unknown"),
+])  # fmt: skip
+def test_the_installer_refuses_a_bad_choice(tmp_path: Path, args: list[str], why: str) -> None:
+    done = script("install.sh", *args, home=tmp_path)
+    assert done.returncode == 2
+    assert why in done.stderr
+    assert not list(tmp_path.iterdir())
+
+
+def test_the_check_names_a_missing_folder_and_a_foreign_one(tmp_path: Path) -> None:
+    data = tmp_path / "theirs"
+    data.mkdir()
+    (data / "file").touch()
+    done = script("check.sh", "--data", str(data), "--folder", "images=/no/such", home=tmp_path)
+    assert done.returncode == 2
+    assert "FAIL  folder images: /no/such is not there" in done.stdout
+    assert f"FAIL  {data} holds files that are not georeg's" in done.stdout
+
+
+def test_the_uninstaller_removes_only_an_install(tmp_path: Path) -> None:
+    precious = tmp_path / "precious"
+    precious.mkdir()
+    done = script("uninstall.sh", "--yes", "--purge", "--home", str(precious), home=tmp_path)
+    assert done.returncode == 2
+    assert "no georeg in" in done.stderr
+    assert precious.exists()
+
+
+@pytest.mark.parametrize("name", ["install", "check", "uninstall", "build", "check-package"])
+def test_the_scripts_are_bash_and_may_run(name: str) -> None:
+    path = SCRIPTS / f"{name}.sh"
+    assert os.access(path, os.X_OK)
+    if bash := shutil.which("bash"):
+        subprocess.run([bash, "-n", str(path)], check=True)  # noqa: S603
+
+
+def test_the_package_and_windows_carry_the_same_postgresql() -> None:
+    def major(folder: str) -> str:
+        items = manifest.load(REPO / "packaging" / folder / "downloads.toml").items
+        name = next(i.filename for i in items if i.id == "postgresql")
+        return name.removeprefix("embedded-postgres-binaries-linux-amd64-").split("-")[
+            0 if folder == "linux" else 1].split(".")[0]  # fmt: skip
+
+    assert major("linux") == major("windows")
