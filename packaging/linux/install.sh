@@ -159,7 +159,8 @@ SWAPPED=0 STOPPED=0  # from here on the new programs stay
 "${SYSTEMCTL[@]}" restart georeg-postgres georeg
 rm -rf "$OLD"
 
-if [ $MODE = user ] && ! loginctl enable-linger 2>/dev/null; then
+if [ $MODE = user ] && [ "$(loginctl show-user "$(id -un)" --property=Linger --value 2>/dev/null)" != yes ] &&
+  ! loginctl enable-linger 2>/dev/null; then
   say "WARN  georeg will run only while you are logged in."
   say "      fix: ask an administrator to run: loginctl enable-linger $(id -un)"
 fi
