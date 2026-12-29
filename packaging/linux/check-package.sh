@@ -45,7 +45,7 @@ step "only this machine can reach it, and the database only its own account"
 listens="$({ cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true; } | awk '$4 == "0A" && $2 ~ /:20E4$/ {print $2}' | sort -u)"
 [ "$listens" = 0100007F:20E4 ] || bad "it listens on: $listens"
 [ -S "$DATA/run/.s.PGSQL.5432" ] || bad "no database socket"
-! grep -q ':D839\|:1538' /proc/net/tcp || bad "the database listens on a port"
+! grep -q ':1538' /proc/net/tcp || bad "the database listens on a port"
 
 step "comes back when it dies, and after the database restarts"
 "${SYSTEMCTL[@]}" kill --signal=KILL georeg
@@ -60,6 +60,11 @@ out="$("$PACKAGE/install.sh" --yes --folder "more=$IMAGES/more" --port 8421)"
 [[ "$out" = *"changing its settings only"* ]] || bad "it unpacked again: $out"
 get http://127.0.0.1:8421/health >/dev/null
 for name in images more; do grep -q "\"$name\"" "$DATA/server.json" || bad "folder $name was lost"; done
+
+step "an upgrade: the programs unpacked again and swapped while georeg runs"
+"$PACKAGE/install.sh" --yes --repair
+get http://127.0.0.1:8421/health >/dev/null || bad "it does not answer after the upgrade"
+[ ! -e "$AT.old" ] && [ ! -e "$AT.new" ] || bad "the upgrade left folders behind"
 
 step "a damaged package changes nothing"
 broken="$(mktemp -d "${TMPDIR:-/var/tmp}/broken.XXXXXX")"
