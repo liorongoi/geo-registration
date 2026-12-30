@@ -9,9 +9,10 @@ set -euo pipefail
 PACKAGE="$(cd "$1" && pwd)"
 if [ "$(id -u)" = 0 ]; then
   AT=/opt/georeg DATA=/var/lib/georeg SYSTEMCTL=(systemctl) IMAGES=/srv/georeg-images
+  UNITS=/etc/systemd/system
 else
   AT="$HOME/.local/opt/georeg" DATA="$HOME/.local/share/georeg-data" SYSTEMCTL=(systemctl --user)
-  IMAGES="$HOME/georeg-images"
+  IMAGES="$HOME/georeg-images" UNITS="$HOME/.config/systemd/user"
 fi
 step() { printf '\n=== %s\n' "$*"; }
 bad() { echo "FAILED: $*" >&2; exit 1; }
@@ -41,6 +42,10 @@ key="$(sha256sum "$DATA/secrets/connections.key")"
 
 "$AT/bin/georeg" --help >/dev/null || bad "the georeg command does not run"
 
+step "tests the GPU before each start"
+[ "$("${SYSTEMCTL[@]}" show georeg --property=NeedDaemonReload --value)" = no ] || bad "systemd has not read the units"
+[[ "$("${SYSTEMCTL[@]}" cat georeg)" = *"ExecStartPre=$AT/python"* ]] || bad "no GPU test"
+
 step "only this machine can reach it, and the database only its own account"
 listens="$({ cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true; } | awk '$4 == "0A" && $2 ~ /:20E4$/ {print $2}' | sort -u)"
 [ "$listens" = 0100007F:20E4 ] || bad "it listens on: $listens"
@@ -53,6 +58,21 @@ sleep 12
 "$AT/python/bin/python3.12" -I -m georeg.deploy.linux_native wait --home "$AT" --data "$DATA"
 "${SYSTEMCTL[@]}" restart georeg-postgres; sleep 3
 get http://127.0.0.1:8420/jobs >/dev/null || bad "no jobs after the database restarted"
+
+step "asks for the port, and offers only free ones"
+"$AT/python/bin/python3.12" -I -m http.server --bind 127.0.0.1 --directory "$IMAGES" 8520 >/dev/null 2>&1 &
+other=$!
+sleep 2
+# Someone at a terminal: a port that is taken, one browsers refuse, the second of the list, go on.
+out="$(printf '8520\n80\n2\n\n' | "$AT/python/bin/python3.12" -I -c '
+import os, pty, sys
+sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))' "$PACKAGE/install.sh")" || bad "it stopped: $out"
+kill $other
+for want in "1) 8420" "2) 8620" "uses port 8520" "Choose a port from 7000"; do
+  [[ "$out" = *"$want"* ]] || bad "it did not say '$want': $out"
+done
+[[ "$out" != *") 8520"* ]] || bad "it offered a port that is taken: $out"
+get http://127.0.0.1:8620/health >/dev/null || bad "it is not on the port chosen"
 
 step "the same package again: another folder and another port, nothing unpacked"
 mkdir -p "$IMAGES/more"
@@ -79,6 +99,8 @@ step "uninstalls, and keeps the data"
 "$AT/uninstall.sh" --yes
 stopped || bad "still running"
 [ ! -e "$AT" ] || bad "$AT is still there"
+[ ! -e "$UNITS/georeg.service.d" ] ||
+  bad "the GPU part of the unit is still there"
 [ -f "$DATA/pgdata/PG_VERSION" ] || bad "the data is gone"
 
 step "installs again on the kept data, then goes for good"

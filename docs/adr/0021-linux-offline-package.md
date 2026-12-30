@@ -35,6 +35,12 @@ uninstall, of the newest version, to download.
 - **The database is on a Unix socket** in the closed data folder, on no port. On a port, another
   local account could listen in its place while it is stopped, ask for the password in clear
   text and be sent it (pg8000 answers such a request).
+- **The port is asked for** (Lior, 30 Dec): `install.sh` lists the free ones of the Windows
+  setup's list, and another can be typed. `--port` or `--yes` skips the question.
+- **Never the processor alone beside an NVIDIA GPU** (Lior, 30 Dec: the server has an L40S).
+  Without a working driver it does not install. Before each start the service makes the
+  driver's device files, as root, and tests CUDA: if that fails it does not start and tries
+  again. This is a drop-in beside the unit, `georeg.service.d/gpu.conf`.
 
 ## Consequences
 
@@ -47,4 +53,4 @@ uninstall, of the newest version, to download.
 - It carries OpenSSL 1.1, which gets no more fixes. PostgreSQL listens on no port and
   TLS is off, but a site's scanner will name it.
 - SELinux has not been tried: the installer runs `restorecon`, and CI's containers have no
-  SELinux. Nor has an NVIDIA GPU.
+  SELinux. Nor has a real NVIDIA GPU: only the refusal, with a made-up PCI device.

@@ -18,7 +18,7 @@ yourself for an install in your own account (no root needed).
 
   --folder NAME=/FOLDER  a folder georeg may read and write (repeat for more); NAME is a
                          short lower-case name, as images=/srv/images
-  --port N               the web page's port (8420)
+  --port N               the web page's port (install.sh asks, and offers 8420)
   --home /FOLDER         where the programs go (/opt/georeg, or ~/.local/opt/georeg)
   --data /FOLDER         where the database and settings go (/var/lib/georeg, or
                          ~/.local/share/georeg-data)
@@ -56,6 +56,68 @@ kept_port() {
   sed -n 's/^ *"port": *\([0-9][0-9]*\),\{0,1\}$/\1/p' "$DATA/server.json"
 }
 
+# good_port N: a port the page can have. Browsers refuse to open some below 7000, and 10080;
+# 55433 is the Windows database's (georeg.deploy.desktop: check_port).
+good_port() {
+  [[ "$1" =~ ^[1-9][0-9]{3,4}$ ]] && [ "$1" -ge 7000 ] && [ "$1" -le 65535 ] &&
+    [ "$1" != 10080 ] && [ "$1" != 55433 ]
+}
+
+# listening N: something on this machine listens on port N
+listening() {
+  local hex; hex="$(printf '%04X' "$1")"
+  { cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true; } |
+    awk -v p=":$hex" '$4 == "0A" && substr($2, length($2) - 4) == p {found = 1} END {exit !found}'
+}
+
+# own_port N: the port of the georeg that runs here now
+own_port() { [ "$1" = "$(kept_port)" ] && "${SYSTEMCTL[@]}" is-active --quiet georeg; }
+
+# free_port N: georeg can have it
+free_port() { ! listening "$1" || own_port "$1"; }
+
+#: The ports install.sh offers when they are free (the Windows setup's: georeg.nsi).
+OFFERED_PORTS=(8420 8520 8620 8720 8820 9420 9520 9620)
+
+# ask_port: lets the user choose PORT, the free ones offered; Enter takes the one kept, or
+# the first that is free.
+ask_port() {
+  local port answer usual="" free=()
+  for port in "${OFFERED_PORTS[@]}"; do ! free_port "$port" || free+=("$port"); done
+  if free_port "$PORT"; then
+    usual="$PORT"
+    case " ${free[*]-} " in *" $PORT "*) ;; *) free=("$PORT" ${free[@]+"${free[@]}"}) ;; esac
+  else
+    say "Another program uses port $PORT."
+    usual="${free[0]-}"
+  fi
+  say "The port of georeg's page, the number in its address (http://127.0.0.1:${usual:-$PORT}/)."
+  if [ ${#free[@]} -gt 0 ]; then
+    say "These are free now:"
+    for port in "${!free[@]}"; do say "  $((port + 1))) ${free[port]}"; done
+  fi
+  while :; do
+    read -r -p "Choose from the list, or type a port from 7000 to 65535${usual:+ (Enter for $usual)}: " answer ||
+      die "no port was chosen"
+    answer="${answer:-$usual}"
+    if [[ "$answer" =~ ^[1-9]$ ]] && [ "$answer" -le ${#free[@]} ]; then answer="${free[answer - 1]}"; fi
+    if ! good_port "$answer"; then
+      say "Choose a port from 7000 to 65535, but not 10080 (browsers do not open it) or 55433."
+    elif ! free_port "$answer"; then say "Another program uses port $answer: choose another."
+    else PORT="$answer"; return; fi
+  done
+}
+
+# nvidia_gpus: how many NVIDIA GPUs the machine holds, driver or not
+nvidia_gpus() {
+  local dev count=0
+  for dev in /sys/bus/pci/devices/*; do
+    [ "$(cat "$dev/vendor" 2>/dev/null)" = 0x10de ] || continue
+    case "$(cat "$dev/class" 2>/dev/null)" in 0x0300*|0x0302*) count=$((count + 1)) ;; esac
+  done
+  printf '%s' $count
+}
+
 # hidden FOLDER: why the machine's services could not use it (their units' sandbox)
 hidden() {
   [ "$MODE" = system ] || return 0
@@ -66,7 +128,8 @@ hidden() {
 }
 
 # locate: whose install this is, and where it is: --home, else where the installed services
-# run from, else the usual place. Sets MODE, SYSTEMCTL, UNITS, HOME_DIR and CONF.
+# run from, else the usual place. Sets MODE, SYSTEMCTL, UNITS, GPU_UNIT,
+# HOME_DIR and CONF.
 locate() {
   local usual installed=""
   if [ "$(id -u)" = 0 ]; then
@@ -78,6 +141,7 @@ locate() {
     SYSTEMCTL=(systemctl --user)
     UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   fi
+  GPU_UNIT="$UNITS/georeg.service.d/gpu.conf"
   installed="$(conf "$UNITS/georeg.service" X-Georeg-Home)"
   HOME_DIR="$(readlink -m "${HOME_DIR:-${installed:-$usual}}")"
   [ -z "$installed" ] || [ "$installed" = "$HOME_DIR" ] ||
@@ -122,9 +186,7 @@ settle() {
   case "$HOME_DIR/" in "$DATA/"*) die "--home cannot be inside --data" ;; esac
   case "$DATA/" in "$HOME_DIR/"*) die "--data cannot be inside --home" ;; esac
   text="$(kept_port)"; PORT="${PORT:-${text:-8420}}"
-  # Browsers refuse to open some ports below 7000, and 10080 (georeg.deploy.desktop).
-  [[ "$PORT" =~ ^[1-9][0-9]{3,4}$ ]] && [ "$PORT" -ge 7000 ] && [ "$PORT" -le 65535 ] &&
-    [ "$PORT" != 10080 ] && [ "$PORT" != 55433 ] ||
+  good_port "$PORT" ||
     die "--port is from 7000 to 65535, but not 10080 (browsers do not open it) or 55433, got $PORT"
   for text in ${FOLDERS[@]+"${FOLDERS[@]}"}; do
     [[ "$text" =~ ^[a-z][a-z0-9_-]{0,31}=/.+$ ]] ||

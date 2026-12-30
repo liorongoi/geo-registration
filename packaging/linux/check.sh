@@ -110,29 +110,21 @@ check_disk() {
   esac
 }
 
-# listening PORT: something on this machine listens there
-listening() {
-  local hex; hex="$(printf '%04X' "$1")"
-  { cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true; } | awk -v p=":$hex" '$4 == "0A" && substr($2, length($2) - 4) == p {found = 1} END {exit !found}'
-}
-
 check_port() {
   if ! listening "$PORT"; then ok "port $PORT is free"
-  elif [ "$PORT" = "$(kept_port)" ] && "${SYSTEMCTL[@]}" is-active --quiet georeg; then ok "port $PORT is georeg's own"
+  elif own_port "$PORT"; then ok "port $PORT is georeg's own"
+  elif [ -n "${GEOREG_ASKS_PORT:-}" ]; then ok "port $PORT is taken: you choose another below"
   else fail "another program uses port $PORT" "choose another with --port"; fi
 }
 
 check_gpu() {
-  local dev count=0 driver
-  for dev in /sys/bus/pci/devices/*; do
-    [ "$(cat "$dev/vendor" 2>/dev/null)" = 0x10de ] || continue
-    case "$(cat "$dev/class" 2>/dev/null)" in 0x0300*|0x0302*) count=$((count + 1)) ;; esac
-  done
-  if [ $count = 0 ]; then ok "no NVIDIA GPU: georeg will use the processor"; return; fi
+  local count driver
+  count="$(nvidia_gpus)"
+  if [ "$count" = 0 ]; then ok "no NVIDIA GPU: georeg will use the processor"; return; fi
   driver="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | sed -n 1p)" || driver=""
-  if [ -z "$driver" ]; then warn "$count NVIDIA GPU(s), but no working driver: georeg will use the processor" "install NVIDIA's driver, 580 or later (CUDA itself comes with georeg)"
+  if [ -z "$driver" ]; then fail "$count NVIDIA GPU(s), but no working driver (nvidia-smi shows none)" "install NVIDIA's driver, 580 or later (CUDA itself comes with georeg)"
   elif at_least 580 "$driver"; then ok "$count NVIDIA GPU(s), driver $driver"
-  else warn "NVIDIA driver $driver is too old: georeg will use the processor" "install driver 580 or later (CUDA itself comes with georeg)"; fi
+  else fail "NVIDIA driver $driver is too old for georeg to use the GPU" "install driver 580 or later (CUDA itself comes with georeg)"; fi
 }
 
 check_folders() {

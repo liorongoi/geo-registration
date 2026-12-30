@@ -7,6 +7,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -213,6 +214,50 @@ def test_the_installer_refuses_a_bad_choice(tmp_path: Path, args: list[str], why
     assert done.returncode == 2
     assert why in done.stderr
     assert not list(tmp_path.iterdir())
+
+
+def ask_port(answers: str, *, taken: str = "", kept: str = "8420") -> tuple[str, str]:
+    """What ``ask_port`` chooses and says, with these ports taken by other programs."""
+    bash = shutil.which("bash")
+    if not bash or os.name == "nt":
+        pytest.skip("the Linux scripts need bash")
+    code = f'''. "{SCRIPTS / "common.sh"}"
+        free_port() {{ [[ " {taken} " != *" $1 "* ]]; }}
+        PORT={kept}; ask_port >&2; echo "$PORT"'''
+    done = subprocess.run([bash, "-euo", "pipefail", "-c", code], input=answers, text=True,  # noqa: S603
+                          capture_output=True, check=False)  # fmt: skip
+    return done.stdout.strip(), done.stderr
+
+
+@pytest.mark.parametrize(("answers", "taken", "kept", "port"), [
+    ("\n", "", "8420", "8420"),  # Enter: the usual one
+    ("\n", "8420", "8420", "8520"),  # taken: the first free one
+    ("2\n", "8520", "8420", "8620"),  # by its place in the list
+    ("9000\n", "", "8420", "9000"),  # typed
+    ("\n", "", "8421", "8421"),  # the one kept, not of the list
+    ("2\n", "", "8421", "8420"),
+    ("80\n10080\n9\nx\n8520\n8620\n", "8520", "8420", "8620"),  # refused until good and free
+])  # fmt: skip
+def test_the_installer_asks_for_a_free_port(answers: str, taken: str, kept: str,
+                                            port: str) -> None:  # fmt: skip
+    chosen, said = ask_port(answers, taken=taken, kept=kept)
+    assert chosen == port
+    for busy in taken.split():
+        assert f") {busy}\n" not in said
+
+
+def test_no_port_is_offered_when_all_are_taken_and_none_is_made_up() -> None:
+    offered = "8420 8520 8620 8720 8820 9420 9520 9620"
+    assert ask_port("\n8421\n", taken=offered)[0] == "8421"
+    chosen, said = ask_port("", taken=offered)
+    assert not chosen
+    assert "no port was chosen" in said
+
+
+def test_linux_and_windows_offer_the_same_ports() -> None:
+    windows = (SCRIPTS.parent / "windows" / "georeg.nsi").read_text(encoding="utf-8")
+    ports = " ".join(re.findall(r"!insertmacro OfferPort (\d+)", windows))
+    assert f"OFFERED_PORTS=({ports})" in (SCRIPTS / "common.sh").read_text(encoding="utf-8")
 
 
 def test_the_check_names_a_missing_folder_and_a_foreign_one(tmp_path: Path) -> None:

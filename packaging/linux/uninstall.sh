@@ -57,7 +57,8 @@ fi
 for unit in georeg georeg-postgres; do
   ! "${SYSTEMCTL[@]}" is-active --quiet $unit || die "$unit does not stop: see systemctl status $unit"
 done
-rm -f "$UNITS/georeg.service" "$UNITS/georeg-postgres.service"
+rm -f "$UNITS/georeg.service" "$UNITS/georeg-postgres.service" "$GPU_UNIT"
+rmdir "$(dirname "$GPU_UNIT")" 2>/dev/null || true  # kept when it holds settings of yours
 "${SYSTEMCTL[@]}" daemon-reload
 "${SYSTEMCTL[@]}" reset-failed georeg georeg-postgres 2>/dev/null || true
 
