@@ -1,0 +1,97 @@
+name: Linux package
+
+# Builds the offline Linux package (ADR 0021, packaging/linux/build.sh) and tries it as a
+# site would, with packaging/linux/check-package.sh: on Red Hat 8's and 9's family in
+# containers that run systemd and have no network (machine-wide), and on the Ubuntu runner
+# in an account of its own with no root. The package is kept as a build artifact.
+
+on:
+  pull_request:
+    paths: ["packaging/linux/**", "src/georeg/deploy/**", "pyproject.toml", "uv.lock",
+            ".github/workflows/linux-package.yml"]
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths: ["packaging/linux/**", "src/**", "web/**", "pyproject.toml", "uv.lock",
+            ".github/workflows/linux-package.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Build, install and uninstall the package
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Make room (the package carries PyTorch with CUDA)
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false  # deleted below, to make room
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: uv sync --frozen
+      - name: Lint the scripts
+        run: uvx --from shellcheck-py==0.11.0.1 shellcheck -x -P packaging/linux packaging/linux/*.sh
+      - name: Build
+        run: packaging/linux/build.sh ${{ github.event_name == 'pull_request' && '--fast' || '' }}
+      - name: Unpack it, as a site would
+        run: |
+          rm -rf .venv "$(uv cache dir)"
+          mkdir "$RUNNER_TEMP/package"
+          (cd build/linux && sha256sum -c georeg-*.tar.sha256)
+          tar -xf build/linux/georeg-*.tar -C "$RUNNER_TEMP/package" --strip-components=1
+          df -h .
+      - name: Machine-wide, on Red Hat 9's and 8's family, with no network
+        run: |
+          try() {  # NAME IMAGE
+            docker run -d --name "$1" --privileged --network none --tmpfs /run --tmpfs /tmp \
+              -v "$RUNNER_TEMP/package:/package:ro" -v "$PWD/packaging/linux:/checks:ro" "$2"
+            for _ in $(seq 30); do docker exec "$1" test -d /run/systemd/system && break; sleep 1; done
+            docker exec "$1" /checks/check-package.sh /package ||
+              { docker exec "$1" journalctl --no-pager -u georeg -u georeg-postgres | tail -n 100; return 1; }
+          }
+          # Side by side: with no network, their ports cannot clash.
+          try site9 rockylinux/rockylinux:9-ubi-init > site9.log 2>&1 & nine=$!
+          try site8 rockylinux/rockylinux:8-ubi-init > site8.log 2>&1 & eight=$!
+          failed=0
+          wait $nine || failed=1
+          wait $eight || failed=1
+          cat site9.log site8.log
+          docker rm -f site9 site8
+          exit $failed
+      - name: In an account of its own, on Ubuntu, with no root
+        run: |
+          sudo useradd --create-home --shell /bin/bash someone
+          sudo loginctl enable-linger someone
+          sudo chmod -R o+rX "$RUNNER_TEMP/package"
+          sudo cp packaging/linux/check-package.sh /usr/local/bin/
+          for d in "$RUNNER_TEMP" "$(dirname "$RUNNER_TEMP")" "$HOME"; do sudo chmod o+x "$d"; done
+          id=$(id -u someone)
+          for _ in $(seq 30); do [ -S "/run/user/$id/bus" ] && break; sleep 1; done
+          sudo -u someone env -i HOME=/home/someone PATH=/usr/bin:/bin "XDG_RUNTIME_DIR=/run/user/$id" \
+            /usr/local/bin/check-package.sh "$RUNNER_TEMP/package" || {
+              sudo journalctl --no-pager "_UID=$id" | tail -n 100
+              exit 1
+            }
+      - uses: actions/upload-artifact@v7
+        with:
+          # As it is, not in a zip: a site downloads it and unpacks it.
+          path: build/linux/georeg-*-linux-x86_64.tar
+          archive: false
+          retention-days: 30
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-package-sha256
+          path: build/linux/georeg-*.tar.sha256

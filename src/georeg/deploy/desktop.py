@@ -132,7 +132,7 @@ def tool_path(path: Path) -> str:
         return str(path)
 
 
-def _run(argv: Sequence[str]) -> None:
+def run_program(argv: Sequence[str]) -> None:
     """Runs a PostgreSQL program with no console; what it said is in the error. Its output
     goes through a file: the server ``pg_ctl`` starts would keep a pipe open."""
     import tempfile  # noqa: PLC0415
@@ -148,7 +148,7 @@ def _run(argv: Sequence[str]) -> None:
 
 
 def prepare(
-    layout: Layout, work: Path | None = None, run: Run = _run, port: int | None = None
+    layout: Layout, work: Path | None = None, run: Run = run_program, port: int | None = None
 ) -> None:
     """Makes what georeg needs under ``layout.data``: the folders, the database with a
     random password, the key that seals map-service passwords, and the ``work`` folder as
@@ -245,7 +245,7 @@ def _lock(f: IO[bytes]) -> bool:
     return True
 
 
-def quit_running(layout: Layout, timeout: float = QUIT_TIMEOUT_S, run: Run = _run) -> bool:
+def quit_running(layout: Layout, timeout: float = QUIT_TIMEOUT_S, run: Run = run_program) -> bool:
     """Asks the running window to stop georeg and waits until it has; True when none runs
     (any more). A database left by a window that was ended by force is stopped too."""
     if not layout.data.exists():
@@ -294,7 +294,7 @@ def free_port(preferred: int, avoid: Iterable[int] = ()) -> int:
     for port in [*range(preferred, min(preferred + 100, 65536)), *[0] * 10]:  # 0: one Windows picks
         found = _bound(port)
         # Windows lets 127.0.0.1 be bound beside a program that listens on every address.
-        if found is not None and found not in skip and not _answers(found):
+        if found is not None and found not in skip and not answers(found):
             return found
     raise DesktopError("no free port on this PC")
 
@@ -314,7 +314,7 @@ def _bound(port: int) -> int | None:
         return int(probe.getsockname()[1])
 
 
-def _answers(port: int) -> bool:
+def answers(port: int) -> bool:
     with socket.socket() as probe:
         probe.settimeout(0.5)
         return probe.connect_ex((PG_HOST, port)) == 0
@@ -331,7 +331,7 @@ class Site:
     ``url`` is georeg's page."""
 
     def __init__(self, layout: Layout, *, port: int | None = None,
-                 pg_port: int = DEFAULT_PG_PORT, run: Run = _run) -> None:  # fmt: skip
+                 pg_port: int = DEFAULT_PG_PORT, run: Run = run_program) -> None:  # fmt: skip
         self.layout, self.run = layout, run
         self.fixed_port = port  # None: the user's, read at each start
         self.wanted = port or load_port(layout)
@@ -380,7 +380,7 @@ class Site:
         layout = self.layout
         # UTF-8 mode: a folder name in any script may be printed to the log.
         argv = [str(layout.python), "-I", "-X", "utf8", "-m", "georeg.cli",
-                *serve_argv(layout, PG_HOST, self.port, self.pg_port)]  # fmt: skip
+                *serve_argv(layout, PG_HOST, self.port, local_dsn(self.pg_port))]  # fmt: skip
         for name, folder in load_roots(layout).items():
             argv += ["--root", f"{name}={folder}"]
         # The web app adds folders to the same file, by the system's own window.

@@ -19,6 +19,9 @@ Does the site run OpenShift, and will its DevOps team host georeg there?
 **One person, one Windows PC, no administrator?** Then skip the rest of this page: run
 `georeg-<version>-user-setup.exe` ([below](#one-windows-pc-with-no-administrator)).
 
+**One Linux machine on its own?** Skip it too: the offline package brings its own database
+and needs no Podman, registry or NGINX ([georeg on one Linux machine](linux-offline.md)).
+
 There is one coordinator per site, with standbys if you want them (ADR 0013).
 
 ## 2. Which machines process images?

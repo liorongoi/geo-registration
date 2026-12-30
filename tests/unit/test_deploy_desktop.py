@@ -273,7 +273,7 @@ def test_a_range_windows_keeps_is_left_for_any_free_port(monkeypatch: pytest.Mon
 
 def test_a_program_that_fails_says_what_it_said() -> None:
     with pytest.raises(DesktopError, match=r"failed \(4\): no space"):
-        desktop._run([sys.executable, "-c", "print('no space'); raise SystemExit(4)"])
+        desktop.run_program([sys.executable, "-c", "print('no space'); raise SystemExit(4)"])
 
 
 def test_a_second_start_shows_the_first_window(layout: Layout) -> None:
@@ -381,7 +381,7 @@ def test_a_port_never_costs_the_folders(layout: Layout) -> None:
 def test_the_search_for_a_port_ends_at_the_last(monkeypatch: pytest.MonkeyPatch) -> None:
     tried: list[int] = []
     monkeypatch.setattr(desktop, "_bound", lambda port: tried.append(port) or (port or 9999))
-    monkeypatch.setattr(desktop, "_answers", lambda port: port > 65000)
+    monkeypatch.setattr(desktop, "answers", lambda port: port > 65000)
     assert desktop.free_port(65530) == 9999
     assert max(tried) == 65535
 
