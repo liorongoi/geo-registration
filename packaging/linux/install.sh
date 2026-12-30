@@ -188,16 +188,15 @@ fi
 "${SYSTEMCTL[@]}" enable --quiet georeg-postgres georeg
 SWAPPED=0 STOPPED=0 MADE_ACCOUNT=0 STAYS=1  # from here on the new programs stay
 rm -rf "$OLD"
-logs="journalctl $([ $MODE = system ] || echo "--user ")-u georeg -u georeg-postgres"
-if ! "${SYSTEMCTL[@]}" restart georeg-postgres georeg; then
-  say "georeg is installed but does not start. Its log says why: $logs" >&2
-  exit 3
-fi
-
 if [ $MODE = user ] && [ "$(loginctl show-user "$(id -un)" --property=Linger --value 2>/dev/null)" != yes ] &&
   ! loginctl enable-linger 2>/dev/null; then
   say "WARN  georeg will run only while you are logged in."
   say "      fix: ask an administrator to run: loginctl enable-linger $(id -un)"
+fi
+logs="journalctl $([ $MODE = system ] || echo "--user ")-u georeg -u georeg-postgres"
+if ! "${SYSTEMCTL[@]}" restart georeg-postgres georeg; then
+  say "georeg is installed but does not start. Its log says why: $logs" >&2
+  exit 3
 fi
 say "Starting (the first start can take a few minutes)"
 if ! "${native[@]}" wait "${where[@]}"; then
