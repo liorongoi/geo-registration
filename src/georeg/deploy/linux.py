@@ -236,7 +236,7 @@ def coordinator_url(url: str) -> str:
 def parse_dsn(dsn: str) -> tuple[str, str, int, str]:
     """``user@host:port/database``'s parts (georeg.jobs.postgres.parse_dsn)."""
     user, sep, rest = dsn.partition("@")
-    hostport, sep2, database = rest.partition("/")
+    hostport, sep2, database = rest.rpartition("/")
     host, sep3, port = hostport.rpartition(":")
     if not (sep and sep2 and sep3 and user and host and database and port.isdigit()):
         raise ValueError(f"the database is user@host:port/database, got {dsn!r}")

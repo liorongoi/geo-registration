@@ -1170,9 +1170,10 @@ def read_password(path: Path) -> str:
 
 
 def parse_dsn(dsn: str) -> tuple[str, str, int, str]:
-    """``user@host:port/database``'s user, host, port and database."""
+    """``user@host:port/database``'s user, host, port and database. A host that is a full
+    path is the folder of the server's Unix socket, as for PostgreSQL's own programs."""
     user, sep, rest = dsn.partition("@")
-    hostport, sep2, database = rest.partition("/")
+    hostport, sep2, database = rest.rpartition("/")
     host, sep3, port = hostport.rpartition(":")
     if not (sep and sep2 and sep3 and user and host and database and port.isdigit()):
         raise ValueError(f"expected user@host:port/database, got {dsn!r}")
@@ -1187,6 +1188,10 @@ def connect_from_dsn(
     so it never sits in a command line or a log. ``timeout``: the most a call waits on the
     server, in seconds (None: no limit)."""
     user, host, port, database = parse_dsn(dsn)
+    if host.startswith("/"):
+        return lambda: pg8000.native.Connection(
+            user, unix_sock=f"{host}/.s.PGSQL.{port}", database=database, password=password,
+            timeout=timeout)  # fmt: skip
     return lambda: pg8000.native.Connection(
         user, host=host, port=port, database=database, password=password, timeout=timeout
     )

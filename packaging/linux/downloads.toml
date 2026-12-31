@@ -1,0 +1,22 @@
+# The third-party program the Linux package bundles, fetched by the build (never by a site)
+# and checked against this checksum. packaging/linux/build.sh fetches it with
+#
+#   georeg-data fetch packaging/linux/downloads.toml --root <dir>
+#
+# A new version: change the url, run `georeg-data freeze` on it, review, commit. Keep
+# PostgreSQL's major version the Windows installers' (packaging/windows/downloads.toml).
+
+[dataset]
+name = "linux-bundle"
+version = "1.0.0"
+description = "The PostgreSQL server the Linux package carries."
+frozen = true
+
+[[item]]
+id = "postgresql"
+role = "program"
+url = "https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/16.16.0/embedded-postgres-binaries-linux-amd64-16.16.0.jar"
+licence = "PostgreSQL Licence; the packaging Apache-2.0; bundled libraries under their own licences"
+source = "PostgreSQL 16.16 built for any Linux with glibc 2.25 or later, github.com/zonkyio/embedded-postgres-binaries"
+sha256 = "585c1697098e5fbc8716b26901cdb3a829e6f3be5b5efa13dfe87b7e5cc55f5b"
+size = 14723129

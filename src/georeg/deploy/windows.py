@@ -308,7 +308,7 @@ def setup(layout: Layout, options: Options, run: Run | None = None,
         load_or_create_key(layout.secret_key_file)
         sign_in = _sign_in(layout, options)
         host = "0.0.0.0" if options.proxies else "127.0.0.1"  # noqa: S104 (behind NGINX)
-        argv = serve_argv(layout, host, options.port, options.pg_port)
+        argv = serve_argv(layout, host, options.port, local_dsn(options.pg_port))
         argv += [*([] if options.basemap else ["--no-basemap"]), *sign_in]
         _firewall(options, run)
         service, depends = COORDINATOR, POSTGRES
@@ -511,10 +511,10 @@ def local_dsn(pg_port: int) -> str:
     return f"{DB_USER}@{PG_HOST}:{pg_port}/{DB_NAME}"
 
 
-def serve_argv(layout: Layout, host: str, port: int, pg_port: int) -> list[str]:
+def serve_argv(layout: Layout, host: str, port: int, dsn: str) -> list[str]:
     """``georeg``'s arguments for a coordinator with this machine's database and workers."""
     return ["serve", "--host", host, "--port", str(port), "--workers", "auto",
-            "--secret-key-file", str(layout.secret_key_file), "--dsn", local_dsn(pg_port),
+            "--secret-key-file", str(layout.secret_key_file), "--dsn", dsn,
             "--password-file", str(layout.password_file)]  # fmt: skip
 
 

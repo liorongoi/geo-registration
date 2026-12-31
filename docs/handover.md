@@ -12,7 +12,8 @@ pack needs no internet.
    - OpenShift: [install-openshift.md](install-openshift.md), with the chart
      (deploy/helm/georeg) and Argo CD (deploy/argocd/README.md);
    - Windows: the MSI, and [windows-operations.md](windows-operations.md);
-   - Linux: [install-linux.md](install-linux.md).
+   - Linux: [install-linux.md](install-linux.md), or [linux-offline.md](linux-offline.md) for
+     one machine that does everything, with no containers.
 3. The install checks (`georeg check`): they name what to fix (the coordinator's address,
    the GPU driver, a share).
 

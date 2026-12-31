@@ -140,7 +140,7 @@ def _sign_in(client: TestClient, name: str, password: str) -> None:
 
 def test_signed_in_users_see_their_own_jobs_and_others_anonymous(served: tuple) -> None:
     client, orchestrator, _ = served
-    assert client.get("/me").json() == {"sign_in": True, "user": None}
+    assert client.get("/me").json() == {"sign_in": True, "accounts": False, "user": None}
     assert client.get("/jobs").status_code == 401
     assert client.post("/jobs", json=_job()).status_code == 401
     assert client.get("/health").status_code == 200
@@ -210,7 +210,8 @@ def test_a_page_from_another_site_is_refused(served: tuple) -> None:
 
 def test_without_sign_in_nothing_changes() -> None:
     client = TestClient(api.create_app(MemoryOrchestrator()), base_url="http://127.0.0.1:8000")
-    assert client.get("/me").json() == {"sign_in": False, "user": None}
+    assert client.get("/me").json() == {"sign_in": False, "accounts": False,
+                                       "user": None}  # fmt: skip
     assert client.post("/login", json={"name": "a", "password": "b"}).status_code == 404
     job_id = client.post("/jobs", json=_job("lior")).json()["job_id"]
     assert client.get(f"/jobs/{job_id}").json()["owner"] == "lior"
