@@ -124,7 +124,8 @@ class Browser(http.client.HTTPSConnection):
 tls = ssl.create_default_context(cafile=cert)
 new = lambda: Browser(NAME, PORT)
 if step == "first":
-    assert "<html" in new().ask("GET", "/")
+    new().ask("GET", "/", want=307)
+    assert "<html" in new().ask("GET", "/app/")
     new().ask("GET", "/jobs", want=401)
     new().ask("GET", "/health", host="evil.test", want=400)
     new().ask("GET", "/health", host="192.0.2.7")  # by any address, as it may change
