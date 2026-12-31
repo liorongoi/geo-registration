@@ -29,13 +29,13 @@ from georeg.coordinator.auth import (
     LOCAL_ADMIN,
     MAX_INPUT,
     MIN_PASSWORD,
+    NO_PASSWORD,
     LocalAdmin,
     Sessions,
     Throttle,
     User,
     check_password,
     password_hash,
-    set_admin_password,
     write_private,
 )
 from georeg.coordinator.tokens import Tokens
@@ -71,8 +71,6 @@ class LocalAccounts:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = threading.Lock()
-        # Checked for a name that is not there, so that the answer takes as long.
-        self._nobody = password_hash("no account has this password")
 
     def _read(self) -> tuple[dict[str, Account], set[str]]:
         """The accounts, and the names of users who were removed."""
@@ -92,7 +90,7 @@ class LocalAccounts:
     def authenticate(self, name: str, password: str) -> User | None:
         name = name.lower()
         found = self._read()[0].get(name)
-        good = check_password(password, self._nobody if found is None else found.password)
+        good = check_password(password, NO_PASSWORD if found is None else found.password)
         return User(name, found.display, admin=found.admin) if found and good else None
 
     def all(self) -> dict[str, Account]:
@@ -191,6 +189,10 @@ def mount_accounts(
             raise HTTPException(status.HTTP_409_CONFLICT,
                                 "another administrator must do this to your account")  # fmt: skip
 
+    def no_agents(name: str) -> None:
+        for token in tokens.store.tokens(name):
+            tokens.store.remove(token.id)
+
     def missing(name: str) -> HTTPException:
         return HTTPException(status.HTTP_404_NOT_FOUND, f"no user {name}")
 
@@ -219,6 +221,7 @@ def mount_accounts(
         sessions.close_user(name)  # what they may do has changed, or who holds the password
         if body.password is not None:
             throttle.passed(name)  # forgotten, then guessed at: let them in with the new one
+            no_agents(name)  # or taken by someone else, who may have made some
         log.record(by, "user.changed", subject={"user": name},
                    detail={"admin": body.admin, "password": body.password is not None,
                            "display": body.display})  # fmt: skip
@@ -230,8 +233,7 @@ def mount_accounts(
         if not accounts.remove(name):
             raise missing(name)
         sessions.close_user(name)
-        for token in tokens.store.tokens(name):  # their agents too
-            tokens.store.remove(token.id)
+        no_agents(name)
         log.record(by, "user.removed", subject={"user": name})
 
     @app.post("/me/password", status_code=status.HTTP_204_NO_CONTENT)
@@ -242,18 +244,15 @@ def mount_accounts(
         if throttle.blocked(name):
             raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
                                 "too many failed tries: try again in 15 minutes")  # fmt: skip
-        check = local_admin if name == LOCAL_ADMIN else accounts
+        store = local_admin if name == LOCAL_ADMIN else accounts
         with throttle.checks:
-            good = check.authenticate(name, body.old) is not None
+            good = store.authenticate(name, body.old) is not None
         if not good:
             throttle.failed(name)
             log.record(name, "user.password", "refused")
             raise HTTPException(status.HTTP_403_FORBIDDEN, "the old password is wrong")
         throttle.passed(name)
-        if name == LOCAL_ADMIN and local_admin.path is not None:
-            set_admin_password(local_admin.path, body.new)
-        else:
-            accounts.change(name, password=body.new)
+        store.change(name, password=body.new)
         sessions.close_user(name, but=request.cookies.get(COOKIE))
         log.record(name, "user.password")
 

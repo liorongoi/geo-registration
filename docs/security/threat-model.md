@@ -48,7 +48,7 @@ cluster, and the site's own network, AD and share permissions.
 | Untrusted file and service parsers | every one is a fuzz target, nightly and per PR | `tools/fuzz.py`, `SECURITY.md` |
 | Host secrets | Windows: admin-only ACLs, data folder ownership checked; Linux: rootless Podman, secrets 0600 under the service account; OpenShift: Kubernetes secrets, random UID | `deploy/windows.py`, `deploy/linux.py`, the chart |
 | Supply chain | uv.lock and package-lock.json hashes, weights' SHA-256, images pinned by digest; Trivy, pip-audit, gitleaks, Semgrep on every PR | ADR 0004, ADR 0019, `deploy/airgap/` |
-| georeg's own accounts (no AD) | scrypt hashes, 0600; administrators alone add, change and remove them; a change or removal ends the user's sessions, a removal their MCP tokens; failed tries held up as at sign-in; beyond localhost only with TLS | ADR 0022, `coordinator/accounts.py`, `tests/unit/test_accounts.py` |
+| georeg's own accounts (no AD) | scrypt hashes, 0600; administrators alone add, change and remove them; a change or removal ends the user's sessions, a new password or a removal also their MCP tokens; failed tries held up as at sign-in; beyond localhost only with TLS | ADR 0022, `coordinator/accounts.py`, `tests/unit/test_accounts.py` |
 | Audit | every change and every refusal logged; hash chain verifiable (`georeg audit-verify`); migration keeps it intact | `georeg/audit.py`, `georeg/migrate.py` |
 
 ## Known gaps and accepted risks

@@ -64,7 +64,7 @@ if [ $YES = 0 ]; then
     while :; do
       read -r -p "Another name (Enter for none): " answer
       [ -n "$answer" ] || break
-      if [[ "$answer" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]; then HOSTS=("$answer"); break; fi
+      if good_host "$answer"; then HOSTS=("$answer"); break; fi
       say "Only the name, without https:// or a port."
     done
   fi

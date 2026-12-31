@@ -104,6 +104,10 @@ def set_admin_password(path: Path, password: str) -> None:
     write_private(path, password_hash(password) + "\n")
 
 
+#: A hash no password has, checked for a name that is not there, so that it takes as long.
+NO_PASSWORD: Final = f"scrypt${_N}${_R}${_P}${'00' * 16}${'00' * 64}"
+
+
 class LocalAdmin:
     """The local administrator account, checked against the hash
     :func:`set_admin_password` wrote; no account when the file is missing."""
@@ -121,6 +125,13 @@ class LocalAdmin:
         if not check_password(password, kept):
             return None
         return User(LOCAL_ADMIN, "Local administrator", admin=True)
+
+    def change(self, name: str, *, password: str) -> bool:
+        """A new password for the account; whether it is this one, and kept here."""
+        if name != LOCAL_ADMIN or self.path is None:
+            return False
+        set_admin_password(self.path, password)
+        return True
 
 
 class SignIn:
@@ -252,6 +263,6 @@ class Sessions:
             del self._by_key[key]
 
 
-__all__ = ["COOKIE", "IDLE_S", "LOCAL_ADMIN", "MAX_S", "MIN_PASSWORD", "Directory",
+__all__ = ["COOKIE", "IDLE_S", "LOCAL_ADMIN", "MAX_S", "MIN_PASSWORD", "NO_PASSWORD", "Directory",
            "LocalAdmin", "Sessions", "SignIn", "Throttle", "User", "check_password",
            "password_hash", "set_admin_password", "write_private"]  # fmt: skip

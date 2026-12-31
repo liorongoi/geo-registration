@@ -349,10 +349,17 @@ class _SignedIn:
 
 
 def _is_address(host: str | None) -> bool:
+    if not host or not host[0].isdigit():  # most are names: no exception for each request
+        return False
     try:
-        return host is not None and bool(ipaddress.IPv4Address(host))
+        return bool(ipaddress.IPv4Address(host))
     except ValueError:
         return False
+
+
+def _asked_host(scope: Scope) -> str:
+    """The Host header, without the port."""
+    return Headers(scope=scope).get("host", "").split(":")[0]
 
 
 class _KnownHost(TrustedHostMiddleware):
@@ -360,8 +367,8 @@ class _KnownHost(TrustedHostMiddleware):
     site's name can be pointed at this server by one, which is what the check is for."""
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        host = Headers(scope=scope).get("host", "") if scope["type"] == "http" else ""
-        layer = self.app if _is_address(host.split(":")[0]) else super().__call__
+        known = scope["type"] == "http" and _is_address(_asked_host(scope))
+        layer = self.app if known else super().__call__
         await layer(scope, receive, send)
 
 
@@ -375,13 +382,14 @@ class _LocalOrigin:
         self.hosts = hosts
         self.by_address = by_address
 
+    def _ours(self, site: str | None, scope: Scope) -> bool:
+        return site in self.hosts or (
+            self.by_address and site == _asked_host(scope) and _is_address(site))  # fmt: skip
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
-            headers = Headers(scope=scope)
-            origin = headers.get("origin")
-            if (origin is not None and (site := urlsplit(origin).hostname) not in self.hosts
-                    and not (self.by_address and _is_address(site)
-                             and site == headers.get("host", "").split(":")[0])):  # fmt: skip
+            origin = Headers(scope=scope).get("origin")
+            if origin is not None and not self._ours(urlsplit(origin).hostname, scope):
                 response = JSONResponse({"detail": "cross-site requests are refused"}, 403)
                 await response(scope, receive, send)
                 return
@@ -1682,8 +1690,8 @@ def serve(
     """Run the API until interrupted: on this machine only unless sign-in is on and the
     NGINX in front is named, or ``tls`` (a certificate chain and its key, PEM files; no
     second one when the first holds both) encrypts it here.
-    ``lead(on_lead, on_follow)`` decides whether this coordinator runs the site's background work (:mod:`georeg.coordinator.leader`); without it, it
-    does. ``json_logs``: the server's lines go to the process's JSON handler
+    ``lead(on_lead, on_follow)`` decides whether this coordinator runs the site's
+    background work (:mod:`georeg.coordinator.leader`); without it, it does. ``json_logs``: the server's lines go to the process's JSON handler
     (:mod:`georeg.logs`), with no log settings of its own."""
     check_local(host, access, tls=tls is not None)
     import uvicorn  # noqa: PLC0415 (only the server needs it)
@@ -1710,11 +1718,11 @@ def serve(
     try:
         # With JSON logs the server keeps no log settings of its own: its lines go to the
         # process's JSON handler (georeg.logs).
+        run = functools.partial(uvicorn.run, app, host=host, port=port, log_level="info",
+                                ssl_certfile=cert, ssl_keyfile=key)  # fmt: skip
         if json_logs:
-            uvicorn.run(app, host=host, port=port, log_level="info", log_config=None,
-                        ssl_certfile=cert, ssl_keyfile=key)  # fmt: skip
+            run(log_config=None)
         else:
-            uvicorn.run(app, host=host, port=port, log_level="info",
-                        ssl_certfile=cert, ssl_keyfile=key)  # fmt: skip
+            run()
     finally:
         app.state.leader.stop()

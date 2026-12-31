@@ -197,11 +197,11 @@ def prepare(layout: Layout, *, port: int | None = None,
     for d in (layout.numba, layout.password_file.parent, socket_folder(data)):
         d.mkdir(exist_ok=True)
     _settings(data, port, folders or {})
-    if shared is not None:
-        save_setting(settings_file(data), "shared", shared)
     if hosts:  # beside those given before
         both = dict.fromkeys([*page(data).hosts, *(host_name(h) for h in hosts)])
         save_setting(settings_file(data), "hosts", list(both))
+    if shared is not None:
+        save_setting(settings_file(data), "shared", shared)
     if not layout.password_file.exists():
         new_password(layout.password_file)
     load_or_create_key(layout.secret_key_file)

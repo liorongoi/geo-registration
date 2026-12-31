@@ -193,7 +193,7 @@ export function Users({ me, onClose }: { me: string; onClose: () => void }) {
     );
   if (open)
     return (
-      <Dialog key="reset" title={t("users.reset.title", { name: open.display })} onClose={onClose}>
+      <Dialog key="reset" title={t("users.reset.name", { name: open.display })} onClose={onClose}>
         <ResetPassword user={open} onBack={back} onSaved={saved} />
       </Dialog>
     );
@@ -268,7 +268,7 @@ export function ChangePassword({ onClose }: { onClose: () => void }) {
   const [now, setNow] = useState("");
   const [again, setAgain] = useState("");
   const [done, setDone] = useState(false);
-  const differ = again !== "" && !now.startsWith(again) && again !== now;
+  const differ = !now.startsWith(again);
   if (done)
     return (
       <Dialog title={t("password.change")} onClose={onClose}>

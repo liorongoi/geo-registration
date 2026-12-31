@@ -122,6 +122,10 @@ def test_a_removed_users_agents_are_shut_out(server: TestClient) -> None:
     dana = _in(server, "dana", DANA["password"])
     assert dana.post("/mcp-tokens", json={"name": "my agent"}).status_code in {200, 201}
     assert len(dana.get("/mcp-tokens").json()) == 1
+    boss.patch("/admin/users/dana", json={"password": "from the boss"})
+    dana = _in(server, "dana", "from the boss")
+    assert dana.get("/mcp-tokens").json() == []  # whoever had the old one may have made them
+    dana.post("/mcp-tokens", json={"name": "my agent"})
     boss.delete("/admin/users/dana")
     # Whoever gets the name gets the jobs: only the same person, and the administrator says so.
     r = boss.post("/admin/users", json=DANA)
