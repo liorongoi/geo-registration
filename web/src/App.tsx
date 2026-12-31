@@ -30,6 +30,7 @@ import { ReviewView } from "./components/ReviewView";
 import { t } from "./i18n";
 import { emptyDraft, type Draft } from "./mission";
 import { applyTheme, savedTheme, THEMES, type Theme } from "./theme";
+import { ChangePassword, Users } from "./components/Users";
 import { useJobs } from "./useJobs";
 
 const OWNER_KEY = "georeg.owner";
@@ -40,10 +41,11 @@ const NO_FOUND: FoundImage[] = [];
 
 interface Props {
   user?: Me["user"]; // signed in; null when the server asks for no sign-in
+  accounts?: boolean; // the users are georeg's own accounts
   onSignOut?: () => void;
 }
 
-export function App({ user = null, onSignOut }: Props) {
+export function App({ user = null, accounts = false, onSignOut }: Props) {
   const { jobs, first, feed } = useJobs();
   // Signed in, the jobs are the user's; without sign-in, the name typed here.
   const [draft, setDraft] = useState<Draft>(() =>
@@ -104,6 +106,7 @@ export function App({ user = null, onSignOut }: Props) {
   }, []);
   const [heights, setHeights] = useState<HeightSource | null>(null);
   const [settingUp, setSettingUp] = useState(false);
+  const [people, setPeople] = useState<"" | "users" | "password">(""); // the dialog open
   const reloadServices = useCallback(() => {
     const usable = (s: MapService) => s.terms_acknowledged && ORTHO_KINDS.includes(s.kind);
     serviceApi.list().then(
@@ -132,6 +135,11 @@ export function App({ user = null, onSignOut }: Props) {
             {t("svc.title")}
           </button>
         )}
+        {accounts && user?.admin && (
+          <button type="button" className="btn small" onClick={() => setPeople("users")}>
+            {t("users.title")}
+          </button>
+        )}
         <div className="seg theme" role="radiogroup" aria-label={t("theme.label")}>
           {THEMES.map((v) => (
             <label key={v}>
@@ -152,6 +160,11 @@ export function App({ user = null, onSignOut }: Props) {
           <div className="owner">
             <span title={user.name}>{user.display}</span>
             {user.admin && <span className="role">{t("signin.admin")}</span>}
+            {accounts && (
+              <button type="button" className="btn small" onClick={() => setPeople("password")}>
+                {t("password.change")}
+              </button>
+            )}
             <button type="button" className="btn small" onClick={onSignOut}>
               {t("signin.out")}
             </button>
@@ -322,6 +335,8 @@ export function App({ user = null, onSignOut }: Props) {
           />
         </section>
       </main>
+      {people === "users" && user && <Users me={user.name} onClose={() => setPeople("")} />}
+      {people === "password" && <ChangePassword onClose={() => setPeople("")} />}
       {settingUp && (
         <MapServices
           folder={folder}

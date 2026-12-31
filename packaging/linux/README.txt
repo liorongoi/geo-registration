@@ -14,14 +14,21 @@ An NVIDIA GPU is used, and needs NVIDIA's driver, 580 or later. CUDA comes with 
 a machine with an NVIDIA GPU georeg never falls back to the processor alone: without a
 working driver it does not install, and does not start.
 
-install.sh asks which port georeg's page gets and lists ports that are free. With --port N
-or --yes it does not ask.
+install.sh asks whether people should open georeg from their own computers, and which port
+its page gets, from a list of free ones. Nothing else needs installing: no containers, no
+web server, no database. With --yes it asks nothing (--help lists the options).
 
-georeg then answers at http://127.0.0.1:8420/ (or the port you chose) on that machine only,
-with no sign-in. From another computer: ssh -L 8420:127.0.0.1:8420 NAME@MACHINE, then the
-same address.
+Yes, for several people: georeg answers at https://MACHINE:8420/ (or the port you chose),
+and everyone signs in. install.sh asks for a password for the administrator, georeg-admin,
+and prints the addresses. Sign in as georeg-admin and add the others with the Users button.
+The browser warns the first time, because georeg made its certificate itself: compare the
+fingerprint install.sh printed. With your organisation's own certificate there is no
+warning: sudo ./install.sh --shared --cert FILE --cert-key FILE
 
-To upgrade, unpack the newer package and run its install.sh. To add a folder or change the
-port, run install.sh again (--folder, --port). Your database and settings are kept.
+No, for this machine only: georeg answers at http://127.0.0.1:8420/ with no sign-in. From
+another computer: ssh -L 8420:127.0.0.1:8420 NAME@MACHINE, then the same address.
+
+To upgrade, unpack the newer package and run its install.sh. To add a folder, change the
+port or let others in, run install.sh again. Your database, settings and users are kept.
 
 Before running it: sha256sum -c georeg-...-linux-x86_64.tar.sha256 checks the copy.

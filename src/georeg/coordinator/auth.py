@@ -1,14 +1,15 @@
 """Sign-in for the coordinator (SRS NFR-SEC-001, NFR-SEC-002).
 
 Users sign in with their Active Directory name and password, checked by a bind to the
-directory (:class:`Directory`; the LDAPS client is in :mod:`georeg.coordinator.ldap`). One
+directory (:class:`Directory`; the LDAPS client is in :mod:`georeg.coordinator.ldap`), or
+with an account of georeg's own (:mod:`georeg.coordinator.accounts`). One
 local administrator account, kept in a file as a scrypt hash, works without the directory,
 for setup and recovery (:class:`LocalAdmin`). A sign-in opens a session (:class:`Sessions`):
 a random token in an HttpOnly cookie, kept only as its SHA-256 here, ended after
 :data:`IDLE_S` without a request or :data:`MAX_S` in all.
 
 No password is ever kept, logged or compared other than through the directory's bind or
-the local hash.
+a local hash.
 """
 
 from __future__ import annotations
@@ -36,6 +37,8 @@ LOCAL_ADMIN: Final = "georeg-admin"
 COOKIE: Final = "georeg_session"
 #: The longest name or password accepted, characters (AD allows 256 for a password).
 MAX_INPUT: Final = 256
+#: The shortest password georeg's own accounts may have, characters.
+MIN_PASSWORD: Final = 12
 
 # scrypt at OWASP's suggested cost: 2^17 rounds, block size 8, about 128 MB and 0.3 s.
 _N, _R, _P = 1 << 17, 8, 1
@@ -64,20 +67,41 @@ def _hash(password: str, salt: bytes, n: int = _N, r: int = _R, p: int = _P) -> 
     return hashlib.scrypt(password.encode(), salt=salt, n=n, r=r, p=p, maxmem=_MAXMEM)
 
 
-def set_admin_password(path: Path, password: str) -> None:
-    """Keep the local administrator's password at ``path`` as a salted scrypt hash, readable
-    by this account only."""
-    if not 12 <= len(password) <= MAX_INPUT:
-        raise ValueError(f"the password must be 12 to {MAX_INPUT} characters")
+def password_hash(password: str) -> str:
+    """``password`` as a salted scrypt hash. ValueError when it is too short or too long."""
+    if not MIN_PASSWORD <= len(password) <= MAX_INPUT:
+        raise ValueError(f"the password must be {MIN_PASSWORD} to {MAX_INPUT} characters")
     salt = secrets.token_bytes(16)
-    text = f"scrypt${_N}${_R}${_P}${salt.hex()}${_hash(password, salt).hex()}\n"
+    return f"scrypt${_N}${_R}${_P}${salt.hex()}${_hash(password, salt).hex()}"
+
+
+def check_password(password: str, kept: str) -> bool:
+    """Whether ``password`` is the one :func:`password_hash` made ``kept`` from."""
+    try:
+        kind, n, r, p, salt, want = kept.strip().split("$")
+        if kind != "scrypt":
+            return False
+        got = _hash(password, bytes.fromhex(salt), int(n), int(r), int(p))
+        return hmac.compare_digest(got, bytes.fromhex(want))
+    except ValueError:
+        return False
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write ``text`` to ``path``, whole or not at all, readable by this account only."""
 
     def private(tmp: Path) -> None:
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w",
-                       encoding="ascii") as f:  # fmt: skip
+                       encoding="utf-8") as f:  # fmt: skip
             f.write(text)
 
-    atomic_write(path, private)
+    atomic_write(path, private, durable=True)
+
+
+def set_admin_password(path: Path, password: str) -> None:
+    """Keep the local administrator's password at ``path`` as a salted scrypt hash, readable
+    by this account only."""
+    write_private(path, password_hash(password) + "\n")
 
 
 class LocalAdmin:
@@ -91,13 +115,10 @@ class LocalAdmin:
         if name != LOCAL_ADMIN or self.path is None or not self.path.is_file():
             return None
         try:
-            kind, n, r, p, salt, want = self.path.read_text(encoding="ascii").strip().split("$")
-            if kind != "scrypt":
-                return None
-            got = _hash(password, bytes.fromhex(salt), int(n), int(r), int(p))
+            kept = self.path.read_text(encoding="ascii")
         except (OSError, ValueError):
             return None
-        if not hmac.compare_digest(got, bytes.fromhex(want)):
+        if not check_password(password, kept):
             return None
         return User(LOCAL_ADMIN, "Local administrator", admin=True)
 
@@ -207,10 +228,19 @@ class Sessions:
             with self._lock:
                 self._by_key.pop(self._key(token), None)
 
+    def close_user(self, name: str, *, but: str | None = None) -> None:
+        """End every session of the user ``name``, except the one of the token ``but``."""
+        keep = None if but is None else self._key(but)
+        with self._lock:
+            for key in [k for k, s in self._by_key.items()
+                        if s.user.name == name and k != keep]:  # fmt: skip
+                del self._by_key[key]
+
     def _sweep(self, now: float) -> None:
         for key in [k for k, s in self._by_key.items() if s.expired(now)]:
             del self._by_key[key]
 
 
-__all__ = ["COOKIE", "IDLE_S", "LOCAL_ADMIN", "MAX_S", "Directory", "LocalAdmin", "Sessions",
-           "SignIn", "User", "set_admin_password"]  # fmt: skip
+__all__ = ["COOKIE", "IDLE_S", "LOCAL_ADMIN", "MAX_S", "MIN_PASSWORD", "Directory",
+           "LocalAdmin", "Sessions", "SignIn", "Throttle", "User", "check_password",
+           "password_hash", "set_admin_password", "write_private"]  # fmt: skip

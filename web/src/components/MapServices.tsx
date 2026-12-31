@@ -2,7 +2,7 @@
 // address, user name, password and any text that goes after it, picks a layer from those it
 // offers, and sees a first tile. Missions then take their orthophoto from it, and the map
 // shows it.
-import { useCallback, useEffect, useRef, useState, type InputHTMLAttributes } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   serviceApi,
   why,
@@ -30,6 +30,7 @@ import {
 import { OnlineHeights } from "./OnlineHeights";
 import { FolderBrowser } from "./FolderBrowser";
 import { Seg } from "./Seg";
+import { TextField } from "./TextField";
 
 interface Props {
   folder: ReferenceFolder | null;
@@ -250,25 +251,6 @@ export function MapServices({ folder, heights, onChanged, onClose }: Props) {
         />
       )}
     </dialog>
-  );
-}
-
-function TextField({
-  id,
-  label,
-  hint,
-  ...input
-}: { id: string; label: string; hint?: string } & InputHTMLAttributes<HTMLInputElement>) {
-  return (
-    <div className="field inline">
-      <label htmlFor={id}>{label}</label>
-      <input id={id} className="text" aria-describedby={hint && `${id}-hint`} {...input} />
-      {hint && (
-        <span id={`${id}-hint`} className="hint">
-          {hint}
-        </span>
-      )}
-    </div>
   );
 }
 
