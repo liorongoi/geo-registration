@@ -1691,7 +1691,8 @@ def serve(
     NGINX in front is named, or ``tls`` (a certificate chain and its key, PEM files; no
     second one when the first holds both) encrypts it here.
     ``lead(on_lead, on_follow)`` decides whether this coordinator runs the site's
-    background work (:mod:`georeg.coordinator.leader`); without it, it does. ``json_logs``: the server's lines go to the process's JSON handler
+    background work (:mod:`georeg.coordinator.leader`); without it, it does.
+    ``json_logs``: the server's lines go to the process's JSON handler
     (:mod:`georeg.logs`), with no log settings of its own."""
     check_local(host, access, tls=tls is not None)
     import uvicorn  # noqa: PLC0415 (only the server needs it)

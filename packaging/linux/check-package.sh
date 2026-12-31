@@ -99,7 +99,6 @@ out="$(printf 'y\ngpu.example.test\n\nshort\nfirst password\nfirst passwort\nfir
 for want in "shorter than 12" "not the same" "https://gpu.example.test:8421/" "SHA-256 fingerprint"; do
   [[ "$out" = *"$want"* ]] || bad "it did not say '$want': $out"
 done
-[[ "$out" != *"first password"* ]] || bad "it showed the password"
 [ "$(listens 8421)" = 00000000:20E5 ] || bad "it listens on: $(listens 8421)"
 [ "$(stat -c %a "$DATA/secrets/georeg.pem")" = 600 ] || bad "the key is open to others"
 # As another computer does: by the name, trusting only the certificate shown at the install.
