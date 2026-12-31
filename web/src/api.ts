@@ -136,6 +136,7 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
 
 export interface Me {
   sign_in: boolean; // whether this server asks for a sign-in
+  accounts?: boolean; // the users are georeg's own accounts, not the company's
   user: { name: string; display: string; admin: boolean } | null;
 }
 
@@ -178,6 +179,36 @@ export const authApi = {
       body: JSON.stringify({ name, password }),
     }),
   logout: () => call<undefined>("/logout", { method: "POST" }),
+  /** The signed-in user's own new password; their other sessions end. */
+  password: (old: string, now: string) =>
+    call<undefined>("/me/password", {
+      method: "POST",
+      body: JSON.stringify({ old, new: now }),
+    }),
+};
+
+/** The shortest password georeg's own accounts may have (coordinator/auth.py). */
+export const MIN_PASSWORD = 12;
+
+/** One of georeg's own user accounts, for a server with no company directory. */
+export interface Account {
+  name: string;
+  display: string;
+  admin: boolean;
+}
+
+export const userApi = {
+  list: () => call<Account[]>("/admin/users"),
+  /** ``again``: the same person as the removed user of this name (else status 410). */
+  add: (account: Account & { password: string; again?: boolean }) =>
+    call<undefined>("/admin/users", { method: "POST", body: JSON.stringify(account) }),
+  change: (name: string, change: Partial<Omit<Account, "name">> & { password?: string }) =>
+    call<undefined>(`/admin/users/${encodeURIComponent(name)}`, {
+      method: "PATCH",
+      body: JSON.stringify(change),
+    }),
+  remove: (name: string) =>
+    call<undefined>(`/admin/users/${encodeURIComponent(name)}`, { method: "DELETE" }),
 };
 
 export const api = {

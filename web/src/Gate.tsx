@@ -14,10 +14,12 @@ export function Gate() {
     return () => window.removeEventListener(SIGNED_OUT, out);
   }, []);
   if (me === null) return null;
-  if (me.sign_in && !me.user) return <SignIn onIn={(user) => setMe({ ...me, user })} />;
+  if (me.sign_in && !me.user)
+    return <SignIn own={!!me.accounts} onIn={(user) => setMe({ ...me, user })} />;
   return (
     <App
       user={me.user}
+      accounts={!!me.accounts}
       onSignOut={() => {
         void authApi.logout().finally(() => window.dispatchEvent(new Event(SIGNED_OUT)));
       }}

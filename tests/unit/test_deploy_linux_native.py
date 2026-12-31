@@ -5,11 +5,13 @@ PostgreSQL's programs are recorded, not run. CI installs the real package
 from __future__ import annotations
 
 import http.server
+import io
 import json
 import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -19,14 +21,16 @@ from pathlib import Path
 import pytest
 
 from georeg.cli import build_parser
+from georeg.coordinator.auth import LOCAL_ADMIN, LocalAdmin, set_admin_password
 from georeg.data import manifest
 from georeg.deploy import linux_native as native
+from georeg.deploy.certificate import check_certificate, fingerprint, own_certificate
 from georeg.deploy.desktop import DesktopError
 from georeg.deploy.linux_native import prepare
 from georeg.deploy.windows import Layout
 from georeg.jobs import postgres
 from georeg.jobs.postgres import read_password
-from georeg.own_folders import load_roots
+from georeg.own_folders import load_roots, save_setting
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux machines only")
 
@@ -124,6 +128,110 @@ def test_the_programs_the_services_become(layout: Layout, monkeypatch: pytest.Mo
     assert own == [*serve, "--own-folders", str(native.settings_file(layout.data))]
 
 
+@pytest.fixture
+def shared(layout: Layout, monkeypatch: pytest.MonkeyPatch) -> Layout:
+    monkeypatch.setattr(native, "_addresses", lambda: ["192.0.2.7"])
+    monkeypatch.setattr(native.socket, "getfqdn", lambda *_: "GPU1.example.test")
+    monkeypatch.setattr(native.socket, "gethostname", lambda: "gpu1")
+    prepare(layout, port=9000, shared=True, hosts=["Maps.example.test"], run=initdb)
+    return layout
+
+
+NAMES = ["maps.example.test", "gpu1.example.test", "gpu1", "192.0.2.7"]
+
+
+def test_a_shared_page_has_tls_and_sign_in(shared: Layout) -> None:
+    with pytest.raises(DesktopError, match="no password yet"):  # never open without one
+        native.server_argv(shared, screen=True)
+    set_admin_password(shared.admin_hash, "correct horse battery")
+    argv = native.server_argv(shared, screen=True)
+    args = build_parser().parse_args(argv[argv.index("georeg.cli") + 1 :])
+    assert (args.host, args.port, args.own_folders) == ("0.0.0.0", 9000, None)  # noqa: S104
+    assert args.public_host == NAMES
+    assert args.admin_password_file == shared.admin_hash
+    assert args.accounts_file == shared.data / "secrets" / "users.json"
+    check_certificate(args.tls_cert)
+    *links, mark = native.address(shared.data)
+    assert links == [f"https://{n}:9000/" for n in NAMES]
+    assert mark == f"fingerprint {fingerprint(args.tls_cert)}"
+    # Kept by an upgrade, and given up only when asked.
+    prepare(shared, run=initdb)
+    assert native.page(shared.data) == native.Page(9000, True, ("maps.example.test",))
+    prepare(shared, hosts=["gpu_2"], run=initdb)  # beside the first
+    assert native.page(shared.data).hosts == ("maps.example.test", "gpu_2")
+    prepare(shared, shared=False, run=initdb)
+    argv = native.server_argv(shared, screen=False)
+    assert "--tls-cert" not in argv
+    assert argv[argv.index("--host") + 1] == "127.0.0.1"
+    assert native.address(shared.data) == ["http://127.0.0.1:9000/"]
+
+
+def test_the_sites_own_certificate(shared: Layout, tmp_path: Path,
+                                   monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    ours, other = tmp_path / "a.pem", tmp_path / "b.pem"
+    for file in (ours, other):
+        own_certificate(file, ["maps.example.test"])
+    mark = "-----BEGIN PRIVATE"
+    cert, key = ours.read_text().split(mark)
+    where = ["--home", str(shared.home), "--data", str(shared.data)]
+
+    def give(text: str, *more: str) -> int:
+        monkeypatch.setattr("sys.stdin", io.StringIO(text))
+        return native.main(["certificate", *where, *more])
+
+    assert give(cert + mark + key, "--check-only") == 0
+    assert native.certificate(shared.data)[1]
+    assert give(mark + key + "\n" + cert) == 0
+    kept, own = native.certificate(shared.data)
+    assert (kept.name, own) == ("site.pem", False)
+    assert kept.stat().st_mode & 0o077 == 0
+    assert not native.address(shared.data)[-1].startswith("fingerprint")
+    was = kept.read_text()
+    for bad in (cert, cert + mark + other.read_text().split(mark)[1], "nonsense"):
+        assert give(bad) == give(bad, "--check-only") == 2
+    assert kept.read_text() == was
+    assert give("") == 0  # back to georeg's own
+    assert native.certificate(shared.data)[1]
+    monkeypatch.setattr("sys.stdin", io.StringIO("correct horse battery\n"))
+    assert native.main(["password", *where]) == 0
+    assert LocalAdmin(shared.admin_hash).authenticate(LOCAL_ADMIN, "correct horse battery")
+    monkeypatch.setattr("sys.stdin", io.StringIO("short\n"))
+    assert native.main(["password", *where]) == 2
+
+
+def test_only_a_name_is_taken_as_a_name(layout: Layout) -> None:
+    for bad in ("https://a", "a:8420", "a/b", "", "-a", "a b"):
+        with pytest.raises(ValueError, match="not a server name"):
+            native.host_name(bad)
+    assert all(re.fullmatch(r"[\d.]+", a) for a in native._addresses())
+    where = ["--home", str(layout.home), "--data", str(layout.data)]
+    assert native.main(["prepare", *where, "--shared", "--host-name", "a b"]) == 2
+
+
+def test_wait_reaches_a_shared_page_over_tls(shared: Layout) -> None:
+    class Health(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"status": "ok"}')
+
+        def log_message(self, *args: object) -> None: ...
+
+    cert, _ = native.certificate(shared.data)
+    own_certificate(cert, ["elsewhere.example.test"])
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert)
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Health) as server:
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        save_setting(native.settings_file(shared.data), "port", server.server_address[1])
+        assert native.healthy(shared.data)
+        cert.unlink()
+        own_certificate(cert, ["elsewhere.example.test"])  # not the server's any more
+        assert not native.healthy(shared.data)
+        server.shutdown()
+
+
 def test_the_units(layout: Layout, tmp_path: Path) -> None:
     system = native.units(Path("/opt/georeg"), Path("/var/lib/georeg"), "georeg")
     assert set(system) == {"georeg.service", "georeg-postgres.service"}
@@ -207,6 +315,8 @@ def script(name: str, *args: str, home: Path) -> subprocess.CompletedProcess[str
     (["--port", "80"], "from 7000"), (["--port", "10080"], "browsers"),
     (["--folder", "images"], "NAME=/FOLDER"), (["--home", "/opt/a b"], "plain letters"),
     (["--data", "/x/d", "--home", "/x"], "inside"),
+    (["--cert", "/a"], "for --shared"), (["--shared", "--cert", "/a"], "go together"),
+    (["--shared", "--host-name", "https://a"], "without https"), (["--host-name", "a"], "--shared"),
     (["--account", "me"], "as root"), (["--port"], "needs a value"), (["--no"], "unknown"),
 ])  # fmt: skip
 def test_the_installer_refuses_a_bad_choice(tmp_path: Path, args: list[str], why: str) -> None:
@@ -258,6 +368,46 @@ def test_linux_and_windows_offer_the_same_ports() -> None:
     windows = (SCRIPTS.parent / "windows" / "georeg.nsi").read_text(encoding="utf-8")
     ports = " ".join(re.findall(r"!insertmacro OfferPort (\d+)", windows))
     assert f"OFFERED_PORTS=({ports})" in (SCRIPTS / "common.sh").read_text(encoding="utf-8")
+
+
+def asked(code: str, answers: str) -> tuple[str, str]:
+    """What a question of common.sh leaves in $OUT, and what it says."""
+    bash = shutil.which("bash")
+    if not bash or os.name == "nt":
+        pytest.skip("the Linux scripts need bash")
+    done = subprocess.run([bash, "-euo", "pipefail", "-c",  # noqa: S603
+                           f'. "{SCRIPTS / "common.sh"}"; {code}; echo "$OUT"'],
+                          input=answers, text=True, capture_output=True, check=False)  # fmt: skip
+    *said, out = done.stdout.splitlines() or [""]
+    return out, "\n".join(said) + done.stderr
+
+
+@pytest.mark.parametrize(("kept", "answers", "shared"), [
+    (0, "\n", "0"), (1, "\n", "1"), (0, "maybe\nYes\n", "1"), (1, "n\n", "0"),
+])  # fmt: skip
+def test_the_installer_asks_who_opens_it(kept: int, answers: str, shared: str) -> None:
+    assert asked(f"SHARED={kept}; ask_shared; OUT=$SHARED", answers)[0] == shared
+
+
+def test_the_installer_asks_for_the_password_twice() -> None:
+    out, said = asked("ask_password; OUT=$PASSWORD",
+                      "short\na good  \\password\nanother one here\n"
+                      "a good  \\password\na good  \\password\n")  # fmt: skip
+    assert out == "a good  \\password"
+    assert "shorter than 12" in said
+    assert "not the same" in said
+
+
+def test_the_firewall_is_closed_only_where_the_installer_opened_it(tmp_path: Path) -> None:
+    fake = tmp_path / "firewall-cmd"
+    fake.write_text(f'#!/bin/sh\necho "$*" >> {tmp_path}/ran\n')
+    fake.chmod(0o755)
+    asked(f'PATH="{tmp_path}:$PATH"; MODE=system; firewall_open 8420; firewall_close ""; '
+          "firewall_close 8420; OUT=", "")  # fmt: skip
+    ran = [r for r in (tmp_path / "ran").read_text().splitlines() if "--state" not in r]
+    assert ran == ["--quiet --permanent --add-port=8420/tcp", "--quiet --add-port=8420/tcp",
+                   "--quiet --permanent --remove-port=8420/tcp",
+                   "--quiet --remove-port=8420/tcp"]  # fmt: skip
 
 
 def test_the_check_names_a_missing_folder_and_a_foreign_one(tmp_path: Path) -> None:

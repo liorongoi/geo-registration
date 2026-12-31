@@ -113,14 +113,28 @@ h3 {
   font-size: 13px;
   padding-block-start: 3px;
 }
-.top .services {
-  margin-inline-start: auto;
+.top .btn {
   background: transparent;
   color: var(--brand-ink);
   border-color: #ffffff33;
+  white-space: nowrap;
 }
-.top .services + .theme {
+.top .services {
+  margin-inline-start: auto;
+}
+.top .services ~ .theme {
   margin-inline-start: 0;
+}
+.top p {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.top h1,
+.top .owner {
+  flex: none;
+  white-space: nowrap;
 }
 .top .theme {
   margin-inline-start: auto;
@@ -1606,7 +1620,7 @@ dl.evidence dd {
 
 /* ---------------------------------------------------------------- map services */
 dialog.svc {
-  height: auto;
+  height: fit-content;
   max-height: min(760px, calc(100vh - 32px));
 }
 .svc-form {

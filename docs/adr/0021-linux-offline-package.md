@@ -31,7 +31,7 @@ uninstall, of the newest version, to download.
   tested as the service's account. A failure before the services start puts the old ones back.
 - **PostgreSQL is Zonky's build** from Maven Central: one pinned file that runs on glibc 2.25.
   The fuller build we tried (theseus-rs) needs glibc 2.36, which Red Hat 9 lacks.
-- **Only 127.0.0.1**, with no sign-in, as on Windows (threat model).
+- **Only 127.0.0.1**, with no sign-in, as on Windows (threat model). ADR 0022 adds a choice.
 - **The database is on a Unix socket** in the closed data folder, on no port. On a port, another
   local account could listen in its place while it is stopped, ask for the password in clear
   text and be sent it (pg8000 answers such a request).
@@ -46,8 +46,8 @@ uninstall, of the newest version, to download.
 
 - The tar is over 3 GB, and about 6.5 GB installed. A GitHub release takes 2 GB a file, so it
   is an Actions artifact, kept 30 days.
-- Other computers reach it only through an SSH tunnel. Sign-in, several users and worker
-  machines need the containers.
+- Other computers reach it only through an SSH tunnel. Worker machines need the containers.
+  (Several users with sign-in: ADR 0022.)
 - Zonky's PostgreSQL has only `initdb`, `pg_ctl` and `postgres`: `georeg backup` needs
   `pg_basebackup`, which it lacks. A backup is a copy of the data folder while georeg is stopped.
 - It carries OpenSSL 1.1, which gets no more fixes. PostgreSQL listens on no port and

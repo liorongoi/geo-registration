@@ -147,11 +147,23 @@ check_data() {
   fi
 }
 
+check_shared() {
+  local file
+  [ "$SHARED" = 1 ] || return 0
+  for file in ${CERT:+"$CERT" "$CERT_KEY"} ${PASSWORD_FILE:+"$PASSWORD_FILE"}; do
+    if [ -f "$file" ] && [ -r "$file" ]; then ok "$file can be read"
+    else fail "$file cannot be read" "give the full path of a file you may read"; fi
+  done
+  if [ $MODE = user ]; then ok "other computers: if this machine has a firewall, its administrator opens port $PORT"
+  elif firewall_runs; then ok "other computers: firewalld runs here$([ $FIREWALL = 0 ] || echo ", and install.sh opens georeg's port in it")"
+  else ok "other computers: firewalld does not run here; any other firewall must let georeg's port in"; fi
+}
+
 parse_options "$@"
 say "Checking this machine for georeg ($([ $MODE = system ] && echo "machine-wide" || echo "for $(id -un) alone"))"
 check_system; check_tools; check_libraries; check_systemd; check_processor; check_memory
 check_disk; check_data
-check_port; check_gpu; check_folders
+check_port; check_shared; check_gpu; check_folders
 say
 if [ $FAILED -gt 0 ]; then say "$FAILED failed, $WARNED warnings: georeg cannot be installed yet"; exit 2; fi
 say "Everything georeg needs is here ($WARNED warnings)"

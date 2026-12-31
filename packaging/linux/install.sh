@@ -38,6 +38,15 @@ BUILD="$(conf "$HERE/VERSION" build)"
 VERSION="$(conf "$HERE/VERSION" version)"
 [ -n "$BUILD" ] && [ -f "$HERE/payload.tar.gz" ] || die "this folder is not the whole package: unpack it again"
 INSTALLED="$(conf "$CONF" version)"
+OPENED="$(conf "$CONF" firewall)"  # the port the last install opened in the firewall
+
+PASSWORD=""
+[ -z "$PASSWORD_FILE" ] || IFS= read -r PASSWORD < "$PASSWORD_FILE" || [ -n "$PASSWORD" ] ||
+  die "$PASSWORD_FILE is empty"
+PASSWORD="${PASSWORD%$'\r'}"  # a file from Windows
+needs_password() {
+  [ "$SHARED" = 1 ] && [ -z "$PASSWORD" ] && { [ $NEW_PASSWORD = 1 ] || [ ! -e "$DATA/secrets/admin.hash" ]; }
+}
 
 if [ $YES = 0 ]; then
   [ -t 0 ] || die "nobody to ask here: add --yes"
@@ -48,15 +57,38 @@ if [ $YES = 0 ]; then
       FOLDERS=("images=$(cd "$folder" && pwd)")
     fi
   fi
+  if [ -z "$SHARED_GIVEN" ]; then say; ask_shared; fi
+  if [ "$SHARED" = 1 ] && [ "$(kept_shared)" = 0 ] && [ ${#HOSTS[@]} = 0 ]; then
+    say; say "The name people will type for this machine, as your network knows it. Its own name"
+    say "($(uname -n)) and its addresses work without this."
+    while :; do
+      read -r -p "Another name (Enter for none): " answer
+      [ -n "$answer" ] || break
+      if good_host "$answer"; then HOSTS=("$answer"); break; fi
+      say "Only the name, without https:// or a port."
+    done
+  fi
   if [ -n "$ASKS_PORT" ]; then
     say; ask_port
     PORTS=(--port "$PORT")
   fi
+  if needs_password; then say; ask_password; fi
+  if [ "$SHARED" = 1 ] && [ $FIREWALL = 1 ] && firewall_runs; then
+    say; read -r -p "Open port $PORT in this machine's firewall, so that other computers reach it? [Y/n] " answer
+    case "$answer" in ""|[Yy]*) ;; *) FIREWALL=0 ;; esac
+  fi
   say
   say "georeg $VERSION ${INSTALLED:+(now $INSTALLED) }goes into $HOME_DIR, its data into $DATA."
-  say "Its page will be http://127.0.0.1:$PORT/ on this machine."
+  if [ "$SHARED" = 1 ]; then say "People open it from their own computers, over https on port $PORT, and sign in."
+  else say "Its page will be http://127.0.0.1:$PORT/ on this machine, with no sign-in."; fi
   read -r -p "Go on? [Y/n] " answer
   case "$answer" in ""|[Yy]*) ;; *) say "Nothing was changed."; exit 1 ;; esac
+elif needs_password; then
+  die "people sign in, so the administrator needs a password: add --admin-password-file FILE, or leave out --yes to be asked"
+fi
+if [ "$SHARED" = 1 ] && [ -n "$PASSWORD" ]; then
+  { [ ${#PASSWORD} -ge $MIN_PASSWORD ] && [ ${#PASSWORD} -le 256 ]; } ||
+    die "the administrator's password must be $MIN_PASSWORD to 256 characters"
 fi
 
 # ------------------------------------------------------------- unpack beside the old one
@@ -135,6 +167,10 @@ if ! as_account env NUMBA_CACHE_DIR="$SCRATCH" GEOREG_WEIGHTS="$RUN/weights" "$R
     -I -X utf8 -m georeg.cli check serve ${roots[@]+"${roots[@]}"}; then
   die "fix what failed above, then run this again${ACCOUNT:+ (the account is $ACCOUNT)}"
 fi
+certificate_files() { cat "$CERT"; echo; cat "$CERT_KEY"; }
+[ -z "$CERT" ] || certificate_files | as_account env TMPDIR="$SCRATCH" "$RUN/python/bin/python3.12" \
+  -I -X utf8 -m georeg.deploy.linux_native certificate --check-only "${where[@]}" ||
+  die "nobody could connect with that certificate and key"
 
 # gpu_unit: what the service does about the GPU before each start. The driver's device
 # files may be missing after a restart of the machine, and only root (or NVIDIA's setuid
@@ -161,7 +197,10 @@ EOF
 # --------------------------------------------------------------- swap, set up and start
 say "4/4 Setting up the database and the services"
 # Written before the swap: a power cut after it still leaves the choices.
-printf 'version=%s\nbuild=%s\ndata=%s\naccount=%s\n' "$VERSION" "$BUILD" "$DATA" "$ACCOUNT" > "$RUN/install.conf"
+keep_conf() {
+  printf 'version=%s\nbuild=%s\ndata=%s\naccount=%s\nfirewall=%s\n' "$VERSION" "$BUILD" "$DATA" "$ACCOUNT" "$OPENED" > "$1/install.conf"
+}
+keep_conf "$RUN"
 if [ -n "$INSTALLED" ]; then
   STOPPED=1
   "${SYSTEMCTL[@]}" stop georeg georeg-postgres 2>/dev/null || true
@@ -173,6 +212,17 @@ if [ $FRESH = 1 ]; then
   mv "$NEW" "$HOME_DIR"
 fi
 PORT="$(as_account "${native[@]}" prepare "${where[@]}" ${PORTS[@]+"${PORTS[@]}"} ${folders[@]+"${folders[@]}"})"
+# Sign-in first, and only then the opening to other computers. The password and the key go
+# through a pipe: a command line can be read by everyone on the machine.
+if [ "$SHARED" = 1 ]; then
+  [ -z "$PASSWORD" ] || printf '%s\n' "$PASSWORD" | as_account "${native[@]}" password "${where[@]}"
+  if [ -n "$CERT" ]; then
+    certificate_files | as_account "${native[@]}" certificate "${where[@]}"
+  elif [ $OWN_CERT = 1 ]; then as_account "${native[@]}" certificate "${where[@]}" </dev/null; fi
+  hosts=()
+  for f in ${HOSTS[@]+"${HOSTS[@]}"}; do hosts+=(--host-name "$f"); done
+  as_account "${native[@]}" prepare "${where[@]}" --shared ${hosts[@]+"${hosts[@]}"} >/dev/null
+elif [ "$(kept_shared)" = 1 ]; then as_account "${native[@]}" prepare "${where[@]}" --no-shared >/dev/null; fi
 account=()
 [ $MODE = user ] || account=(--account "$ACCOUNT")
 mkdir -p "$UNITS"
@@ -193,6 +243,22 @@ if [ $MODE = user ] && [ "$(loginctl show-user "$(id -un)" --property=Linger --v
   say "WARN  georeg will run only while you are logged in."
   say "      fix: ask an administrator to run: loginctl enable-linger $(id -un)"
 fi
+
+# The firewall, for the port as it is now. Only a port install.sh opened is closed again.
+if [ -n "$OPENED" ] && { [ "$SHARED" = 0 ] || [ "$OPENED" != "$PORT" ] || [ $FIREWALL = 0 ]; }; then
+  firewall_close "$OPENED"
+  OPENED=""; keep_conf "$HOME_DIR"
+fi
+if [ "$SHARED" = 1 ] && [ $FIREWALL = 1 ] && [ -z "$OPENED" ] && firewall_runs &&
+  ! firewall-cmd --quiet --permanent --query-port="$PORT/tcp"; then
+  OPENED="$PORT"; keep_conf "$HOME_DIR"
+  if ! firewall_open "$PORT"; then
+    say "WARN  port $PORT could not be opened in firewalld"
+    firewall-cmd --quiet --permanent --remove-port="$PORT/tcp" || true
+    OPENED=""; keep_conf "$HOME_DIR"
+  fi
+fi
+
 logs="journalctl $([ $MODE = system ] || echo "--user ")-u georeg -u georeg-postgres"
 if ! "${SYSTEMCTL[@]}" restart georeg-postgres georeg; then
   say "georeg is installed but does not start. Its log says why: $logs" >&2
@@ -204,9 +270,25 @@ if ! "${native[@]}" wait "${where[@]}"; then
   exit 3
 fi
 say
-say "georeg $VERSION runs: open http://127.0.0.1:$PORT/ in a browser on this machine."
+if [ "$SHARED" = 0 ]; then
+  say "georeg $VERSION runs: open http://127.0.0.1:$PORT/ in a browser on this machine."
+else
+  say "georeg $VERSION runs. People open it in a browser at any of these:"
+  fingerprint=""
+  while read -r line; do
+    case "$line" in fingerprint*) fingerprint="${line#* }" ;; *) say "  $line" ;; esac
+  done < <(as_account "${native[@]}" address "${where[@]}")
+  say "Sign in first as $ADMIN_NAME, and add everyone else with the Users button."
+  if [ -n "$fingerprint" ]; then
+    say "The browser warns the first time, because georeg made its certificate itself. Go on only"
+    say "if the certificate it shows has this SHA-256 fingerprint:"
+    say "  $fingerprint"
+    say "With a certificate from your own organisation there is no warning: --cert, --cert-key."
+  fi
+  [ -n "$OPENED" ] || say "If other computers do not reach it, a firewall must let TCP port $PORT in."
+fi
 if [ "$(nvidia_gpus)" = 0 ]; then say "It uses the processor: this machine has no NVIDIA GPU."
 else say "It uses the NVIDIA GPU, and does not start when it cannot."; fi
-say "From another computer: ssh -L $PORT:127.0.0.1:$PORT $(id -un)@$(uname -n), then the same address there."
+[ "$SHARED" = 1 ] || say "From another computer: ssh -L $PORT:127.0.0.1:$PORT $(id -un)@$(uname -n), then the same address there."
 say "Its log:   $logs"
 say "Remove it: $([ $MODE = system ] && echo "sudo ")$HOME_DIR/uninstall.sh"

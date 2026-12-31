@@ -5,36 +5,46 @@ packages, the matcher weights and PostgreSQL into one folder (``home``), and run
 module from there:
 
 * ``prepare`` makes the data folder: the database with a random password, the key that
-  seals map-service passwords, and ``server.json`` (the page's port and the storage folders).
-  Done again (an upgrade, another folder), it keeps what is there;
+  seals map-service passwords, and ``server.json`` (the page's port, the storage folders and
+  who may open it). Done again (an upgrade, another folder), it keeps what is there;
+* ``password`` and ``certificate`` keep, from what they read on their input, the
+  administrator's password (as a hash) and the site's own TLS certificate with its key;
 * ``units`` writes the two systemd units, which run ``database`` and ``serve`` below;
 * ``database`` and ``serve`` become PostgreSQL and the coordinator with this machine's
   workers. They read ``server.json`` at each start, so a unit never changes with a setting;
-* ``wait`` waits until georeg's page answers.
+* ``wait`` waits until georeg's page answers, and ``address`` says where people open it.
 
-georeg's page is on this machine only (127.0.0.1), with no sign-in, as the per-user Windows
-install's is. PostgreSQL listens on no port at all, only on a Unix socket in the data folder,
-which no other account may enter: on a port, any local account could take its place while it
-is stopped and be sent the password. A site that needs sign-in, or worker machines, installs
-the containers (``georeg.deploy.linux``).
+georeg's page is either on this machine only (127.0.0.1), with no sign-in, as the per-user
+Windows install's is; or **shared** (ADR 0022): open to other computers, over TLS only and
+with a sign-in to georeg's own accounts. PostgreSQL listens on no port at all, only on a Unix
+socket in the data folder, which no other account may enter: on a port, any local account
+could take its place while it is stopped and be sent the password. A site with several
+machines installs the containers (``georeg.deploy.linux``).
 """
 
 from __future__ import annotations
 
 import argparse
+import array
 import json
 import os
 import re
 import shutil
 import socket
+import ssl
+import struct
 import sys
+import tempfile
 import time
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
 from georeg.connectors.vault import load_or_create_key
+from georeg.coordinator.auth import set_admin_password, write_private
+from georeg.deploy.certificate import check_certificate, fingerprint, own_certificate
 from georeg.deploy.desktop import DEFAULT_PORT, DesktopError, check_port, run_program
 from georeg.deploy.windows import (
     DB_NAME,
@@ -56,6 +66,11 @@ SERVER: Final = "georeg"
 DB_PORT: Final = 5432
 #: The longest folder a Unix socket's name (107 characters at most) can be in.
 _SOCKET_FOLDER_MAX: Final = 90
+#: The site's certificate chain and key, when it gave them.
+SITE_CERTIFICATE: Final = "site.pem"
+#: Linux's list of the machine's addresses (netdevice(7)), and the size of each entry.
+_SIOCGIFCONF: Final = 0x8912
+_IFREQ: Final = 40
 #: How long the coordinator waits for the database at a start, in seconds: after a power cut
 #: PostgreSQL first replays its log.
 DATABASE_TIMEOUT_S: Final = 300.0
@@ -82,22 +97,96 @@ def socket_folder(data: Path) -> Path:
     return data / "run"
 
 
-def page_port(data: Path) -> int:
-    """The page's port, as kept, or the usual one."""
+@dataclass(frozen=True, slots=True)
+class Page:
+    """How georeg's page is served, as kept: ``shared``, open to other computers (with TLS
+    and sign-in), by this machine's own names and addresses and by ``hosts``."""
+
+    port: int = DEFAULT_PORT
+    shared: bool = False
+    hosts: tuple[str, ...] = ()
+
+
+def page(data: Path) -> Page:
     file = settings_file(data)
     if not file.exists():
-        return DEFAULT_PORT
+        return Page()
     try:
-        return int(json.loads(file.read_text(encoding="utf-8")).get("port", DEFAULT_PORT))
+        kept = json.loads(file.read_text(encoding="utf-8"))
+        return Page(int(kept.get("port", DEFAULT_PORT)), kept.get("shared", False) is True,
+                    tuple(host_name(h) for h in kept.get("hosts", [])))  # fmt: skip
     except (ValueError, TypeError, AttributeError) as exc:
         raise DesktopError(f"{file} cannot be read ({exc}): correct it by hand") from None
+
+
+def page_port(data: Path) -> int:
+    """The page's port, as kept, or the usual one."""
+    return page(data).port
+
+
+def host_name(text: str) -> str:
+    """``text`` as a host name or an IPv4 address people may open the page by."""
+    if len(text) > 253 or not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?", text):
+        raise ValueError(f"not a server name: {text!r}")
+    return text.lower()
+
+
+def _addresses() -> list[str]:
+    """This machine's IPv4 addresses, but the loopback's and the link-local ones."""
+    import fcntl  # noqa: PLC0415 (not on Windows, where the tests import this module)
+
+    room = array.array("B", bytes(_IFREQ * 256))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        answer = fcntl.ioctl(probe, _SIOCGIFCONF,
+                             struct.pack("iL", len(room), room.buffer_info()[0]))  # fmt: skip
+    size = struct.unpack("iL", answer)[0]
+    found = [socket.inet_ntoa(room[at + 20 : at + 24]) for at in range(0, size, _IFREQ)]
+    return [a for a in found if not a.startswith(("127.", "169.254."))]
+
+
+def names(hosts: Iterable[str]) -> list[str]:
+    """What the shared page is opened by: ``hosts``, then this machine's names and addresses."""
+    own = [n.lower() for n in (socket.getfqdn(), socket.gethostname())]
+    good = [n for n in own if not n.startswith("localhost") and re.fullmatch(r"[a-z0-9._-]+", n)]
+    return list(dict.fromkeys([*hosts, *good, *_addresses()])) or ["localhost"]
 
 
 # -------------------------------------------------------------------------- the set-up
 
 
+def certificate(data: Path) -> tuple[Path, bool]:
+    """The file with the page's certificate and key, and whether it is georeg's own rather
+    than the site's."""
+    site = data / "secrets" / SITE_CERTIFICATE
+    return (site, False) if site.exists() else (data / "secrets" / "georeg.pem", True)
+
+
+def keep_certificate(data: Path, pem: str, *, check_only: bool = False) -> None:
+    """Keep the site's certificate chain and its key, both in ``pem``; with nothing in it,
+    go back to georeg's own certificate. ``check_only`` refuses what cannot serve, and
+    keeps nothing."""
+    kept = data / "secrets" / SITE_CERTIFICATE
+    if not pem.strip():
+        if not check_only:
+            kept.unlink(missing_ok=True)
+        return
+    blocks = [(m[1], m[0]) for m in re.finditer(
+        r"-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----", pem, re.DOTALL)]  # fmt: skip
+    chain = [text for kind, text in blocks if kind == "CERTIFICATE"]
+    keys = [text for kind, text in blocks if kind.endswith("PRIVATE KEY")]
+    if not chain or len(keys) != 1:
+        raise DesktopError("give a certificate and its one key, as PEM files")
+    text = "\n".join([*chain, *keys, ""])
+    with tempfile.TemporaryDirectory() as scratch:  # closed to others
+        write_private(Path(scratch) / kept.name, text)
+        check_certificate(Path(scratch) / kept.name)
+    if not check_only:
+        write_private(kept, text)
+
+
 def prepare(layout: Layout, *, port: int | None = None,
-            folders: Mapping[str, str] | None = None, run: Run = run_program) -> None:  # fmt: skip
+            folders: Mapping[str, str] | None = None, shared: bool | None = None,
+            hosts: Sequence[str] = (), run: Run = run_program) -> None:  # fmt: skip
     """Makes (or completes) the data folder, as the account the services run as."""
     data = layout.data
     if len(str(socket_folder(data))) > _SOCKET_FOLDER_MAX:
@@ -108,6 +197,11 @@ def prepare(layout: Layout, *, port: int | None = None,
     for d in (layout.numba, layout.password_file.parent, socket_folder(data)):
         d.mkdir(exist_ok=True)
     _settings(data, port, folders or {})
+    if hosts:  # beside those given before
+        both = dict.fromkeys([*page(data).hosts, *(host_name(h) for h in hosts)])
+        save_setting(settings_file(data), "hosts", list(both))
+    if shared is not None:
+        save_setting(settings_file(data), "shared", shared)
     if not layout.password_file.exists():
         new_password(layout.password_file)
     load_or_create_key(layout.secret_key_file)
@@ -221,12 +315,32 @@ def dsn(layout: Layout) -> str:
 def server_argv(layout: Layout, *, screen: bool) -> list[str]:
     """The coordinator with this machine's workers. With a ``screen`` (the user's own
     service, on a desktop) the web app can add folders through the file window."""
+    how = page(layout.data)
     argv = [str(python(layout.home)), "-I", "-X", "utf8", "-m", "georeg.cli",
-            *serve_argv(layout, PG_HOST, page_port(layout.data), dsn(layout))]  # fmt: skip
+            *serve_argv(layout, "0.0.0.0" if how.shared else PG_HOST,  # noqa: S104 (TLS, sign-in)
+                        how.port, dsn(layout))]  # fmt: skip
     file = settings_file(layout.data)
     for name, path in load_roots(file).items():
         argv += ["--root", f"{name}={path}"]
+    if how.shared:
+        return argv + _shared_argv(layout, how)
     return [*argv, "--own-folders", str(file)] if screen else argv
+
+
+def _shared_argv(layout: Layout, how: Page) -> list[str]:
+    """TLS and sign-in, without which georeg refuses to listen beyond this machine."""
+    if not layout.admin_hash.is_file():
+        raise DesktopError("the administrator has no password yet: run install.sh again")
+    cert, own = certificate(layout.data)
+    opened_by = names(how.hosts)
+    if own:
+        own_certificate(cert, [*opened_by, "localhost", "127.0.0.1"])
+    argv = ["--tls-cert", str(cert),
+            "--admin-password-file", str(layout.admin_hash),
+            "--accounts-file", str(layout.data / "secrets" / "users.json")]  # fmt: skip
+    for name in opened_by:
+        argv += ["--public-host", name]
+    return argv
 
 
 def database_answers(layout: Layout) -> bool:
@@ -242,15 +356,35 @@ def _until(test: Callable[[], bool], timeout: float, what: str) -> None:
         time.sleep(0.5)
 
 
-def healthy(port: int) -> bool:
+def healthy(data: Path) -> bool:
+    how = page(data)
     # Straight to this machine, whatever proxy the environment names.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
     try:
-        with opener.open(f"http://{PG_HOST}:{port}/health", timeout=3) as r:
+        if how.shared:  # exactly this certificate, which need not name 127.0.0.1
+            context = ssl.create_default_context(cafile=str(certificate(data)[0]))
+            context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+            context.check_hostname = False
+            handlers.append(urllib.request.HTTPSHandler(context=context))
+        opener = urllib.request.build_opener(*handlers)
+        scheme = "https" if how.shared else "http"
+        with opener.open(f"{scheme}://{PG_HOST}:{how.port}/health", timeout=3) as r:
             answer = json.load(r)
     except (OSError, ValueError):
         return False
     return isinstance(answer, dict) and answer.get("status") == "ok"
+
+
+def address(data: Path) -> list[str]:
+    """Where people open the page, best first, and what tells its certificate is ours."""
+    how = page(data)
+    if not how.shared:
+        return [f"http://{PG_HOST}:{how.port}/"]
+    lines = [f"https://{name}:{how.port}/" for name in names(how.hosts)]
+    cert, own = certificate(data)
+    if own:
+        lines.append(f"fingerprint {fingerprint(cert)}")
+    return lines
 
 
 def _exec(program: str, argv: Sequence[str], env: Mapping[str, str]) -> None:
@@ -282,6 +416,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     sp = sub.add_parser("prepare", parents=[where], help="make the data folder")
     sp.add_argument("--port", type=int)
     sp.add_argument("--folder", action="append", default=[], metavar="NAME=/FOLDER")
+    sp.add_argument("--shared", action=argparse.BooleanOptionalAction,
+                    help="open to other computers, with TLS and sign-in")  # fmt: skip
+    sp.add_argument("--host-name", action="append", default=[], metavar="NAME",
+                    help="a name people open the shared page by, besides its own")  # fmt: skip
+    sub.add_parser("password", parents=[where],
+                   help="keep the administrator's password, read from the input")  # fmt: skip
+    sp = sub.add_parser("certificate", parents=[where],
+                   help="keep the site's certificate and key (PEM), read from the input; "
+                        "nothing there: use georeg's own")  # fmt: skip
+    sp.add_argument("--check-only", action="store_true", help="keep nothing")
+    sub.add_parser("address", parents=[where], help="where people open the page")
     sp = sub.add_parser("units", parents=[where], help="write the systemd units")
     sp.add_argument("--account", help="the system services' account (none: the user's own)")
     sp.add_argument("--out", type=Path, required=True)
@@ -293,13 +438,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     layout = Layout(args.home, args.data)
     try:
         if args.command == "prepare":
-            prepare(layout, port=args.port, folders=_folders(args.folder))
+            prepare(layout, port=args.port, folders=_folders(args.folder), shared=args.shared,
+                    hosts=args.host_name)  # fmt: skip
             print(page_port(args.data))
+        elif args.command == "password":
+            layout.admin_hash.parent.mkdir(parents=True, exist_ok=True)
+            set_admin_password(layout.admin_hash, sys.stdin.readline().rstrip("\n"))
+        elif args.command == "certificate":
+            keep_certificate(args.data, sys.stdin.read(), check_only=args.check_only)
+        elif args.command == "address":
+            print("\n".join(address(args.data)))
         elif args.command == "units":
             for name, text in units(args.home, args.data, args.account).items():
                 (args.out / name).write_text(text, encoding="utf-8")
         elif args.command == "wait":
-            _until(lambda: healthy(page_port(args.data)), START_TIMEOUT_S, "georeg")
+            _until(lambda: healthy(args.data), START_TIMEOUT_S, "georeg")
         else:
             start(args.command, layout, own=getattr(args, "own", False))
     except (DesktopError, ValueError, OSError) as exc:

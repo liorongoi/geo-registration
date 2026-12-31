@@ -1,9 +1,15 @@
-// The sign-in screen (SRS NFR-SEC-001): the user's AD name and password.
+// The sign-in screen (SRS NFR-SEC-001): the user's AD name and password, or
+// those of georeg's own account (`own`).
 import { useState, type FormEvent } from "react";
 import { authApi, why, type Me } from "../api";
 import { t } from "../i18n";
 
-export function SignIn({ onIn }: { onIn: (user: NonNullable<Me["user"]>) => void }) {
+interface Props {
+  own?: boolean;
+  onIn: (user: NonNullable<Me["user"]>) => void;
+}
+
+export function SignIn({ own = false, onIn }: Props) {
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -24,7 +30,7 @@ export function SignIn({ onIn }: { onIn: (user: NonNullable<Me["user"]>) => void
     <main className="signin">
       <form onSubmit={submit} aria-labelledby="signin-title">
         <h1 id="signin-title">{t("app.title")}</h1>
-        <p>{t("signin.intro")}</p>
+        <p>{t(own ? "signin.intro.own" : "signin.intro")}</p>
         <label htmlFor="signin-name">{t("signin.name")}</label>
         <input
           id="signin-name"

@@ -23,6 +23,7 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -52,7 +53,8 @@ from georeg.connectors.library import ConnectionStore, MemoryConnectionStore
 from georeg.connectors.online_heights import HeightsError, OnlineHeights
 from georeg.connectors.vault import Vault
 from georeg.coordinator import chips, gcp_files, review
-from georeg.coordinator.auth import COOKIE, MAX_S, Sessions, Throttle, User
+from georeg.coordinator.accounts import LocalAccounts, mount_accounts
+from georeg.coordinator.auth import COOKIE, MAX_S, LocalAdmin, Sessions, Throttle, User
 from georeg.coordinator.browse import list_folder
 from georeg.coordinator.connections import mount_connections, user_view
 from georeg.coordinator.delivery import DeliveryService, DeliveryStore, MemoryDeliveryStore
@@ -269,15 +271,22 @@ class Access:
     """Sign-in: ``sign_in`` checks a name and password, ``sessions`` keeps who is signed in,
     ``hosts`` are the names the server is reached by besides this machine's (the site's
     NGINX), ``secure`` marks the cookie HTTPS-only (off only for a test on this machine),
+    ``by_address`` accepts requests to any IP address of this server (it has TLS itself, and
+    its addresses may change while it runs),
     ``proxies`` the addresses or networks of the NGINX servers in front of it: when given,
-    a connection from any other machine is refused, so nobody goes round the proxy."""
+    a connection from any other machine is refused, so nobody goes round the proxy.
+    ``accounts`` are georeg's own user accounts, with their ``local_admin``, when users are
+    kept here and not in a company directory."""
 
     sign_in: Callable[[str, str], User | None]
     sessions: Sessions
     hosts: tuple[str, ...] = ()
     secure: bool = True
     proxies: tuple[str, ...] = ()
+    by_address: bool = False
     throttle: Throttle = dataclasses.field(default_factory=Throttle)
+    accounts: LocalAccounts | None = None
+    local_admin: LocalAdmin = dataclasses.field(default_factory=lambda: LocalAdmin(None))
 
 
 class _FromProxies:
@@ -339,18 +348,48 @@ class _SignedIn:
         await self.app(scope, receive, send)
 
 
+def _is_address(host: str | None) -> bool:
+    if not host or not host[0].isdigit():  # most are names: no exception for each request
+        return False
+    try:
+        return bool(ipaddress.IPv4Address(host))
+    except ValueError:
+        return False
+
+
+def _asked_host(scope: Scope) -> str:
+    """The Host header, without the port."""
+    return Headers(scope=scope).get("host", "").split(":")[0]
+
+
+class _KnownHost(TrustedHostMiddleware):
+    """Starlette's check of the Host header, which also takes an IPv4 address: no other
+    site's name can be pointed at this server by one, which is what the check is for."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        known = scope["type"] == "http" and _is_address(_asked_host(scope))
+        layer = self.app if known else super().__call__
+        await layer(scope, receive, send)
+
+
 class _LocalOrigin:
     """Refuses a request sent by a page from another site (its Origin header). A plain
     ASGI layer: Starlette's decorator middleware costs about 1 ms on every request."""
 
-    def __init__(self, app: ASGIApp, hosts: tuple[str, ...] = LOCAL_HOSTS) -> None:
+    def __init__(self, app: ASGIApp, hosts: tuple[str, ...] = LOCAL_HOSTS, *,
+                 by_address: bool = False) -> None:  # fmt: skip
         self.app = app
         self.hosts = hosts
+        self.by_address = by_address
+
+    def _ours(self, site: str | None, scope: Scope) -> bool:
+        return site in self.hosts or (
+            self.by_address and site == _asked_host(scope) and _is_address(site))  # fmt: skip
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
             origin = Headers(scope=scope).get("origin")
-            if origin is not None and urlsplit(origin).hostname not in self.hosts:
+            if origin is not None and not self._ours(urlsplit(origin).hostname, scope):
                 response = JSONResponse({"detail": "cross-site requests are refused"}, 403)
                 await response(scope, receive, send)
                 return
@@ -656,8 +695,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     hosts = LOCAL_HOSTS + (access.hosts if access else ())
     if access is not None:
         app.add_middleware(_SignedIn, sessions=access.sessions)
-    app.add_middleware(_LocalOrigin, hosts=hosts)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(hosts))
+    by_address = access is not None and access.by_address
+    app.add_middleware(_LocalOrigin, hosts=hosts, by_address=by_address)
+    app.add_middleware(_KnownHost if by_address else TrustedHostMiddleware,
+                       allowed_hosts=list(hosts))  # fmt: skip
     if access is not None and access.proxies:
         app.add_middleware(_FromProxies, proxies=access.proxies)
     if restricted is not None:  # outside the sign-in, which names the user
@@ -749,9 +790,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
 
     @app.get("/me")
     def me(request: Request) -> dict[str, object]:
-        """Whether sign-in is on, and who is signed in."""
+        """Whether sign-in is on, with georeg's own accounts or not, and who is signed in."""
         user = user_of(request)
         return {"sign_in": access is not None,
+                "accounts": access is not None and access.accounts is not None,
                 "user": None if user is None else {"name": user.name, "display": user.display,
                                                    "admin": user.admin}}  # fmt: skip
 
@@ -766,19 +808,21 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                                 "too many failed sign-ins: try again in 15 minutes")  # fmt: skip
         if not throttle.checks.acquire(timeout=10):
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "busy: try again")
+        ended = access.sessions.ended(body.name.lower())
         try:
             user = access.sign_in(body.name, body.password)
         finally:
             throttle.checks.release()
+        token = None if user is None else access.sessions.open(user, ended)
         # The name tried is logged, never the password; a failure says nothing more.
         log.record(body.name if user is None else user.name, "auth.signin",
-                   "ok" if user is not None else "refused")  # fmt: skip
-        if user is None:
+                   "ok" if token is not None else "refused")  # fmt: skip
+        if user is None or token is None:
             throttle.failed(body.name)
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "wrong name or password")
         throttle.passed(body.name)
         access.sessions.close(request.cookies.get(COOKIE))  # a new session, never the old
-        response.set_cookie(COOKIE, access.sessions.open(user), httponly=True,
+        response.set_cookie(COOKIE, token, httponly=True,
                             secure=access.secure, samesite="strict", path="/",
                             max_age=MAX_S)  # fmt: skip
         return {"name": user.name, "display": user.display, "admin": user.admin}
@@ -1454,6 +1498,10 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     mount_worker_tokens(app, app.state.worker_tokens, log, admin=an_admin)
     app.state.nodes = nodes or MemoryNodeStore()
     mount_nodes(app, app.state.nodes, log, admin=an_admin)
+    if access is not None and access.accounts is not None:
+        mount_accounts(app, access.accounts, log, local_admin=access.local_admin,
+                       sessions=access.sessions, throttle=access.throttle, tokens=issued,
+                       admin=an_admin)  # fmt: skip
 
     # The same rules as the API's own (mine, readable), for the token's user.
 
@@ -1594,16 +1642,18 @@ def _box(text: str) -> Box:
     return w, s, e, n
 
 
-def check_local(host: str, access: Access | None = None) -> None:
-    """Refuse any address but the machine's own unless sign-in is on and the NGINX in
-    front is named: one of the host names a request may carry (:data:`LOCAL_HOSTS`), so
-    that every request to the address it listens on is accepted."""
-    if access is not None and access.proxies:
-        return  # beyond this machine only behind a named NGINX
+def check_local(host: str, access: Access | None = None, *, tls: bool = False) -> None:
+    """Refuse any address but the machine's own unless sign-in is on and either the NGINX in
+    front is named or this server encrypts (``tls``) itself: one of the host names a request
+    may carry (:data:`LOCAL_HOSTS`), so that every request to the address it listens on is
+    accepted."""
+    if access is not None and (access.proxies or tls):
+        return  # beyond this machine only encrypted: by a named NGINX, or here
     if host not in LOCAL_HOSTS or host == "[::1]":
         raise ValueError(
             f"the job API listens only on this machine (127.0.0.1, ::1 or localhost), not "
-            f"on {host!r}, unless sign-in is on and --trusted-proxy names the NGINX in front"
+            f"on {host!r}, unless sign-in is on and --trusted-proxy names the NGINX in front, "
+            "or --tls-cert encrypts here"
         )
 
 
@@ -1635,13 +1685,16 @@ def serve(
     own_folders: OwnFolders | None = None,
     lead: Callable[[Callable[[], None], Callable[[], None]], Leader] | None = None,
     json_logs: bool = False,
+    tls: tuple[Path, Path | None] | None = None,
 ) -> None:
     """Run the API until interrupted: on this machine only unless sign-in is on and the
-    NGINX in front is named. ``lead(on_lead, on_follow)`` decides whether this coordinator
-    runs the site's background work (:mod:`georeg.coordinator.leader`); without it, it
-    does. ``json_logs``: the server's lines go to the process's JSON handler
+    NGINX in front is named, or ``tls`` (a certificate chain and its key, PEM files; no
+    second one when the first holds both) encrypts it here.
+    ``lead(on_lead, on_follow)`` decides whether this coordinator runs the site's
+    background work (:mod:`georeg.coordinator.leader`); without it, it does.
+    ``json_logs``: the server's lines go to the process's JSON handler
     (:mod:`georeg.logs`), with no log settings of its own."""
-    check_local(host, access)
+    check_local(host, access, tls=tls is not None)
     import uvicorn  # noqa: PLC0415 (only the server needs it)
 
     app = create_app(orchestrator, roots, settings, library=library, audit=audit,
@@ -1660,14 +1713,17 @@ def serve(
         app.state.watch.stop()
         app.state.delivery.stop()
 
+    cert, key = tls or (None, None)
     app.state.leader = (lead or AlwaysLeads)(leads, follows)
     app.state.leader.start()
     try:
         # With JSON logs the server keeps no log settings of its own: its lines go to the
         # process's JSON handler (georeg.logs).
+        run = functools.partial(uvicorn.run, app, host=host, port=port, log_level="info",
+                                ssl_certfile=cert, ssl_keyfile=key)  # fmt: skip
         if json_logs:
-            uvicorn.run(app, host=host, port=port, log_level="info", log_config=None)
+            run(log_config=None)
         else:
-            uvicorn.run(app, host=host, port=port, log_level="info")
+            run()
     finally:
         app.state.leader.stop()

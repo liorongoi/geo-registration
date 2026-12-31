@@ -1,8 +1,9 @@
 # georeg on one Linux machine, with no internet
 
 One package holds everything: the web app, the database, the processing, the matcher weights
-and CUDA. The machine downloads nothing. For a site with sign-in, several users or worker
-machines, use [the containers](install-linux.md) instead.
+and CUDA. The machine downloads nothing. Several people can use it from their own
+computers, each with a sign-in. Only a site with several processing machines needs
+[the containers](install-linux.md).
 
 ## Get the package
 
@@ -30,10 +31,16 @@ sudo ./install.sh --folder images=/srv/images    # for the whole machine
 ```
 
 Without `sudo`, both work for your own account alone and need no root. `install.sh` runs the
-check itself and stops if something fails. It then asks which port georeg's page gets: it
-lists ports that are free now, and you can type another from 7000 to 65535. `--port N` gives
-the port without the question. `--yes` asks nothing, for scripts (port 8420, or the one kept
-from before); `--help` lists the options.
+check itself and stops if something fails. It then asks:
+
+- whether people should open georeg from their own computers (`--shared` or `--local`);
+- which port georeg's page gets. It lists ports that are free now, and you can type another
+  from 7000 to 65535 (`--port N`);
+- when people sign in, the administrator's password, and whether to open the port in the
+  machine's firewall (firewalld).
+
+`--yes` asks nothing, for scripts: this machine only, on port 8420, or as it was before.
+`--help` lists the options.
 
 | Needs | |
 |---|---|
@@ -42,9 +49,24 @@ from before); `--help` lists the options.
 | Disk | about 7 GB for the programs (twice that during an upgrade), plus the data |
 | GPU | optional: NVIDIA (such as the L40S) with driver 580 or later |
 
-georeg then answers at `http://127.0.0.1:8420/`, or the port you chose, on that machine, starts with it, and has no
-sign-in: anyone with an account on the machine can open it. From another computer, run
+georeg starts with the machine.
+
+**For this machine only**, it answers at `http://127.0.0.1:8420/`, or the port you chose, with
+no sign-in: anyone with an account on the machine can open it. From another computer, run
 `ssh -L 8420:127.0.0.1:8420 NAME@MACHINE` and open the same address there.
+
+**For several people**, it answers at `https://MACHINE:8420/`. The installer prints the
+addresses that work.
+
+1. Open one and sign in as `georeg-admin`, with the password you typed at the install.
+2. Press **Users** and add each person with a first password. They change it with **Change
+   password**. Each sees their own jobs; administrators see everyone's.
+
+The browser warns the first time, because georeg made its certificate itself. Compare the
+fingerprint the installer printed before you go on. To have no warning, ask your organisation
+for a certificate for the machine's name and give it:
+`sudo ./install.sh --shared --cert FILE --cert-key FILE` (both PEM, the key with no password).
+If people type a name the machine does not know itself, add `--host-name NAME`.
 
 On a machine with an NVIDIA GPU, georeg never falls back to the processor alone. Without a
 working driver `install.sh` stops, and at each start the service first makes the driver's
@@ -60,6 +82,9 @@ installer tests that it can read them.
 | To | Do |
 |---|---|
 | Add a folder, change the port | run `install.sh` again: it asks for the port; `--folder` adds a folder |
+| Let other people in, or stop it | run `install.sh` again and answer yes or no (`--shared`, `--local`) |
+| New password for `georeg-admin` | sign in and press Change password; forgotten: `sudo ./install.sh --shared --new-admin-password` |
+| The machine got a new address, or runs for a year | `systemctl restart georeg`: it puts the address in its certificate, and renews it |
 | Upgrade | unpack the newer package and run its `install.sh` |
 | See the log | `journalctl -u georeg -u georeg-postgres` |
 | Stop, start | `systemctl stop georeg georeg-postgres`, `systemctl start georeg-postgres georeg` |

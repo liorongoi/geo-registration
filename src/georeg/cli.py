@@ -390,18 +390,37 @@ def _queue_args(sp: argparse.ArgumentParser, *, dsn_help: str, dsn_required: boo
 
 
 def _access(args: argparse.Namespace) -> Access | None:
-    """Sign-in from ``--ad-config`` and ``--admin-password-file`` (NFR-SEC-001); None
-    without either."""
+    """Sign-in from ``--ad-config`` or ``--accounts-file``, and ``--admin-password-file``
+    (NFR-SEC-001); None without any."""
+    from georeg.coordinator.accounts import LocalAccounts  # noqa: PLC0415
     from georeg.coordinator.api import Access  # noqa: PLC0415
     from georeg.coordinator.auth import LocalAdmin, Sessions, SignIn  # noqa: PLC0415
     from georeg.coordinator.ldap import LdapDirectory, LdapSettings  # noqa: PLC0415
 
-    if args.ad_config is None and args.admin_password_file is None:
+    if args.ad_config is None and args.admin_password_file is None and args.accounts_file is None:
         return None
-    directory = None if args.ad_config is None else LdapDirectory(LdapSettings.read(args.ad_config))
-    return Access(SignIn(directory, LocalAdmin(args.admin_password_file)), Sessions(),
+    if args.ad_config is not None and args.accounts_file is not None:
+        raise ValueError("--accounts-file is for a site without AD: leave out --ad-config")
+    accounts = None if args.accounts_file is None else LocalAccounts(args.accounts_file)
+    directory = accounts if args.ad_config is None else LdapDirectory(
+        LdapSettings.read(args.ad_config))  # fmt: skip
+    admin = LocalAdmin(args.admin_password_file)
+    return Access(SignIn(directory, admin), Sessions(), accounts=accounts, local_admin=admin,
                   hosts=tuple(args.public_host or ()),
-                  proxies=tuple(args.trusted_proxy or ()))  # fmt: skip
+                  proxies=tuple(args.trusted_proxy or ()),
+                  by_address=args.tls_cert is not None)  # fmt: skip
+
+
+def _tls(args: argparse.Namespace) -> tuple[Path, Path | None] | None:
+    """The web app's certificate and key files."""
+    if args.tls_cert is None:
+        if args.tls_key is not None:
+            raise ValueError("--tls-key needs --tls-cert")
+        return None
+    # The worker machines' port listens on the same address, with a certificate of its own.
+    if args.worker_port is not None and args.worker_tls_cert is None:
+        raise ValueError("--tls-cert with --worker-port needs --worker-tls-cert too")
+    return args.tls_cert, args.tls_key
 
 
 def _sign_in_args(sp: argparse.ArgumentParser) -> None:
@@ -411,8 +430,16 @@ def _sign_in_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--admin-password-file", type=Path, metavar="PATH",
                     help="sign-in for the local administrator georeg-admin, from the hash "
                          "`georeg admin-password` wrote")  # fmt: skip
+    sp.add_argument("--accounts-file", type=Path, metavar="JSON",
+                    help="sign-in with georeg's own accounts, kept in this file (made when an "
+                         "administrator adds the first user), in place of AD")  # fmt: skip
+    sp.add_argument("--tls-cert", type=Path, metavar="PEM",
+                    help="encrypt here, with this certificate chain, where no NGINX in front "
+                         "does: with sign-in, georeg may then listen beyond this PC")  # fmt: skip
+    sp.add_argument("--tls-key", type=Path, metavar="PEM",
+                    help="the key of --tls-cert, when it is not in the same file")  # fmt: skip
     sp.add_argument("--public-host", action="append", metavar="NAME",
-                    help="a host name users reach the app by (the site's NGINX); "
+                    help="a host name users reach the app by (this server's or its NGINX's); "
                          "repeatable")  # fmt: skip
     sp.add_argument("--trusted-proxy", action="append", metavar="ADDRESS",
                     help="the address or network (10.0.0.0/24) of an NGINX in front of the "
@@ -672,7 +699,8 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
     from georeg.watch import PostgresWatchStore, WatchStore  # noqa: PLC0415
 
     access = _access(args)  # before connecting to anything
-    check_local(args.host, access)
+    tls = _tls(args)
+    check_local(args.host, access, tls=tls is not None)
     roots = StorageRoots.parse(args.root)
     if args.own_folders is not None and access is not None:
         raise ValueError("--own-folders is for one person's own PC, without sign-in")
@@ -769,7 +797,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
               match_batches=args.match_batches, lead=_lead(args),
               own_folders=None if args.own_folders is None else OwnFolders(
                   roots, args.own_folders),
-              json_logs=args.log_format == "json")  # fmt: skip
+              json_logs=args.log_format == "json", tls=tls)  # fmt: skip
     finally:
         if metrics is not None:
             metrics.shutdown()

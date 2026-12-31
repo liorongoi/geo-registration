@@ -34,6 +34,7 @@ CONF="$HOME_DIR/install.conf"
 [ -O "$CONF" ] || die "$HOME_DIR was installed by $(stat -c %U "$CONF"): run this as that account"
 DATA="$(conf "$CONF" data)" ACCOUNT="$(conf "$CONF" account)"
 [ -n "$DATA" ] || die "$HOME_DIR/install.conf does not name the data folder"
+OPENED="$(conf "$CONF" firewall)"
 DATA="$(readlink -m "$DATA")"  # the folder itself, not a link to it
 "${SYSTEMCTL[@]}" show-environment >/dev/null 2>&1 ||
   die "systemd cannot be reached, so georeg cannot be stopped: log in as this account itself, not with su or sudo"
@@ -43,7 +44,7 @@ if [ $YES = 0 ]; then
   [ -t 0 ] || die "nobody to ask here: add --yes"
   say "This removes georeg $(conf "$CONF" version) from $HOME_DIR and its services."
   if [ $PURGE = 1 ]; then
-    say "It also DELETES $DATA: jobs, settings, saved map services and the audit log, for good."
+    say "It also DELETES $DATA: jobs, settings, user accounts, saved map services and the audit log, for good."
     read -r -p "Type delete to go on: " answer
     [ "$answer" = delete ] || { say "Nothing was changed."; exit 1; }
   else
@@ -61,6 +62,7 @@ rm -f "$UNITS/georeg.service" "$UNITS/georeg-postgres.service" "$GPU_UNIT"
 rmdir "$(dirname "$GPU_UNIT")" 2>/dev/null || true  # kept when it holds settings of yours
 "${SYSTEMCTL[@]}" daemon-reload
 "${SYSTEMCTL[@]}" reset-failed georeg georeg-postgres 2>/dev/null || true
+firewall_close "$OPENED"
 
 if [ $PURGE = 1 ]; then
   # Only a folder georeg's own set-up made.
