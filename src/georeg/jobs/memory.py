@@ -16,7 +16,7 @@ import time
 import uuid
 from collections import Counter, deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from georeg.jobs.model import (
     IMAGE_ENDED,
@@ -132,6 +132,22 @@ def _waits(job: _Job) -> bool:
     return bool(left) and all(s is ImageState.ASKING for s in left)
 
 
+def _early(job: _Job) -> bool:
+    """Whether the job, though queued, runs the coordinator's tasks."""
+    return job.state is JobState.QUEUED and not job.paused
+
+
+def _downloads(job: _Job) -> bool:
+    """Whether the queued job waits for the coordinator's tasks: some are left to run, or
+    only paused ones are and no other image could use a place."""
+    left = [i for i in job.images if i.state not in IMAGE_ENDED
+            and i.spec.stages[i.stage].resource is Resource.COORDINATOR]  # fmt: skip
+    if any(i.state in _CLAIMABLE for i in left):
+        return True
+    return bool(left) and all(i.state in IMAGE_ENDED or i.state is ImageState.PAUSED
+                              for i in job.images)  # fmt: skip
+
+
 class MemoryOrchestrator:
     """See :class:`georeg.jobs.orchestrator.Orchestrator`. Thread-safe."""
 
@@ -167,10 +183,12 @@ class MemoryOrchestrator:
 
     # ------------------------------------------------------------------ submit and admit
 
-    def submit(self, spec: JobSpec) -> str:
+    def submit(self, spec: JobSpec, job_id: str | None = None) -> str:
         with self._lock:
+            if job_id in self._jobs:
+                return self._jobs[job_id].id
             job = _Job(
-                uuid.uuid4().hex,
+                job_id or uuid.uuid4().hex,
                 spec,
                 next(self._order),
                 self._wall(),
@@ -195,8 +213,9 @@ class MemoryOrchestrator:
     def _admit(self) -> None:
         """Admits queued jobs, in order, while fewer than max_admitted admitted jobs hold a
         slot. A job waiting only on the user's answers holds none (Lior, 13 Dec): an
-        answered one carries on at once, even if that briefly runs one job more."""
-        queued = [j for j in self._active if j.state is JobState.QUEUED]
+        answered one carries on at once, even if that briefly runs one job more. Nor is a
+        job admitted while the coordinator still has tasks of it to run."""
+        queued = [j for j in self._active if j.state is JobState.QUEUED and not _downloads(j)]
         if not queued:
             return
         held = sum(1 for j in self._active if j.state is not JobState.QUEUED and not _waits(j))
@@ -207,7 +226,7 @@ class MemoryOrchestrator:
     # ------------------------------------------------------------------------- workers
 
     def claim(self, worker: str, resource: Resource) -> Lease | None:
-        resource = check_worker_resource(resource)
+        resource = check_worker_resource(resource, coordinator=True)
         with self._lock:
             self._expire()
             now = self._clock()
@@ -215,10 +234,14 @@ class MemoryOrchestrator:
                 self._gpus.add(worker)
                 self._gpu_seen = now
             wanted = takes(resource, self._gpu_seen >= now - self.lease_s)
-            node = machine_of(worker)
-            for job in self._active:
-                if job.state is not JobState.RUNNING:
-                    continue
+            # The coordinator's tasks settle no machine: a worker's first one does.
+            node = None if resource is Resource.COORDINATOR else machine_of(worker)
+            jobs = [j for j in self._active if j.state is JobState.RUNNING]
+            if resource is Resource.COORDINATOR:
+                # Queued jobs too; first those with one behind them, whose files are here.
+                jobs = [j for j in self._active if j.state is JobState.RUNNING or _early(j)]
+                jobs.sort(key=lambda j: not any(i.stage for i in j.images))
+            for job in jobs:
                 # As the PostgreSQL claim's order: the machine's own image, a fresh one,
                 # then another machine's; the first of the best rank.
                 best: _Image | None = None
@@ -242,7 +265,7 @@ class MemoryOrchestrator:
                     if best.node is None:
                         best.node = node
                     return self._lease(job, best, task)
-            return self._spare(worker, node, wanted, now)
+            return None if node is None else self._spare(worker, node, wanted, now)
 
     def _spare(
         self, worker: str, node: str, wanted: frozenset[Resource], now: float
@@ -339,6 +362,8 @@ class MemoryOrchestrator:
             if image.left == 0:
                 if task.stage + 1 < len(image.spec.stages):
                     self._next_stage(job, image, task.stage + 1)
+                    if job.state is JobState.QUEUED:  # its downloads may all be there
+                        self._admit()
                 else:
                     self._end_image(job, image, ImageState.SUCCEEDED, "succeeded")
 
@@ -527,7 +552,8 @@ class MemoryOrchestrator:
             job.events.append("done")
             self._active.remove(job)
             self._admit()
-        elif _waits(job):  # the rest only wait for the user: the job frees its slot
+        elif _waits(job) or job.state is JobState.QUEUED:
+            # The rest only wait for the user (the job frees its slot), or have downloaded.
             self._admit()
 
     # ------------------------------------------------------------------------- control
@@ -571,6 +597,8 @@ class MemoryOrchestrator:
                 else:
                     image.state = self._unpaused(image)
                 job.events.append(f"{name}: {verb}")
+                if job.state is JobState.QUEUED:  # a paused download holds the rest no longer
+                    self._admit()
                 return
             job.paused = paused
             if job.state is not JobState.QUEUED:
@@ -640,6 +668,11 @@ class MemoryOrchestrator:
         with self._lock:
             return self._job(job_id).spec.payload
 
+    def set_payload(self, lease: Lease, payload: str) -> None:
+        with self._lock:
+            job, _, _ = self._held(lease)
+            job.spec = replace(job.spec, payload=payload)
+
     def status(self, job_id: str) -> JobStatus:
         with self._lock:
             return self._status(self._job(job_id))
@@ -656,10 +689,12 @@ class MemoryOrchestrator:
             # the jobs already ended.
             jobs = Counter(j.state.value for j in self._active)
             tasks = Counter((t.state.value, image.spec.stages[t.stage].resource.value)
-                            for job in self._active if job.state is JobState.RUNNING
+                            for job in self._active if job.state is JobState.RUNNING or _early(job)
                             for image in job.images for stage in image.stages for t in stage
-                            if t.state in (TaskState.READY, TaskState.LEASED))  # fmt: skip
-            waiting = [j.submitted_at for j in self._active if j.state is JobState.QUEUED]
+                            if t.state in (TaskState.READY, TaskState.LEASED)
+                            and (job.state is JobState.RUNNING or image.spec.stages[t.stage]
+                                 .resource is Resource.COORDINATOR))  # fmt: skip
+            waiting = [j.submitted_at for j in self._active if _early(j) and not _downloads(j)]
             wait = self._wall() - min(waiting) if waiting else 0.0
             return QueueStats(dict(jobs), dict(tasks), max(wait, 0.0))
 
@@ -669,7 +704,7 @@ class MemoryOrchestrator:
         position = positions.get(job.id)
         return JobStatus(job.id, job.spec.owner, job.state, job.submitted_at, position,
                          tuple(_image_status(i) for i in job.images),
-                         tuple(job.events))  # fmt: skip
+                         tuple(job.events), job.paused)  # fmt: skip
 
 
 def _image_status(image: _Image) -> ImageStatus:

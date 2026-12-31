@@ -393,6 +393,9 @@ def test_images_are_matched_in_tile_batches_when_the_coordinator_asks() -> None:
     many = [{"path": f"inputs:{i}.tif"} for i in range(MAX_IMAGES)]
     big = Mission.model_validate(_mission(images=many, adjustment="image", match_batches=256))
     assert big.match_batches_of() == 8  # with register and export: 10 tasks an image
+    unfetched = big.model_copy(update={"dem": ()}).job_spec(fetch=True)  # one more: the fetch
+    assert [s.tasks for s in unfetched.images[0].stages] == [1, 7, 1, 1]
+    assert Mission.model_validate_json(unfetched.payload).match_batches_of() == 7
     assert sum(s.tasks for i in big.job_spec().images for s in i.stages) <= MAX_TASKS
     with pytest.raises(ValidationError, match="less than or equal"):
         Mission.model_validate(_mission(match_batches=257))

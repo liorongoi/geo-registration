@@ -1122,3 +1122,141 @@ def test_a_worker_asks_and_reads_the_answer(make: Factory) -> None:
     w.close()
     assert seen == [None, "3,2,1"]
     assert q.status(jid).state is JobState.DONE
+
+
+def test_a_given_id_is_one_job(make: Factory) -> None:
+    q = make()
+    first = q.submit(job(scene("a")), "a" * 32)
+    assert first == "a" * 32
+    assert q.submit(job(scene("a")), "a" * 32) == first
+    assert len(q.jobs()) == 1
+    assert q.submit(job(scene("a"))) != first
+
+
+def test_the_coordinators_tasks_go_to_it_alone(make: Factory) -> None:
+    q = make()
+    stages = (StageSpec("fetch", Resource.COORDINATOR), StageSpec("register", Resource.CPU))
+    job_id = q.submit(JobSpec("dana", (ImageSpec("a", stages), ImageSpec("b", stages)), "before"))
+    if isinstance(q, _RemoteWorkers):  # another machine never gets them
+        with pytest.raises(Exception, match="coordinator runs its own"):
+            q.claim("m1/cpu", Resource.COORDINATOR)
+        return
+    assert q.claim("m1/cpu", Resource.CPU) is None
+    assert q.claim("m1/gpu", Resource.GPU) is None
+    lease = q.claim("server/coordinator", Resource.COORDINATOR)
+    assert lease is not None
+    assert lease.kind == "fetch"
+    q.set_payload(lease, "after")
+    q.complete(lease)
+    assert q.payload(job_id) == "after"
+    with pytest.raises(LeaseLostError):
+        q.set_payload(lease, "late")
+    second = q.claim("server/coordinator", Resource.COORDINATOR)
+    assert second is not None
+    q.complete(second)
+    assert q.claim("server/coordinator", Resource.COORDINATOR) is None
+    # The images are not the coordinator's machine's: two machines take one each, in order.
+    got = [q.claim(w, Resource.CPU) for w in ("m1/cpu", "server/cpu")]
+    assert [lease.image for lease in got if lease] == ["a", "b"]
+
+
+def test_a_job_that_downloads_holds_no_place(make: Factory) -> None:
+    q = make(max_admitted=1)
+    if isinstance(q, _RemoteWorkers):
+        return  # the coordinator's tasks are not another machine's
+    fetched = (StageSpec("fetch", Resource.COORDINATOR), StageSpec("register", CPU))
+    first = q.submit(JobSpec("ana", (ImageSpec("a", fetched), ImageSpec("b", fetched))))
+    ready = q.submit(job(image("c", ("register", CPU, 1))))
+    state = lambda j: q.status(j).state  # noqa: E731
+    assert (state(first), state(ready)) == (JobState.QUEUED, JobState.RUNNING)
+    assert q.queue_stats().tasks[("ready", "coordinator")] == 2
+    assert q.queue_stats().wait_s == 0  # it waits for no place
+    q.pause(first)
+    assert q.claim("server/coordinator", Resource.COORDINATOR) is None
+    assert ("ready", "coordinator") not in q.queue_stats().tasks
+    assert (state(first), q.status(first).paused) == (JobState.QUEUED, True)
+    assert [s.paused for s in q.jobs()] == [True, False]
+    q.resume(first)
+    assert not q.status(first).paused
+    a = q.claim("server/coordinator", Resource.COORDINATOR)
+    assert a is not None
+    assert a.job_id == first
+    q.complete(a)
+    b = q.claim("server/coordinator", Resource.COORDINATOR)
+    assert b is not None
+    c = q.claim("m/cpu", CPU)
+    assert c is not None
+    assert c.job_id == ready
+    assert q.claim("n/cpu", CPU) is None  # a's download is here, but not all of its job's
+    q.complete(c)
+    assert state(first) == JobState.QUEUED
+    q.complete(b)
+    assert state(first) == JobState.RUNNING
+    later = q.submit(JobSpec("ana", (ImageSpec("d", fetched),)))
+    d = q.claim("server/coordinator", Resource.COORDINATOR)
+    assert d is not None
+    q.complete(d)
+    assert state(later) == JobState.QUEUED  # never more than max_admitted run
+    q.stop(first)
+    assert state(later) == JobState.RUNNING
+
+
+def test_a_job_whose_only_download_is_paused_takes_no_place(make: Factory) -> None:
+    q = make(max_admitted=1)
+    if isinstance(q, _RemoteWorkers):
+        return  # the coordinator's tasks are not another machine's
+    fetched = (StageSpec("fetch", Resource.COORDINATOR), StageSpec("register", CPU))
+    first = q.submit(JobSpec("ana", (ImageSpec("a", fetched),)))
+    q.pause(first, "a")
+    assert q.status(first).state == JobState.QUEUED
+    other = q.submit(job(image("c", ("register", CPU, 1))))
+    assert q.status(other).state == JobState.RUNNING
+    assert q.queue_stats().wait_s == 0
+    q.resume(first, "a")
+    a = q.claim("server/coordinator", Resource.COORDINATOR)
+    assert a is not None
+    q.complete(a)
+    assert q.status(first).state == JobState.QUEUED  # its files are here: for a place now
+    q.stop(other)
+    assert q.status(first).state == JobState.RUNNING
+
+
+def test_a_job_whose_files_are_here_fetches_before_an_earlier_one(make: Factory) -> None:
+    q = make()
+    if isinstance(q, _RemoteWorkers):
+        return  # the coordinator's tasks are not another machine's
+    fetched = (StageSpec("fetch", Resource.COORDINATOR), StageSpec("register", CPU))
+    early = q.submit(JobSpec("ana", (ImageSpec("a", fetched),)))
+    q.pause(early)
+    begun = q.submit(JobSpec("ana", (ImageSpec("b", fetched), ImageSpec("c", fetched))))
+    b = q.claim("server/coordinator", Resource.COORDINATOR)
+    assert b is not None
+    q.resume(early)
+    q.complete(b)
+    got = [q.claim("server/coordinator", Resource.COORDINATOR) for _ in range(2)]
+    assert [lease.job_id for lease in got if lease] == [begun, early]
+
+
+@pytest.mark.parametrize("how", ["pause", "stop", "fail"])
+def test_an_image_whose_download_ends_or_waits_does_not_hold_the_rest(
+    make: Factory, how: str
+) -> None:
+    q = make()
+    if isinstance(q, _RemoteWorkers):
+        return  # the coordinator's tasks are not another machine's
+    fetched = (StageSpec("fetch", Resource.COORDINATOR), StageSpec("register", CPU))
+    job_id = q.submit(JobSpec("ana", (ImageSpec("a", fetched), ImageSpec("b", fetched))))
+    a = q.claim("server/coordinator", Resource.COORDINATOR)
+    assert a is not None
+    q.complete(a)
+    assert q.status(job_id).state == JobState.QUEUED
+    if how == "fail":
+        b = q.claim("server/coordinator", Resource.COORDINATOR)
+        assert b is not None
+        q.fail(b, "no such map", retry=False)
+    else:
+        getattr(q, how)(job_id, "b")
+    assert q.status(job_id).state == JobState.RUNNING
+    if how == "pause":  # once resumed, it downloads in the running job
+        q.resume(job_id, "b")
+        assert q.claim("server/coordinator", Resource.COORDINATOR) is not None

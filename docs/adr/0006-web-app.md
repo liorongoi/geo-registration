@@ -36,6 +36,11 @@ air-gapped.
   (`georeg.coordinator.basemap_reference`): fetched by the coordinator at zoom 18, or
   up to two levels coarser where that is missing or too large, and no copy kept beyond its
   job. `--no-basemap` and the restricted mode do not offer it.
+- **Queued first, downloaded after** (23 Dec): a mission that takes its orthophoto from a map
+  service or its heights online is queued at once, and downloads them as its job's first
+  stage, on the coordinator (`georeg.coordinator.fetching`). A whole satellite scene takes
+  minutes, and a page that waited for it lost its answer to any break in the connection.
+  Each submission carries a key, so one sent again after a lost answer is not queued twice.
 - **The map** is OpenLayers in Web Mercator for display only; every coordinate the user sees
   is WGS 84 latitude and longitude, to 7 decimals or in DMS (FR-CRS-001).
 - **Live progress by server-sent events** (`/jobs/stream`): one task reads the queue once a

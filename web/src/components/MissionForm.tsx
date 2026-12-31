@@ -1,6 +1,6 @@
 // The submission workflow, every step on screen at once: images, reference, accuracy,
 // output, and what is still missing before it can run.
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { api, ApiError, type MapService, type Polygons } from "../api";
 import { t } from "../i18n";
 import { base, missing, orthoChosen, parent, toMission, type Draft } from "../mission";
@@ -89,6 +89,12 @@ function lastFolder(p: Purpose): string | undefined {
   );
 }
 
+/** A key for one submission. Not randomUUID, which browsers give https pages only. */
+const newKey = () =>
+  Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+
 function keepFolder(p: Purpose, folder: string) {
   localStorage.setItem(`${FOLDER_KEY}.${p}`, folder);
   localStorage.setItem(FOLDER_KEY, folder);
@@ -98,8 +104,14 @@ export function MissionForm(props: Props) {
   const { area, points, draft: d, aoi, setDraft, onSubmitted, onFind, services } = props;
   const [browsing, setBrowsing] = useState<Purpose | null>(null);
   const [state, setState] = useState<
-    { s: "idle" } | { s: "sending" } | { s: "sent" } | { s: "refused"; why: string[] }
+    | { s: "idle" }
+    | { s: "sending" }
+    | { s: "sent" }
+    | { s: "lost" }
+    | { s: "refused"; why: string[] }
   >({ s: "idle" });
+  /** The mission last sent whose answer has not come, and its key. */
+  const sent = useRef<{ body: string; key: string } | null>(null);
   const [warning, setWarning] = useState(false); // the satellite map's, before its use
   const online = props.onlineHeights && !d.dem.length;
   const needs = missing(d, props.onlineHeights);
@@ -141,13 +153,19 @@ export function MissionForm(props: Props) {
       return;
     }
     setState({ s: "sending" });
+    const mission = toMission(d, aoi);
+    const body = JSON.stringify(mission);
+    if (sent.current?.body !== body) sent.current = { body, key: newKey() };
+    let job: string;
     try {
-      const { job_id } = await api.submit(toMission(d, aoi));
-      setState({ s: "sent" });
-      onSubmitted(job_id);
+      job = (await api.submit(mission, sent.current.key)).job_id;
     } catch (e) {
-      setState({ s: "refused", why: e instanceof ApiError ? e.details : [String(e)] });
+      setState(e instanceof ApiError ? { s: "refused", why: e.details } : { s: "lost" });
+      return;
     }
+    sent.current = null; // the same mission run again is a new job
+    setState({ s: "sent" });
+    onSubmitted(job);
   };
 
   return (
@@ -458,16 +476,11 @@ export function MissionForm(props: Props) {
           disabled={needs.length > 0 || state.s === "sending"}
           onClick={submit}
         >
-          {state.s !== "sending"
-            ? t("submit")
-            : d.orthoService
-              ? t("submitting.service", { name: d.orthoService.name })
-              : online
-                ? t("submitting.heights")
-                : t("submitting")}
+          {state.s === "sending" ? t("submitting") : t("submit")}
         </button>
         <div aria-live="polite">
           {state.s === "sent" && <p className="msg ok">{t("submitted")}</p>}
+          {state.s === "lost" && <p className="msg bad">{t("submit.lost")}</p>}
           {state.s === "refused" && (
             <div className="msg bad">
               {t("submit.failed")}

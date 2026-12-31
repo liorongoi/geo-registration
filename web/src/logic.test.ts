@@ -12,7 +12,7 @@ import {
   toMission,
   type Draft,
 } from "./mission";
-import { actions } from "./components/Queue";
+import { actions, shown } from "./components/Queue";
 import { askingKey, evidenceRows } from "./components/Questions";
 import { overlaps, readAoiFile, size as aoiSize } from "./aoi";
 import {
@@ -169,6 +169,10 @@ describe("queue", () => {
     expect(actions("running", false)).toEqual(["pause", "stop"]);
     expect(actions("paused", false)).toEqual(["resume", "stop"]);
     expect(actions("done", false)).toEqual(["rerun", "delete"]);
+    const queued = { state: "queued", paused: true } as JobStatus;
+    expect(actions(shown(queued), false)).toEqual(["resume", "stop"]);
+    expect(shown({ ...queued, paused: false })).toBe("queued");
+    expect(shown({ ...queued, state: "stopped" })).toBe("stopped");
     expect(actions("done", true)).toEqual([]);
     expect(actions("waiting", true)).toEqual(["pause", "stop"]);
   });

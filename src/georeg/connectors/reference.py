@@ -57,7 +57,14 @@ from rasterio.warp import transform_bounds
 from rasterio.windows import Window
 
 from georeg.connectors import inside
-from georeg.connectors.http import Connection, ConnectorError, ServiceClient, _Model, redact
+from georeg.connectors.http import (
+    Connection,
+    ConnectorError,
+    Progress,
+    ServiceClient,
+    _Model,
+    redact,
+)
 from georeg.connectors.inside import Networks
 from georeg.connectors.ogc import (
     CrsInfo,
@@ -677,16 +684,18 @@ def fetch_reference(
     *,
     transport: httpx.BaseTransport | None = None,
     site: Networks | None = None,
+    progress: Progress = lambda _: None,
 ) -> Reference:
     """The reference over ``area`` from ``source``, as a COG in ``folder`` (reused when an
     earlier fetch of the same request is there); the service only on the ``site``
-    networks, when given (restricted mode)."""
+    networks, when given (restricted mode). ``progress`` is told the share of the pieces
+    fetched (0 to 1) after each; what it raises ends the fetch."""
     transport = transport or inside.transport(source.connection, site)
     with ServiceClient(source.connection, transport=transport) as client:
         layer = source.layer
         if isinstance(layer, XyzLayer) and layer.coarser:
             layer = _suited(client, layer, area)
-        return fetch_with(client, open_provider(client, layer), area, folder)
+        return fetch_with(client, open_provider(client, layer), area, folder, progress)
 
 
 def _suited(client: ServiceClient, layer: XyzLayer, area: Area) -> XyzLayer:
@@ -715,7 +724,13 @@ def _suited(client: ServiceClient, layer: XyzLayer, area: Area) -> XyzLayer:
     return best
 
 
-def fetch_with(client: ServiceClient, provider: Provider, area: Area, folder: Path) -> Reference:
+def fetch_with(
+    client: ServiceClient,
+    provider: Provider,
+    area: Area,
+    folder: Path,
+    progress: Progress = lambda _: None,
+) -> Reference:
     """:func:`fetch_reference` with an open client and provider."""
     plan = provider.plan(area)
     g = plan.grid
@@ -734,7 +749,7 @@ def fetch_with(client: ServiceClient, provider: Provider, area: Area, folder: Pa
                 "fetched_at": datetime.now(UTC).isoformat(timespec="seconds"),
                 "request_polygon": area.polygon_wkt(),
             }
-            missing = _mosaic(client, plan, tmp, tags)
+            missing = _mosaic(client, plan, tmp, tags, progress)
             if missing == len(plan.pieces):  # and nothing kept: it may have it later
                 raise ConnectorError(f"it has no picture of the area at level {plan.level}")
             atomic_write(out, lambda cog: rasterio.shutil.copy(tmp, cog, **_COG))
@@ -755,7 +770,9 @@ def on_grid(
     return slice(r0, r1), slice(c0, c1), part
 
 
-def _mosaic(client: ServiceClient, plan: Plan, path: Path, tags: dict[str, str]) -> int:
+def _mosaic(
+    client: ServiceClient, plan: Plan, path: Path, tags: dict[str, str], progress: Progress
+) -> int:
     """Fetch every piece into an uncompressed tiled RGBA GeoTIFF at ``path`` (a piece is
     written as soon as it arrives), tagged with ``tags`` and the count of pieces the
     service lacked, which it returns."""
@@ -789,7 +806,8 @@ def _mosaic(client: ServiceClient, plan: Plan, path: Path, tags: dict[str, str])
             plan.pieces,
             workers * _QUEUE_PER_WORKER,
         )
-        for piece, rgba in fetched:
+        for n, (piece, rgba) in enumerate(fetched):
+            progress(n / len(plan.pieces))
             if rgba is None:
                 missing += 1
                 continue

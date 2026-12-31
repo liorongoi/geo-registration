@@ -86,7 +86,8 @@ def token_of(ctx: Context) -> McpToken:
 
 
 def _job_view(s: JobStatus) -> dict[str, Any]:
-    return {"job_id": s.job_id, "state": str(s.state), "submitted_at": s.submitted_at,
+    return {"job_id": s.job_id, "state": str(s.state), "paused": s.paused,
+            "submitted_at": s.submitted_at,
             "position": s.position, "progress": round(s.progress, 4),
             "images": [{"name": i.name, "state": str(i.state), "progress": round(i.progress, 4),
                         "message": i.message} for i in s.images],

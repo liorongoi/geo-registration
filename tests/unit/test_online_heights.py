@@ -23,7 +23,7 @@ from tests.unit.test_mcp import MODEL
 from georeg.audit import MemoryAuditLog
 from georeg.connectors import online_heights
 from georeg.connectors.online_heights import GEOID, GLO30, GLO90, HeightsError, OnlineHeights
-from georeg.coordinator import api
+from georeg.coordinator import api, fetching
 from georeg.coordinator.height_source import image_area
 from georeg.gcp_library import MemoryGcpLibrary
 from georeg.geometry.height import Bounds, HeightService
@@ -211,6 +211,31 @@ def test_a_mission_does_not_wait_long_for_anothers_downloads(
     monkeypatch.setattr(online_heights, "WAIT_S", 0.01)
     with online._lock, pytest.raises(HeightsError, match="another mission"):
         online.mission_dem([(34.4, 31.4, 34.6, 31.6)])
+    told: list[float] = []
+
+    def tell(share: float) -> None:  # a queued job waits its turn, until it is stopped
+        told.append(share)
+        raise LookupError
+
+    with online._lock, pytest.raises(LookupError):
+        online.mission_dem([(34.4, 31.4, 34.6, 31.6)], tell)
+    assert told == [0.0]
+    told.clear()
+    online.mission_dem([(34.4, 31.4, 34.6, 31.6)], told.append)
+    assert told == [0.5]
+
+
+def test_a_mission_queued_before_online_heights_went_off_does_not_ask_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    a.client.put("/height-source", json={"source": "glo30"})
+    job_id = a.submit().json()["job_id"]
+    a.client.put("/height-source", json={"source": None})
+    a.sites.asked.clear()
+    a.fetch()
+    assert "turned off" in a.orchestrator.status(job_id).images[0].message
+    assert not a.sites.asked
 
 
 def test_the_area_holds_what_the_worker_reads(tmp_path: Path) -> None:
@@ -259,6 +284,13 @@ class App:
                              **({"reference_cache": "in:refs"} | over))  # fmt: skip
         self.client = TestClient(app, base_url="http://127.0.0.1:8000")
 
+    def fetch(self) -> None:
+        """Run the queue's downloads, as the coordinator's thread does."""
+        worker = self.client.app.state.fetcher.worker()  # type: ignore[attr-defined]
+        while worker.run_once():
+            pass
+        worker.close()
+
     def submit(self, **over: Any) -> Any:
         return self.client.post("/missions", json={
             "owner": "dana", "images": [{"path": "in:raw.tif"}], "ortho": "in:ortho.tif",
@@ -278,6 +310,7 @@ def test_missions_take_online_heights_once_turned_on(
     assert on.json() == {"source": "glo30", "offered": True, "problem": None}
     r = a.submit()
     assert r.status_code == 201, r.text
+    a.fetch()
     queued = json.loads(a.orchestrator.payload(r.json()["job_id"]))
     assert queued["geoid"] == "in:refs/heights/us_nga_egm08_25.tif"
     assert all(t.startswith("in:refs/heights/Copernicus_DSM") for t in queued["dem"])
@@ -342,15 +375,17 @@ def test_settings_stay_readable_to_the_version_before() -> None:
     assert Settings.model_validate_json(on.model_dump_json()) == on
 
 
-def test_a_failed_fetch_refuses_the_mission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_failed_fetch_fails_the_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fetching, "RETRY_S", 0.0)
     a = App(tmp_path, monkeypatch)
     a.client.put("/height-source", json={"source": "glo30"})
     a.sites.offline = True
     r = a.submit()
-    assert r.status_code == 422
-    assert "cannot be reached from this server" in r.text
+    assert r.status_code == 201, r.text  # queued: the download is its job's
+    a.fetch()
+    [image] = a.orchestrator.status(r.json()["job_id"]).images
+    assert image.state == "failed"
+    assert "cannot be reached from this server" in image.message
 
 
 def test_restricted_mode_offers_no_online_heights(

@@ -50,6 +50,8 @@ const listings: Record<string, Listing> = {
 };
 
 let posted: unknown[] = [];
+let keys: (string | null)[] = []; // of the missions sent
+let cut = false; // the connection drops before a mission's answer
 let services: unknown[] = [];
 let onlineHeights = false;
 let own: Record<string, string> | null = null; // the folders of one's own PC
@@ -135,6 +137,8 @@ function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
   }
   if (url.pathname === "/missions") {
     posted.push(JSON.parse(String(init?.body)));
+    keys.push(new Headers(init?.headers).get("idempotency-key"));
+    if (cut) return Promise.reject(new TypeError("Failed to fetch"));
     return json({ detail: ["inputs:m1/b.tif: no such file"] }, 422);
   }
   return json({ detail: "not found" }, 404);
@@ -142,6 +146,8 @@ function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
 
 beforeEach(() => {
   posted = [];
+  keys = [];
+  cut = false;
   services = [];
   own = null;
   picks = [];
@@ -263,6 +269,21 @@ describe("the workspace", () => {
         vendor_ce90_m: 4.5,
       },
     ]);
+
+    // The connection drops before the answer: not a refusal, and safe to send again.
+    cut = true;
+    await user.click(screen.getByRole("button", { name: "Run mission" }));
+    expect(await screen.findByText(/Lost the connection to georeg/)).toBeInTheDocument();
+    expect(screen.queryByText(/refused the mission/)).toBeNull();
+    expect(screen.queryByText(/Failed to fetch/)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Run mission" }));
+    await waitFor(() => expect(keys).toHaveLength(3));
+    expect(keys[0]).toMatch(/^[0-9a-f]{32}$/);
+    expect(new Set(keys).size).toBe(1); // the same mission, the same key
+    await user.type(screen.getByLabelText("Supplier CE90"), "1"); // changed: another mission
+    await user.click(await screen.findByRole("button", { name: "Run mission" }));
+    await waitFor(() => expect(keys).toHaveLength(4));
+    expect(keys[3]).not.toBe(keys[0]);
   });
 
   it("offers the satellite map as the orthophoto only after its warning", async () => {
