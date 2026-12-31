@@ -57,8 +57,12 @@ step "only this machine can reach it, and the database only its own account"
 ! grep -q ':1538' /proc/net/tcp || bad "the database listens on a port"
 
 step "comes back when it dies, and after the database restarts"
-"${SYSTEMCTL[@]}" kill --signal=KILL georeg
+main() { "${SYSTEMCTL[@]}" show georeg --property=MainPID --value; }
+was="$(main)"
+# systemctl may fail with EIO here: the service's cgroup goes while it still signals into it.
+"${SYSTEMCTL[@]}" kill --signal=KILL georeg || true
 sleep 12
+[ "$(main)" != "$was" ] || bad "it was not killed"
 "$AT/python/bin/python3.12" -I -m georeg.deploy.linux_native wait --home "$AT" --data "$DATA"
 "${SYSTEMCTL[@]}" restart georeg-postgres; sleep 3
 get http://127.0.0.1:8420/jobs >/dev/null || bad "no jobs after the database restarted"
