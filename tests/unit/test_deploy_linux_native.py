@@ -24,7 +24,7 @@ from georeg.cli import build_parser
 from georeg.coordinator.auth import LOCAL_ADMIN, LocalAdmin, set_admin_password
 from georeg.data import manifest
 from georeg.deploy import linux_native as native
-from georeg.deploy.certificate import check_pair, fingerprint, own_certificate
+from georeg.deploy.certificate import check_certificate, fingerprint, own_certificate
 from georeg.deploy.desktop import DesktopError
 from georeg.deploy.linux_native import prepare
 from georeg.deploy.windows import Layout
@@ -150,13 +150,15 @@ def test_a_shared_page_has_tls_and_sign_in(shared: Layout) -> None:
     assert args.public_host == NAMES
     assert args.admin_password_file == shared.admin_hash
     assert args.accounts_file == shared.data / "secrets" / "users.json"
-    check_pair(args.tls_cert, args.tls_key)
+    check_certificate(args.tls_cert)
     *links, mark = native.address(shared.data)
     assert links == [f"https://{n}:9000/" for n in NAMES]
     assert mark == f"fingerprint {fingerprint(args.tls_cert)}"
     # Kept by an upgrade, and given up only when asked.
     prepare(shared, run=initdb)
     assert native.page(shared.data) == native.Page(9000, True, ("maps.example.test",))
+    prepare(shared, hosts=["gpu_2"], run=initdb)  # beside the first
+    assert native.page(shared.data).hosts == ("maps.example.test", "gpu_2")
     prepare(shared, shared=False, run=initdb)
     argv = native.server_argv(shared, screen=False)
     assert "--tls-cert" not in argv
@@ -166,27 +168,30 @@ def test_a_shared_page_has_tls_and_sign_in(shared: Layout) -> None:
 
 def test_the_sites_own_certificate(shared: Layout, tmp_path: Path,
                                    monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
-    cert, key = tmp_path / "a.crt", tmp_path / "a.key"
-    own_certificate(cert, key, ["maps.example.test"])
+    ours, other = tmp_path / "a.pem", tmp_path / "b.pem"
+    for file in (ours, other):
+        own_certificate(file, ["maps.example.test"])
+    mark = "-----BEGIN PRIVATE"
+    cert, key = ours.read_text().split(mark)
     where = ["--home", str(shared.home), "--data", str(shared.data)]
 
-    def give(text: str) -> int:
+    def give(text: str, *more: str) -> int:
         monkeypatch.setattr("sys.stdin", io.StringIO(text))
-        return native.main(["certificate", *where])
+        return native.main(["certificate", *where, *more])
 
-    assert give(cert.read_text() + "\n" + key.read_text()) == 0
-    kept = native.certificate(shared.data)
-    assert [p.name for p in kept] == ["site.crt", "site.key"]
-    assert kept[1].stat().st_mode & 0o077 == 0
+    assert give(cert + mark + key, "--check-only") == 0
+    assert native.certificate(shared.data)[1]
+    assert give(mark + key + "\n" + cert) == 0
+    kept, own = native.certificate(shared.data)
+    assert (kept.name, own) == ("site.pem", False)
+    assert kept.stat().st_mode & 0o077 == 0
     assert not native.address(shared.data)[-1].startswith("fingerprint")
-    other = tmp_path / "b.crt", tmp_path / "b.key"
-    own_certificate(*other, ["maps.example.test"])
-    for bad in (cert.read_text(), cert.read_text() + other[1].read_text(), "nonsense"):
-        assert give(bad) == 2
-    assert kept[0].read_text().strip() == cert.read_text().strip()  # as it was
-    assert not list(kept[0].parent.glob("*.new"))
+    was = kept.read_text()
+    for bad in (cert, cert + mark + other.read_text().split(mark)[1], "nonsense"):
+        assert give(bad) == give(bad, "--check-only") == 2
+    assert kept.read_text() == was
     assert give("") == 0  # back to georeg's own
-    assert native.certificate(shared.data)[0].name == "georeg.crt"
+    assert native.certificate(shared.data)[1]
     monkeypatch.setattr("sys.stdin", io.StringIO("correct horse battery\n"))
     assert native.main(["password", *where]) == 0
     assert LocalAdmin(shared.admin_hash).authenticate(LOCAL_ADMIN, "correct horse battery")
@@ -212,17 +217,17 @@ def test_wait_reaches_a_shared_page_over_tls(shared: Layout) -> None:
 
         def log_message(self, *args: object) -> None: ...
 
-    cert, key = native.certificate(shared.data)
-    own_certificate(cert, key, ["elsewhere.example.test"])
+    cert, _ = native.certificate(shared.data)
+    own_certificate(cert, ["elsewhere.example.test"])
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(cert, key)
+    context.load_cert_chain(cert)
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Health) as server:
         server.socket = context.wrap_socket(server.socket, server_side=True)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         save_setting(native.settings_file(shared.data), "port", server.server_address[1])
         assert native.healthy(shared.data)
-        key.unlink()
-        own_certificate(cert, key, ["elsewhere.example.test"])  # not the server's any more
+        cert.unlink()
+        own_certificate(cert, ["elsewhere.example.test"])  # not the server's any more
         assert not native.healthy(shared.data)
         server.shutdown()
 

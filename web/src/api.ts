@@ -199,7 +199,8 @@ export interface Account {
 
 export const userApi = {
   list: () => call<Account[]>("/admin/users"),
-  add: (account: Account & { password: string }) =>
+  /** ``again``: the same person as the removed user of this name (else status 410). */
+  add: (account: Account & { password: string; again?: boolean }) =>
     call<undefined>("/admin/users", { method: "POST", body: JSON.stringify(account) }),
   change: (name: string, change: Partial<Omit<Account, "name">> & { password?: string }) =>
     call<undefined>(`/admin/users/${encodeURIComponent(name)}`, {

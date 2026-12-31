@@ -4,6 +4,7 @@ administrator and a user may change through the API, and serving over TLS."""
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from georeg.coordinator.auth import (
     LocalAdmin,
     Sessions,
     SignIn,
+    User,
     set_admin_password,
 )
 from georeg.jobs.memory import MemoryOrchestrator
@@ -58,8 +60,8 @@ def test_the_file_keeps_hashes_for_this_account_only(accounts: LocalAccounts) ->
     assert (user.name, user.display, user.admin) == ("dana", "Dana Levi", False)
     assert accounts.authenticate("dana", "another password") is None
     assert DANA["password"] not in accounts.path.read_text()
-    assert accounts.path.stat().st_mode & 0o077 == 0
-    for name in ("dana", LOCAL_ADMIN):
+    assert os.name != "posix" or accounts.path.stat().st_mode & 0o077 == 0
+    for name in ("dana", LOCAL_ADMIN, "local"):
         with pytest.raises(AccountError, match="already"):
             accounts.add(name, "X", "long enough now")
     with pytest.raises(ValueError, match="12 to"):
@@ -121,7 +123,11 @@ def test_a_removed_users_agents_are_shut_out(server: TestClient) -> None:
     assert dana.post("/mcp-tokens", json={"name": "my agent"}).status_code in {200, 201}
     assert len(dana.get("/mcp-tokens").json()) == 1
     boss.delete("/admin/users/dana")
-    boss.post("/admin/users", json=DANA)  # another person may get the name later
+    # Whoever gets the name gets the jobs: only the same person, and the administrator says so.
+    r = boss.post("/admin/users", json=DANA)
+    assert r.status_code == 410
+    assert "jobs are still here" in r.json()["detail"]
+    assert boss.post("/admin/users", json={**DANA, "again": True}).status_code == 201
     assert _in(server, "dana", DANA["password"]).get("/mcp-tokens").json() == []
 
 
@@ -178,7 +184,48 @@ def test_the_command_lines_choices(tmp_path: Path) -> None:
     assert access.accounts is not None
     with pytest.raises(ValueError, match="without AD"):
         cli._access(args("--accounts-file", users, "--ad-config", "ad.json"))  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="go together"):
-        cli._tls(Path("a"), None)
-    assert cli._tls(None, None) is None
-    assert cli._tls(Path("a"), Path("b")) == (Path("a"), Path("b"))
+    assert cli._tls(args()) is None  # type: ignore[arg-type]
+    pem = Path("a.pem")
+    assert cli._tls(args("--tls-cert", "a.pem")) == (pem, None)  # type: ignore[arg-type]
+    both = args("--tls-cert", "a.pem", "--tls-key", "b.pem")
+    assert cli._tls(both) == (pem, Path("b.pem"))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="needs --tls-cert"):
+        cli._tls(args("--tls-key", "b.pem"))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="worker-tls-cert"):
+        cli._tls(args("--tls-cert", "a.pem", "--worker-port", "9443"))  # type: ignore[arg-type]
+
+
+def test_a_sign_in_that_a_removal_overtakes_opens_nothing(accounts: LocalAccounts) -> None:
+    accounts.add(**DANA)
+    sessions = Sessions()
+
+    def slow(name: str, password: str) -> User | None:
+        user = accounts.authenticate(name, password)
+        accounts.remove("dana")  # by an administrator, while the password is checked
+        sessions.close_user("dana")
+        return user
+
+    app = api.create_app(MemoryOrchestrator(), access=api.Access(slow, sessions, secure=False))
+    client = TestClient(app, base_url="http://127.0.0.1:8000")
+    r = client.post("/login", json={"name": "Dana", "password": DANA["password"]})
+    assert r.status_code == 401
+    assert client.get("/jobs").status_code == 401
+
+
+def test_any_address_of_a_server_with_its_own_tls_is_accepted() -> None:
+    def server(*, by_address: bool) -> TestClient:
+        access = api.Access(SignIn(None, LocalAdmin(None)), Sessions(), by_address=by_address,
+                            hosts=("gpu.example.test",))  # fmt: skip
+        return TestClient(api.create_app(MemoryOrchestrator(), access=access))
+
+    def get(server: TestClient, host: str, origin: str | None = None) -> int:
+        headers = {"host": host} | ({} if origin is None else {"origin": origin})
+        return server.get("/health", headers=headers).status_code
+
+    ours = server(by_address=True)
+    assert get(ours, "192.0.2.7:8420", "https://192.0.2.7:8420") == 200
+    assert get(ours, "gpu.example.test:8420", "https://gpu.example.test:8420") == 200
+    assert get(ours, "evil.test") == 400
+    assert get(ours, "192.0.2.7.evil.test") == 400
+    assert get(ours, "192.0.2.7:8420", "https://203.0.113.9") == 403  # another site
+    assert get(server(by_address=False), "192.0.2.7:8420") == 400

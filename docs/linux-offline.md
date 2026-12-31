@@ -84,7 +84,7 @@ installer tests that it can read them.
 | Add a folder, change the port | run `install.sh` again: it asks for the port; `--folder` adds a folder |
 | Let other people in, or stop it | run `install.sh` again and answer yes or no (`--shared`, `--local`) |
 | New password for `georeg-admin` | sign in and press Change password; forgotten: `sudo ./install.sh --shared --new-admin-password` |
-| The machine got a new address | `systemctl restart georeg` |
+| The machine got a new address, or runs for a year | `systemctl restart georeg`: it puts the address in its certificate, and renews it |
 | Upgrade | unpack the newer package and run its `install.sh` |
 | See the log | `journalctl -u georeg -u georeg-postgres` |
 | Stop, start | `systemctl stop georeg georeg-postgres`, `systemctl start georeg-postgres georeg` |

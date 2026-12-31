@@ -43,6 +43,7 @@ OPENED="$(conf "$CONF" firewall)"  # the port the last install opened in the fir
 PASSWORD=""
 [ -z "$PASSWORD_FILE" ] || IFS= read -r PASSWORD < "$PASSWORD_FILE" || [ -n "$PASSWORD" ] ||
   die "$PASSWORD_FILE is empty"
+PASSWORD="${PASSWORD%$'\r'}"  # a file from Windows
 needs_password() {
   [ "$SHARED" = 1 ] && [ -z "$PASSWORD" ] && { [ $NEW_PASSWORD = 1 ] || [ ! -e "$DATA/secrets/admin.hash" ]; }
 }
@@ -63,7 +64,7 @@ if [ $YES = 0 ]; then
     while :; do
       read -r -p "Another name (Enter for none): " answer
       [ -n "$answer" ] || break
-      if [[ "$answer" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then HOSTS=("$answer"); break; fi
+      if [[ "$answer" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]; then HOSTS=("$answer"); break; fi
       say "Only the name, without https:// or a port."
     done
   fi
@@ -166,6 +167,10 @@ if ! as_account env NUMBA_CACHE_DIR="$SCRATCH" GEOREG_WEIGHTS="$RUN/weights" "$R
     -I -X utf8 -m georeg.cli check serve ${roots[@]+"${roots[@]}"}; then
   die "fix what failed above, then run this again${ACCOUNT:+ (the account is $ACCOUNT)}"
 fi
+certificate_files() { cat "$CERT"; echo; cat "$CERT_KEY"; }
+[ -z "$CERT" ] || certificate_files | as_account env TMPDIR="$SCRATCH" "$RUN/python/bin/python3.12" \
+  -I -X utf8 -m georeg.deploy.linux_native certificate --check-only "${where[@]}" ||
+  die "nobody could connect with that certificate and key"
 
 # gpu_unit: what the service does about the GPU before each start. The driver's device
 # files may be missing after a restart of the machine, and only root (or NVIDIA's setuid
@@ -212,7 +217,7 @@ PORT="$(as_account "${native[@]}" prepare "${where[@]}" ${PORTS[@]+"${PORTS[@]}"
 if [ "$SHARED" = 1 ]; then
   [ -z "$PASSWORD" ] || printf '%s\n' "$PASSWORD" | as_account "${native[@]}" password "${where[@]}"
   if [ -n "$CERT" ]; then
-    { cat "$CERT"; echo; cat "$CERT_KEY"; } | as_account "${native[@]}" certificate "${where[@]}"
+    certificate_files | as_account "${native[@]}" certificate "${where[@]}"
   elif [ $OWN_CERT = 1 ]; then as_account "${native[@]}" certificate "${where[@]}" </dev/null; fi
   hosts=()
   for f in ${HOSTS[@]+"${HOSTS[@]}"}; do hosts+=(--host-name "$f"); done
@@ -247,7 +252,11 @@ fi
 if [ "$SHARED" = 1 ] && [ $FIREWALL = 1 ] && [ -z "$OPENED" ] && firewall_runs &&
   ! firewall-cmd --quiet --permanent --query-port="$PORT/tcp"; then
   OPENED="$PORT"; keep_conf "$HOME_DIR"
-  firewall_open "$PORT" || say "WARN  port $PORT could not be opened in firewalld: open it yourself"
+  if ! firewall_open "$PORT"; then
+    say "WARN  port $PORT could not be opened in firewalld"
+    firewall-cmd --quiet --permanent --remove-port="$PORT/tcp" || true
+    OPENED=""; keep_conf "$HOME_DIR"
+  fi
 fi
 
 logs="journalctl $([ $MODE = system ] || echo "--user ")-u georeg -u georeg-postgres"

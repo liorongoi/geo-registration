@@ -20,6 +20,7 @@ from typing import Annotated, Any, Final
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi import Path as PathParam
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from georeg.audit import AuditLog
@@ -41,6 +42,9 @@ from georeg.coordinator.tokens import Tokens
 
 #: An account's name: as an AD account's, in lower case.
 NAME: Final = r"^[a-z0-9][a-z0-9._-]{0,63}$"
+#: Names no user may have: the local administrator's, and the one that stands for a server
+#: with no sign-in (api.ANYONE), whose jobs may be here still.
+RESERVED: Final = frozenset({LOCAL_ADMIN, "local"})
 #: The most accounts kept: the file is read and written whole.
 MAX_ACCOUNTS: Final = 500
 
@@ -56,6 +60,10 @@ class AccountError(ValueError):
     """A change that cannot be made: why, in words for the administrator."""
 
 
+class RemovedError(AccountError):
+    """A name whose user was removed: whoever has it gets that user's jobs."""
+
+
 class LocalAccounts:
     """The accounts in the file ``path`` (none while it is missing); a
     :class:`~georeg.coordinator.auth.Directory`."""
@@ -66,58 +74,64 @@ class LocalAccounts:
         # Checked for a name that is not there, so that the answer takes as long.
         self._nobody = password_hash("no account has this password")
 
-    def _read(self) -> dict[str, Account]:
+    def _read(self) -> tuple[dict[str, Account], set[str]]:
+        """The accounts, and the names of users who were removed."""
         try:
             raw: Any = json.loads(self.path.read_text(encoding="utf-8"))
-            return {name: Account(**a) for name, a in raw["users"].items()}
+            return {name: Account(**a) for name, a in raw["users"].items()}, set(raw["removed"])
         except FileNotFoundError:
-            return {}
+            return {}, set()
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             raise AccountError(f"{self.path.name} cannot be read: {exc}") from None
 
-    def _write(self, accounts: dict[str, Account]) -> None:
+    def _write(self, accounts: dict[str, Account], removed: set[str]) -> None:
         users = {name: asdict(a) for name, a in sorted(accounts.items())}
-        write_private(self.path, json.dumps({"users": users}, indent=1) + "\n")
+        kept = {"users": users, "removed": sorted(removed - set(users))}
+        write_private(self.path, json.dumps(kept, indent=1) + "\n")
 
     def authenticate(self, name: str, password: str) -> User | None:
         name = name.lower()
-        found = self._read().get(name)
+        found = self._read()[0].get(name)
         good = check_password(password, self._nobody if found is None else found.password)
         return User(name, found.display, admin=found.admin) if found and good else None
 
     def all(self) -> dict[str, Account]:
-        return self._read()
+        return self._read()[0]
 
-    def add(self, name: str, display: str, password: str, *, admin: bool = False) -> None:
+    def add(self, name: str, display: str, password: str, *, admin: bool = False,
+            again: bool = False) -> None:  # fmt: skip
+        """``again``: a removed user's name is given to the same person as before."""
         kept = Account(display, admin, password_hash(password))  # hashed outside the lock
         with self._lock:
-            accounts = self._read()
-            if name in accounts or name == LOCAL_ADMIN:
+            accounts, removed = self._read()
+            if name in accounts or name in RESERVED:
                 raise AccountError(f"there is already a user {name}")
+            if name in removed and not again:
+                raise RemovedError(f"there was a user {name} before, whose jobs are still here")
             if len(accounts) >= MAX_ACCOUNTS:
                 raise AccountError(f"at most {MAX_ACCOUNTS} users")
-            self._write({**accounts, name: kept})
+            self._write({**accounts, name: kept}, removed)
 
     def change(self, name: str, *, display: str | None = None, admin: bool | None = None,
                password: str | None = None) -> bool:  # fmt: skip
         """Changes what is given; False when there is no such account."""
         hashed = None if password is None else password_hash(password)
         with self._lock:
-            accounts = self._read()
+            accounts, removed = self._read()
             if (was := accounts.get(name)) is None:
                 return False
             now = replace(was, display=was.display if display is None else display,
                           admin=was.admin if admin is None else admin,
                           password=hashed or was.password)  # fmt: skip
-            self._write({**accounts, name: now})
+            self._write({**accounts, name: now}, removed)
             return True
 
     def remove(self, name: str) -> bool:
         with self._lock:
-            accounts = self._read()
+            accounts, removed = self._read()
             if accounts.pop(name, None) is None:
                 return False
-            self._write(accounts)
+            self._write(accounts, {*removed, name})
             return True
 
 
@@ -137,6 +151,7 @@ class AccountIn(_In):
     display: _Display
     password: _Password
     admin: bool = False
+    again: bool = False  # the same person as the removed user of this name
 
 
 class AccountChange(_In):
@@ -148,6 +163,11 @@ class AccountChange(_In):
 class OwnPassword(_In):
     old: Annotated[str, Field(min_length=1, max_length=MAX_INPUT)]
     new: _Password
+
+
+def _refused(_: Request, exc: Exception) -> JSONResponse:
+    code = status.HTTP_410_GONE if isinstance(exc, RemovedError) else status.HTTP_409_CONFLICT
+    return JSONResponse({"detail": str(exc)}, code)
 
 
 def mount_accounts(
@@ -164,11 +184,7 @@ def mount_accounts(
     """``/admin/users`` for administrators, and ``/me/password`` for everyone. ``admin``
     returns the request's administrator, or raises 403."""
 
-    @app.exception_handler(AccountError)
-    def _refused(_: Request, exc: AccountError) -> Any:
-        from fastapi.responses import JSONResponse  # noqa: PLC0415
-
-        return JSONResponse({"detail": str(exc)}, status.HTTP_409_CONFLICT)
+    app.add_exception_handler(AccountError, _refused)
 
     def not_self(by: str, name: str) -> None:
         if by == name:
@@ -187,7 +203,8 @@ def mount_accounts(
     @app.post("/admin/users", status_code=status.HTTP_201_CREATED)
     def user_add(body: AccountIn, request: Request) -> None:
         by = admin(request)
-        accounts.add(body.name, body.display, body.password, admin=body.admin)
+        accounts.add(body.name, body.display, body.password, admin=body.admin,
+                     again=body.again)  # fmt: skip
         log.record(by, "user.added", subject={"user": body.name}, detail={"admin": body.admin})
 
     @app.patch("/admin/users/{name}", status_code=status.HTTP_204_NO_CONTENT)
@@ -241,5 +258,5 @@ def mount_accounts(
         log.record(name, "user.password")
 
 
-__all__ = ["MAX_ACCOUNTS", "NAME", "Account", "AccountError", "LocalAccounts",
+__all__ = ["MAX_ACCOUNTS", "NAME", "Account", "AccountError", "LocalAccounts", "RemovedError",
            "mount_accounts"]  # fmt: skip

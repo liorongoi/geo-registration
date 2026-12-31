@@ -25,7 +25,7 @@ machines installs the containers (``georeg.deploy.linux``).
 from __future__ import annotations
 
 import argparse
-import fcntl
+import array
 import json
 import os
 import re
@@ -34,6 +34,7 @@ import socket
 import ssl
 import struct
 import sys
+import tempfile
 import time
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -43,7 +44,7 @@ from typing import Final
 
 from georeg.connectors.vault import load_or_create_key
 from georeg.coordinator.auth import set_admin_password, write_private
-from georeg.deploy.certificate import check_pair, fingerprint, own_certificate
+from georeg.deploy.certificate import check_certificate, fingerprint, own_certificate
 from georeg.deploy.desktop import DEFAULT_PORT, DesktopError, check_port, run_program
 from georeg.deploy.windows import (
     DB_NAME,
@@ -65,6 +66,11 @@ SERVER: Final = "georeg"
 DB_PORT: Final = 5432
 #: The longest folder a Unix socket's name (107 characters at most) can be in.
 _SOCKET_FOLDER_MAX: Final = 90
+#: The site's certificate chain and key, when it gave them.
+SITE_CERTIFICATE: Final = "site.pem"
+#: Linux's list of the machine's addresses (netdevice(7)), and the size of each entry.
+_SIOCGIFCONF: Final = 0x8912
+_IFREQ: Final = 40
 #: How long the coordinator waits for the database at a start, in seconds: after a power cut
 #: PostgreSQL first replays its log.
 DATABASE_TIMEOUT_S: Final = 300.0
@@ -120,69 +126,62 @@ def page_port(data: Path) -> int:
 
 def host_name(text: str) -> str:
     """``text`` as a host name or an IPv4 address people may open the page by."""
-    if len(text) > 253 or not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?", text):
+    if len(text) > 253 or not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?", text):
         raise ValueError(f"not a server name: {text!r}")
     return text.lower()
 
 
 def _addresses() -> list[str]:
     """This machine's IPv4 addresses, but the loopback's and the link-local ones."""
-    found = []
+    import fcntl  # noqa: PLC0415 (not on Windows, where the tests import this module)
+
+    room = array.array("B", bytes(_IFREQ * 256))
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        for _, name in socket.if_nameindex():
-            try:  # SIOCGIFADDR
-                answer = fcntl.ioctl(probe, 0x8915, struct.pack("256s", name.encode()[:15]))
-            except OSError:
-                continue  # an interface with no address
-            found.append(socket.inet_ntoa(answer[20:24]))
+        answer = fcntl.ioctl(probe, _SIOCGIFCONF,
+                             struct.pack("iL", len(room), room.buffer_info()[0]))  # fmt: skip
+    size = struct.unpack("iL", answer)[0]
+    found = [socket.inet_ntoa(room[at + 20 : at + 24]) for at in range(0, size, _IFREQ)]
     return [a for a in found if not a.startswith(("127.", "169.254."))]
 
 
 def names(hosts: Iterable[str]) -> list[str]:
     """What the shared page is opened by: ``hosts``, then this machine's names and addresses."""
     own = [n.lower() for n in (socket.getfqdn(), socket.gethostname())]
-    good = [n for n in own if not n.startswith("localhost") and re.fullmatch(r"[a-z0-9.-]+", n)]
+    good = [n for n in own if not n.startswith("localhost") and re.fullmatch(r"[a-z0-9._-]+", n)]
     return list(dict.fromkeys([*hosts, *good, *_addresses()])) or ["localhost"]
 
 
 # -------------------------------------------------------------------------- the set-up
 
 
-def _secret(data: Path, name: str) -> Path:
-    return data / "secrets" / name
+def certificate(data: Path) -> tuple[Path, bool]:
+    """The file with the page's certificate and key, and whether it is georeg's own rather
+    than the site's."""
+    site = data / "secrets" / SITE_CERTIFICATE
+    return (site, False) if site.exists() else (data / "secrets" / "georeg.pem", True)
 
 
-def certificate(data: Path) -> tuple[Path, Path]:
-    """The page's certificate and its key: the site's own when it gave one, else georeg's."""
-    site = _secret(data, "site.crt"), _secret(data, "site.key")
-    return site if site[0].exists() else (_secret(data, "georeg.crt"), _secret(data, "georeg.key"))
-
-
-def keep_certificate(data: Path, pem: str) -> None:
+def keep_certificate(data: Path, pem: str, *, check_only: bool = False) -> None:
     """Keep the site's certificate chain and its key, both in ``pem``; with nothing in it,
-    go back to georeg's own certificate."""
-    cert, key = _secret(data, "site.crt"), _secret(data, "site.key")
+    go back to georeg's own certificate. ``check_only`` refuses what cannot serve, and
+    keeps nothing."""
+    kept = data / "secrets" / SITE_CERTIFICATE
     if not pem.strip():
-        cert.unlink(missing_ok=True)
-        key.unlink(missing_ok=True)
+        if not check_only:
+            kept.unlink(missing_ok=True)
         return
-    blocks = re.findall(r"-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----", pem, re.DOTALL)
-    parts = {kind: "".join(m[0] + "\n" for m in re.finditer(
-        rf"-----BEGIN {kind}-----.*?-----END {kind}-----", pem, re.DOTALL))
-        for kind in blocks}  # fmt: skip
-    keys = [k for k in parts if k.endswith("PRIVATE KEY")]
-    if "CERTIFICATE" not in parts or len(keys) != 1:
+    blocks = [(m[1], m[0]) for m in re.finditer(
+        r"-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----", pem, re.DOTALL)]  # fmt: skip
+    chain = [text for kind, text in blocks if kind == "CERTIFICATE"]
+    keys = [text for kind, text in blocks if kind.endswith("PRIVATE KEY")]
+    if not chain or len(keys) != 1:
         raise DesktopError("give a certificate and its one key, as PEM files")
-    new = cert.with_suffix(".crt.new"), key.with_suffix(".key.new")
-    try:
-        write_private(new[0], parts["CERTIFICATE"])
-        write_private(new[1], parts[keys[0]])
-        check_pair(*new)
-        new[1].replace(key)
-        new[0].replace(cert)
-    finally:
-        for left in new:
-            left.unlink(missing_ok=True)
+    text = "\n".join([*chain, *keys, ""])
+    with tempfile.TemporaryDirectory() as scratch:  # closed to others
+        write_private(Path(scratch) / kept.name, text)
+        check_certificate(Path(scratch) / kept.name)
+    if not check_only:
+        write_private(kept, text)
 
 
 def prepare(layout: Layout, *, port: int | None = None,
@@ -200,8 +199,9 @@ def prepare(layout: Layout, *, port: int | None = None,
     _settings(data, port, folders or {})
     if shared is not None:
         save_setting(settings_file(data), "shared", shared)
-    if hosts:
-        save_setting(settings_file(data), "hosts", [host_name(h) for h in hosts])
+    if hosts:  # beside those given before
+        both = dict.fromkeys([*page(data).hosts, *(host_name(h) for h in hosts)])
+        save_setting(settings_file(data), "hosts", list(both))
     if not layout.password_file.exists():
         new_password(layout.password_file)
     load_or_create_key(layout.secret_key_file)
@@ -331,13 +331,13 @@ def _shared_argv(layout: Layout, how: Page) -> list[str]:
     """TLS and sign-in, without which georeg refuses to listen beyond this machine."""
     if not layout.admin_hash.is_file():
         raise DesktopError("the administrator has no password yet: run install.sh again")
-    cert, key = certificate(layout.data)
+    cert, own = certificate(layout.data)
     opened_by = names(how.hosts)
-    if cert.name == "georeg.crt":
-        own_certificate(cert, key, [*opened_by, "localhost", "127.0.0.1"])
-    argv = ["--tls-cert", str(cert), "--tls-key", str(key),
+    if own:
+        own_certificate(cert, [*opened_by, "localhost", "127.0.0.1"])
+    argv = ["--tls-cert", str(cert),
             "--admin-password-file", str(layout.admin_hash),
-            "--accounts-file", str(_secret(layout.data, "users.json"))]  # fmt: skip
+            "--accounts-file", str(layout.data / "secrets" / "users.json")]  # fmt: skip
     for name in opened_by:
         argv += ["--public-host", name]
     return argv
@@ -381,8 +381,8 @@ def address(data: Path) -> list[str]:
     if not how.shared:
         return [f"http://{PG_HOST}:{how.port}/"]
     lines = [f"https://{name}:{how.port}/" for name in names(how.hosts)]
-    cert, _ = certificate(data)
-    if cert.name == "georeg.crt":
+    cert, own = certificate(data)
+    if own:
         lines.append(f"fingerprint {fingerprint(cert)}")
     return lines
 
@@ -422,9 +422,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="a name people open the shared page by, besides its own")  # fmt: skip
     sub.add_parser("password", parents=[where],
                    help="keep the administrator's password, read from the input")  # fmt: skip
-    sub.add_parser("certificate", parents=[where],
+    sp = sub.add_parser("certificate", parents=[where],
                    help="keep the site's certificate and key (PEM), read from the input; "
                         "nothing there: use georeg's own")  # fmt: skip
+    sp.add_argument("--check-only", action="store_true", help="keep nothing")
     sub.add_parser("address", parents=[where], help="where people open the page")
     sp = sub.add_parser("units", parents=[where], help="write the systemd units")
     sp.add_argument("--account", help="the system services' account (none: the user's own)")
@@ -444,7 +445,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             layout.admin_hash.parent.mkdir(parents=True, exist_ok=True)
             set_admin_password(layout.admin_hash, sys.stdin.readline().rstrip("\n"))
         elif args.command == "certificate":
-            keep_certificate(args.data, sys.stdin.read())
+            keep_certificate(args.data, sys.stdin.read(), check_only=args.check_only)
         elif args.command == "address":
             print("\n".join(address(args.data)))
         elif args.command == "units":

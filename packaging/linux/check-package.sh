@@ -101,9 +101,9 @@ for want in "shorter than 12" "not the same" "https://gpu.example.test:8421/" "S
 done
 [[ "$out" != *"first password"* ]] || bad "it showed the password"
 [ "$(listens 8421)" = 00000000:20E5 ] || bad "it listens on: $(listens 8421)"
-[ "$(stat -c %a "$DATA/secrets/georeg.key")" = 600 ] || bad "the key is open to others"
+[ "$(stat -c %a "$DATA/secrets/georeg.pem")" = 600 ] || bad "the key is open to others"
 # As another computer does: by the name, trusting only the certificate shown at the install.
-users() { "$AT/python/bin/python3.12" -I - "$1" "$DATA/secrets/georeg.crt" "$@" <<'EOF'
+users() { "$AT/python/bin/python3.12" -I - "$1" "$2" <<'EOF'
 import http.client, http.cookies, json, socket, ssl, sys
 NAME, PORT, step, cert = "gpu.example.test", 8421, sys.argv[1], sys.argv[2]
 class Browser(http.client.HTTPSConnection):
@@ -128,6 +128,7 @@ if step == "first":
     assert "<html" in new().ask("GET", "/")
     new().ask("GET", "/jobs", want=401)
     new().ask("GET", "/health", host="evil.test", want=400)
+    new().ask("GET", "/health", host="192.0.2.7")  # by any address, as it may change
     new().sign_in("georeg-admin", "a wrong password", want=401)
     boss = new().sign_in("georeg-admin", "first password")
     boss.ask("POST", "/admin/users", {"name": "dana", "display": "Dana", "password": "dana's password"}, want=201)
@@ -139,15 +140,28 @@ else:
     new().sign_in("dana", "dana's password")
 EOF
 }
-users first || bad "people cannot use it"
+users first "$DATA/secrets/georeg.pem" || bad "people cannot use it"
 ! get http://127.0.0.1:8421/health >/dev/null 2>&1 || bad "it answers without encryption"
 
 step "a new administrator's password, from a file; the users and the certificate stay"
-crt="$(sha256sum "$DATA/secrets/georeg.crt")"
+crt="$(sha256sum "$DATA/secrets/georeg.pem")"
 echo "second password" > "$IMAGES/password"
 "$PACKAGE/install.sh" --yes --new-admin-password --admin-password-file "$IMAGES/password"
-users again || bad "the new password does not work, or the users are gone"
-[ "$crt" = "$(sha256sum "$DATA/secrets/georeg.crt")" ] || bad "the certificate changed"
+users again "$DATA/secrets/georeg.pem" || bad "the new password does not work, or the users are gone"
+[ "$crt" = "$(sha256sum "$DATA/secrets/georeg.pem")" ] || bad "the certificate changed"
+
+step "a certificate that cannot serve changes nothing; the site's own is used"
+for name in site other; do
+  "$AT/python/bin/python3.12" -I -c 'import sys; from pathlib import Path
+from georeg.deploy.certificate import own_certificate
+own_certificate(Path(sys.argv[1]), ["gpu.example.test"])' "$IMAGES/$name.pem"
+  sed -n '/BEGIN CERTIFICATE/,/END CERTIFICATE/p' "$IMAGES/$name.pem" > "$IMAGES/$name.crt"
+  sed '/BEGIN CERTIFICATE/,/END CERTIFICATE/d' "$IMAGES/$name.pem" > "$IMAGES/$name.key"
+done
+refused "cannot be used together" "$PACKAGE/install.sh" --yes --port 8422 --cert "$IMAGES/site.crt" --cert-key "$IMAGES/other.key"
+users again "$DATA/secrets/georeg.pem" || bad "a refused certificate disturbed the running georeg"
+"$PACKAGE/install.sh" --yes --cert "$IMAGES/site.crt" --cert-key "$IMAGES/site.key"
+users again "$IMAGES/site.crt" || bad "the site's certificate is not used"
 
 step "back to this machine only"
 "$PACKAGE/install.sh" --yes --local

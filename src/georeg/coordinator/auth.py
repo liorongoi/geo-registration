@@ -191,17 +191,27 @@ class Sessions:
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
         self._by_key: dict[bytes, _Session] = {}
+        self._ended: dict[str, int] = {}
         self._lock = threading.Lock()
 
     @staticmethod
     def _key(token: str) -> bytes:
         return hashlib.sha256(token.encode()).digest()
 
-    def open(self, user: User) -> str:
-        """A new session for ``user``; its token."""
+    def ended(self, name: str) -> int:
+        """How often the sessions of the user ``name`` were ended (:meth:`close_user`)."""
+        with self._lock:
+            return self._ended.get(name, 0)
+
+    def open(self, user: User, ended: int | None = None) -> str | None:
+        """A new session for ``user``; its token. None when the user's sessions were ended
+        since they were ``ended`` times: the password was checked against an account that
+        has changed or gone since."""
         token = secrets.token_urlsafe(32)
         now = self._clock()
         with self._lock:
+            if ended is not None and ended != self._ended.get(user.name, 0):
+                return None
             self._sweep(now)
             self._by_key[self._key(token)] = _Session(user, now, now)
         return token
@@ -232,6 +242,7 @@ class Sessions:
         """End every session of the user ``name``, except the one of the token ``but``."""
         keep = None if but is None else self._key(but)
         with self._lock:
+            self._ended[name] = self._ended.get(name, 0) + 1
             for key in [k for k, s in self._by_key.items()
                         if s.user.name == name and k != keep]:  # fmt: skip
                 del self._by_key[key]

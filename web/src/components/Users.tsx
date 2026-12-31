@@ -1,7 +1,7 @@
 // georeg's own user accounts, for a server with no company directory (ADR 0022): an
 // administrator adds, changes and removes them, and everyone changes their own password.
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { authApi, MIN_PASSWORD, userApi, why, type Account } from "../api";
+import { ApiError, authApi, MIN_PASSWORD, userApi, why, type Account } from "../api";
 import { t } from "../i18n";
 import { TextField } from "./TextField";
 
@@ -71,9 +71,20 @@ const NOBODY = { name: "", display: "", password: "", admin: false };
 function AddUser({ onBack, onSaved }: { onBack: () => void; onSaved: () => Promise<unknown> }) {
   const [who, setWho] = useState(NOBODY);
   const set = (patch: Partial<typeof NOBODY>) => setWho((w) => ({ ...w, ...patch }));
+  // A removed user had this name: whoever gets it gets their jobs, so the administrator
+  // says that it is the same person.
+  const [before, setBefore] = useState("");
+  const [again, setAgain] = useState(false);
+  const add = () =>
+    userApi.add({ ...who, display: who.display.trim(), again: again && before === who.name });
   return (
     <Form
-      save={() => userApi.add({ ...who, display: who.display.trim() }).then(onSaved)}
+      save={() =>
+        add().then(onSaved, (err: unknown) => {
+          if (err instanceof ApiError && err.status === 410) setBefore(who.name);
+          throw err;
+        })
+      }
       ready={!!who.name && !!who.display.trim() && who.password.length >= MIN_PASSWORD}
       go={t("users.add")}
       back={t("users.back")}
@@ -116,6 +127,12 @@ function AddUser({ onBack, onSaved }: { onBack: () => void; onSaved: () => Promi
         />
         <span>{t("users.admin")}</span>
       </label>
+      {before !== "" && before === who.name && (
+        <label className="check">
+          <input type="checkbox" checked={again} onChange={(e) => setAgain(e.target.checked)} />
+          <span>{t("users.again", { name: before })}</span>
+        </label>
+      )}
     </Form>
   );
 }

@@ -35,7 +35,7 @@ Who can open georeg (install.sh asks):
                          and password
   --local                this machine only, with no sign-in (the usual)
   --host-name NAME       with --shared: a name or address people type for this machine,
-                         besides those it has itself (repeat for more)
+                         besides its own and those given before
   --cert FILE            with --shared: your own certificate (PEM, with any chain) ...
   --cert-key FILE        ... and its key (PEM, no password). Without them georeg makes a
                          certificate of its own, and browsers warn until it is trusted
@@ -277,7 +277,7 @@ settle() {
     die "--cert and --cert-key go together"
   [ -z "$CERT" ] || [ $OWN_CERT = 0 ] || die "give --cert or --own-cert, not both"
   for text in ${HOSTS[@]+"${HOSTS[@]}"}; do
-    [[ "$text" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] ||
+    [[ "$text" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]] ||
       die "--host-name is a name or an IPv4 address alone, without https:// or a port, got '$text'"
   done
   for text in ${FOLDERS[@]+"${FOLDERS[@]}"}; do

@@ -21,6 +21,8 @@ function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
       ? done()
       : json({ detail: "the old password is wrong" }, 403);
   if (method === "POST") {
+    if (body?.name === "noa" && !body.again)
+      return json({ detail: "there was a user noa before, whose jobs are still here" }, 410);
     if (users.some((u) => u.name === body?.name))
       return json({ detail: "there is already a user dana" }, 409);
     users = [...users, body as unknown as Account];
@@ -59,6 +61,7 @@ describe("the Users screen", () => {
       display: "Dana Levi",
       password: "too short no more",
       admin: false,
+      again: false,
     });
 
     await user.click(screen.getByRole("button", { name: "Make Dana Levi an administrator" }));
@@ -86,6 +89,22 @@ describe("the Users screen", () => {
     await user.type(screen.getByLabelText("First password"), "long enough now");
     await user.click(screen.getByRole("button", { name: "Add a user" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("already a user dana");
+  });
+});
+
+describe("a removed user's name", () => {
+  it("goes only to the same person, who gets the jobs back", async () => {
+    const user = userEvent.setup();
+    render(<Users me="boss" onClose={() => undefined} />);
+    await user.click(screen.getByRole("button", { name: "Add a user" }));
+    await user.type(screen.getByLabelText("User name"), "noa");
+    await user.type(screen.getByLabelText("Full name"), "Noa Cohen");
+    await user.type(screen.getByLabelText("First password"), "long enough now");
+    await user.click(screen.getByRole("button", { name: "Add a user" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("jobs are still here");
+    await user.click(screen.getByRole("checkbox", { name: /same person as the noa removed/ }));
+    await user.click(screen.getByRole("button", { name: "Add a user" }));
+    expect(await screen.findByText("Noa Cohen")).toBeInTheDocument();
   });
 });
 

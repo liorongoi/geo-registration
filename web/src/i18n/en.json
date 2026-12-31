@@ -30,6 +30,7 @@
   "users.password": "First password",
   "users.password.hint": "At least {n} characters. Give it to them; they can change it after they sign in.",
   "users.admin": "Administrator: sees everyone's jobs and may change users and settings",
+  "users.again": "This is the same person as the {name} removed before: give them those jobs back",
   "users.reset": "New password",
   "users.reset.title": "New password for {name}",
   "users.reset.name": "New password for {name}",

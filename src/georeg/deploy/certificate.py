@@ -4,6 +4,9 @@ It is self-signed, so a browser warns until the certificate is trusted on that c
 connection is encrypted either way. It names every name and address the server is reached
 by, and is made again when one is added or its end is near, so that people have to trust it
 again only then.
+
+A certificate and its key are one PEM file, so that a stop half way never leaves two that do
+not belong together.
 """
 
 from __future__ import annotations
@@ -24,8 +27,9 @@ from georeg.coordinator.auth import write_private
 
 #: The longest life Apple's systems accept, in days.
 DAYS: Final = 825
-#: Made again when fewer days than this are left.
-RENEW_DAYS: Final = 60
+#: Made again at a start when fewer days than this are left: as many as a server may run
+#: with no restart.
+RENEW_DAYS: Final = 365
 
 
 def _name(text: str) -> x509.GeneralName:
@@ -42,16 +46,15 @@ def _names(cert: x509.Certificate) -> set[x509.GeneralName]:
         return set()
 
 
-def own_certificate(cert: Path, key: Path, names: Iterable[str], *,
-                    now: dt.datetime | None = None) -> bool:  # fmt: skip
-    """Make the certificate ``cert`` and its ``key`` for ``names`` (host names and IP
-    addresses, the first one its title), unless the ones there still serve; whether it did."""
+def own_certificate(file: Path, names: Iterable[str], *, now: dt.datetime | None = None) -> bool:
+    """Make the certificate and key in ``file`` for ``names`` (host names and IP addresses,
+    the first one its title), unless the one there still serves; whether it did."""
     now = now or dt.datetime.now(dt.UTC)
     listed = list(dict.fromkeys(names))
     wanted = [_name(n) for n in listed]
-    if cert.exists() and key.exists():
+    if file.exists():
         try:
-            was = x509.load_pem_x509_certificate(cert.read_bytes())
+            was = x509.load_pem_x509_certificate(file.read_bytes())
             left = was.not_valid_after_utc - now
             if set(wanted) <= _names(was) and left > dt.timedelta(days=RENEW_DAYS):
                 return False
@@ -74,28 +77,27 @@ def own_certificate(cert: Path, key: Path, names: Iterable[str], *,
     )
     pem = private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                 serialization.NoEncryption())  # fmt: skip
-    write_private(key, pem.decode())
-    write_private(cert, made.public_bytes(serialization.Encoding.PEM).decode())
+    write_private(file, (made.public_bytes(serialization.Encoding.PEM) + pem).decode())
     return True
 
 
-def check_pair(cert: Path, key: Path) -> None:
-    """ValueError unless ``cert`` (a PEM chain) and ``key`` belong together and can serve."""
+def check_certificate(file: Path) -> None:
+    """ValueError unless the certificate (or chain) and the key in ``file`` can serve."""
     try:
         # A key with a password would wait for someone to type it: give none.
-        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key, password=lambda: b"")
-        left = x509.load_pem_x509_certificate(cert.read_bytes()).not_valid_after_utc
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(file, password=lambda: b"")
+        left = x509.load_pem_x509_certificate(file.read_bytes()).not_valid_after_utc
     except (ValueError, OSError) as exc:  # ssl.SSLError is an OSError
-        why = f"the certificate {cert} and the key {key} cannot be used together ({exc})"
+        why = f"the certificate and its key cannot be used together ({exc})"
         raise ValueError(f"{why}: give PEM files, the key without a password") from None
     if left <= dt.datetime.now(dt.UTC):
-        raise ValueError(f"the certificate {cert} ended on {left:%d %b %Y}")
+        raise ValueError(f"the certificate ended on {left:%d %b %Y}")
 
 
-def fingerprint(cert: Path) -> str:
+def fingerprint(file: Path) -> str:
     """The SHA-256 fingerprint, as browsers show it."""
-    made = x509.load_pem_x509_certificate(cert.read_bytes())
+    made = x509.load_pem_x509_certificate(file.read_bytes())
     return made.fingerprint(hashes.SHA256()).hex(":").upper()
 
 
-__all__ = ["DAYS", "RENEW_DAYS", "check_pair", "fingerprint", "own_certificate"]
+__all__ = ["DAYS", "RENEW_DAYS", "check_certificate", "fingerprint", "own_certificate"]

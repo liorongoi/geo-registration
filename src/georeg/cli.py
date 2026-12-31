@@ -407,13 +407,20 @@ def _access(args: argparse.Namespace) -> Access | None:
     admin = LocalAdmin(args.admin_password_file)
     return Access(SignIn(directory, admin), Sessions(), accounts=accounts, local_admin=admin,
                   hosts=tuple(args.public_host or ()),
-                  proxies=tuple(args.trusted_proxy or ()))  # fmt: skip
+                  proxies=tuple(args.trusted_proxy or ()),
+                  by_address=args.tls_cert is not None)  # fmt: skip
 
 
-def _tls(cert: Path | None, key: Path | None) -> tuple[Path, Path] | None:
-    if (cert is None) != (key is None):
-        raise ValueError("--tls-cert and --tls-key go together")
-    return None if cert is None or key is None else (cert, key)
+def _tls(args: argparse.Namespace) -> tuple[Path, Path | None] | None:
+    """The web app's certificate and key files."""
+    if args.tls_cert is None:
+        if args.tls_key is not None:
+            raise ValueError("--tls-key needs --tls-cert")
+        return None
+    # The worker machines' port listens on the same address, with a certificate of its own.
+    if args.worker_port is not None and args.worker_tls_cert is None:
+        raise ValueError("--tls-cert with --worker-port needs --worker-tls-cert too")
+    return args.tls_cert, args.tls_key
 
 
 def _sign_in_args(sp: argparse.ArgumentParser) -> None:
@@ -429,7 +436,8 @@ def _sign_in_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--tls-cert", type=Path, metavar="PEM",
                     help="encrypt here, with this certificate chain, where no NGINX in front "
                          "does: with sign-in, georeg may then listen beyond this PC")  # fmt: skip
-    sp.add_argument("--tls-key", type=Path, metavar="PEM", help="the key of --tls-cert")
+    sp.add_argument("--tls-key", type=Path, metavar="PEM",
+                    help="the key of --tls-cert, when it is not in the same file")  # fmt: skip
     sp.add_argument("--public-host", action="append", metavar="NAME",
                     help="a host name users reach the app by (this server's or its NGINX's); "
                          "repeatable")  # fmt: skip
@@ -691,7 +699,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
     from georeg.watch import PostgresWatchStore, WatchStore  # noqa: PLC0415
 
     access = _access(args)  # before connecting to anything
-    tls = _tls(args.tls_cert, args.tls_key)
+    tls = _tls(args)
     check_local(args.host, access, tls=tls is not None)
     roots = StorageRoots.parse(args.root)
     if args.own_folders is not None and access is not None:
