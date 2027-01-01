@@ -10,8 +10,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from jsonschema import Draft202012Validator
 from mcp import Client
 from tests.unit.test_mcp import Site, _answer, run
+
+from georeg.jobs.mission import Mission
 
 
 @pytest.fixture
@@ -64,6 +67,60 @@ def test_an_agent_submits_follows_and_stops_a_job(site: Site) -> None:
     assert {"mcp.submit_job", "mcp.cancel_job"} <= {e.action for e in entries}
     submitted = sorted(e.subject["paths"] for e in entries if e.action == "mcp.submit_job")
     assert submitted == [[], ["in:raw.tif"]]
+
+
+def test_an_agent_is_told_what_a_mission_holds(site: Site) -> None:
+    token = site.token("dana")
+
+    async def work(c: Client) -> Any:
+        return next(t for t in (await c.list_tools()).tools if t.name == "submit_job")
+
+    schema = run(site, token, work).input_schema
+    Draft202012Validator.check_schema(schema)
+    check = Draft202012Validator(schema)
+    assert check.is_valid({"mission": _mission()})
+    assert check.is_valid({"mission": _mission() | {"target_ce90_m": 5, "adjustment": "image"}})
+    for wrong in ({"target_ce90_m": 0}, {"route": "fast"}, {"images": []}, {"orto": "in:a.tif"}):
+        assert not check.is_valid({"mission": _mission() | wrong}), wrong
+    assert not check.is_valid({"mission": {k: v for k, v in _mission().items() if k != "ortho"}})
+
+    fields = schema["properties"]["mission"]["properties"]
+    # Every field of a mission but those the coordinator sets, each explained.
+    assert set(fields) == set(Mission.model_fields) - {"owner", "marking", "match_batches"}
+    assert all(f["description"] for f in fields.values())
+    assert schema["required"] == ["mission"]
+
+
+def test_a_mission_sent_again_with_its_key_is_one_job(site: Site) -> None:
+    dana, noa = site.token("dana"), site.token("noa")
+    key = "agent-key-0123456789"
+
+    async def work(c: Client) -> list[Any]:
+        async def send(**over: Any) -> Any:
+            return await c.call_tool("submit_job", {"mission": _mission(), **over})
+
+        return [
+            await send(request_key=key),
+            await send(request_key=key),  # the first answer was lost
+            await send(request_key=key + "-2"),
+            await send(request_key=key, mission=_mission() | {"target_ce90_m": 5}),
+            await send(),
+            await send(),
+            await send(request_key="short"),
+        ]
+
+    *sent, short = run(site, dana, work)
+    first, again, *others = [_answer(r)["job_id"] for r in sent]
+    assert first == again
+    assert len({first, *others}) == 5  # another key, another mission, and no key: new jobs
+    assert short.is_error
+    assert len(site.orchestrator.jobs()) == 5
+
+    async def same_key(c: Client) -> Any:
+        return await c.call_tool("submit_job", {"mission": _mission(), "request_key": key})
+
+    other = run(site, noa, same_key)  # another user's key finds no job of dana's
+    assert other.is_error or _answer(other)["job_id"] not in {first, *others}
 
 
 def test_results_are_listed_and_fetched(site: Site) -> None:

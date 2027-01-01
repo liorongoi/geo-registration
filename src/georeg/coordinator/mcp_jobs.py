@@ -26,7 +26,9 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import BlobResourceContents, EmbeddedResource, TextResourceContents, ToolAnnotations
-from pydantic import Field, ValidationError
+from pydantic import Field, GetJsonSchemaHandler, ValidationError
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import CoreSchema
 from rasterio.errors import RasterioError
 
 from georeg.coordinator.browse import inside, list_folder
@@ -65,14 +67,64 @@ class JobSources:
     sees_job: Callable[[McpToken, JobStatus], bool]
     #: Whether the token's user may read the stored path.
     may_read: Callable[[McpToken, str], bool]
-    #: Queue a mission (its owner the token's user; the API's checks): its job id, or
-    #: RefusedError.
-    submit: Callable[[Mission], str]
+    #: Queue a mission (its owner the token's user; the API's checks), with the agent's
+    #: retry key or None: its job id, or RefusedError.
+    submit: Callable[[Mission, str | None], str]
     #: One finished image's PDF report (the job, the unit), as the app makes it; or
     #: RefusedError.
     report: Callable[[JobStatus, str], bytes]
     #: The saved connections, as any user sees them.
     connections: Callable[[], list[dict[str, Any]]]
+
+
+#: The mission's fields the coordinator sets, whatever an agent sends: not offered to one.
+_NOT_OFFERED: Final = ("owner", "marking", "match_batches")
+#: What an agent is told about each field of a mission it may send.
+_FIELDS: Final = {
+    "images": "The images to register, each by its stored path (root:relative/path), as "
+              "list_folder_contents gives it.",
+    "ortho": "The reference orthophoto's stored path. Null with ortho_connection, or to adjust "
+             "two or more overlapping images to each other alone (graded C at best).",
+    "ortho_connection": "Instead of an orthophoto file: the id of a saved map-service "
+                        "connection, from list_connectors. Give ortho as null with it.",
+    "dem": "The height tiles' stored paths. Leave out to use the site's own heights.",
+    "geoid": "The geoid grid's stored path, when the heights in dem are above the geoid. Only "
+             "with dem.",
+    "output": "The folder for the results, as a stored path; the job makes its own folder in it.",
+    "target_ce90_m": "The accuracy wanted: CE90 against the orthophoto, in metres.",
+    "vendor_ce90_m": "The supplier's stated CE90 in metres. Needed here, or for every image.",
+    "route": "Where the images are matched. Leave out to let georeg choose.",
+    "matcher": "The matcher's name. Leave out to let georeg choose.",
+    "ortho_export": "Also write an orthorectified copy of each image, in the CRS given here.",
+    "adjustment": "image: each image on its own; joint: all together. Leave out for joint with "
+                  "several images.",
+    "gcps": "Ground control points measured by hand (a CSV file's stored path).",
+    "aoi": "Only these areas instead of the whole images, each a GeoJSON geometry in WGS 84 (lon, "
+           "lat). Needs an orthophoto.",
+}  # fmt: skip
+
+
+class _MissionSchema:
+    """Shows a tool's ``mission`` argument to agents as the mission it must be: the schema
+    of :class:`Mission` itself, so the two cannot differ. The argument stays a plain
+    object, which the tool checks, so that what does not fit is refused in its words."""
+
+    def __get_pydantic_json_schema__(
+        self, _core: CoreSchema, handler: GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+        ref = handler(Mission.__pydantic_core_schema__)
+        mission = handler.resolve_ref_schema(ref)
+        mission["description"] = "A geo-registration mission."
+        fields = mission["properties"]
+        for name in _NOT_OFFERED:
+            del fields[name]
+        for name, field in fields.items():
+            field["description"] = _FIELDS[name]
+        mission["required"] = [n for n in mission["required"] if n in fields]
+        # An image left unnamed takes its file's name, before the model's own checks.
+        image = handler.resolve_ref_schema(fields["images"]["items"])
+        image["required"] = ["path"]
+        return ref
 
 
 #: Where the MCP endpoint's gate puts the caller's token, in the request's scope.
@@ -212,12 +264,20 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
         return {"images": out}
 
     @server.tool()
-    def submit_job(mission: dict[str, Any], ctx: Context) -> dict[str, Any]:
+    def submit_job(
+        mission: Annotated[dict[str, Any], _MissionSchema()],
+        ctx: Context,
+        request_key: Annotated[
+            str | None,
+            Field(pattern=r"^[\w-]{16,64}$",
+                  description="A new random text of your own for each job you want. If an answer "
+                  "is lost, send the same mission with the same key: you get the job it made, "
+                  "not a second one."),
+        ] = None,
+    ) -> dict[str, Any]:  # fmt: skip
         """Queue a geo-registration job as you, the token's user: the same mission the
-        app's submission screen sends (``images`` [{path}], ``ortho`` (a stored path or
-        null), ``dem`` [stored paths], ``geoid``, ``output``, ``vendor_ce90_m``, and
-        ``aoi`` {areas: [{name, geometry: GeoJSON}], scope} for areas instead of whole
-        images). The owner is always you. Returns the job id."""
+        app's submission screen sends. The owner is always you. Give a ``request_key``, so
+        that sending it again is safe. Returns the job id; follow it with job_status."""
 
         def run() -> dict[str, Any]:
             token = token_of(ctx)
@@ -227,7 +287,7 @@ def add_job_tools(server: MCPServer, s: JobSources) -> None:  # noqa: PLR0915 (o
                 why = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}"
                                 for e in exc.errors(include_input=False)[:10])  # fmt: skip
                 raise RefusedError(f"the mission does not fit: {why}") from None
-            return {"job_id": s.submit(m)}
+            return {"job_id": s.submit(m, request_key)}
 
         return refusing(run)
 

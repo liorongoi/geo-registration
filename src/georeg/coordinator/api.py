@@ -920,6 +920,12 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     app.state.fetcher = MissionFetcher(orchestrator, roots, refs, online, log,
                                        heights_on=online_heights_on)  # fmt: skip
 
+    def keyed_job_id(mission: Mission, key: str) -> str:
+        """The id of the job ``mission`` makes when sent with the retry key ``key``. It is
+        made from the mission, its owner in it, and the key: no user's key finds another's
+        job, nor another mission's."""
+        return hashlib.sha256(f"{key}\n{mission.model_dump_json()}".encode()).hexdigest()[:32]
+
     def queue_mission(mission: Mission, job_id: str | None = None) -> str:
         """Check ``mission``'s files and limits, queue it and log it; returns its job id
         (``job_id``, if given). What it needs from a map service or the online heights is
@@ -969,10 +975,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             mission = mission.model_copy(update={"owner": user.name})
         job_id = None
         if idempotency_key is not None:
-            # The id is made from the mission, its owner in it, and the key: no user's key
-            # finds another's job, nor another mission's.
-            sent = f"{idempotency_key}\n{mission.model_dump_json()}"
-            job_id = hashlib.sha256(sent.encode()).hexdigest()[:32]
+            job_id = keyed_job_id(mission, idempotency_key)
             with contextlib.suppress(UnknownJobError):
                 return {"job_id": orchestrator.status(job_id).job_id}
         try:
@@ -1358,12 +1361,12 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             return "gone"  # deleted: nothing more will come of it
         return None if state in JOB_ACTIVE else str(state)
 
-    def queue_watched(mission: Mission) -> str:
+    def queue_watched(mission: Mission, job_id: str | None = None) -> str:
         """Queue a watch folder's mission: never on another user's results (the folder's
         owner reads only their own, as in :func:`readable`)."""
         if access is not None and (path := foreign(mission.owner, *mission.inputs())):
             raise MissionRefusedError(f"no file {path}")
-        return queue_mission(mission)
+        return queue_mission(mission, job_id)
 
     watcher = WatchService(watch or MemoryWatchStore(), roots, queue_watched, log.record,
                            job_state=ended,
@@ -1530,11 +1533,16 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     sources = Sources(orchestrator, roots, share,
                       sees_job=sees_job, may_read=token_reads)  # fmt: skip
 
-    def mcp_submit(mission: Mission) -> str:
+    def mcp_submit(mission: Mission, key: str | None) -> str:
         """Queue an agent's mission as a watch folder's is: never on another user's
-        results (its owner, the token's user, reads only their own)."""
+        results (its owner, the token's user, reads only their own). With ``key``, the same
+        mission sent again gives the job it made, as in :func:`submit_mission`."""
+        job_id = None if key is None else keyed_job_id(mission, key)
+        if job_id is not None:
+            with contextlib.suppress(UnknownJobError):
+                return orchestrator.status(job_id).job_id
         try:
-            return queue_watched(mission)
+            return queue_watched(mission, job_id)
         except MissionRefusedError as exc:
             raise RefusedError(str(exc)) from None
 
