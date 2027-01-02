@@ -208,8 +208,6 @@ def test_a_workflow_never_takes_its_own_results(parts: Parts) -> None:
                     profile={**PROFILE, "output": "data:incoming"})  # fmt: skip
     (parts.share / "incoming" / ("a" * 32) / "x").mkdir(parents=True)
     parts.deliver(f"{'a' * 32}/x/x.tif")
-    (parts.share / "incoming" / "Inc.").mkdir()  # a name no stored path holds
-    parts.deliver("Inc./x.tif", 4)
     parts.deliver("scene (1).tif", 3)
     parts.service.tick()
     parts.later(SETTLE_S + 1)
@@ -219,6 +217,17 @@ def test_a_workflow_never_takes_its_own_results(parts: Parts) -> None:
         "data:incoming/scene (1).tif",
         ["scene _1_"],
     )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows drops the dot: the folder is Inc")
+def test_a_file_whose_name_no_stored_path_holds_is_said(parts: Parts) -> None:
+    (parts.share / "incoming" / "Inc.").mkdir()
+    parts.deliver("Inc./x.tif")
+    wid = parts.add(mode="folder", folder="data:incoming", existing=True)
+    parts.service.tick()
+    parts.later(SETTLE_S + 1)
+    assert parts.states(wid) == {}
+    assert "1 files left out" in parts.view(wid)["note"]
 
 
 def test_a_file_that_cannot_be_read_holds_no_other(
