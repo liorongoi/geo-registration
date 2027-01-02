@@ -5,7 +5,16 @@ import { size } from "../format";
 import { t, type Key } from "../i18n";
 import { base, split } from "../mission";
 
-export type Purpose = "images" | "ortho" | "dem" | "geoid" | "output" | "gcp" | "qa" | "reference";
+export type Purpose =
+  | "images"
+  | "ortho"
+  | "dem"
+  | "geoid"
+  | "output"
+  | "gcp"
+  | "qa"
+  | "reference"
+  | "watch";
 
 export const WANTS: Record<Purpose, { kinds: FileKind[]; many: boolean; folder: boolean }> = {
   images: { kinds: ["raw", "image"], many: true, folder: false },
@@ -14,6 +23,7 @@ export const WANTS: Record<Purpose, { kinds: FileKind[]; many: boolean; folder: 
   geoid: { kinds: ["dem", "image", "other"], many: false, folder: false },
   output: { kinds: [], many: false, folder: true },
   reference: { kinds: [], many: false, folder: true },
+  watch: { kinds: [], many: false, folder: true },
   gcp: { kinds: ["gcp"], many: false, folder: false },
   qa: { kinds: ["other"], many: false, folder: false },
 };
@@ -121,7 +131,7 @@ export function FolderBrowser({ purpose, start, onPick, onClose }: Props) {
   };
   /** Pick in the PC's own window: files (or the folder to write in) are the answer; a
    *  folder is added, and opened here. */
-  const pickOnPc = async (what: "folder" | Exclude<Purpose, "reference">) => {
+  const pickOnPc = async (what: "folder" | Exclude<Purpose, "reference" | "watch">) => {
     setWaiting(true);
     setRefused(null);
     try {
@@ -195,7 +205,11 @@ export function FolderBrowser({ purpose, start, onPick, onClose }: Props) {
             type="button"
             className="btn primary"
             disabled={waiting}
-            onClick={() => void pickOnPc(purpose === "reference" ? "output" : purpose)}
+            onClick={() =>
+              void pickOnPc(
+                purpose === "reference" ? "output" : purpose === "watch" ? "folder" : purpose,
+              )
+            }
           >
             {t("browser.pc")}
           </button>

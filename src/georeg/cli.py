@@ -697,6 +697,11 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
         SettingsStore,
     )
     from georeg.watch import PostgresWatchStore, WatchStore  # noqa: PLC0415
+    from georeg.workflow import (  # noqa: PLC0415
+        LocalWorkflowStore,
+        PostgresWorkflowStore,
+        WorkflowStore,
+    )
 
     access = _access(args)  # before connecting to anything
     tls = _tls(args)
@@ -718,6 +723,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
     aois: AoiLibrary
     connections: tuple[ConnectionStore, Vault] | None = None
     watch: WatchStore | None = None
+    workflows: WorkflowStore | None = None
     tokens: TokenStore | None = None
     worker_store: WorkerTokenStore = MemoryWorkerTokenStore()
     nodes: NodeStore = MemoryNodeStore()
@@ -732,6 +738,7 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
         aois = _pg_store(args, PostgresAoiLibrary, "AOI library")
         audit = _pg_store(args, PostgresAuditLog, "audit log")
         watch = _pg_store(args, PostgresWatchStore, "watch folders")
+        workflows = _pg_store(args, PostgresWorkflowStore, "workflows")
         tokens = _pg_store(args, PostgresTokenStore, "MCP tokens")
         worker_store = _pg_store(args, PostgresWorkerTokenStore, "worker tokens")
         nodes = _pg_store(args, PostgresNodeStore, "worker machines")
@@ -755,14 +762,15 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
             file = LocalFile(state / "state.sqlite3")
             key = load_or_create_key(args.secret_key_file or state / "connections.key")
             settings, connections = LocalSettings(file), (LocalConnectionStore(file), Vault(key))
-            print(f"settings and map services: kept in {state}", file=sys.stderr)
+            workflows = LocalWorkflowStore(file)
+            print(f"settings, map services and workflows: kept in {state}", file=sys.stderr)
         except VaultError as exc:
             raise ValueError(str(exc)) from None
         except (OSError, RuntimeError) as exc:  # not writable, or an account with no home
             if args.state is not None:
                 raise ValueError(f"--state {args.state}: {exc}") from None
-            print(f"warning: the settings and map services are in memory too, and a restart "
-                  f"empties them ({exc}): name a folder for them with --state",
+            print(f"warning: the settings, map services and workflows are in memory too, and "
+                  f"a restart empties them ({exc}): name a folder for them with --state",
                   file=sys.stderr)  # fmt: skip
         library, aois = MemoryGcpLibrary(), MemoryAoiLibrary()
         audit = (
@@ -787,7 +795,8 @@ def cmd_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915 (one s
                                      send=nodes.report)  # fmt: skip
         serve(orchestrator, args.host, args.port, roots, settings=settings, library=library,
               audit=audit, basemaps=not args.no_basemap, aois=aois,
-              access=access, connections=connections, watch=watch, tokens=tokens,
+              access=access, connections=connections, watch=watch, workflows=workflows,
+              tokens=tokens,
               heights=heights, mcp_allow=tuple(args.mcp_allow), deliveries=deliveries,
               mcc_allow=tuple(args.mcc_allow),
               reference_cache=args.reference_cache, restricted=restricted,

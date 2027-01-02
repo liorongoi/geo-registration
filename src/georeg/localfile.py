@@ -1,6 +1,7 @@
 """What a coordinator without a database still remembers: a small SQLite file in a folder of
-its own, for the settings (:mod:`georeg.settings`) and the saved map services
-(:mod:`georeg.connectors.library`). Their passwords are sealed with a key beside it.
+its own, for the settings (:mod:`georeg.settings`), the saved map services
+(:mod:`georeg.connectors.library`) and the workflows (:mod:`georeg.workflow`). The services'
+passwords are sealed with a key beside it.
 
 Each document is JSON, read and written whole in one transaction, so a crash leaves the old
 one, and two servers of one account do not undo each other's changes.
@@ -13,7 +14,7 @@ import json
 import os
 import sqlite3
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Final
 
@@ -65,3 +66,18 @@ class LocalFile:
             yield rows
             if write:
                 db.execute("INSERT OR REPLACE INTO docs VALUES (?, ?)", (name, json.dumps(rows)))
+
+    # Many small documents of one kind, each changed without the others: "<kind>:<id>".
+
+    def entries(self, kind: str) -> list[dict[str, Any]]:
+        """Every document of ``kind``."""
+        with self._transaction(write=False) as db:
+            found = db.execute("SELECT body FROM docs WHERE name GLOB ?", (f"{kind}:*",))
+            return [json.loads(body) for (body,) in found]
+
+    def change(self, kind: str, kept: Mapping[str, object], gone: Iterable[str] = ()) -> None:
+        """Keep the documents ``kept``, by id, and drop those ``gone``, in one step."""
+        with self._transaction(write=True) as db:
+            db.executemany("INSERT OR REPLACE INTO docs VALUES (?, ?)",
+                           [(f"{kind}:{i}", json.dumps(d)) for i, d in kept.items()])  # fmt: skip
+            db.executemany("DELETE FROM docs WHERE name = ?", [(f"{kind}:{i}",) for i in gone])

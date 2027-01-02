@@ -22,6 +22,13 @@ def test_renames_are_root_names() -> None:
             migrate.parse_renames(bad)
 
 
+def test_a_workflow_on_a_whole_root_follows_its_new_name() -> None:
+    row = json.dumps({"id": "w", "body": {"folder": "data:", "name": "data:"}})
+    assert migrate._roots("workflows", row) == {"data"}
+    renamed = json.loads(migrate._rename_row(row, {"data": "share"}))
+    assert renamed["body"] == {"folder": "share:", "name": "data:"}
+
+
 def test_stored_paths_are_renamed_where_they_are() -> None:
     renames = {"inputs": "imagery"}
     payload = json.dumps({"images": ["inputs:a/1.tif", "outputs:b"], "note": "inputs: prose"})

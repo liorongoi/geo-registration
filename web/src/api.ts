@@ -492,6 +492,7 @@ export interface FoundImage {
   off_nadir: number | null;
   gsd: number | null;
   sensor: string | null;
+  data?: "eo" | "sar" | null; // optical or radar, when its catalogue says
   preview: boolean;
   downloadable: boolean;
 }
@@ -536,6 +537,68 @@ export const searchApi = {
       body: JSON.stringify({ connection, collection, item }),
     }),
   downloads: () => call<ImageDownload[]>("/image-search/downloads"),
+};
+
+// Mission workflows (georeg.workflow): missions that run by themselves on images as they come.
+
+export const WORKFLOW_MODES = ["folder", "online", "historic", "hybrid"] as const;
+export type WorkflowMode = (typeof WORKFLOW_MODES)[number];
+
+export interface WorkflowBody {
+  name: string;
+  mode: WorkflowMode;
+  folder?: string;
+  existing?: boolean;
+  search?: {
+    connection: string;
+    area: { type: "MultiPolygon"; coordinates: Polygons };
+    start?: string; // ISO 8601, with its time zone
+    end?: string;
+    max_cloud?: number;
+    data?: "eo" | "sar";
+    min_cover: number; // percent of the area
+    sensors: string[];
+    max_past?: number;
+  };
+  interval_s: number;
+  alert: boolean;
+  profile: Partial<MissionBody>; // without its owner and images
+}
+
+export interface Workflow extends WorkflowBody {
+  id: string;
+  owner: string;
+  state: "active" | "paused" | "stopped" | "done";
+  checked_at: number | null;
+  error: string | null;
+  note: string | null;
+  counts: Partial<Record<WorkflowItem["state"], number>> & { unseen: number };
+}
+
+/** An image, a product or a movie a workflow found, and what became of it. */
+export interface WorkflowItem {
+  id: string;
+  name: string;
+  state: "found" | "downloading" | "running" | "done" | "failed" | "listed" | "duplicate";
+  found_at: number;
+  path: string | null;
+  info: Partial<FoundImage> & { cover?: number | null }; // a catalogue's product only
+  job_id: string | null;
+  units: string[]; // its job's images
+  reason: string | null;
+}
+
+export const workflowApi = {
+  list: () => call<Workflow[]>("/workflows"),
+  add: (w: WorkflowBody, by: string) =>
+    call<Workflow>(`/workflows?${q({ by })}`, { method: "POST", body: JSON.stringify(w) }),
+  control: (id: string, action: "pause" | "resume" | "stop") =>
+    call<Workflow>(`/workflows/${id}/${action}`, { method: "POST" }),
+  remove: (id: string) => call<undefined>(`/workflows/${id}`, { method: "DELETE" }),
+  items: (id: string) => call<WorkflowItem[]>(`/workflows/${id}/items`),
+  seen: (id: string) => call<undefined>(`/workflows/${id}/seen`, { method: "POST" }),
+  retry: (id: string, item: string) =>
+    call<WorkflowItem>(`/workflows/${id}/items/${item}/retry`, { method: "POST" }),
 };
 
 // Map services (FR-CON-001 to 007): a WMS or WMTS missions take their orthophoto from.

@@ -84,6 +84,7 @@ from georeg.coordinator.worker_tokens import (
     WorkerTokens,
     mount_worker_tokens,
 )
+from georeg.coordinator.workflow_api import mount_workflows
 from georeg.gcp import Use
 from georeg.gcp_library import (
     AREA_PATTERN,
@@ -111,6 +112,7 @@ from georeg.jobs.model import (
     MAX_OPTION,
     MAX_STAGES,
     ImageSpec,
+    ImageState,
     JobSpec,
     JobState,
     JobStatus,
@@ -126,6 +128,7 @@ from georeg.qa import pdf
 from georeg.settings import ChangedBy, MemorySettings, Settings, SettingsStore
 from georeg.transforms import HeightShare, NoHeightsError, TransformError
 from georeg.watch import MemoryWatchStore, WatchService, WatchStore
+from georeg.workflow import Ended, MemoryWorkflowStore, WorkflowService, WorkflowStore
 
 #: Host names a request may carry (TrustedHostMiddleware compares them without the port).
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
@@ -645,6 +648,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     access: Access | None = None,
     connections: tuple[ConnectionStore, Vault] | None = None,
     watch: WatchStore | None = None,
+    workflows: WorkflowStore | None = None,
     tokens: TokenStore | None = None,
     heights: HeightShare | None = None,
     mcp_allow: tuple[str, ...] = (),
@@ -666,6 +670,8 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     sign-in); ``connections``, the saved map-service connections and the vault that
     seals their secrets (None: in memory); ``watch``, the watch folders (None: in memory),
     scanned by ``app.state.watch`` once it is started (:func:`serve` starts it);
+    ``workflows``, the mission workflows (None: in memory), run by ``app.state.workflows``
+    once it is started;
     ``tokens``, agents' MCP tokens (None: in memory); ``heights``, the height share the
     MCP point transforms read the terrain from (None: heights only from the caller);
     ``mcp_allow``, the networks agents may reach ``/mcp`` from (this machine always);
@@ -1020,6 +1026,7 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                 raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                                     "a re-run applies to the whole job")  # fmt: skip
             orchestrator.rerun(job_id)
+            app.state.workflows.rerun(job_id)
         else:
             getattr(orchestrator, action)(job_id, image)
         log.record(actor(request), f"job.{action}", subject={"job_id": job_id, "image": image})
@@ -1358,12 +1365,12 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             return "gone"  # deleted: nothing more will come of it
         return None if state in JOB_ACTIVE else str(state)
 
-    def queue_watched(mission: Mission) -> str:
+    def queue_watched(mission: Mission, job_id: str | None = None) -> str:
         """Queue a watch folder's mission: never on another user's results (the folder's
         owner reads only their own, as in :func:`readable`)."""
         if access is not None and (path := foreign(mission.owner, *mission.inputs())):
             raise MissionRefusedError(f"no file {path}")
-        return queue_mission(mission)
+        return queue_mission(mission, job_id)
 
     watcher = WatchService(watch or MemoryWatchStore(), roots, queue_watched, log.record,
                            job_state=ended,
@@ -1378,8 +1385,30 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     mount_watch(app, watcher, log, owner_of=owner_of, actor=actor, readable=readable)
 
     # Image search (FR-SRC-001 to 004): STAC catalogues searched, held products downloaded.
-    mount_image_search(app, refs, log, roots=roots, downloads=downloads, site=site,
-                       actor=actor, owner_of=owner_of)  # fmt: skip
+    archive = mount_image_search(app, refs, log, roots=roots, downloads=downloads, site=site,
+                                 actor=actor, owner_of=owner_of)  # fmt: skip
+
+    # Mission workflows: missions that run by themselves on images as they come.
+    def how_ended(job_id: str) -> Ended | None:
+        try:
+            found = orchestrator.status(job_id)
+        except UnknownJobError:
+            return "gone", 0
+        if found.state in JOB_ACTIVE:
+            return None
+        return str(found.state), sum(i.state == ImageState.FAILED for i in found.images)
+
+    def images_in(folder: str) -> list[str]:
+        found = find_images(roots, *split(folder))
+        return [i["path"] for i in found["images"] if not i["preview"]]
+
+    app.state.workflows = WorkflowService(
+        workflows or MemoryWorkflowStore(), roots, archive, queue_watched, ended=how_ended,
+        images_in=images_in, record=log.record,
+        may_read=lambda owner, path: access is None or foreign(owner, path) is None,
+    )  # fmt: skip
+    mount_workflows(app, app.state.workflows, log, owner_of=owner_of, actor=actor,
+                    readable=readable)  # fmt: skip
 
     # The AOI library (FR-AOI-013): areas of interest saved for anyone to pick again.
 
@@ -1687,6 +1716,7 @@ def serve(
     access: Access | None = None,
     connections: tuple[ConnectionStore, Vault] | None = None,
     watch: WatchStore | None = None,
+    workflows: WorkflowStore | None = None,
     tokens: TokenStore | None = None,
     heights: HeightShare | None = None,
     mcp_allow: tuple[str, ...] = (),
@@ -1715,7 +1745,8 @@ def serve(
 
     app = create_app(orchestrator, roots, settings, library=library, audit=audit,
                      basemaps=basemaps, aois=aois, access=access,
-                     connections=connections, watch=watch, tokens=tokens, heights=heights,
+                     connections=connections, watch=watch, workflows=workflows,
+                     tokens=tokens, heights=heights,
                      mcp_allow=mcp_allow, deliveries=deliveries, mcc_allow=mcc_allow,
                      reference_cache=reference_cache, restricted=restricted,
                      downloads=downloads, worker_tokens=worker_tokens,
@@ -1723,11 +1754,13 @@ def serve(
 
     def leads() -> None:
         app.state.watch.start()  # scans the watch folders that are due
+        app.state.workflows.start()  # checks the workflows that are due
         app.state.delivery.start()  # sends results to MCP targets, when client mode is on
         app.state.fetcher.start()  # downloads what queued missions need
 
     def follows() -> None:
         app.state.watch.stop()
+        app.state.workflows.stop()
         app.state.delivery.stop()
         app.state.fetcher.stop()
 

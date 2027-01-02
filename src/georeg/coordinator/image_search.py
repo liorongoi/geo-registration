@@ -124,6 +124,7 @@ class Downloads:
         self._site = site
         self._record = record
         self._lock = threading.Lock()
+        self._starting = threading.Lock()
         self._kept: dict[str, Download] = {}
         self._queue: queue.SimpleQueue[Download] = queue.SimpleQueue()
         for n in range(WORKERS):  # daemons: a download never holds the coordinator's exit
@@ -137,8 +138,7 @@ class Downloads:
         """Queue the download of ``item``; ValueError when it may not be downloaded or is
         already there."""
         self._held(cid)
-        stored = "/".join((self._folder.stored.rstrip("/"), folder_name(owner),
-                           folder_name(collection), folder_name(item)))  # fmt: skip
+        stored = self._folder_of(owner, collection, item)
         d = Download(uuid.uuid4().hex, owner, cid, collection, item, stored)
         with self._lock:  # a download ending renames its folder under this lock
             if self._roots.resolve(stored).exists():
@@ -199,6 +199,29 @@ class Downloads:
                              "files": len(d.files), "error": d.error},
                      duration_ms=(time.perf_counter() - t0) * 1000)  # fmt: skip
 
+    def fetch(self, owner: str, cid: str, collection: str, item: str) -> Download:
+        """``item`` in the downloads folder, however it gets there: already whole there, on
+        its way, or queued now. ValueError as :meth:`start`."""
+        with self._starting:  # two callers never both start it
+            now = self.now(owner, cid, collection, item)
+            if now is not None and now.state != "failed":
+                return now
+            return self.start(owner, cid, collection, item)
+
+    def now(self, owner: str, cid: str, collection: str, item: str) -> Download | None:
+        """Where ``item``'s download stands: done when its folder is there, whoever asked;
+        None when nothing is known of it (never asked for, or before a restart)."""
+        stored = self._folder_of(owner, collection, item)
+        with self._lock:
+            if self._roots.resolve(stored).exists():
+                return Download(uuid.uuid4().hex, owner, cid, collection, item, stored, "done")
+            mine = [d for d in self._kept.values() if d.folder == stored]
+        return max(mine, key=lambda d: d.queued_at, default=None)
+
+    def _folder_of(self, owner: str, collection: str, item: str) -> str:
+        return "/".join((self._folder.stored.rstrip("/"), folder_name(owner),
+                         folder_name(collection), folder_name(item)))  # fmt: skip
+
     def list(self, owner: str | None) -> list[Download]:
         """Every download of ``owner`` (None: everyone's), newest first."""
         with self._lock:
@@ -211,6 +234,17 @@ class Downloads:
         return d if d is not None and (owner is None or d.owner == owner) else None
 
 
+@dataclass(frozen=True, slots=True)
+class Archive:
+    """The image catalogues as the workflows use them (:mod:`georeg.workflow`)."""
+
+    #: The items of a search, whether there may be more, and whether they may be downloaded.
+    #: ValueError (the request, the connection) or ConnectorError (the catalogue).
+    find: Callable[[SearchRequest], tuple[list[StacItem], bool, bool]]
+    #: None: downloads are off.
+    downloads: Downloads | None
+
+
 def mount_image_search(  # noqa: PLR0915 (the routes, a few statements each)
     app: FastAPI,
     refs: References,
@@ -221,9 +255,10 @@ def mount_image_search(  # noqa: PLR0915 (the routes, a few statements each)
     site: Networks | None,
     actor: Callable[[Request], str],
     owner_of: Callable[[Request], str | None],
-) -> None:
-    """Add the routes. ``downloads``: the stored folder held products go to (None:
-    search only); ``owner_of`` is the user whose downloads a request sees (None: all)."""
+) -> Archive:
+    """Add the routes, and give the catalogues to the workflows. ``downloads``: the stored
+    folder held products go to (None: search only); ``owner_of`` is the user whose
+    downloads a request sees (None: all)."""
 
     recent = Recent()
 
@@ -248,6 +283,13 @@ def mount_image_search(  # noqa: PLR0915 (the routes, a few statements each)
 
     jobs = None if downloads is None else Downloads(catalogue, roots, downloads, site=site,
                                                     record=log.record)  # fmt: skip
+
+    def find(req: SearchRequest) -> tuple[list[StacItem], bool, bool]:
+        saved, layer = catalogue(req.connection)
+        with client(saved) as c:
+            found, cut = image_search.search_whole(c, layer, req)
+        recent.keep(req.connection, found)
+        return found, cut, layer.held and jobs is not None
 
     @app.get("/image-search/catalogues")
     def image_search_catalogues() -> dict[str, Any]:
@@ -336,3 +378,5 @@ def mount_image_search(  # noqa: PLR0915 (the routes, a few statements each)
         if d is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"no download {did}")
         return asdict(d)
+
+    return Archive(find, jobs)

@@ -32,6 +32,8 @@ import { emptyDraft, type Draft } from "./mission";
 import { applyTheme, savedTheme, THEMES, type Theme } from "./theme";
 import { ChangePassword, Users } from "./components/Users";
 import { useJobs } from "./useJobs";
+import { useWorkflows } from "./useWorkflows";
+import { WorkflowAlert, WorkflowResults, Workflows } from "./components/Workflows";
 
 const OWNER_KEY = "georeg.owner";
 const NO_AOIS: SavedAoi[] = [];
@@ -47,10 +49,14 @@ interface Props {
 
 export function App({ user = null, accounts = false, onSignOut }: Props) {
   const { jobs, first, feed } = useJobs();
+  const { workflows, reload: reloadWorkflows } = useWorkflows();
+  const [results, setResults] = useState(""); // the workflow whose results are open
+  const shownResults = workflows.find((w) => w.id === results);
   // Signed in, the jobs are the user's; without sign-in, the name typed here.
   const [draft, setDraft] = useState<Draft>(() =>
     emptyDraft(user?.name ?? localStorage.getItem(OWNER_KEY) ?? ""),
   );
+  const me = user ? user.name : draft.owner.trim();
   useEffect(() => {
     if (!user) localStorage.setItem(OWNER_KEY, draft.owner);
   }, [user, draft.owner]);
@@ -89,6 +95,12 @@ export function App({ user = null, accounts = false, onSignOut }: Props) {
   const [view, setView] = useState<Box | null>(null);
   const [found, setFound] = useState<FoundImage[]>([]);
   const [foundOn, setFoundOn] = useState<string | undefined>(undefined);
+  const openResults = useCallback((id: string) => {
+    setSearching(false);
+    setEditing(false);
+    setReviewing(null);
+    setResults(id);
+  }, []);
   const reloadAois = useCallback(() => aoiApi.list().then(setAois, () => setAois(NO_AOIS)), []);
   useEffect(() => {
     void reloadAois();
@@ -236,11 +248,14 @@ export function App({ user = null, accounts = false, onSignOut }: Props) {
             onServices={reloadServices}
             draft={draft}
             setDraft={setDraft}
+            aois={aois}
             onFind={() => {
               setEditing(false);
+              setResults("");
               setSearching(true);
             }}
             onSubmitted={() => {
+              reloadWorkflows();
               setPoints([]); // the draft's GCP file goes with the mission sent
               setSelected(undefined);
               setDraft((d) => ({
@@ -255,7 +270,7 @@ export function App({ user = null, accounts = false, onSignOut }: Props) {
           />
         </section>
         <section
-          className={`pane map${editing || searching ? " editing" : ""}`}
+          className={`pane map${editing || searching || shownResults ? " editing" : ""}`}
           aria-label={t("map.title")}
         >
           <MapView
@@ -304,6 +319,22 @@ export function App({ user = null, accounts = false, onSignOut }: Props) {
               }}
             />
           )}
+          {shownResults && !editing && !searching && (
+            <WorkflowResults
+              key={shownResults.id}
+              workflow={shownResults}
+              mine={shownResults.owner === me}
+              onFound={setFound}
+              hovered={foundOn}
+              onHover={setFoundOn}
+              onReview={openReview}
+              onChanged={reloadWorkflows}
+              onClose={() => {
+                setResults("");
+                setFound(NO_FOUND);
+              }}
+            />
+          )}
           {editing && (
             <PointEditor
               images={draft.images}
@@ -331,10 +362,19 @@ export function App({ user = null, accounts = false, onSignOut }: Props) {
             first={first}
             feed={feed}
             onReview={openReview}
-            inbox={<Questions jobs={jobs} owner={draft.owner} signedIn={user !== null} />}
+            inbox={
+              <>
+                <Questions jobs={jobs} owner={draft.owner} signedIn={user !== null} />
+                <Workflows workflows={workflows} onOpen={openResults} onChanged={reloadWorkflows} />
+              </>
+            }
           />
         </section>
       </main>
+      <WorkflowAlert
+        workflows={workflows.filter((w) => w.id !== results && w.owner === me)}
+        onOpen={openResults}
+      />
       {people === "users" && user && <Users me={user.name} onClose={() => setPeople("")} />}
       {people === "password" && <ChangePassword onClose={() => setPeople("")} />}
       {settingUp && (

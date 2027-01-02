@@ -45,6 +45,7 @@ from rasterio.io import MemoryFile
 from georeg import untrusted_json
 from georeg.aoi import Aoi
 from georeg.connectors.http import Connection, ConnectorError, ServiceClient
+from georeg.connectors.image_search import summary
 from georeg.connectors.ogc import arcgis_info, exception_text, wms_capabilities, wmts_capabilities
 from georeg.connectors.stac import StacError, StacItem, search_pages
 from georeg.gcp import COLUMNS, gcps_from_csv
@@ -62,6 +63,7 @@ from georeg.parsers.rpc import (
 )
 from georeg.parsers.rpc_dimap import parse_dimap
 from georeg.parsers.rpc_write import TRE_LENGTH, nitf_rpc_tres, parse_rpb, rpc00b, rpc_to_rpb
+from georeg.workflow import CatalogueSearch, wanted
 
 ROOT: Final = Path(__file__).resolve().parents[1]
 #: Fixed crashes, replayed by tests/unit/test_fuzz.py on every PR.
@@ -252,8 +254,17 @@ def _stac_seeds() -> list[bytes]:
     return [json.dumps(page).encode()]
 
 
+_WORKFLOW_SEARCH = CatalogueSearch(
+    connection="0" * 32, min_cover=50,
+    area={"type": "Polygon", "coordinates": [[[34, 31], [35, 31], [35, 32], [34, 31]]]},
+)  # fmt: skip
+
+
 def _stac_item(data: bytes) -> None:
-    StacItem.from_json(untrusted_json.loads(data), base_url="https://stac.invalid/")
+    item = StacItem.from_json(untrusted_json.loads(data), base_url="https://stac.invalid/")
+    # what a workflow reads of it: any footprint or date is kept or left out, never raised
+    wanted([item], _WORKFLOW_SEARCH, None)
+    summary(item, held=True)
 
 
 def _node_report(data: bytes) -> None:
@@ -322,7 +333,7 @@ TARGETS: Final[dict[str, Target]] = {
     "stac_item": Target(
         _stac_item, (StacError, ValueError),
         lambda: [json.dumps(json.loads(_stac_seeds()[0])["features"][0]).encode()],
-        "a STAC item (image search, OneAtlas)"),
+        "a STAC item (image search, OneAtlas, workflows)"),
     "node_report": Target(
         _node_report, (ValueError,), _node_seeds, "a worker machine's health report"),
 }  # fmt: skip

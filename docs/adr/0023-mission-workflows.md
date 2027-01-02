@@ -1,0 +1,44 @@
+# 23. Mission workflows
+
+Date: 2027-01-02 · Status: proposed
+
+## Context
+
+Lior asked (2 Jan 2027) for ongoing missions: a registration mission that runs by itself on
+images as they come, from a folder, from an image archive as they enter it, from an archive's
+past, or from its past and then on. The user sets how often to check and how to be told.
+Workflows register images only; they detect nothing in them.
+
+## Decision
+
+- **A workflow is a mission without its images** (the job profile watch folders use), a source
+  of images, a check interval and an alert choice (`georeg.workflow`). The web app's mission
+  form makes one: Runs, *As a workflow*.
+- **Four modes**: `folder`, `online`, `historic`, `hybrid`. The archives are the saved image
+  catalogues: a site's own database takes part as a STAC catalogue.
+- **One job for each product**, so a result never waits for the others, and a bad product
+  fails alone.
+- **New in an archive means not there at an earlier check**, not taken lately: products enter
+  archives days late. Each check looks back to 30 days before the
+  last one, and what the first check finds is left
+  alone (`online`) or taken (`hybrid`).
+- **Only what the account holds is downloaded**, as in image search. Nothing is ordered. A
+  product found before it is delivered is listed, and taken once a later check sees it is.
+- **A workflow never takes results**: job folders in any workflow's output are left out, since
+  a registered copy carries an RPC and would be registered again, without end.
+- **Movies and radar images are listed, not registered.** georeg has no method for them. This
+  is the default until Lior decides otherwise.
+- **Kept with the queue** in PostgreSQL, or in the server's own file without one. The leading
+  coordinator runs them.
+
+## Consequences
+
+- Watch folders stay as they are, for the API. Workflows do not share their list of files
+  taken: two workflows on one folder each take every image.
+- A file is taken once its folder has stopped changing, about 30 seconds after the check that
+  first sees it, whatever the interval.
+- A product that enters an archive more than 30 days after it was taken is missed.
+- Without PostgreSQL the queue is in memory: a restart loses running jobs, and their items
+  show as failed, with a button to try again. Two servers of one account share the file, and
+  would both run its workflows: run one.
+- Alerts show in the open web app only. There is no e-mail.

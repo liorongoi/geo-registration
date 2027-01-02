@@ -1679,3 +1679,48 @@ fieldset.plain {
   border-radius: 6px;
   background: var(--sunk);
 }
+
+/* ---------------------------------------------------------------- workflows */
+.workflows {
+  margin-block-end: 14px;
+}
+.workflows > h3 {
+  font-size: 14px;
+  margin-block-end: 8px;
+}
+.workflows .path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workflows .hint,
+.field .hint {
+  margin: 0;
+}
+.num-input select,
+.step .field > select {
+  min-height: 36px;
+}
+.results small.bad {
+  color: var(--bad);
+}
+.alerts {
+  position: fixed;
+  inset-block-start: 72px;
+  inset-inline: 0; /* over the map, clear of the workflows' own list */
+  margin-inline: auto;
+  z-index: 20;
+  display: grid;
+  gap: 10px;
+  width: min(340px, calc(100vw - 48px));
+}
+.alert-card {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  border-inline-start: 5px solid var(--fill);
+  background: var(--panel);
+  box-shadow: var(--lift);
+}

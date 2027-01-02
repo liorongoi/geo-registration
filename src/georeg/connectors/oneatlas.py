@@ -157,12 +157,13 @@ def _held(client: ServiceClient, layer: OneAtlasLayer) -> dict[str, str]:
 
 
 def search(
-    client: ServiceClient, layer: OneAtlasLayer, req: Any, *, max_items: int
+    client: ServiceClient, layer: OneAtlasLayer, req: Any, *, max_items: int, whole: bool = False
 ) -> Iterator[StacItem]:
     """The archive's items over ``req``'s area and dates, page by page (not yet matched
     on cloud, angle or sensor); a delivered one carries its download link. At most
-    ``max_items`` read."""
-    held = _held(client, layer)
+    ``max_items`` read. ``whole``: ConnectorError when the deliveries cannot be read, rather
+    than none delivered."""
+    held = deliveries(client, layer) if whole else _held(client, layer)
     url = urljoin(client.base, layer.search_path)
     body: dict[str, Any] = {"itemsPerPage": PAGE, "geometry": _polygon(req)}
     if req.start or req.end:

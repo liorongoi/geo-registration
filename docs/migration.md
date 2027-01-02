@@ -2,7 +2,7 @@
 
 A site can move between setups (the Windows MSI, the Linux containers, OpenShift) without
 losing anything it keeps: the queue and its history, the audit log, the settings, the GCP
-and AOI libraries, the watch folders, the tokens and the saved map-service connections.
+and AOI libraries, the watch folders, the workflows, the tokens and the saved map-service connections.
 All of it is in the site's PostgreSQL schema, and every stored path is `root:relative`, so
 the move is four steps: drain, export, import, verify (SRS NFR-OPS-011).
 
