@@ -16,8 +16,15 @@ Workflows register images only; they detect nothing in them.
   form makes one: Runs, *As a workflow*.
 - **Four modes**: `folder`, `online`, `historic`, `hybrid`. The archives are the saved image
   catalogues: a site's own database takes part as a STAC catalogue.
-- **One job for each product**, so a result never waits for the others, and a bad product
-  fails alone.
+- **One job for each workflow**: every image found over its area is added to that job (Lior,
+  2 Jan 2027: an image that fits a job's area "is added to an existing job"). The first image
+  starts the job; the next ones join it whether it is running or has ended, and then only they
+  run (`Orchestrator.extend`). Each finishes or fails alone, and the alert is for each image.
+- **Each image is corrected on its own**, against the orthophoto. A joint adjustment would
+  change results that are already out each time an image joins. So a workflow needs an
+  orthophoto, and takes no ground control points and no joint adjustment.
+- **Each image has its own heights and orthophoto** (`MissionImage.ground`) where the mission
+  names none: what was fetched for the first images does not cover the next ones.
 - **New in an archive means not there at an earlier check**, not taken lately: products enter
   archives days late. Each check looks back to 30 days before the last one, and what the
   first check finds is left alone (`online`) or taken (`hybrid`).
@@ -40,4 +47,10 @@ Workflows register images only; they detect nothing in them.
 - Without PostgreSQL the queue is in memory: a restart loses running jobs, and their items
   show as failed, with a button to try again. Two servers of one account share the file, and
   would both run its workflows: run one.
+- A job holds 10,000 images, 100,000 tasks and 8 MB of mission; when it is full, the
+  workflow goes on in another.
+- Stopping the job does not stop its workflow: the next image found runs in the same job.
+  Deleting the job does not either: the next image starts it again.
+- Every worker must run this version before a workflow is used: an earlier one cannot read a
+  mission whose images have their own ground. Other missions are as they were.
 - Alerts show in the open web app only. There is no e-mail.

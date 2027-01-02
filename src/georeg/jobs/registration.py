@@ -261,7 +261,7 @@ class MissionTasks:
         @functools.wraps(handler)
         def run(ctx: TaskContext) -> None:
             lease = ctx.lease
-            m = self.mission(lease.job_id)
+            m = self.mission_of(lease)
             with self.roots.task(lease.job_id, f"{m.output}/{lease.job_id}",
                                  _reads(m, lease.image) if reads else ()):  # fmt: skip
                 handler(ctx)
@@ -291,6 +291,20 @@ class MissionTasks:
                 raise PermanentTaskError(f"the job carries no valid mission: {exc}") from exc
 
         return self._per_job(self._missions, job_id, load)
+
+    def mission_of(self, lease: Lease) -> Mission:
+        """The mission as the lease's image is registered with (:meth:`Mission.alone`); read
+        again when the image was added to the job, or its ground fetched, since."""
+        for _ in range(2):
+            m = self.mission(lease.job_id)
+            with contextlib.suppress(KeyError):
+                found = m.alone(lease.image)
+                if not (m.grows and found.to_fetch):
+                    return found
+            with self._lock:
+                self._missions.pop(lease.job_id, None)
+        raise PermanentTaskError(f"{lease.image} is not in its job's mission, or lacks its "
+                                 "heights or orthophoto")  # fmt: skip
 
     def gcps(self, m: Mission, job_id: str) -> dict[str, Gcps]:
         """The mission's GCPs, by image (none when it has no GCP file); read once per job,
@@ -344,7 +358,7 @@ class MissionTasks:
         """Match one tile batch of the image against the orthophoto and keep its tie
         points for ``register`` (:func:`georeg.pipeline.match_batch`)."""
         lease = ctx.lease
-        m = self.mission(lease.job_id)
+        m = self.mission_of(lease)
         img = m.image(lease.image)
         ties = self._ties(m, lease.job_id, lease.image)
         if (n := m.match_batches_of()) == 1 or ties is None or m.ortho is None:  # not queued
@@ -372,7 +386,7 @@ class MissionTasks:
 
     def register(self, ctx: TaskContext) -> None:
         lease = ctx.lease
-        m = self.mission(lease.job_id)
+        m = self.mission_of(lease)
         unit = m.unit(lease.image)
         img = unit.image
         if m.ortho_export is not None:
@@ -537,7 +551,7 @@ class MissionTasks:
         correction from it, checked and graded as its own fit was. The joint one is kept
         unless it grades worse."""
         lease = ctx.lease
-        m = self.mission(lease.job_id)
+        m = self.mission_of(lease)
         img = m.image(lease.image)
         _, work = self._folders(m, lease.job_id, lease.image)
         log = functools.partial(self.orchestrator.log, lease.job_id)
@@ -665,7 +679,7 @@ class MissionTasks:
 
     def export(self, ctx: TaskContext) -> None:
         lease = ctx.lease
-        m = self.mission(lease.job_id)
+        m = self.mission_of(lease)
         unit = m.unit(lease.image)
         img = unit.image
         folder, work = self._folders(m, lease.job_id, lease.image)

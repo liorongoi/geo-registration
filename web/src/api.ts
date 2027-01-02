@@ -582,7 +582,7 @@ export interface WorkflowItem {
   path: string | null;
   info: Partial<FoundImage> & { cover?: number | null }; // a catalogue's product only
   job_id: string | null;
-  units: string[]; // its job's images
+  units: string[]; // its images in the job
   reason: string | null;
   retryable: boolean; // it failed, or was listed past the limit
 }

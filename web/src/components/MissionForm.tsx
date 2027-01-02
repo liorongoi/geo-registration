@@ -454,14 +454,18 @@ export function MissionForm(props: Props) {
               {t("vendor.unit")}
             </span>
           </div>
-          <Seg
-            name="adjust"
-            label={t("adjust.label")}
-            options={["auto", "image", "joint"] as const}
-            value={d.adjustment}
-            text={(a) => t(`adjust.${a}`)}
-            onChange={(adjustment) => set({ adjustment })}
-          />
+          {d.workflow ? (
+            <p className="hint">{t("adjust.workflow")}</p>
+          ) : (
+            <Seg
+              name="adjust"
+              label={t("adjust.label")}
+              options={["auto", "image", "joint"] as const}
+              value={d.adjustment}
+              text={(a) => t(`adjust.${a}`)}
+              onChange={(adjustment) => set({ adjustment })}
+            />
+          )}
         </Step>
 
         <Step n={6} title={t("step.output")} done={!!d.output}>

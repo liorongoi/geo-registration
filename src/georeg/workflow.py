@@ -13,10 +13,13 @@ of four modes (Lior, 2 Jan 2027):
 
 :class:`WorkflowService` checks each workflow every ``interval_s`` and takes each thing it
 finds one step at a time: an item is ``found``, a catalogue's product is downloaded
-(``downloading``), a registration job is queued (``running``) and the item ends ``done`` or
+(``downloading``), its images join the workflow's job (``running``) and the item ends ``done`` or
 ``failed``. A product that may not be downloaded ends ``listed``, with the reason. Movies and radar
-images, which georeg cannot register, are ignored (Lior, 2 Jan 2027). Each
-product is its own job, so its result does not wait for the others.
+images, which georeg cannot register, are ignored (Lior, 2 Jan 2027).
+
+A workflow has one job: each image it finds is added to it (Lior, 2 Jan 2027), and is
+registered there on its own, so that no result waits for another image or changes once it
+is out. A job that is full (:class:`georeg.jobs.model.JobFullError`) is followed by another.
 
 What is new in a catalogue is what a check finds that no check before it did: products often
 enter an archive days after they were taken, so each check looks :data:`LOOKBACK` back.
@@ -25,6 +28,7 @@ enter an archive days after they were taken, so each check looks :data:`LOOKBACK
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -33,7 +37,7 @@ import threading
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -48,6 +52,7 @@ from georeg.connectors.http import ConnectorError
 from georeg.connectors.image_search import SearchRequest, summary
 from georeg.connectors.stac import StacItem
 from georeg.jobs.mission import Mission, MissionModel, image_name
+from georeg.jobs.model import IMAGE_ENDED, ImageState, JobFullError
 from georeg.jobs.storage import ROOT_NAME, StorageRoots, join, normalize, split
 from georeg.localfile import LocalFile
 from georeg.watch import Files, check_profile, has_rpc, list_tree, sha256_of
@@ -149,6 +154,13 @@ class WorkflowIn(MissionModel):
     @model_validator(mode="after")
     def _check(self) -> WorkflowIn:
         check_profile(self.profile)
+        p = self.profile
+        if p.get("ortho") is None and p.get("ortho_connection") is None:
+            raise ValueError("a workflow needs an orthophoto: each image it finds is "
+                             "registered to it on its own")  # fmt: skip
+        if p.get("adjustment") == "joint" or p.get("gcps") is not None:
+            raise ValueError("a workflow's images come one at a time: it has no joint "
+                             "adjustment and no ground control points")  # fmt: skip
         if (self.mode == "folder") != (self.folder is not None):
             raise ValueError("a folder is named for the folder mode, and only for it")
         if (self.mode != "folder") != (self.search is not None):
@@ -179,11 +191,14 @@ class Workflow:
     note: str | None = None
     #: Whether nothing is left to look for.
     searched: bool = False
+    #: The job its images are added to; queued with the first of them.
+    job_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
     def view(self) -> dict[str, Any]:
         return {"id": self.id, "owner": self.owner, **self.spec.model_dump(mode="json"),
                 "state": self.state, "created_at": self.created_at,
-                "checked_at": self.checked_at, "error": self.error, "note": self.note}  # fmt: skip
+                "checked_at": self.checked_at, "error": self.error, "note": self.note,
+                "job_id": self.job_id}  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,7 +219,7 @@ class Item:
     info: dict[str, Any] = field(default_factory=dict)
     sha256: str | None = None
     job_id: str | None = None
-    #: The job's images, as the review names them.
+    #: Its images in the job, as the review names them.
     units: tuple[str, ...] = ()
     reason: str | None = None
     ended_at: float | None = None
@@ -263,8 +278,8 @@ class WorkflowStore(Protocol):
         ...
 
     def item(self, iid: str) -> Item | None: ...
-    def of_job(self, job_id: str) -> Item | None:
-        """The item whose job it is."""
+    def of_job(self, job_id: str) -> list[Item]:
+        """The items whose images are in the job."""
         ...
 
     def update_item(self, iid: str, change: Callable[[Item], Item]) -> Item | None: ...
@@ -374,8 +389,8 @@ class MemoryWorkflowStore:
         with self._lock:
             return next((items[iid] for items in self._items.values() if iid in items), None)
 
-    def of_job(self, job_id: str) -> Item | None:
-        return next((i for i in self._every() if i.job_id == job_id), None)
+    def of_job(self, job_id: str) -> list[Item]:
+        return [i for i in self._every() if i.job_id == job_id]
 
     def update_item(self, iid: str, change: Callable[[Item], Item]) -> Item | None:
         with self._lock:
@@ -519,9 +534,9 @@ class PostgresWorkflowStore:
         rows = self._i.run("SELECT body FROM {t} WHERE id = :i", read=True, i=iid)
         return _item_of(rows[0][0]) if rows else None
 
-    def of_job(self, job_id: str) -> Item | None:
+    def of_job(self, job_id: str) -> list[Item]:
         rows = self._i.run("SELECT body FROM {t} WHERE body->>'job_id' = :j", read=True, j=job_id)
-        return _item_of(rows[0][0]) if rows else None
+        return [_item_of(r[0]) for r in rows]
 
     def update_item(self, iid: str, change: Callable[[Item], Item]) -> Item | None:
         with self._i.transaction() as run:
@@ -680,17 +695,18 @@ def _first_line(exc: Exception) -> str:
 
 
 Submit = Callable[[Mission, str], object]
-#: A job once it has ended: its state, and how many of its images failed.
-Ended = tuple[str, int]
+#: A job's images by name: each one's state, and its current step or why it ended.
+Images = Mapping[str, tuple[ImageState, str]]
 
 
 class WorkflowService:
     """Checks the workflows that are due and moves their items on, one tick at a time.
 
-    ``submit`` queues a mission under a job id (ValueError: refused, and why);
-    ``ended`` tells how a job ended, None while it runs; ``images_in`` gives the full-size
-    images of a downloaded product's folder; ``record`` writes an audit entry; ``may_read``
-    says whether a workflow's owner may read a file."""
+    ``submit`` adds a mission's images to the job of an id, or queues it as that job when
+    there is none (ValueError: refused, and why; JobFullError: the job holds no more);
+    ``images_of`` tells how a job's images are (none: there is no such job); ``images_in``
+    gives the full-size images of a downloaded product's folder; ``record`` writes an audit
+    entry; ``may_read`` says whether a workflow's owner may read a file."""
 
     def __init__(
         self,
@@ -699,14 +715,14 @@ class WorkflowService:
         archive: Archive,
         submit: Submit,
         *,
-        ended: Callable[[str], Ended | None],
+        images_of: Callable[[str], Images],
         images_in: Callable[[str], list[str]],
         record: Callable[..., object] = lambda *a, **k: None,
         may_read: Callable[[str, str], bool] = lambda _owner, _path: True,
         wall: Callable[[], float] = time.time,
     ) -> None:
         self.store, self.roots, self.archive, self.submit = store, roots, archive, submit
-        self.ended, self.images_in, self.record = ended, images_in, record
+        self.images_of, self.images_in, self.record = images_of, images_in, record
         self.may_read, self.wall = may_read, wall
         self._seen: dict[str, dict[str, Files]] = {}
         self._no_rpc: dict[str, dict[str, Files]] = {}
@@ -940,13 +956,14 @@ class WorkflowService:
         workflows = {w.id: w for w in self.store.all()}
         items = self.store.open_items()
         downloading = Counter(i.workflow_id for i in items if i.state == "downloading")
+        images_of = functools.cache(self.images_of)  # each job read once for all its items
         for i in items:
             w = workflows.get(i.workflow_id)
             if w is None or self._stop.is_set():
                 continue
             if i.state == "running":  # its job runs on whatever the workflow does
                 try:
-                    self._follow(w, i)
+                    self._follow(w, i, images_of(i.job_id or ""))
                 except Exception:  # the queue cannot be read now: followed on at the next tick
                     _log.exception("workflow %s: the job of item %s", w.id, i.id)
                 continue
@@ -1010,39 +1027,48 @@ class WorkflowService:
                 self._end(w, i, "failed", "the product holds no image with an RPC")
 
     def _queue(self, w: Workflow, i: Item, paths: list[str]) -> None:
-        images = [{"path": p, "name": n} for p, n in zip(paths, _names(paths), strict=True)]
+        """Add the item's images to the workflow's job, or start it with them."""
+        job_id = i.job_id or w.job_id  # one tried again goes back to the job it was in
+        others = {u for o in self.store.of_job(job_id) if o.id != i.id for u in o.units}
+        names = _names(paths, others)
+        images = [{"path": p, "name": n} for p, n in zip(paths, names, strict=True)]
         try:
             mission = Mission.model_validate({**w.spec.profile, "owner": w.owner,
-                                              "images": images})  # fmt: skip
+                                              "images": images, "adjustment": "image"})  # fmt: skip
         except ValueError as exc:
             self._end(w, i, "failed", _first_line(exc))
             return
-        # its job is named first, so that one queued as the server stops is not queued again
-        job_id = uuid.uuid4().hex
+        # named first, so that one queued as the server stops is not queued again
         self._change(i, state="running", job_id=job_id,
                      units=tuple(u.name for u in mission.units()))  # fmt: skip
         try:
-            self.submit(mission, job_id)
+            try:
+                self.submit(mission, job_id)
+            except JobFullError:
+                job_id = uuid.uuid4().hex
+                self.store.update(w.id, lambda now: replace(now, job_id=job_id))
+                self._change(i, job_id=job_id)
+                self.submit(mission, job_id)
         except ValueError as exc:
             self._change(i, job_id=None, units=())
             self._end(w, i, "failed", _first_line(exc))
             return
-        except Exception:  # whether it was queued shows when the job is looked for
+        except Exception:  # whether it was queued shows when its images are looked for
             _log.exception("workflow %s: queueing item %s", w.id, i.id)
             return
         self.record(w.owner, "workflow.submit",
                     subject={"workflow": w.id, "item": i.id, "job_id": job_id})  # fmt: skip
 
-    def _follow(self, w: Workflow, i: Item) -> None:
-        if i.job_id is None or (how := self.ended(i.job_id)) is None:
-            return
-        state, failed = how
-        if state == "gone":
+    def _follow(self, w: Workflow, i: Item, images: Images) -> None:
+        """End the item once all its images have, whatever the job's others do."""
+        mine = [images[u] for u in i.units if u in images]
+        if len(mine) < len(i.units) or not mine:
             self._end(w, i, "failed", "its job was deleted, or lost when the server restarted")
-        elif state != "done":
-            self._end(w, i, "failed", "its job was stopped")
-        elif failed:
-            self._end(w, i, "failed", f"{failed} of {len(i.units)} images failed in its job")
+        elif any(state not in IMAGE_ENDED for state, _ in mine):
+            return
+        elif bad := [why for state, why in mine if state != ImageState.SUCCEEDED]:
+            self._end(w, i, "failed", bad[0] if len(mine) == 1
+                      else f"{len(bad)} of {len(mine)} images failed: {bad[0]}")  # fmt: skip
         else:
             self._end(w, i, "done")
 
@@ -1053,7 +1079,7 @@ class WorkflowService:
         def again(i: Item) -> Item:
             if not i.retryable:
                 raise ValueError(f"{i.name} did not fail")
-            return replace(i, state="found", reason=None, ended_at=None, job_id=None, units=())
+            return replace(i, state="found", reason=None, ended_at=None)
 
         with self._ending:
             i = self.store.item(iid)
@@ -1070,9 +1096,10 @@ class WorkflowService:
             return found
 
     def rerun(self, job_id: str) -> None:
-        """The job runs again, by its owner's word: its item is followed again."""
-        if (i := self.store.of_job(job_id)) is not None and i.state == "failed":
-            self._change(i, state="running", reason=None, ended_at=None)
+        """The job runs again, by its owner's word: its failed images are followed again."""
+        for i in self.store.of_job(job_id):
+            if i.state == "failed":
+                self._change(i, state="running", reason=None, ended_at=None)
 
     # The poller: a daemon thread that ticks until stopped.
 
@@ -1102,10 +1129,11 @@ def _finished(w: Workflow) -> Workflow:
     return replace(w, state="done") if w.state == "active" else w  # not one paused meanwhile
 
 
-def _names(paths: list[str]) -> list[str]:
-    """Each image's name in its mission: its file's, numbered where two are the same."""
+def _names(paths: list[str], units: Iterable[str] = ()) -> list[str]:
+    """Each image's name in its job: its file's, numbered where two are the same or one of
+    the job's ``units`` (an image, or ``<image>@<area>``) has it."""
     names: list[str] = []
-    taken: set[str] = set()
+    taken = {n.casefold() for u in units for n in (u, u.rpartition("@")[0])}
     for p in paths:
         stem = name = image_name(PurePosixPath(split(p)[1]).stem)
         n = 1

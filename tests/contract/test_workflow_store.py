@@ -76,8 +76,9 @@ def test_items_are_counted_followed_and_seen(store: WorkflowStore) -> None:
     store.mark_seen(w.id)
     assert store.counts(w.id)[w.id]["unseen"] == 0
     done = store.update_item(found.id, lambda i: replace(i, state="done", job_id="j"))
-    assert done == store.item(found.id) == store.of_job("j")
-    assert store.of_job("k") is None
+    assert done == store.item(found.id)
+    assert store.of_job("j") == [done]
+    assert store.of_job("k") == []
     assert store.counts(w.id) == {w.id: {"done": 1, "listed": 1, "unseen": 1}}
     assert store.open_items() == []
     assert store.update_item("missing", lambda i: i) is None

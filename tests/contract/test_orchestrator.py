@@ -35,7 +35,14 @@ from georeg.jobs import (
     UnknownJobError,
     Worker,
 )
-from georeg.jobs.model import IMAGE_ENDED, MAX_PAYLOAD_BYTES, machine_of
+from georeg.jobs.model import (
+    IMAGE_ENDED,
+    MAX_IMAGES,
+    MAX_PAYLOAD_BYTES,
+    MAX_TASKS,
+    JobFullError,
+    machine_of,
+)
 from georeg.jobs.postgres import PostgresOrchestrator
 from georeg.jobs.remote import RemoteQueue, WorkerService, serve_workers
 
@@ -1146,11 +1153,11 @@ def test_the_coordinators_tasks_go_to_it_alone(make: Factory) -> None:
     lease = q.claim("server/coordinator", Resource.COORDINATOR)
     assert lease is not None
     assert lease.kind == "fetch"
-    q.set_payload(lease, "after")
+    q.change_payload(lease, lambda was: was + ", after")
     q.complete(lease)
-    assert q.payload(job_id) == "after"
+    assert q.payload(job_id) == "before, after"
     with pytest.raises(LeaseLostError):
-        q.set_payload(lease, "late")
+        q.change_payload(lease, lambda _: "late")
     second = q.claim("server/coordinator", Resource.COORDINATOR)
     assert second is not None
     q.complete(second)
@@ -1260,3 +1267,111 @@ def test_an_image_whose_download_ends_or_waits_does_not_hold_the_rest(
     if how == "pause":  # once resumed, it downloads in the running job
         q.resume(job_id, "b")
         assert q.claim("server/coordinator", Resource.COORDINATOR) is not None
+
+
+# ------------------------------------------------------------- images added to a job
+
+
+def more(*images: ImageSpec, payload: str = "") -> Callable[[str], JobSpec]:
+    return lambda was: JobSpec("ana", images, was + payload)
+
+
+def states(q: Orchestrator, job_id: str) -> dict[str, ImageState]:
+    return {i.name: i.state for i in q.status(job_id).images}
+
+
+def test_an_image_joins_a_running_job(q: Orchestrator) -> None:
+    one = image("a", ("match", CPU, 2), ("export", CPU, 1))
+    job_id = q.submit(JobSpec("ana", (one,), "1"))
+    first = take(q, "m1/cpu", CPU)
+    q.extend(job_id, more(dataclasses.replace(one, name="b"), payload="2"))
+    assert q.payload(job_id) == "12"
+    status = q.status(job_id)
+    assert [(i.name, i.state, i.tasks_total) for i in status.images] == [
+        ("a", ImageState.RUNNING, 3), ("b", ImageState.WAITING, 3)]  # fmt: skip
+    assert status.events[-1] == "1 image added"
+    q.complete(first)
+    ids = {first.task_id}
+    for _ in range(5):  # every other task of both, each once
+        lease = take(q, "m1/cpu", CPU)
+        assert lease.task_id not in ids
+        ids.add(lease.task_id)
+        assert q.status(job_id).state is JobState.RUNNING
+        q.complete(lease)
+    assert q.status(job_id).state is JobState.DONE
+    assert set(states(q, job_id).values()) == {ImageState.SUCCEEDED}
+
+
+def test_an_ended_job_runs_again_for_the_added_image_only(make: Factory) -> None:
+    q = make(max_admitted=1)
+    one = image("a", ("match", CPU, 1))
+    job_id = q.submit(job(one))
+    run(q, "w", CPU)
+    assert q.status(job_id).state is JobState.DONE
+    other = q.submit(job(one))
+    q.extend(job_id, more(image("b", ("match", CPU, 1))))
+    assert q.status(job_id).state is JobState.QUEUED  # behind the job submitted meanwhile
+    assert (q.status(other).position, q.status(job_id).position) == (0, 1)
+    assert states(q, job_id) == {"a": ImageState.SUCCEEDED, "b": ImageState.WAITING}
+    assert take(q, "w", CPU).job_id == other
+    q.stop(other)
+    lease = take(q, "w", CPU)
+    assert (lease.job_id, lease.image) == (job_id, "b")
+    q.complete(lease)
+    assert q.status(job_id).state is JobState.DONE
+    assert q.status(job_id).events[-1] == "done"
+
+
+def test_an_image_already_there_starts_over_only_if_it_did_not_succeed(q: Orchestrator) -> None:
+    a, b, c = (image(n, ("match", CPU, 1)) for n in "abc")
+    job_id = q.submit(job(a, b, c))
+    q.complete(take(q, "w", CPU))
+    q.fail(take(q, "w", CPU), "no", retry=False)
+    before = q.status(job_id)
+    q.extend(job_id, more(a, c, payload="unused"))  # done, and waiting: nothing to do
+    assert (q.status(job_id), q.payload(job_id)) == (before, "")
+    q.extend(job_id, more(a, b))
+    assert states(q, job_id)["b"] is ImageState.WAITING
+    assert q.status(job_id).events[-1] == "1 image started over"
+    left = [take(q, "w", CPU), take(q, "w", CPU)]
+    assert {lease.image for lease in left} == {"b", "c"}
+    for lease in left:
+        q.complete(lease)
+    assert q.status(job_id).state is JobState.DONE
+    assert q.claim("w", CPU) is None
+
+
+def test_an_image_added_to_a_paused_job_waits_with_it(q: Orchestrator) -> None:
+    job_id = q.submit(job(image("a", ("match", CPU, 1))))
+    q.pause(job_id)
+    q.extend(job_id, more(image("b", ("match", CPU, 1))))
+    assert q.claim("w", CPU) is None
+    q.resume(job_id)
+    assert {take(q, "w", CPU).image for _ in range(2)} == {"a", "b"}
+    q.stop(job_id)
+    q.extend(job_id, more(image("c", ("match", CPU, 1))))  # the stopped ones stay stopped
+    assert states(q, job_id)["a"] is ImageState.STOPPED
+    assert take(q, "w", CPU).image == "c"
+
+
+def test_what_cannot_join_a_job_changes_nothing(q: Orchestrator) -> None:
+    one = image("a", ("match", CPU, 1))
+    job_id = q.submit(job(one))
+    before = q.status(job_id)
+
+    def broken(_: str) -> JobSpec:
+        raise RuntimeError("no")
+
+    whole = ImageSpec("b", (StageSpec("match", CPU), StageSpec("adjust", CPU, whole_job=True)))
+    big = image("b", ("match", CPU, MAX_TASKS))
+    many = tuple(image(f"i{n}", ("match", CPU, 1)) for n in range(MAX_IMAGES))
+    for change, error in (
+        (broken, RuntimeError), (more(whole), ValueError), (more(big), JobFullError),
+        (more(*many), JobFullError),
+        (more(image("b", ("m", CPU, 1)), payload="x" * (MAX_PAYLOAD_BYTES + 1)), JobFullError),
+    ):  # fmt: skip
+        with pytest.raises(error):
+            q.extend(job_id, change)
+    assert (q.status(job_id), q.payload(job_id)) == (before, "")
+    with pytest.raises(UnknownJobError):
+        q.extend("0" * 32, more(one))

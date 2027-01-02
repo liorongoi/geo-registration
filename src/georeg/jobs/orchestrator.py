@@ -35,6 +35,7 @@ Users and permissions (who may stop what) belong to the API layer above this one
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Protocol
 
 from georeg.jobs.model import Ask, JobSpec, JobStatus, Lease, Question, QueueStats, Resource
@@ -84,6 +85,16 @@ class Orchestrator(Protocol):
     def submit(self, spec: JobSpec, job_id: str | None = None) -> str:
         """Queue a job; returns its id. ``job_id`` gives it (None: a new one); when there is
         a job of that id already, nothing is queued, so a request sent twice is one job."""
+        ...
+
+    def extend(self, job_id: str, more: Callable[[str], JobSpec]) -> None:
+        """Add images to a job, whatever its state; its other images go on as they are.
+        ``more`` is given the job's payload, in the same step, and returns the images to add
+        and the payload with them (it may run more than once, and must not call the queue).
+        An image the job already has is left alone, unless it failed or was stopped: then it
+        starts over. A job that had ended is queued again, at the end of the queue, for
+        these images only. Raises :class:`UnknownJobError` for no such job and
+        :class:`georeg.jobs.model.JobFullError` when it would hold too much."""
         ...
 
     def claim(self, worker: str, resource: Resource) -> Lease | None:
@@ -173,9 +184,10 @@ class Orchestrator(Protocol):
         """The payload the job was submitted with (see :class:`JobSpec`)."""
         ...
 
-    def set_payload(self, lease: Lease, payload: str) -> None:
-        """Replace the payload of ``lease``'s job, for the stages after it (what a mission
-        named is now downloaded). Raises :class:`LeaseLostError` as :meth:`renew` does."""
+    def change_payload(self, lease: Lease, change: Callable[[str], str]) -> None:
+        """Replace the payload of ``lease``'s job by ``change`` of what it is now, in one
+        step, for the stages after it (what a mission named is now downloaded). Raises
+        :class:`LeaseLostError` as :meth:`renew` does."""
         ...
 
     def status(self, job_id: str) -> JobStatus: ...

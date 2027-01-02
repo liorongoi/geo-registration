@@ -101,6 +101,7 @@ from georeg.jobs.mission import (
     MAX_DEM_TILES,
     MAX_MATCH_BATCHES,
     NAME_PATTERN,
+    Ground,
     LicenceText,
     Mission,
     MissionModel,
@@ -128,7 +129,7 @@ from georeg.qa import pdf
 from georeg.settings import ChangedBy, MemorySettings, Settings, SettingsStore
 from georeg.transforms import HeightShare, NoHeightsError, TransformError
 from georeg.watch import MemoryWatchStore, WatchService, WatchStore
-from georeg.workflow import Ended, MemoryWorkflowStore, WorkflowService, WorkflowStore
+from georeg.workflow import MemoryWorkflowStore, WorkflowService, WorkflowStore
 
 #: Host names a request may carry (TrustedHostMiddleware compares them without the port).
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
@@ -926,12 +927,18 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     app.state.fetcher = MissionFetcher(orchestrator, roots, refs, online, log,
                                        heights_on=online_heights_on)  # fmt: skip
 
-    def queue_mission(mission: Mission, job_id: str | None = None) -> str:
+    def queue_mission(mission: Mission, job_id: str | None = None, *, grows: bool = False) -> str:
         """Check ``mission``'s files and limits, queue it and log it; returns its job id
         (``job_id``, if given). What it needs from a map service or the online heights is
-        checked here as far as it can be without them, and downloaded by its job."""
+        checked here as far as it can be without them, and downloaded by its job.
+        ``grows``: its images join the job ``job_id``, which is made when there is none;
+        JobFullError when it holds no more."""
+        images_in = tuple(i if i.ground is None else i.model_copy(update={"ground": None})
+                          for i in mission.images)  # fmt: skip
         mission = mission.model_copy(update={"marking": restricted and restricted.marking,
-                                             "match_batches": match_batches})  # fmt: skip
+                                             "match_batches": match_batches,
+                                             "images": images_in})  # fmt: skip
+        own_heights = not mission.dem
         if not mission.dem or mission.ortho_connection:  # the images are read for them:
             images = mission.model_copy(update={"dem": (), "geoid": None, "ortho": None,
                                                 "gcps": None})  # fmt: skip
@@ -951,10 +958,25 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         if problems := missing_files(mission, roots):
             raise MissionRefusedError(problems[:50])
         try:
+            if grows:
+                own = Ground(dem=mission.dem, geoid=mission.geoid)
+                mission = mission.growing(own if own_heights else None)
             spec = mission.with_settings(store.get()).job_spec(fetch=True)
         except ValueError as exc:  # the model's rules (limits)
             raise MissionRefusedError(str(exc)) from exc
-        job_id = orchestrator.submit(spec, job_id)
+
+        def more(payload: str) -> JobSpec:
+            whole = Mission.model_validate_json(payload).with_more(mission.images)
+            return whole.job_spec(fetch=True, only={i.name for i in mission.images})
+
+        def put() -> str:
+            if grows and job_id is not None:
+                with contextlib.suppress(UnknownJobError):
+                    orchestrator.extend(job_id, more)
+                    return job_id
+            return orchestrator.submit(spec, job_id)
+
+        job_id = put()
         log.record(mission.owner, "mission.submit", subject={"job_id": job_id},
                    detail={"images": [i.name for i in mission.images],
                            "adjustment": mission.adjustment,
@@ -1365,12 +1387,12 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             return "gone"  # deleted: nothing more will come of it
         return None if state in JOB_ACTIVE else str(state)
 
-    def queue_watched(mission: Mission, job_id: str | None = None) -> str:
+    def queue_watched(mission: Mission, job_id: str | None = None, *, grows: bool = False) -> str:
         """Queue a watch folder's mission: never on another user's results (the folder's
         owner reads only their own, as in :func:`readable`)."""
         if access is not None and (path := foreign(mission.owner, *mission.inputs())):
             raise MissionRefusedError(f"no file {path}")
-        return queue_mission(mission, job_id)
+        return queue_mission(mission, job_id, grows=grows)
 
     watcher = WatchService(watch or MemoryWatchStore(), roots, queue_watched, log.record,
                            job_state=ended,
@@ -1389,22 +1411,20 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
                                  actor=actor, owner_of=owner_of)  # fmt: skip
 
     # Mission workflows: missions that run by themselves on images as they come.
-    def how_ended(job_id: str) -> Ended | None:
+    def images_of(job_id: str) -> dict[str, tuple[ImageState, str]]:
         try:
-            found = orchestrator.status(job_id)
+            return {i.name: (i.state, i.message) for i in orchestrator.status(job_id).images}
         except UnknownJobError:
-            return "gone", 0
-        if found.state in JOB_ACTIVE:
-            return None
-        return str(found.state), sum(i.state == ImageState.FAILED for i in found.images)
+            return {}
 
     def images_in(folder: str) -> list[str]:
         found = find_images(roots, *split(folder))
         return [i["path"] for i in found["images"] if not i["preview"]]
 
     app.state.workflows = WorkflowService(
-        workflows or MemoryWorkflowStore(), roots, archive, queue_watched, ended=how_ended,
-        images_in=images_in, record=log.record,
+        workflows or MemoryWorkflowStore(), roots, archive,
+        partial(queue_watched, grows=True), images_of=images_of, images_in=images_in,
+        record=log.record,
         may_read=lambda owner, path: access is None or foreign(owner, path) is None,
     )  # fmt: skip
     mount_workflows(app, app.state.workflows, log, owner_of=owner_of, actor=actor,

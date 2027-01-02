@@ -29,6 +29,7 @@ from georeg.coordinator.image_search import DownloadsFolder
 from georeg.geometry.synthetic import open_rpc_image, scene_model
 from georeg.jobs import MemoryOrchestrator
 from georeg.jobs.mission import MissionImage
+from georeg.jobs.model import Resource
 from georeg.jobs.storage import StorageRoots
 from georeg.workflow import SETTLE_S, WorkflowIn, WorkflowService, _names, cover_of
 
@@ -283,7 +284,7 @@ def test_past_data_is_downloaded_registered_and_the_workflow_ends(parts: Parts) 
     parts.queue.stop(item["job_id"])
     parts.later()
     assert parts.states(wid) == {"in": "failed"}
-    assert parts.items(wid)["in"]["reason"] == "its job was stopped"
+    assert parts.items(wid)["in"]["reason"] == "stopped"
     assert parts.view(wid)["state"] == "done"
     searches = parts.stac.searches
     parts.later()
@@ -346,7 +347,7 @@ def test_an_item_follows_its_job_through_trouble_and_a_rerun(
         def unreachable(job_id: str) -> None:
             raise RuntimeError(job_id)
 
-        m.setattr(parts.service, "ended", unreachable)
+        m.setattr(parts.service, "images_of", unreachable)
         parts.later()
         assert parts.states(wid) == {"a.tif": "running"}
     parts.queue.stop(item["job_id"])
@@ -368,8 +369,8 @@ def test_past_then_new_goes_on_until_its_end(parts: Parts) -> None:
     parts.stac.add("next", "2026-06-30T12:30:00Z")
     parts.later()
     assert set(parts.settled(wid)) == {"past", "next"}
-    for i in parts.items(wid).values():
-        parts.queue.stop(i["job_id"])
+    [job_id] = {i["job_id"] for i in parts.items(wid).values()}
+    parts.queue.stop(job_id)
     parts.later()
     assert parts.view(wid)["state"] == "active"
     parts.stac.add("after", "2026-07-01T09:00:00Z")
@@ -546,3 +547,87 @@ def test_users_see_only_their_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         sign_in(name)
         assert parts.client.post(f"/workflows/{wid}/seen").status_code == 204
         assert parts.view(wid)["counts"]["unseen"] == unseen
+
+
+# ------------------------------------------------------------------------ its one job
+
+
+def arrive(parts: Parts, *names: str) -> None:
+    for name in names:
+        parts.deliver(name, sum(map(ord, name)))
+    parts.later()
+    parts.later(SETTLE_S + 1)
+
+
+def work(parts: Parts, *, fail: str = "") -> None:
+    """Run every task in the queue as done, or failed for the image ``fail``."""
+    while (lease := parts.queue.claim("m/gpu", Resource.GPU)
+           or parts.queue.claim("m/cpu", Resource.CPU)):  # fmt: skip
+        if lease.image == fail:
+            parts.queue.fail(lease, "no match", retry=False)
+        else:
+            parts.queue.complete(lease)
+
+
+def test_each_image_found_joins_the_workflows_job(parts: Parts) -> None:
+    wid = parts.add(mode="folder", folder="data:incoming")
+    parts.service.tick()
+    job_id = parts.view(wid)["job_id"]
+    arrive(parts, "a.tif")
+    work(parts)
+    parts.later()
+    assert parts.states(wid) == {"a.tif": "done"}
+    assert parts.queue.status(job_id).state == "done"
+    (parts.share / "incoming" / "day2").mkdir()
+    arrive(parts, "b.tif", "day2/a.tif")  # a name the job has already
+    assert [j.job_id for j in parts.queue.jobs()] == [job_id]
+    status = parts.queue.status(job_id)
+    assert {i.name: str(i.state) for i in status.images} == {
+        "a": "succeeded", "b": "waiting", "a_2": "waiting"}  # fmt: skip
+    work(parts, fail="b")
+    parts.later()
+    done = {i["units"][0]: (i["state"], i["reason"]) for i in
+            parts.client.get(f"/workflows/{wid}/items").json()}  # fmt: skip
+    assert done == {"a": ("done", None), "a_2": ("done", None),
+                    "b": ("failed", "register failed: no match")}  # fmt: skip
+    # Tried again, the image starts over in the same job.
+    failed = parts.items(wid)["b.tif"]
+    parts.client.post(f"/workflows/{wid}/items/{failed['id']}/retry").raise_for_status()
+    parts.service.tick()
+    assert len(parts.queue.status(job_id).images) == 3
+    work(parts)
+    parts.service.tick()
+    assert parts.states(wid)["b.tif"] == "done"
+
+
+def test_a_deleted_job_starts_again_with_the_next_image(parts: Parts) -> None:
+    wid = parts.add(mode="folder", folder="data:incoming")
+    parts.service.tick()
+    arrive(parts, "a.tif")
+    job_id = parts.view(wid)["job_id"]
+    parts.queue.delete(job_id)
+    arrive(parts, "b.tif")
+    assert parts.states(wid) == {"a.tif": "failed", "b.tif": "running"}
+    assert "deleted" in parts.items(wid)["a.tif"]["reason"]
+    assert [i.name for i in parts.queue.status(job_id).images] == ["b"]
+
+
+def test_a_full_job_is_followed_by_another(parts: Parts, monkeypatch: pytest.MonkeyPatch) -> None:
+    wid = parts.add(mode="folder", folder="data:incoming")
+    parts.service.tick()
+    monkeypatch.setattr("georeg.jobs.mission.MAX_IMAGES", 2)
+    arrive(parts, "a.tif", "b.tif", "c.tif")
+    jobs = [[i.name for i in j.images] for j in parts.queue.jobs()]
+    assert [len(names) for names in jobs] == [2, 1]
+    assert sorted(n for names in jobs for n in names) == ["a", "b", "c"]
+    assert parts.view(wid)["job_id"] == parts.queue.jobs()[1].job_id
+    assert set(parts.states(wid).values()) == {"running"}
+
+
+@pytest.mark.parametrize("over", [
+    {"ortho": None}, {"adjustment": "joint"}, {"gcps": {"path": "data:g.csv"}},
+])  # fmt: skip
+def test_a_workflow_registers_each_image_on_its_own(parts: Parts, over: dict[str, Any]) -> None:
+    r = parts.client.post("/workflows", json={"name": "W", "mode": "folder",
+                          "folder": "data:incoming", "profile": PROFILE | over})  # fmt: skip
+    assert r.status_code == 422

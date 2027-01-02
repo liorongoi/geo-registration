@@ -99,6 +99,7 @@
   "adjust.auto": "Automatic",
   "adjust.image": "Per image",
   "adjust.joint": "Joint",
+  "adjust.workflow": "Each new image is added to the workflow's job and corrected on its own, so results already out do not change.",
   "output.label": "Folder",
   "output.pick": "Choose folder",
   "export.label": "Also write orthorectified copies",

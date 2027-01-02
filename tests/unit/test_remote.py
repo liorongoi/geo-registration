@@ -31,6 +31,7 @@ from georeg.jobs import (
 )
 from georeg.jobs import remote as remote_module
 from georeg.jobs.cache import FetchedRoots
+from georeg.jobs.mission import Mission
 from georeg.jobs.remote import (
     RemoteAuditLog,
     RemoteError,
@@ -40,6 +41,7 @@ from georeg.jobs.remote import (
     serve_workers,
     system_cas,
 )
+from georeg.jobs.storage import StorageRoots
 
 GPU, CPU = Resource.GPU, Resource.CPU
 
@@ -428,3 +430,31 @@ def test_a_worker_goes_on_to_the_next_coordinator_it_can_reach(site: Site) -> No
         RemoteQueue([gone], secret).claim("vm-01/gpu", GPU)
     with pytest.raises(ValueError, match="at least one"):
         RemoteQueue([], secret)
+
+
+def test_a_worker_reads_the_files_of_an_image_added_to_its_job(tmp_path: Path) -> None:
+    for name in ("a.tif", "b/b.tif", "o.tif", "d.tif"):
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_bytes(b"x")
+
+    def mission(path: str) -> Mission:
+        return Mission.model_validate({
+            "owner": "dana", "images": [{"path": path}], "ortho": "in:o.tif", "dem": ["in:d.tif"],
+            "output": "in:out", "vendor_ce90_m": 5, "adjustment": "image",
+            "route": "cpu"}).growing()  # fmt: skip
+
+    queue = MemoryOrchestrator()
+    job_id = queue.submit(mission("in:a.tif").job_spec())
+    service = WorkerService(queue, lambda _: "m", MemoryAuditLog(),
+                            roots=StorageRoots({"in": tmp_path}))  # fmt: skip
+
+    def reads(path: str) -> bool:
+        lease = queue.claim("m/cpu", CPU)
+        assert lease is not None
+        request = {"lease": remote_module._lease_out(lease), "path": path}
+        return service.stat("m", request) is not None
+
+    assert reads("in:a.tif")
+    queue.extend(job_id, lambda now: Mission.model_validate_json(now)
+                 .with_more(mission("in:b/b.tif").images).job_spec(only={"b"}))  # fmt: skip
+    assert reads("in:b/b.tif")

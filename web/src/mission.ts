@@ -110,7 +110,7 @@ export function missing(d: Draft, onlineHeights = false): Key[] {
   if (d.extent === "aoi") {
     if (!d.aoiId) out.push("need.aoi");
     if (d.ortho === null) out.push("need.aoi.ortho");
-    if (d.adjustment === "joint") out.push("need.aoi.joint");
+    if (d.adjustment === "joint" && !d.workflow) out.push("need.aoi.joint");
   }
   if (!d.dem.length && !onlineHeights) out.push("need.dem");
   const ce90 = Number(d.vendorCe90);
@@ -168,6 +168,7 @@ export function toWorkflow(
   const profile: Partial<MissionBody> = { ...mission };
   delete profile.owner; // the workflow's own
   delete profile.images; // and what it finds
+  profile.adjustment = "image"; // each on its own, as it joins the workflow's job
   const body: WorkflowBody = {
     name: w.name.trim(),
     mode: w.mode,

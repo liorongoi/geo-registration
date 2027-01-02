@@ -34,7 +34,7 @@ from georeg.coordinator.references import ELSEWHERE_S, UNCLAIMED_S, References
 from georeg.geometry.rpc import gsd_m
 from georeg.geometry.synthetic import open_rpc_image
 from georeg.jobs.memory import MAX_ATTEMPTS, MemoryOrchestrator
-from georeg.jobs.mission import MissionImage
+from georeg.jobs.mission import Mission, MissionImage
 from georeg.jobs.model import ImageSpec, JobSpec, Resource, StageSpec
 from georeg.jobs.storage import StorageRoots
 
@@ -466,3 +466,55 @@ def test_downloads_cut_off_are_cleared_up(tmp_path: Path, monkeypatch: pytest.Mo
     refs.sweep_parts()
     assert not any(f.exists() for f in old)
     assert all(f.exists() for f in kept)
+
+
+def test_an_image_added_to_a_job_gets_an_orthophoto_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch, cache=False)
+    a.links.acknowledge(a.cid, "admin")
+    add = a.client.app.state.workflows.submit  # type: ignore[attr-defined]
+    job_id = "e" * 32
+
+    def mission(name: str) -> Mission:
+        return Mission.model_validate({
+            "owner": "dana", "images": [{"path": "in:raw.tif", "name": name}], "ortho": None,
+            "ortho_connection": a.cid, "dem": ["in:dem.tif"], "output": "in:out",
+            "vendor_ce90_m": 5, "adjustment": "image"})  # fmt: skip
+
+    def orthos() -> dict[str, str | None]:
+        m = Mission.model_validate_json(a.orchestrator.payload(job_id))
+        assert m.ortho is None
+        return {i.name: i.ground.ortho if i.ground else "none" for i in m.images}
+
+    add(mission("one"), job_id)
+    assert orthos() == {"one": None}
+    a.fetch()
+    first = orthos()["one"]
+    assert first
+    add(mission("two"), job_id)
+    a.fetch()
+    both = orthos()
+    assert both["one"] == first
+    assert both["two"] not in {None, first}
+    # One that cannot be had fails alone.
+    a.fake.error = OSError(28, "No space left on device")
+    add(mission("three"), job_id)
+    a.fetch()
+    states = {i.name: str(i.state) for i in a.orchestrator.status(job_id).images}
+    assert states == {"one": "running", "two": "running", "three": "failed"}
+    a.fake.error = None
+    add(mission("three"), job_id)  # tried again
+    a.fetch()
+    assert orthos()["three"]
+
+
+def test_a_request_cannot_set_an_images_own_ground(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    image = {"path": "in:raw.tif", "ground": {"ortho": "in:dem.tif"}}
+    (tmp_path / "o.tif").write_bytes(b"x")
+    r = a.submit(images=[image], adjustment="image", ortho="in:o.tif", ortho_connection=None)
+    assert r.status_code == 201, r.text
+    assert "ground" not in a.orchestrator.payload(r.json()["job_id"])

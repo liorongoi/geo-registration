@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from collections import Counter, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 
 from georeg.jobs.model import (
@@ -38,6 +38,7 @@ from georeg.jobs.model import (
     QueueStats,
     Resource,
     TaskState,
+    added,
     check_worker_resource,
     machine_of,
     takes,
@@ -195,20 +196,47 @@ class MemoryOrchestrator:
                 [],
                 whole_job=any(s.whole_job for i in spec.images for s in i.stages),
             )
-            ids = itertools.count()
-            for ispec in spec.images:
-                image = _Image(ispec, [[_Task(f"{job.id}.{next(ids)}", s, i)
-                                        for i in range(st.tasks)]
-                                       for s, st in enumerate(ispec.stages)])  # fmt: skip
-                for task in image.tasks:
-                    self._tasks[task.id] = (job, image, task)
-                self._open_stage(image, 0)
-                job.images.append(image)
+            self._append(job, spec.images, 0)
             self._jobs[job.id] = job
             self._active.append(job)
             job.events.append(spec.submitted())
             self._admit()
             return job.id
+
+    def _append(self, job: _Job, images: Iterable[ImageSpec], first: int) -> None:
+        """Add ``images`` to the job, their tasks numbered from ``first``, and open them."""
+        ids = itertools.count(first)
+        for ispec in images:
+            image = _Image(ispec, [[_Task(f"{job.id}.{next(ids)}", s, i)
+                                    for i in range(st.tasks)]
+                                   for s, st in enumerate(ispec.stages)])  # fmt: skip
+            for task in image.tasks:
+                self._tasks[task.id] = (job, image, task)
+            self._open_stage(image, 0)
+            job.images.append(image)
+
+    def extend(self, job_id: str, more: Callable[[str], JobSpec]) -> None:
+        with self._lock:
+            job = self._job(job_id)
+            spec = more(job.spec.payload)
+            spec.check_added()
+            there = {i.spec.name: i for i in job.images}
+            fresh = tuple(i for i in spec.images if i.name not in there)
+            again = [i for s in spec.images if (i := there.get(s.name)) is not None
+                     and i.state in (ImageState.STOPPED, ImageState.FAILED)]  # fmt: skip
+            if not fresh and not again:
+                return
+            tasks = job.spec.tasks
+            # JobSpec's own checks: how much one job holds
+            job.spec = JobSpec(job.spec.owner, job.spec.images + fresh, spec.payload)
+            self._append(job, fresh, tasks)
+            for image in again:
+                self._start_over(image)
+            job.events.append(added(len(fresh), len(again)))
+            if job.state not in _ACTIVE:
+                job.state, job.paused, job.order = JobState.QUEUED, False, next(self._order)
+                self._active.append(job)
+            self._admit()
 
     def _admit(self) -> None:
         """Admits queued jobs, in order, while fewer than max_admitted admitted jobs hold a
@@ -633,10 +661,7 @@ class MemoryOrchestrator:
             for image in job.images:
                 if image.state is ImageState.SUCCEEDED:
                     continue
-                image.state, image.message, image.node = ImageState.WAITING, "", None
-                for t in image.tasks:
-                    t.state, t.attempts, t.worker, t.progress = TaskState.BLOCKED, 0, "", 0.0
-                self._open_stage(image, 0)
+                self._start_over(image)
             job.state, job.paused, job.order = JobState.QUEUED, False, next(self._order)
             job.events.append("queued again (re-run)")
             if all(i.state in IMAGE_ENDED for i in job.images):  # every image had succeeded
@@ -645,6 +670,12 @@ class MemoryOrchestrator:
             else:
                 self._active.append(job)
                 self._admit()
+
+    def _start_over(self, image: _Image) -> None:
+        image.state, image.message, image.node = ImageState.WAITING, "", None
+        for t in image.tasks:
+            t.state, t.attempts, t.worker, t.progress = TaskState.BLOCKED, 0, "", 0.0
+        self._open_stage(image, 0)
 
     def delete(self, job_id: str) -> None:
         with self._lock:
@@ -668,10 +699,10 @@ class MemoryOrchestrator:
         with self._lock:
             return self._job(job_id).spec.payload
 
-    def set_payload(self, lease: Lease, payload: str) -> None:
+    def change_payload(self, lease: Lease, change: Callable[[str], str]) -> None:
         with self._lock:
             job, _, _ = self._held(lease)
-            job.spec = replace(job.spec, payload=payload)
+            job.spec = replace(job.spec, payload=change(job.spec.payload))
 
     def status(self, job_id: str) -> JobStatus:
         with self._lock:

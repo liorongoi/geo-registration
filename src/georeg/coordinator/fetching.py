@@ -38,7 +38,7 @@ from georeg.coordinator.references import (
     images_bounds,
 )
 from georeg.jobs.memory import MAX_ATTEMPTS
-from georeg.jobs.mission import FETCH, Mission
+from georeg.jobs.mission import FETCH, Ground, Mission
 from georeg.jobs.model import Resource
 from georeg.jobs.orchestrator import LeaseLostError, Orchestrator
 from georeg.jobs.storage import StorageError, StorageRoots
@@ -52,6 +52,18 @@ TELL_S: Final = 2.0
 RETRY_S: Final = 20.0
 #: How long :meth:`MissionFetcher.stop` waits for a running download to end.
 STOP_S: Final = 10.0
+
+
+def _fetched(now: str, mission: Mission) -> str:
+    """The job's payload ``now`` with what was downloaded for ``mission``: in a job that
+    grows, its one image's own ground, as others may have joined the job meanwhile."""
+    if not mission.grows:
+        return mission.payload()
+    image, whole = mission.images[0], Mission.model_validate_json(now)
+    ground = Ground(dem=() if whole.dem else mission.dem,
+                    geoid=None if whole.dem else mission.geoid,
+                    ortho=None if whole.ortho else mission.ortho)  # fmt: skip
+    return whole.with_ground(image.name, ground).payload()
 
 
 class MissionFetcher:
@@ -109,6 +121,8 @@ class MissionFetcher:
             mission = Mission.model_validate_json(self.orchestrator.payload(job_id))
         except ValidationError:
             raise PermanentTaskError("the job carries no mission") from None
+        if mission.grows:  # each image has its own ground
+            mission = mission.alone(image)
         if mission.to_fetch:
             try:
                 self._download(mission, ctx)
@@ -116,8 +130,12 @@ class MissionFetcher:
                 if getattr(exc, "passing", False) and ctx.lease.attempt < MAX_ATTEMPTS:
                     self._closing.wait(RETRY_S)
                     raise
-                self._refused = job_id, str(exc), {u.name for u in mission.units()} - {image}
+                if not mission.grows:
+                    untold = {u.name for u in mission.units()} - {image}
+                    self._refused = job_id, str(exc), untold
                 raise PermanentTaskError(str(exc)) from None
+        if mission.grows:
+            return
         # A re-run after a refusal not all its images were told of starts clean.
         self._fetched, self._refused = job_id, ("", "", set())
 
@@ -128,7 +146,7 @@ class MissionFetcher:
         if mission.lacks_ortho:
             mission, got = self._with_ortho(mission, ctx)
         try:
-            self.orchestrator.set_payload(ctx.lease, mission.payload())
+            self.orchestrator.change_payload(ctx.lease, lambda now: _fetched(now, mission))
         except LeaseLostError:
             if got is not None:  # no one else knows of the file
                 self.refs.drop(got)
