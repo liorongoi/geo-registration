@@ -115,6 +115,7 @@ from georeg.jobs.model import (
     MAX_STAGES,
     ImageSpec,
     ImageState,
+    JobFullError,
     JobSpec,
     JobState,
     JobStatus,
@@ -960,24 +961,26 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             raise MissionRefusedError(str(exc)) from None
         if problems := missing_files(mission, roots):
             raise MissionRefusedError(problems[:50])
+
+        def more(payload: str) -> JobSpec:
+            whole = Mission.model_validate_json(payload)
+            if whole.marking != mission.marking:  # its results keep theirs
+                raise JobFullError("the job carries another marking")
+            return whole.joined(mission.images)
+
         try:
             if grows:
                 own = Ground(dem=mission.dem, geoid=mission.geoid)
                 mission = mission.growing(own if own_heights else None)
-            spec = mission.with_settings(store.get()).job_spec(fetch=True)
+            if join and job_id is not None:
+                orchestrator.extend(job_id, more)
+            else:
+                spec = mission.with_settings(store.get()).job_spec(fetch=True)
+                job_id = orchestrator.submit(spec, job_id)
         except ValueError as exc:  # the model's rules (limits)
+            if join and isinstance(exc, JobFullError):
+                raise
             raise MissionRefusedError(str(exc)) from exc
-
-        def more(payload: str) -> JobSpec:
-            whole = Mission.model_validate_json(payload)
-            # the server's marking now, not the one the job began with
-            now = whole.model_copy(update={"marking": mission.marking})
-            return now.joined(mission.images)
-
-        if grows and join and job_id is not None:
-            orchestrator.extend(job_id, more)
-        else:
-            job_id = orchestrator.submit(spec, job_id)
         log.record(mission.owner, "mission.submit", subject={"job_id": job_id},
                    detail={"images": [i.name for i in mission.images],
                            "adjustment": mission.adjustment,

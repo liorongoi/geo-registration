@@ -302,7 +302,7 @@ class WorkerService:
         inputs = [normalize(i) for i in m.inputs()]
         named = [src for i in inputs if i.lower().endswith(".vrt")
                  for src in transfer.vrt_closure(self.roots, i)]  # fmt: skip
-        ready = (frozenset(u.name for u in m.units() if not m.alone(u.name).to_fetch)
+        ready = (frozenset(u.name for u in m.units() if not m.lacks(u.image))
                  if m.grows else None)  # fmt: skip
         return _JobArea.of(f"{normalize(m.output)}/{job_id}", [*inputs, *named], ready)
 

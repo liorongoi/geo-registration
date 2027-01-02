@@ -93,7 +93,8 @@ class Orchestrator(Protocol):
         and the payload with them (it may run more than once, and must not call the queue).
         An image the job already has is left alone, unless it failed or was stopped: then it
         starts over. A job that had ended is queued again, for these images only; that one and
-        a running one go to the end of the queue, so that they take no other job's turn. Raises :class:`UnknownJobError` for no such job and
+        a running one go to the end of the queue, so that they take no other job's turn.
+        Raises :class:`UnknownJobError` for no such job and
         :class:`georeg.jobs.model.JobFullError` when it would hold too much."""
         ...
 

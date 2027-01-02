@@ -47,8 +47,10 @@ Workflows register images only; they detect nothing in them.
 - Without PostgreSQL the queue is in memory: a restart loses running jobs, and their items
   show as failed, with a button to try again. Two servers of one account share the file, and
   would both run its workflows: run one.
-- A job holds 10,000 images, 100,000 tasks and 8 MB of mission; when it is full, the
-  workflow goes on in another.
+- A workflow's job holds 1,000 images (times areas), 100,000 tasks and 8 MB of mission. When
+  it is full, or the server's classification marking has changed, the workflow goes on in
+  another.
+- An image tried again is registered with the heights and orthophoto it had.
 - Stopping the job does not stop its workflow: the next image found runs in the same job.
   Deleting the job does not either: the next image starts another.
 - A job that images join while it runs goes behind the jobs already waiting, so that a busy

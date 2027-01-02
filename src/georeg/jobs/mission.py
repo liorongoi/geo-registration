@@ -82,6 +82,10 @@ MAX_DEM_TILES: Final = 10_000
 #: Room kept in a growing job's payload for the paths each image's fetch will add to it.
 GROUND_BYTES: Final = 2048
 
+#: The most images added to one job (areas counted): each one that joins reads the whole
+#: mission again, in the queue's own step.
+MAX_GROWN: Final = 1000
+
 FETCH: Final = "fetch"
 MATCH: Final = "match"
 REGISTER: Final = "register"
@@ -395,10 +399,12 @@ class Mission(MissionModel):
     def with_more(self, images: Sequence[MissionImage]) -> Mission:
         """A growing mission with those of ``images`` it has not yet; JobFullError when a
         job does not hold them all."""
-        there = {i.name for i in self.images}
+        there = {i.name: i.path for i in self.images}
+        if taken := [i.name for i in images if there.get(i.name, i.path) != i.path]:
+            raise ValueError(f"the job has another image named {taken[0]}")
         every = (*self.images, *(i for i in images if i.name not in there))
-        if len(every) * (1 if self.aoi is None else len(self.aoi.areas)) > MAX_IMAGES:
-            raise JobFullError(f"a job may hold at most {MAX_IMAGES} images")
+        if len(every) * (1 if self.aoi is None else len(self.aoi.areas)) > MAX_GROWN:
+            raise JobFullError(f"a job that grows holds at most {MAX_GROWN} images")
         return self._with(images=every)
 
     def joined(self, images: Sequence[MissionImage]) -> JobSpec:
@@ -407,12 +413,15 @@ class Mission(MissionModel):
         will add to the mission."""
         whole = self.with_more(images)
         spec = whole.job_spec(fetch=True, only={i.name for i in images})
-        unfetched = sum(1 for i in whole.images if i.ground is not None
-                        and ((not whole.dem and not i.ground.dem)
-                             or (whole.ortho is None and i.ground.ortho is None)))  # fmt: skip
+        unfetched = sum(map(whole.lacks, whole.images))
         if len(spec.payload.encode()) + unfetched * GROUND_BYTES > MAX_PAYLOAD_BYTES:
             raise JobFullError("the job holds no more images")
         return spec
+
+    def lacks(self, image: MissionImage) -> bool:
+        """Whether an image of a growing mission has ground still to be downloaded."""
+        own = image.ground or Ground()
+        return not (self.dem or own.dem) or (self.lacks_ortho and own.ortho is None)
 
     def log_of(self, unit: Unit, events: Sequence[str]) -> Sequence[str]:
         """The job's log as ``unit``'s report gives it: in a mission that grows, the

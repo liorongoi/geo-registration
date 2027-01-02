@@ -192,7 +192,7 @@ class Workflow:
     note: str | None = None
     #: Whether nothing is left to look for.
     searched: bool = False
-    #: The job its images are added to; queued with the first of them.
+    #: The job its images are added to (empty: none yet).
     job_id: str = ""
 
     def view(self) -> dict[str, Any]:
@@ -600,7 +600,7 @@ def _workflow_json(w: Workflow) -> dict[str, Any]:
 
 def _workflow_of(body: Any) -> Workflow:
     b = json.loads(body) if isinstance(body, str) else body
-    return Workflow(**{"job_id": b["id"], **b, "spec": _spec_of(b["spec"])})
+    return Workflow(**{**b, "spec": _spec_of(b["spec"])})
 
 
 def _spec_of(b: dict[str, Any]) -> WorkflowIn:
@@ -619,8 +619,7 @@ def _item_of(body: Any) -> Item:
 
 
 def new_workflow(spec: WorkflowIn, owner: str, at: float) -> Workflow:
-    wid = uuid.uuid4().hex
-    return Workflow(wid, owner, spec, created_at=at, job_id=wid)
+    return Workflow(uuid.uuid4().hex, owner, spec, created_at=at)
 
 
 # ---------------------------------------------------------------- what is taken
@@ -1037,8 +1036,8 @@ class WorkflowService:
         workers may still hold what they knew of it."""
         now, fresh = self.store.get(w.id) or w, uuid.uuid4().hex
         for job_id in dict.fromkeys(j for j in (i.job_id, now.job_id, fresh) if j):
-            there = self.store.of_job(job_id)
-            names = _names(paths, [u for o in there if o.id != i.id for u in o.units])
+            others = [o for o in self.store.of_job(job_id) if o.id != i.id]
+            names = _names(paths, [u for o in others for u in o.units])
             images = [{"path": p, "name": n} for p, n in zip(paths, names, strict=True)]
             try:
                 mission = Mission.model_validate({**w.spec.profile, "owner": w.owner,
@@ -1049,7 +1048,7 @@ class WorkflowService:
                 # named first, so that one queued as the server stops is not queued again
                 self._change(i, state="running", job_id=job_id,
                              units=tuple(u.name for u in mission.units()))  # fmt: skip
-                self.submit(mission, job_id, join=bool(there))
+                self.submit(mission, job_id, join=job_id != fresh)
             except (JobFullError, UnknownJobError) as exc:
                 refused: Exception = exc
                 continue
@@ -1062,7 +1061,8 @@ class WorkflowService:
             self.record(w.owner, "workflow.submit",
                         subject={"workflow": w.id, "item": i.id, "job_id": job_id})  # fmt: skip
             return
-        self._change(i, job_id=None, units=())
+        # An image of an earlier try is still in its job, and keeps its name there.
+        self._change(i, job_id=i.job_id, units=i.units)
         self._end(w, i, "failed", _first_line(refused))
 
     def _follow(self, w: Workflow, i: Item, images: Images) -> None:

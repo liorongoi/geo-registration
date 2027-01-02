@@ -572,8 +572,9 @@ def work(parts: Parts, *, fail: str = "") -> None:
 def test_each_image_found_joins_the_workflows_job(parts: Parts) -> None:
     wid = parts.add(mode="folder", folder="data:incoming")
     parts.service.tick()
-    job_id = parts.view(wid)["job_id"]
+    assert parts.view(wid)["job_id"] == ""  # none until there is an image
     arrive(parts, "a.tif")
+    job_id = parts.view(wid)["job_id"]
     work(parts)
     parts.later()
     assert parts.states(wid) == {"a.tif": "done"}
@@ -621,7 +622,7 @@ def test_a_deleted_job_is_followed_by_another(parts: Parts) -> None:
 def test_a_full_job_is_followed_by_another(parts: Parts, monkeypatch: pytest.MonkeyPatch) -> None:
     wid = parts.add(mode="folder", folder="data:incoming")
     parts.service.tick()
-    monkeypatch.setattr("georeg.jobs.mission.MAX_IMAGES", 2)
+    monkeypatch.setattr("georeg.jobs.mission.MAX_GROWN", 2)
     arrive(parts, "a.tif", "b.tif", "c.tif", "d.tif")
     jobs = [[i.name for i in j.images] for j in parts.queue.jobs()]
     assert [len(names) for names in jobs] == [2, 2]
@@ -637,3 +638,25 @@ def test_a_workflow_registers_each_image_on_its_own(parts: Parts, over: dict[str
     r = parts.client.post("/workflows", json={"name": "W", "mode": "folder",
                           "folder": "data:incoming", "profile": PROFILE | over})  # fmt: skip
     assert r.status_code == 422
+
+
+def test_an_image_refused_when_tried_again_keeps_its_name_in_the_job(parts: Parts) -> None:
+    for folder in ("one", "two"):
+        (parts.share / "incoming" / folder).mkdir()
+    wid = parts.add(mode="folder", folder="data:incoming")
+    parts.service.tick()
+    arrive(parts, "one/img.tif")
+    work(parts, fail="img")
+    parts.service.tick()
+    (parts.share / "incoming/one/img.tif").unlink()
+    [old] = parts.client.get(f"/workflows/{wid}/items").json()
+    parts.client.post(f"/workflows/{wid}/items/{old['id']}/retry").raise_for_status()
+    parts.service.tick()
+    arrive(parts, "two/img.tif")
+    found = {i["path"]: (i["state"], i["units"]) for i in
+             parts.client.get(f"/workflows/{wid}/items").json()}  # fmt: skip
+    assert found == {"data:incoming/one/img.tif": ("failed", ["img"]),
+                     "data:incoming/two/img.tif": ("running", ["img_2"])}  # fmt: skip
+    [job] = parts.queue.jobs()
+    assert [(i.name, str(i.state)) for i in job.images] == [("img", "failed"),
+                                                            ("img_2", "waiting")]  # fmt: skip

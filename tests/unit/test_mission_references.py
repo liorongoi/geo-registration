@@ -35,7 +35,7 @@ from georeg.geometry.rpc import gsd_m
 from georeg.geometry.synthetic import open_rpc_image
 from georeg.jobs.memory import MAX_ATTEMPTS, MemoryOrchestrator
 from georeg.jobs.mission import Mission, MissionImage
-from georeg.jobs.model import ImageSpec, JobSpec, Resource, StageSpec
+from georeg.jobs.model import ImageSpec, JobFullError, JobSpec, Resource, StageSpec
 from georeg.jobs.storage import StorageRoots
 
 
@@ -518,3 +518,19 @@ def test_a_request_cannot_set_an_images_own_ground(
     r = a.submit(images=[image], adjustment="image", ortho="in:o.tif", ortho_connection=None)
     assert r.status_code == 201, r.text
     assert "ground" not in a.orchestrator.payload(r.json()["job_id"])
+
+
+def test_an_image_does_not_join_a_job_of_another_marking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = App(tmp_path, monkeypatch)
+    a.links.acknowledge(a.cid, "admin")
+    add = a.client.app.state.workflows.submit  # type: ignore[attr-defined]
+    m = Mission.model_validate({
+        "owner": "dana", "images": [{"path": "in:raw.tif"}], "ortho": None,
+        "ortho_connection": a.cid, "dem": ["in:dem.tif"], "output": "in:out",
+        "vendor_ce90_m": 5, "adjustment": "image"})  # fmt: skip
+    spec = m.growing().model_copy(update={"marking": "SECRET"}).job_spec(fetch=True)
+    job_id = a.orchestrator.submit(spec)
+    with pytest.raises(JobFullError, match="marking"):
+        add(m, job_id, join=True)

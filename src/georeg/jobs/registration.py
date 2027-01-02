@@ -71,8 +71,8 @@ from georeg.jobs.mission import (
     Mission,
     MissionImage,
     OrthoExport,
-    licence_tag,
     Unit,
+    licence_tag,
 )
 from georeg.jobs.model import MAX_OPTIONS, PROVISIONAL, Ask, Lease, Resource
 from georeg.jobs.orchestrator import WorkerQueue

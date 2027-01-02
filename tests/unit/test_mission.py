@@ -1646,9 +1646,11 @@ def test_a_mission_that_grows_keeps_to_what_can_be_added_to() -> None:
     with pytest.raises(ValueError, match="has its own ground"):
         m._with(images=(*m.images, MissionImage(path="inputs:b.tif", name="b")))
     many = tuple(MissionImage(path=f"inputs:{i}.tif", name=f"i{i}", ground=Ground())
-                 for i in range(MAX_IMAGES))  # fmt: skip
+                 for i in range(mission_mod.MAX_GROWN))  # fmt: skip
     with pytest.raises(JobFullError):
         growing().with_more(many)
+    with pytest.raises(ValueError, match="another image named eo"):
+        growing().with_more([MissionImage(path="inputs:b/eo.tif", name="eo", ground=Ground())])
     areas = [_area("a", 35.2, 31.7, 35.3, 31.8), _area("b", 35.2, 31.7, 35.3, 31.8)]
     clipped = growing(aoi={"areas": areas}, adjustment=None)
     assert [u.name for u in clipped.alone("eo@b").units()] == ["eo@a", "eo@b"]
