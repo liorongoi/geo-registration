@@ -58,6 +58,7 @@ from pydantic import (
 
 from georeg.jobs.model import (
     MAX_IMAGES,
+    MAX_PAYLOAD_BYTES,
     MAX_TASKS,
     ImageSpec,
     JobFullError,
@@ -77,6 +78,9 @@ IMAGE_NAME_PATTERN: Final = r"^[\w](?:[\w .@+-]{0,198}[\w@+-])?$"
 _WINDOWS_RESERVED: Final = re.compile(r"(?i)con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]")
 #: The DEM tiles one mission may name.
 MAX_DEM_TILES: Final = 10_000
+
+#: Room kept in a growing job's payload for the paths each image's fetch will add to it.
+GROUND_BYTES: Final = 2048
 
 FETCH: Final = "fetch"
 MATCH: Final = "match"
@@ -396,6 +400,26 @@ class Mission(MissionModel):
         if len(every) * (1 if self.aoi is None else len(self.aoi.areas)) > MAX_IMAGES:
             raise JobFullError(f"a job may hold at most {MAX_IMAGES} images")
         return self._with(images=every)
+
+    def joined(self, images: Sequence[MissionImage]) -> JobSpec:
+        """What adds ``images`` to the job of this growing mission: their tasks, and the
+        whole mission. JobFullError when the job does not hold them, and what their fetch
+        will add to the mission."""
+        whole = self.with_more(images)
+        spec = whole.job_spec(fetch=True, only={i.name for i in images})
+        unfetched = sum(1 for i in whole.images if i.ground is not None
+                        and ((not whole.dem and not i.ground.dem)
+                             or (whole.ortho is None and i.ground.ortho is None)))  # fmt: skip
+        if len(spec.payload.encode()) + unfetched * GROUND_BYTES > MAX_PAYLOAD_BYTES:
+            raise JobFullError("the job holds no more images")
+        return spec
+
+    def log_of(self, unit: Unit, events: Sequence[str]) -> Sequence[str]:
+        """The job's log as ``unit``'s report gives it: in a mission that grows, the
+        entries of its image alone, so that a report stands when other images join."""
+        if not self.grows:
+            return events
+        return [e for e in events if e.startswith((f"{unit.name}: ", f"{unit.image.name}: "))]
 
     def with_ground(self, image: str, ground: Ground) -> Mission:
         return self._with(images=tuple(

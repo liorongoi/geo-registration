@@ -600,7 +600,7 @@ def test_each_image_found_joins_the_workflows_job(parts: Parts) -> None:
     assert parts.states(wid)["b.tif"] == "done"
 
 
-def test_a_deleted_job_starts_again_with_the_next_image(parts: Parts) -> None:
+def test_a_deleted_job_is_followed_by_another(parts: Parts) -> None:
     wid = parts.add(mode="folder", folder="data:incoming")
     parts.service.tick()
     arrive(parts, "a.tif")
@@ -609,17 +609,23 @@ def test_a_deleted_job_starts_again_with_the_next_image(parts: Parts) -> None:
     arrive(parts, "b.tif")
     assert parts.states(wid) == {"a.tif": "failed", "b.tif": "running"}
     assert "deleted" in parts.items(wid)["a.tif"]["reason"]
-    assert [i.name for i in parts.queue.status(job_id).images] == ["b"]
+    new = parts.view(wid)["job_id"]
+    assert new != job_id  # an id of its own: workers may still hold what they knew
+    assert [i.name for i in parts.queue.status(new).images] == ["b"]
+    gone = parts.items(wid)["a.tif"]
+    parts.client.post(f"/workflows/{wid}/items/{gone['id']}/retry").raise_for_status()
+    parts.service.tick()
+    assert [[i.name for i in j.images] for j in parts.queue.jobs()] == [["b", "a"]]
 
 
 def test_a_full_job_is_followed_by_another(parts: Parts, monkeypatch: pytest.MonkeyPatch) -> None:
     wid = parts.add(mode="folder", folder="data:incoming")
     parts.service.tick()
     monkeypatch.setattr("georeg.jobs.mission.MAX_IMAGES", 2)
-    arrive(parts, "a.tif", "b.tif", "c.tif")
+    arrive(parts, "a.tif", "b.tif", "c.tif", "d.tif")
     jobs = [[i.name for i in j.images] for j in parts.queue.jobs()]
-    assert [len(names) for names in jobs] == [2, 1]
-    assert sorted(n for names in jobs for n in names) == ["a", "b", "c"]
+    assert [len(names) for names in jobs] == [2, 2]
+    assert sorted(n for names in jobs for n in names) == ["a", "b", "c", "d"]
     assert parts.view(wid)["job_id"] == parts.queue.jobs()[1].job_id
     assert set(parts.states(wid).values()) == {"running"}
 

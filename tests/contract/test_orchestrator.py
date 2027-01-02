@@ -1375,3 +1375,36 @@ def test_what_cannot_join_a_job_changes_nothing(q: Orchestrator) -> None:
     assert (q.status(job_id), q.payload(job_id)) == (before, "")
     with pytest.raises(UnknownJobError):
         q.extend("0" * 32, more(one))
+
+
+def test_a_job_that_grows_takes_no_other_jobs_turn(make: Factory) -> None:
+    now = [100.0]
+    q = make(max_admitted=2, wall=lambda: now[0])
+    one = image("a", ("match", CPU, 1))
+    grows, other = q.submit(job(one)), q.submit(job(one))
+    q.extend(grows, more(dataclasses.replace(one, name="b")))
+    assert [take(q, "w", CPU).job_id for _ in range(3)] == [other, grows, grows]
+    # Ended, then queued again behind two running jobs: it has waited since then only.
+    q.stop(grows)
+    q.submit(job(one))
+    now[0] = 1000.0
+    q.extend(grows, more(dataclasses.replace(one, name="c")))
+    now[0] = 1005.0
+    assert q.queue_stats().wait_s == 5.0
+
+
+def test_an_added_images_download_holds_no_image_that_has_its_own(make: Factory) -> None:
+    q = make(max_admitted=1)
+    if isinstance(q, _RemoteWorkers):
+        return  # the coordinator's tasks are not another machine's
+    fetched = (StageSpec("fetch", Resource.COORDINATOR), StageSpec("register", CPU))
+    job_id = q.submit(JobSpec("ana", (ImageSpec("a", fetched),)))
+    q.extend(job_id, more(ImageSpec("b", fetched)))
+    assert q.status(job_id).state is JobState.QUEUED
+    assert q.queue_stats().wait_s == 0
+    other = q.submit(JobSpec("ana", (ImageSpec("c", fetched),)))
+    q.complete(take(q, "server/coordinator", Resource.COORDINATOR))
+    assert take(q, "w", CPU).image == "a"  # b's download is still to come
+    # Its next download is no sooner than another job's for it.
+    q.extend(job_id, more(ImageSpec("d", fetched)))
+    assert take(q, "server/coordinator", Resource.COORDINATOR).job_id == other

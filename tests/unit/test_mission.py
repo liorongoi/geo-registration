@@ -1680,3 +1680,23 @@ def test_a_worker_sees_an_image_added_and_its_ground_once_fetched(roots: Storage
                      .with_ground("side", later).payload())  # fmt: skip
     assert tasks.mission_of(side).dem == later.dem
     assert tasks.mission_of(lease).dem == here.dem
+
+
+def test_a_growing_job_keeps_room_for_what_its_fetches_add(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = _mission(images=EO_ONLY, adjustment="image", dem=[], geoid=None)
+    m = Mission.model_validate(body).growing(Ground())
+    new = [MissionImage(path="inputs:b.tif", name="b", ground=Ground())]
+    size = len(m.joined(new).payload)
+    monkeypatch.setattr(mission_mod, "MAX_PAYLOAD_BYTES", size + 2 * mission_mod.GROUND_BYTES)
+    m.joined(new)
+    monkeypatch.setattr(mission_mod, "MAX_PAYLOAD_BYTES", size + mission_mod.GROUND_BYTES)
+    with pytest.raises(JobFullError):
+        m.joined(new)
+
+
+def test_a_report_in_a_growing_job_has_its_own_images_log() -> None:
+    events = ["submitted by ana with 1 image", "eo: graded A", "eo2: graded B", "1 image added"]
+    m = Mission.model_validate(_mission(images=EO_ONLY, adjustment="image"))
+    assert m.log_of(m.unit("eo"), events) == events
+    grows = m.growing()
+    assert grows.log_of(grows.unit("eo"), events) == ["eo: graded A"]

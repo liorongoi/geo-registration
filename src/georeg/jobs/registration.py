@@ -69,10 +69,10 @@ from georeg.jobs.mission import (
     MATCH,
     REGISTER,
     Mission,
-    MissionArea,
     MissionImage,
     OrthoExport,
     licence_tag,
+    Unit,
 )
 from georeg.jobs.model import MAX_OPTIONS, PROVISIONAL, Ask, Lease, Resource
 from georeg.jobs.orchestrator import WorkerQueue
@@ -721,7 +721,7 @@ class MissionTasks:
         ctx.check()
         atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
         self.roots.send(qa)  # before the last-area check: of two at once, one sees both
-        made_pdf = self._write_report(ctx, qa, img, unit.area)
+        made_pdf = self._write_report(ctx, qa, m, unit)
         self.audit.record(worker_actor(lease.worker), "image.exported",
                           subject={"job_id": lease.job_id, "image": lease.image},
                           detail={"grade": out.get("grade"), "rpc": out["rpc_out"] is not None,
@@ -739,17 +739,15 @@ class MissionTasks:
         with contextlib.suppress(OSError):  # other images' work is still there
             work.parent.rmdir()
 
-    def _write_report(
-        self, ctx: TaskContext, qa: Path, img: MissionImage, area: MissionArea | None
-    ) -> bool:
+    def _write_report(self, ctx: TaskContext, qa: Path, m: Mission, unit: Unit) -> bool:
         """The image's PDF report beside its QA JSON (FR-OUT-007), with the job's log so
         far. A report that cannot be made never fails the export: the coordinator makes it
         again when it is asked for, and the reason is logged here."""
         ctx.report(0.95, "writing the PDF report")
         try:
-            events = self.orchestrator.status(ctx.lease.job_id).events
-            pdf.write_report(qa, self.roots.resolve, supplier_rpc=img.rpc,
-                             area=None if area is None else area.geometry,
+            events = m.log_of(unit, self.orchestrator.status(ctx.lease.job_id).events)
+            pdf.write_report(qa, self.roots.resolve, supplier_rpc=unit.image.rpc,
+                             area=None if unit.area is None else unit.area.geometry,
                              events=events)  # fmt: skip
         except Exception as exc:
             _log.warning("%s: no PDF report (%s: %s)", ctx.lease.image, type(exc).__name__,

@@ -53,6 +53,7 @@ from georeg.connectors.image_search import SearchRequest, summary
 from georeg.connectors.stac import StacItem
 from georeg.jobs.mission import Mission, MissionModel, image_name
 from georeg.jobs.model import IMAGE_ENDED, ImageState, JobFullError
+from georeg.jobs.orchestrator import UnknownJobError
 from georeg.jobs.storage import ROOT_NAME, StorageRoots, join, normalize, split
 from georeg.localfile import LocalFile
 from georeg.watch import Files, check_profile, has_rpc, list_tree, sha256_of
@@ -192,7 +193,7 @@ class Workflow:
     #: Whether nothing is left to look for.
     searched: bool = False
     #: The job its images are added to; queued with the first of them.
-    job_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    job_id: str = ""
 
     def view(self) -> dict[str, Any]:
         return {"id": self.id, "owner": self.owner, **self.spec.model_dump(mode="json"),
@@ -599,7 +600,7 @@ def _workflow_json(w: Workflow) -> dict[str, Any]:
 
 def _workflow_of(body: Any) -> Workflow:
     b = json.loads(body) if isinstance(body, str) else body
-    return Workflow(**{**b, "spec": _spec_of(b["spec"])})
+    return Workflow(**{"job_id": b["id"], **b, "spec": _spec_of(b["spec"])})
 
 
 def _spec_of(b: dict[str, Any]) -> WorkflowIn:
@@ -618,7 +619,8 @@ def _item_of(body: Any) -> Item:
 
 
 def new_workflow(spec: WorkflowIn, owner: str, at: float) -> Workflow:
-    return Workflow(uuid.uuid4().hex, owner, spec, created_at=at)
+    wid = uuid.uuid4().hex
+    return Workflow(wid, owner, spec, created_at=at, job_id=wid)
 
 
 # ---------------------------------------------------------------- what is taken
@@ -694,7 +696,10 @@ def _first_line(exc: Exception) -> str:
     return str(exc).splitlines()[0] if str(exc) else type(exc).__name__
 
 
-Submit = Callable[[Mission, str], object]
+class Submit(Protocol):
+    def __call__(self, mission: Mission, job_id: str, *, join: bool) -> object: ...
+
+
 #: A job's images by name: each one's state, and its current step or why it ended.
 Images = Mapping[str, tuple[ImageState, str]]
 
@@ -702,8 +707,8 @@ Images = Mapping[str, tuple[ImageState, str]]
 class WorkflowService:
     """Checks the workflows that are due and moves their items on, one tick at a time.
 
-    ``submit`` adds a mission's images to the job of an id, or queues it as that job when
-    there is none (ValueError: refused, and why; JobFullError: the job holds no more);
+    ``submit`` queues a mission under a job id, or adds its images to that job (``join``;
+    UnknownJobError: it is gone, JobFullError: it holds no more); ValueError: refused, and why;
     ``images_of`` tells how a job's images are (none: there is no such job); ``images_in``
     gives the full-size images of a downloaded product's folder; ``record`` writes an audit
     entry; ``may_read`` says whether a workflow's owner may read a file."""
@@ -1027,37 +1032,38 @@ class WorkflowService:
                 self._end(w, i, "failed", "the product holds no image with an RPC")
 
     def _queue(self, w: Workflow, i: Item, paths: list[str]) -> None:
-        """Add the item's images to the workflow's job, or start it with them."""
-        job_id = i.job_id or w.job_id  # one tried again goes back to the job it was in
-        others = {u for o in self.store.of_job(job_id) if o.id != i.id for u in o.units}
-        names = _names(paths, others)
-        images = [{"path": p, "name": n} for p, n in zip(paths, names, strict=True)]
-        try:
-            mission = Mission.model_validate({**w.spec.profile, "owner": w.owner,
-                                              "images": images, "adjustment": "image"})  # fmt: skip
-        except ValueError as exc:
-            self._end(w, i, "failed", _first_line(exc))
-            return
-        # named first, so that one queued as the server stops is not queued again
-        self._change(i, state="running", job_id=job_id,
-                     units=tuple(u.name for u in mission.units()))  # fmt: skip
-        try:
+        """Add the item's images to the job it was in, if it is tried again, else to the
+        workflow's. One that is gone or full is followed by another, under an id of its own:
+        workers may still hold what they knew of it."""
+        now, fresh = self.store.get(w.id) or w, uuid.uuid4().hex
+        for job_id in dict.fromkeys(j for j in (i.job_id, now.job_id, fresh) if j):
+            there = self.store.of_job(job_id)
+            names = _names(paths, [u for o in there if o.id != i.id for u in o.units])
+            images = [{"path": p, "name": n} for p, n in zip(paths, names, strict=True)]
             try:
-                self.submit(mission, job_id)
-            except JobFullError:
-                job_id = uuid.uuid4().hex
-                self.store.update(w.id, lambda now: replace(now, job_id=job_id))
-                self._change(i, job_id=job_id)
-                self.submit(mission, job_id)
-        except ValueError as exc:
-            self._change(i, job_id=None, units=())
-            self._end(w, i, "failed", _first_line(exc))
+                mission = Mission.model_validate({**w.spec.profile, "owner": w.owner,
+                                                  "images": images,
+                                                  "adjustment": "image"})  # fmt: skip
+                if job_id == fresh:
+                    self.store.update(w.id, lambda old: replace(old, job_id=fresh))
+                # named first, so that one queued as the server stops is not queued again
+                self._change(i, state="running", job_id=job_id,
+                             units=tuple(u.name for u in mission.units()))  # fmt: skip
+                self.submit(mission, job_id, join=bool(there))
+            except (JobFullError, UnknownJobError) as exc:
+                refused: Exception = exc
+                continue
+            except ValueError as exc:
+                refused = exc
+                break
+            except Exception:  # whether it was queued shows when its images are looked for
+                _log.exception("workflow %s: queueing item %s", w.id, i.id)
+                return
+            self.record(w.owner, "workflow.submit",
+                        subject={"workflow": w.id, "item": i.id, "job_id": job_id})  # fmt: skip
             return
-        except Exception:  # whether it was queued shows when its images are looked for
-            _log.exception("workflow %s: queueing item %s", w.id, i.id)
-            return
-        self.record(w.owner, "workflow.submit",
-                    subject={"workflow": w.id, "item": i.id, "job_id": job_id})  # fmt: skip
+        self._change(i, job_id=None, units=())
+        self._end(w, i, "failed", _first_line(refused))
 
     def _follow(self, w: Workflow, i: Item, images: Images) -> None:
         """End the item once all its images have, whatever the job's others do."""

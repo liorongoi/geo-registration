@@ -130,9 +130,8 @@ class MissionFetcher:
                 if getattr(exc, "passing", False) and ctx.lease.attempt < MAX_ATTEMPTS:
                     self._closing.wait(RETRY_S)
                     raise
-                if not mission.grows:
-                    untold = {u.name for u in mission.units()} - {image}
-                    self._refused = job_id, str(exc), untold
+                # (of a mission that grows, this image's other areas)
+                self._refused = job_id, str(exc), {u.name for u in mission.units()} - {image}
                 raise PermanentTaskError(str(exc)) from None
         if mission.grows:
             return

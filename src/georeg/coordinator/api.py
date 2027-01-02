@@ -108,6 +108,7 @@ from georeg.jobs.mission import (
     Unit,
 )
 from georeg.jobs.model import (
+    IMAGE_ENDED,
     JOB_ACTIVE,
     MAX_IMAGES,
     MAX_OPTION,
@@ -927,12 +928,14 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
     app.state.fetcher = MissionFetcher(orchestrator, roots, refs, online, log,
                                        heights_on=online_heights_on)  # fmt: skip
 
-    def queue_mission(mission: Mission, job_id: str | None = None, *, grows: bool = False) -> str:
+    def queue_mission(
+        mission: Mission, job_id: str | None = None, *, grows: bool = False, join: bool = False
+    ) -> str:
         """Check ``mission``'s files and limits, queue it and log it; returns its job id
         (``job_id``, if given). What it needs from a map service or the online heights is
         checked here as far as it can be without them, and downloaded by its job.
-        ``grows``: its images join the job ``job_id``, which is made when there is none;
-        JobFullError when it holds no more."""
+        ``grows``: more images will join its job. ``join``: its images join the job
+        ``job_id``; UnknownJobError when there is none, JobFullError when it holds no more."""
         images_in = tuple(i if i.ground is None else i.model_copy(update={"ground": None})
                           for i in mission.images)  # fmt: skip
         mission = mission.model_copy(update={"marking": restricted and restricted.marking,
@@ -966,17 +969,15 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             raise MissionRefusedError(str(exc)) from exc
 
         def more(payload: str) -> JobSpec:
-            whole = Mission.model_validate_json(payload).with_more(mission.images)
-            return whole.job_spec(fetch=True, only={i.name for i in mission.images})
+            whole = Mission.model_validate_json(payload)
+            # the server's marking now, not the one the job began with
+            now = whole.model_copy(update={"marking": mission.marking})
+            return now.joined(mission.images)
 
-        def put() -> str:
-            if grows and job_id is not None:
-                with contextlib.suppress(UnknownJobError):
-                    orchestrator.extend(job_id, more)
-                    return job_id
-            return orchestrator.submit(spec, job_id)
-
-        job_id = put()
+        if grows and join and job_id is not None:
+            orchestrator.extend(job_id, more)
+        else:
+            job_id = orchestrator.submit(spec, job_id)
         log.record(mission.owner, "mission.submit", subject={"job_id": job_id},
                    detail={"images": [i.name for i in mission.images],
                            "adjustment": mission.adjustment,
@@ -1300,14 +1301,16 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
         path = pdf.report_path(qa)
         # Made again while the job still runs, so its log is the latest, and once more
         # if it was made before the log's end (the copy the run wrote); kept after.
-        ended = job.state in {JobState.DONE, JobState.STOPPED}
+        ended = job.state in {JobState.DONE, JobState.STOPPED} or (mission.grows and any(
+            i.name == unit and i.state in IMAGE_ENDED for i in job.images))  # fmt: skip
+        events = mission.log_of(found, job.events)
         current = (ended and path.is_file()
                    and path.stat().st_mtime_ns >= qa.stat().st_mtime_ns)  # fmt: skip
         data = path.read_bytes() if current else b""
-        if not current or pdf.logged(data) != len(job.events):
+        if not current or pdf.logged(data) != len(events):
             path = pdf.write_report(qa, roots.resolve, supplier_rpc=found.image.rpc,
                                     area=None if found.area is None else found.area.geometry,
-                                    events=job.events)  # fmt: skip
+                                    events=events)  # fmt: skip
             data = path.read_bytes()
         return path, data
 
@@ -1387,12 +1390,14 @@ def create_app(  # noqa: PLR0915 (the routes, one statement or two each)
             return "gone"  # deleted: nothing more will come of it
         return None if state in JOB_ACTIVE else str(state)
 
-    def queue_watched(mission: Mission, job_id: str | None = None, *, grows: bool = False) -> str:
+    def queue_watched(
+        mission: Mission, job_id: str | None = None, *, grows: bool = False, join: bool = False
+    ) -> str:
         """Queue a watch folder's mission: never on another user's results (the folder's
         owner reads only their own, as in :func:`readable`)."""
         if access is not None and (path := foreign(mission.owner, *mission.inputs())):
             raise MissionRefusedError(f"no file {path}")
-        return queue_mission(mission, job_id, grows=grows)
+        return queue_mission(mission, job_id, grows=grows, join=join)
 
     watcher = WatchService(watch or MemoryWatchStore(), roots, queue_watched, log.record,
                            job_state=ended,

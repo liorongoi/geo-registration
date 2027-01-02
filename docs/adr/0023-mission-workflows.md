@@ -50,7 +50,9 @@ Workflows register images only; they detect nothing in them.
 - A job holds 10,000 images, 100,000 tasks and 8 MB of mission; when it is full, the
   workflow goes on in another.
 - Stopping the job does not stop its workflow: the next image found runs in the same job.
-  Deleting the job does not either: the next image starts it again.
+  Deleting the job does not either: the next image starts another.
+- A job that images join while it runs goes behind the jobs already waiting, so that a busy
+  workflow does not hold up other users' work.
 - Every worker must run this version before a workflow is used: an earlier one cannot read a
   mission whose images have their own ground. Other missions are as they were.
 - Alerts show in the open web app only. There is no e-mail.

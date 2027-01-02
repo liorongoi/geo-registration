@@ -121,6 +121,9 @@ class _Job:
     #: Whether any image has a whole-job stage.
     whole_job: bool = False
     questions: list[_Question] = field(default_factory=list)
+    #: When it was last queued, and whether images were added to it.
+    queued_at: float = 0.0
+    grown: bool = False
 
     def open_questions(self, image: str) -> list[_Question]:
         return [q for q in self.questions
@@ -140,7 +143,11 @@ def _early(job: _Job) -> bool:
 
 def _downloads(job: _Job) -> bool:
     """Whether the queued job waits for the coordinator's tasks: some are left to run, or
-    only paused ones are and no other image could use a place."""
+    only paused ones are and no other image could use a place. One that images were added
+    to waits for none of theirs once any image is past its own."""
+    if job.grown and any(i.state in _CLAIMABLE and i.ready and i.spec.stages[i.stage].resource
+                         is not Resource.COORDINATOR for i in job.images):  # fmt: skip
+        return False
     left = [i for i in job.images if i.state not in IMAGE_ENDED
             and i.spec.stages[i.stage].resource is Resource.COORDINATOR]  # fmt: skip
     if any(i.state in _CLAIMABLE for i in left):
@@ -195,6 +202,7 @@ class MemoryOrchestrator:
                 self._wall(),
                 [],
                 whole_job=any(s.whole_job for i in spec.images for s in i.stages),
+                queued_at=self._wall(),
             )
             self._append(job, spec.images, 0)
             self._jobs[job.id] = job
@@ -233,10 +241,21 @@ class MemoryOrchestrator:
             for image in again:
                 self._start_over(image)
             job.events.append(added(len(fresh), len(again)))
+            job.grown = True
             if job.state not in _ACTIVE:
-                job.state, job.paused, job.order = JobState.QUEUED, False, next(self._order)
+                self._requeue_job(job)
+            elif job.state is not JobState.QUEUED:
+                # It goes behind the others: its new images take no one's turn.
+                job.order = next(self._order)
+                self._active.remove(job)
                 self._active.append(job)
             self._admit()
+
+    def _requeue_job(self, job: _Job) -> None:
+        """An ended job again, at the end of the queue."""
+        job.state, job.paused, job.order = JobState.QUEUED, False, next(self._order)
+        job.queued_at = self._wall()
+        self._active.append(job)
 
     def _admit(self) -> None:
         """Admits queued jobs, in order, while fewer than max_admitted admitted jobs hold a
@@ -268,7 +287,8 @@ class MemoryOrchestrator:
             if resource is Resource.COORDINATOR:
                 # Queued jobs too; first those with one behind them, whose files are here.
                 jobs = [j for j in self._active if j.state is JobState.RUNNING or _early(j)]
-                jobs.sort(key=lambda j: not any(i.stage for i in j.images))
+                # (not so once images were added).
+                jobs.sort(key=lambda j: j.grown or not any(i.stage for i in j.images))
             for job in jobs:
                 # As the PostgreSQL claim's order: the machine's own image, a fresh one,
                 # then another machine's; the first of the best rank.
@@ -662,13 +682,12 @@ class MemoryOrchestrator:
                 if image.state is ImageState.SUCCEEDED:
                     continue
                 self._start_over(image)
-            job.state, job.paused, job.order = JobState.QUEUED, False, next(self._order)
             job.events.append("queued again (re-run)")
             if all(i.state in IMAGE_ENDED for i in job.images):  # every image had succeeded
-                job.state = JobState.DONE
+                job.state, job.paused, job.order = JobState.DONE, False, next(self._order)
                 job.events.append("done")
             else:
-                self._active.append(job)
+                self._requeue_job(job)
                 self._admit()
 
     def _start_over(self, image: _Image) -> None:
@@ -725,7 +744,7 @@ class MemoryOrchestrator:
                             if t.state in (TaskState.READY, TaskState.LEASED)
                             and (job.state is JobState.RUNNING or image.spec.stages[t.stage]
                                  .resource is Resource.COORDINATOR))  # fmt: skip
-            waiting = [j.submitted_at for j in self._active if _early(j) and not _downloads(j)]
+            waiting = [j.queued_at for j in self._active if _early(j) and not _downloads(j)]
             wait = self._wall() - min(waiting) if waiting else 0.0
             return QueueStats(dict(jobs), dict(tasks), max(wait, 0.0))
 

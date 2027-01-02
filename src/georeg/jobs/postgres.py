@@ -87,6 +87,9 @@ CREATE TABLE IF NOT EXISTS {s}.jobs (
     payload text NOT NULL DEFAULT ''
 );
 ALTER TABLE {s}.jobs ADD COLUMN IF NOT EXISTS payload text NOT NULL DEFAULT '';
+-- When an ended job was queued again, if it was, and whether images were added to it.
+ALTER TABLE {s}.jobs ADD COLUMN IF NOT EXISTS queued_at double precision;
+ALTER TABLE {s}.jobs ADD COLUMN IF NOT EXISTS grown boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS jobs_active ON {s}.jobs (seq) WHERE state IN ('queued', 'running',
     'paused');
 CREATE TABLE IF NOT EXISTS {s}.job_events (
@@ -232,12 +235,12 @@ _CPU_TAKES = (
 _CLAIM_CPU = _CLAIM.format(seen="", takes=_CPU_TAKES, admitted=_ADMITTED, first="")
 #: The coordinator's own tasks settle no machine (its ``:m`` is null): a worker's first does.
 #: They need no admission, and a job that has one behind it goes before the others: its
-#: files are here, so the rest of its tasks take no time.
+#: files are here, so the rest of its tasks take no time (not so once images were added).
 _CLAIM_COORDINATOR = _CLAIM.format(
     seen="",
     takes="tk.resource = 'coordinator'",
     admitted="(j.state = 'running' OR (j.state = 'queued' AND NOT j.paused))",
-    first="(NOT EXISTS (SELECT 1 FROM {s}.images d WHERE d.job_id = i.job_id "
+    first="(j.grown OR NOT EXISTS (SELECT 1 FROM {s}.images d WHERE d.job_id = i.job_id "
     "AND d.stage > i.stage)), ",
 )
 
@@ -284,14 +287,18 @@ _RENEW_SPARE = (
 _RENEW_SEEN = "WITH seen AS (UPDATE {s}.workers SET last_seen = :now WHERE name = :w) "
 
 #: Whether queued job ``q`` waits for the coordinator's tasks (its downloads): some are left
-#: to run, or only paused ones are and no other image could use a place.
+#: to run, or only paused ones are and no other image could use a place. One that images
+#: were added to waits for none of theirs once any image is past its own.
 _DOWNLOADS = (
-    "EXISTS (SELECT 1 "
+    "(NOT (q.grown AND EXISTS (SELECT 1 FROM {s}.images r JOIN {s}.tasks rt "
+    "ON rt.job_id = r.job_id AND rt.image_idx = r.idx AND rt.stage = r.stage "
+    "WHERE r.job_id = q.id AND r.state IN ('waiting', 'running') "
+    "AND rt.state = 'ready' AND rt.resource <> 'coordinator')) AND EXISTS (SELECT 1 "
     "FROM {s}.tasks tk JOIN {s}.images i ON i.job_id = tk.job_id AND i.idx = tk.image_idx "
     "WHERE tk.job_id = q.id AND tk.resource = 'coordinator' AND tk.state IN ('ready', 'leased') "
     "AND (i.state IN ('waiting', 'running') OR (i.state = 'paused' AND NOT EXISTS (SELECT 1 "
     "FROM {s}.images d WHERE d.job_id = q.id "
-    "AND d.state IN ('waiting', 'running', 'needs-input')))))"
+    "AND d.state IN ('waiting', 'running', 'needs-input'))))))"
 )
 
 #: The queued jobs to admit, in order, into the slots that admitted jobs leave free; a job
@@ -472,19 +479,25 @@ class PostgresOrchestrator:
                 _append(t, job_id, fresh, len(there), tasks)
             for idx in again:
                 _start_over(t, job_id, idx)
-            t.run("UPDATE {s}.jobs SET payload = :p WHERE id = :id", p=spec.payload, id=job_id)
+            # A running job goes behind the others: its new images take no one's turn.
+            t.run(
+                "UPDATE {s}.jobs SET payload = :p, grown = true, seq = CASE WHEN "
+                "state = 'queued' THEN seq ELSE nextval('{s}.job_seq') END WHERE id = :id",
+                p=spec.payload,
+                id=job_id,
+            )
             t.event(job_id, added(len(fresh), len(again)))
             if state not in _ACTIVE:
                 self._requeue_job(t, job_id, JobState.QUEUED)
             self._admit(t)
 
-    @staticmethod
-    def _requeue_job(t: _Txn, job_id: str, state: JobState) -> None:
+    def _requeue_job(self, t: _Txn, job_id: str, state: JobState) -> None:
         """An ended job in ``state`` again, at the end of the queue."""
         t.run(
-            "UPDATE {s}.jobs SET state = :st, paused = false, "
+            "UPDATE {s}.jobs SET state = :st, paused = false, queued_at = :at, "
             "seq = nextval('{s}.job_seq') WHERE id = :id",
             st=state.value,
+            at=self._wall(),
             id=job_id,
         )
 
@@ -1095,7 +1108,8 @@ class PostgresOrchestrator:
     def queue_stats(self) -> QueueStats:
         with self._txn(write=False) as t:
             # The jobs not yet ended, by their partial index (jobs_active).
-            jobs = t.run("SELECT state, count(*), min(submitted_at) FILTER "  # noqa: S608 (constant)
+            jobs = t.run("SELECT state, count(*), "  # noqa: S608 (constant)
+                         "min(COALESCE(queued_at, submitted_at)) FILTER "
                          "(WHERE state = 'queued' AND NOT paused AND NOT " + _DOWNLOADS +
                          ") FROM {s}.jobs q WHERE state IN "
                          "('queued', 'running', 'paused') GROUP BY state")  # fmt: skip

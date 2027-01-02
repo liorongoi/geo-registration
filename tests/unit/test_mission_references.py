@@ -487,24 +487,24 @@ def test_an_image_added_to_a_job_gets_an_orthophoto_of_its_own(
         assert m.ortho is None
         return {i.name: i.ground.ortho if i.ground else "none" for i in m.images}
 
-    add(mission("one"), job_id)
+    add(mission("one"), job_id, join=False)
     assert orthos() == {"one": None}
     a.fetch()
     first = orthos()["one"]
     assert first
-    add(mission("two"), job_id)
+    add(mission("two"), job_id, join=True)
     a.fetch()
     both = orthos()
     assert both["one"] == first
     assert both["two"] not in {None, first}
     # One that cannot be had fails alone.
     a.fake.error = OSError(28, "No space left on device")
-    add(mission("three"), job_id)
+    add(mission("three"), job_id, join=True)
     a.fetch()
     states = {i.name: str(i.state) for i in a.orchestrator.status(job_id).images}
     assert states == {"one": "running", "two": "running", "three": "failed"}
     a.fake.error = None
-    add(mission("three"), job_id)  # tried again
+    add(mission("three"), job_id, join=True)  # tried again
     a.fetch()
     assert orthos()["three"]
 
