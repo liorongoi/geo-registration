@@ -4,7 +4,6 @@ import { useEffect, useState, type ReactNode } from "react";
 import { searchApi, WORKFLOW_MODES, type Catalogue, type SavedAoi } from "../api";
 import { t } from "../i18n";
 import { EVERY, type WorkflowDraft } from "../mission";
-import { Seg } from "./Seg";
 
 interface Props {
   draft: WorkflowDraft;
@@ -106,6 +105,7 @@ export function WorkflowStep({ draft: w, aois, onChange, onFolder }: Props) {
             />
             {t("wf.existing")}
           </label>
+          <p className="hint">{t("wf.movies")}</p>
         </>
       )}
       {archive && (
@@ -153,15 +153,7 @@ export function WorkflowStep({ draft: w, aois, onChange, onFolder }: Props) {
             {time("end", "wf-end")}
             <p className="hint">{t(w.mode === "historic" ? "wf.local" : "wf.end.open")}</p>
           </Row>
-          <Seg
-            name="wf-data"
-            label={t("wf.data")}
-            options={["any", "eo", "sar"] as const}
-            value={w.data}
-            text={(v) => t(`wf.data.${v}`)}
-            onChange={(data) => onChange({ data })}
-          />
-          {w.data !== "eo" && <p className="hint">{t("wf.data.note")}</p>}
+          <p className="hint">{t("wf.radar")}</p>
           <Row id="wf-cloud" label={t("wf.cloud")}>
             {number("cloud", "wf-cloud")}
           </Row>

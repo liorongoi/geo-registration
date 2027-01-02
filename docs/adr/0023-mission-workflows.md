@@ -25,8 +25,8 @@ Workflows register images only; they detect nothing in them.
   product found before it is delivered is listed, and taken once a later check sees it is.
 - **A workflow never takes results**: job folders in any workflow's output are left out, since
   a registered copy carries an RPC and would be registered again, without end.
-- **Movies and radar images are listed, not registered.** georeg has no method for them. This
-  is the default until Lior decides otherwise.
+- **Movies and radar images are ignored**: georeg has no method for them (Lior, 2 Jan 2027).
+  A product is known for radar by its catalogue's own fields.
 - **Kept with the queue** in PostgreSQL, or in the server's own file without one. The leading
   coordinator runs them.
 

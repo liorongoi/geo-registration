@@ -14,8 +14,8 @@ of four modes (Lior, 2 Jan 2027):
 :class:`WorkflowService` checks each workflow every ``interval_s`` and takes each thing it
 finds one step at a time: an item is ``found``, a catalogue's product is downloaded
 (``downloading``), a registration job is queued (``running``) and the item ends ``done`` or
-``failed``. What georeg cannot register (a movie, a radar image, a product that may not be
-downloaded) ends ``listed``, with the reason: it is shown, never silently dropped. Each
+``failed``. A product that may not be downloaded ends ``listed``, with the reason. Movies and radar
+images, which georeg cannot register, are ignored (Lior, 2 Jan 2027). Each
 product is its own job, so its result does not wait for the others.
 
 What is new in a catalogue is what a check finds that no check before it did: products often
@@ -45,7 +45,7 @@ from affine import Affine
 from pydantic import AfterValidator, AwareDatetime, Field, model_validator
 
 from georeg.connectors.http import ConnectorError
-from georeg.connectors.image_search import SearchRequest, data_kind, summary
+from georeg.connectors.image_search import SearchRequest, summary
 from georeg.connectors.stac import StacItem
 from georeg.jobs.mission import Mission, MissionModel, image_name
 from georeg.jobs.storage import ROOT_NAME, StorageRoots, join, normalize, split
@@ -70,8 +70,6 @@ MAX_SEARCHES: Final = 64
 SETTLE_S: Final = 30.0
 #: Products of one workflow downloaded at a time.
 DOWNLOADING: Final = 4
-#: Files taken for movies.
-MOVIE_SUFFIXES: Final = (".mp4", ".mov", ".avi", ".mkv", ".mpg", ".mpeg", ".m4v", ".wmv", ".ts")
 #: The side of the grid the covered part of an area is measured on.
 _GRID: Final = 512
 #: A job's folder in its output folder is named by the job's id.
@@ -106,7 +104,6 @@ class CatalogueSearch(MissionModel):
     start: AwareDatetime | None = None
     end: AwareDatetime | None = None
     max_cloud: Annotated[float, Field(ge=0, le=100)] | None = None
-    data: Literal["eo", "sar"] | None = None
     #: How much of the area one product must cover, in percent: 100 is all of it.
     min_cover: Annotated[float, Field(ge=0, le=100)] = 0
     sensors: tuple[Annotated[str, Field(min_length=1, max_length=100)], ...] = Field(
@@ -128,7 +125,7 @@ class CatalogueSearch(MissionModel):
 
     def request(self, start: date | None, end: date | None) -> SearchRequest:
         return SearchRequest(connection=self.connection, intersects=self.area, start=start,
-                             end=end, max_cloud=self.max_cloud, data=self.data,
+                             end=end, max_cloud=self.max_cloud, data="eo",
                              sensors=self.sensors, limit=SEARCH_LIMIT)  # fmt: skip
 
 
@@ -217,7 +214,7 @@ class Item:
     @property
     def takeable(self) -> bool:
         """Whether georeg could download and register this product now."""
-        return bool(self.info.get("downloadable")) and self.info.get("data") != "sar"
+        return bool(self.info.get("downloadable"))
 
     @property
     def retryable(self) -> bool:
@@ -783,9 +780,6 @@ class WorkflowService:
         if not base.is_dir():
             raise ValueError(f"{folder} is not a folder")
         listing = list_tree(base)
-        files = [(rel, name, size, mtime) for rel, entries in listing.dirs.items()
-                 for name, size, mtime in entries
-                 if name.lower().endswith(MOVIE_SUFFIXES)] + list(listing.images)  # fmt: skip
 
         def key(rel: str, name: str, size: int, mtime: int) -> str:
             return f"{PurePosixPath(rel, name)}|{size}|{mtime}"
@@ -794,12 +788,12 @@ class WorkflowService:
         note = "the folder holds too many files: not all were looked at" if listing.cut else None
         at = self.wall()
         if w.looked_at is None and not w.spec.existing:
-            self.store.leave(w.id, (_hash(key(*f)) for f in files))
+            self.store.leave(w.id, (_hash(key(*f)) for f in listing.images))
             return lambda now: replace(now, looked_at=at, note=note)
         known, before = {i.key for i in self.store.items(w.id)}, self.store.left(w.id)
         results = self._results(base, listing.dirs)
         left: Counter[str] = Counter()
-        for rel, name, size, mtime in files:
+        for rel, name, size, mtime in listing.images:
             k, entries = key(rel, name, size, mtime), listing.dirs[rel]
             if k in known or _hash(k) in before or rel in results:
                 continue
@@ -829,10 +823,6 @@ class WorkflowService:
         if no_rpc.get(stored) == entries:
             return bare
         if not self._active(w.id):  # paused meanwhile, perhaps in a long check
-            return ""
-        if name.lower().endswith(MOVIE_SUFFIXES):
-            why = self._listed("movies are not registered yet")
-            self._add(w, [self._new(w, key, name, path=stored, **why)])
             return ""
         if has_rpc(path) is not None:
             no_rpc[stored] = entries  # a preview, or its RPC is late
@@ -897,9 +887,7 @@ class WorkflowService:
         for i, cover in new:
             info = summary(i, held=held) | {"cover": cover}
             why: dict[str, Any] = {}
-            if data_kind(i) == "sar":
-                why = self._listed("radar (SAR) images are not registered yet")
-            elif not info["downloadable"] or i.collection is None:
+            if not info["downloadable"] or i.collection is None:
                 why = self._listed("found in the catalogue, which offers no download of it here")
             elif taken >= most:
                 why = self._listed(f"past the limit of {most} past products")

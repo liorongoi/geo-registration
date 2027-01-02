@@ -117,7 +117,6 @@ describe("the workflow a draft sends", () => {
       cloud: "20",
       cover: "75",
       sensors: "a, b,",
-      data: "eo" as const,
     };
     expect(toWorkflow(ready, w, undefined, { polygons: SQUARE }).search).toEqual({
       connection: "c",
@@ -127,7 +126,6 @@ describe("the workflow a draft sends", () => {
       min_cover: 75,
       max_past: 100,
       sensors: ["a", "b"],
-      data: "eo",
     });
   });
 });
@@ -189,7 +187,7 @@ describe("the list and the results screen", () => {
     items = [
       item({ info: { footprint: { type: "Polygon", coordinates: [] }, cover: 80 } }),
       item({ id: "i2", name: "bad", state: "failed", reason: "its job was stopped" }),
-      item({ id: "i3", name: "flight.mp4", state: "listed", reason: "movies", job_id: null }),
+      item({ id: "i3", name: "past", state: "listed", reason: "past the limit", job_id: null }),
     ];
     const onReview = vi.fn();
     const onFound = vi.fn();

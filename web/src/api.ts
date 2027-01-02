@@ -554,7 +554,6 @@ export interface WorkflowBody {
     start?: string; // ISO 8601, with its time zone
     end?: string;
     max_cloud?: number;
-    data?: "eo" | "sar";
     min_cover: number; // percent of the area
     sensors: string[];
     max_past?: number;
@@ -574,7 +573,7 @@ export interface Workflow extends WorkflowBody {
   counts: Partial<Record<WorkflowItem["state"], number>> & { unseen: number };
 }
 
-/** An image, a product or a movie a workflow found, and what became of it. */
+/** An image or a product a workflow found, and what became of it. */
 export interface WorkflowItem {
   id: string;
   name: string;

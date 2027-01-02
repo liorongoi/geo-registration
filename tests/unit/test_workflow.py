@@ -159,7 +159,7 @@ def parts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Parts:
 # ------------------------------------------------------------------------ folder
 
 
-def test_a_folder_takes_only_what_arrives_and_lists_movies(parts: Parts) -> None:
+def test_a_folder_takes_only_what_arrives_and_no_movies(parts: Parts) -> None:
     parts.deliver("old.tif")
     wid = parts.add(mode="folder", folder="data:incoming")
     parts.service.tick()  # what is there already is left alone
@@ -168,9 +168,8 @@ def test_a_folder_takes_only_what_arrives_and_lists_movies(parts: Parts) -> None
     parts.later()
     assert parts.states(wid) == {}  # it may still be arriving
     parts.later(SETTLE_S + 1)  # looked at again soon, not an hour later
-    assert parts.states(wid) == {"new.tif": "running", "flight.MP4": "listed"}
-    movie, image = parts.items(wid)["flight.MP4"], parts.items(wid)["new.tif"]
-    assert "movies are not registered" in movie["reason"]
+    assert parts.states(wid) == {"new.tif": "running"}
+    image = parts.items(wid)["new.tif"]
     assert image["units"] == ["new"]
     status = parts.queue.status(image["job_id"])
     assert (status.owner, [i.name for i in status.images]) == ("dana", ["new"])
@@ -379,16 +378,14 @@ def test_past_then_new_goes_on_until_its_end(parts: Parts) -> None:
     assert "after" not in parts.states(wid)
 
 
-def test_radar_and_what_passes_the_limit_are_listed(parts: Parts) -> None:
+def test_radar_is_ignored_and_what_passes_the_limit_is_listed(parts: Parts) -> None:
     parts.stac.add("radar", "2026-05-04T08:00:00Z", **{"sar:product_type": "GRD"})
     for day in (1, 2, 3):
         parts.stac.add(f"day{day}", f"2026-05-0{day}T08:00:00Z")
     wid = parts.search("historic", start="2026-05-01T00:00:00Z", end="2026-05-31T00:00:00Z",
                        max_past=2)  # fmt: skip
-    assert parts.settled(wid) == {"radar": "listed", "day3": "running", "day2": "running",
-                                  "day1": "listed"}  # fmt: skip
+    assert parts.settled(wid) == {"day3": "running", "day2": "running", "day1": "listed"}
     ids = {n: i["id"] for n, i in parts.items(wid).items()}
-    assert parts.client.post(f"/workflows/{wid}/items/{ids['radar']}/retry").status_code == 409
     assert parts.client.post(f"/workflows/{wid}/items/{ids['day1']}/retry").status_code == 200
     assert parts.settled(wid)["day1"] == "running"
 
@@ -418,7 +415,7 @@ def test_a_catalogue_down_is_tried_again_and_loses_nothing(parts: Parts) -> None
 def test_a_search_cut_short_is_split_by_date(parts: Parts, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("georeg.workflow.SEARCH_LIMIT", 3)
     for day in range(1, 9):
-        parts.stac.add(f"d{day}", f"2026-05-0{day}T08:00:00Z", **{"sar:x": 1})
+        parts.stac.add(f"d{day}", f"2026-05-0{day}T08:00:00Z")
     wid = parts.search("historic", start="2026-05-01T00:00:00Z", end="2026-05-31T00:00:00Z")
     parts.service.tick()
     assert len(parts.states(wid)) == 8
@@ -488,18 +485,21 @@ def test_pause_stop_seen_and_delete(parts: Parts) -> None:
     c = parts.client
     parts.service.tick()
     assert c.post(f"/workflows/{wid}/pause").json()["state"] == "paused"
-    (parts.share / "incoming" / "m.mov").write_bytes(b"m")
+    parts.deliver("m.tif")
     parts.later()
     parts.later()
     assert parts.states(wid) == {}
     c.post(f"/workflows/{wid}/resume")
     parts.later()
     parts.later()
+    item = parts.items(wid)["m.tif"]
+    retry = f"/workflows/{wid}/items/{item['id']}/retry"
+    assert c.post(retry).status_code == 409  # it did not fail
+    parts.queue.stop(item["job_id"])
+    parts.later()
     assert parts.view(wid)["counts"]["unseen"] == 1
     assert c.post(f"/workflows/{wid}/seen").status_code == 204
     assert parts.view(wid)["counts"]["unseen"] == 0
-    iid = parts.items(wid)["m.mov"]["id"]
-    assert c.post(f"/workflows/{wid}/items/{iid}/retry").status_code == 409  # did not fail
     assert c.post(f"/workflows/{wid}/stop").json()["state"] == "stopped"
     assert c.delete(f"/workflows/{wid}").status_code == 204
     assert c.get(f"/workflows/{wid}/items").status_code == 404
@@ -537,8 +537,10 @@ def test_users_see_only_their_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     sign_in("root")
     assert [w["id"] for w in parts.client.get("/workflows").json()] == [wid]
     parts.service.tick()
-    (parts.share / "incoming" / "m.mov").write_bytes(b"m")
+    parts.deliver("m.tif")
     parts.later()
+    parts.later()
+    parts.queue.stop(parts.items(wid)["m.tif"]["job_id"])
     parts.later()
     for name, unseen in (("root", 1), ("dana", 0)):  # an administrator looking in changes nothing
         sign_in(name)

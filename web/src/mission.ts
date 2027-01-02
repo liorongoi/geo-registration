@@ -18,7 +18,6 @@ export interface WorkflowDraft {
   start: string; // local time, as <input type="datetime-local"> gives it
   end: string;
   cloud: string;
-  data: "any" | "eo" | "sar";
   cover: string; // percent of the area
   sensors: string;
   maxPast: string;
@@ -37,7 +36,6 @@ export const emptyWorkflow = (aoiId = ""): WorkflowDraft => ({
   start: "",
   end: "",
   cloud: "",
-  data: "any",
   cover: "0",
   sensors: "",
   maxPast: "100",
@@ -190,7 +188,6 @@ export function toWorkflow(
   }
   if (w.end) search.end = new Date(w.end).toISOString();
   if (w.cloud.trim()) search.max_cloud = Number(w.cloud);
-  if (w.data !== "any") search.data = w.data;
   return { ...body, search };
 }
 
