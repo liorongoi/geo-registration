@@ -128,7 +128,8 @@ const within = (typed: string, low: number, high: number) =>
 /** Seconds between checks for new data. */
 const interval = (w: WorkflowDraft) => Math.round(Number(w.every) * EVERY[w.unit]);
 
-function missingWorkflow(w: WorkflowDraft): Key[] {
+/** What the workflow step itself still needs. */
+export function missingWorkflow(w: WorkflowDraft): Key[] {
   const out: Key[] = [];
   if (!w.name.trim()) out.push("need.workflow.name");
   if (w.mode === "folder") {
@@ -149,6 +150,13 @@ function missingWorkflow(w: WorkflowDraft): Key[] {
   if (!(interval(w) >= 30 && interval(w) <= 30 * EVERY.d)) out.push("need.workflow.every");
   return out;
 }
+
+/** The sensors typed, with commas between them. */
+export const sensorList = (typed: string) =>
+  typed
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
 
 /** The workflow for a complete draft; ``aoi``, the area its missions register only, if any;
  *  ``searched``, the one its catalogue is searched over. */
@@ -174,10 +182,7 @@ export function toWorkflow(
     connection: w.connection,
     area: { type: "MultiPolygon", coordinates: searched?.polygons ?? [] },
     min_cover: Number(w.cover),
-    sensors: w.sensors
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean),
+    sensors: sensorList(w.sensors),
   };
   if (w.mode !== "online") {
     search.start = new Date(w.start).toISOString();

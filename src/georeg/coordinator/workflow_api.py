@@ -18,6 +18,8 @@ from georeg.watch import profile_inputs
 from georeg.workflow import State, Workflow, WorkflowIn, WorkflowService, new_workflow
 
 _STATES: Final[dict[str, State]] = {"pause": "paused", "resume": "active", "stop": "stopped"}
+#: The counts of a workflow that has found nothing yet.
+_NONE: Final = {"unseen": 0}
 
 
 def mount_workflows(  # noqa: PLR0915 (the routes, a few statements each)
@@ -35,7 +37,7 @@ def mount_workflows(  # noqa: PLR0915 (the routes, a few statements each)
     store = service.store
 
     def view(w: Workflow) -> dict[str, Any]:
-        return {**w.view(), "counts": store.counts(w.id)}
+        return {**w.view(), "counts": store.counts(w.id).get(w.id, _NONE)}
 
     def mine(request: Request, wid: str) -> Workflow:
         w, who = store.get(wid), owner_of(request)
@@ -46,7 +48,9 @@ def mount_workflows(  # noqa: PLR0915 (the routes, a few statements each)
     @app.get("/workflows")
     def workflows(request: Request) -> list[dict[str, Any]]:
         who = owner_of(request)
-        return [view(w) for w in store.all() if who is None or w.owner == who]
+        counts = store.counts()
+        return [{**w.view(), "counts": counts.get(w.id, _NONE)}
+                for w in store.all() if who is None or w.owner == who]  # fmt: skip
 
     @app.post("/workflows", status_code=status.HTTP_201_CREATED)
     def add(spec: WorkflowIn, request: Request, by: str = "local") -> dict[str, Any]:

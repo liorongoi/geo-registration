@@ -7,6 +7,7 @@ import {
   base,
   emptyWorkflow,
   missing,
+  missingWorkflow,
   orthoChosen,
   parent,
   toMission,
@@ -87,9 +88,6 @@ function Chosen(props: {
     </div>
   );
 }
-
-/** What the workflow step itself still needs (the others point at other steps). */
-const OWN_NEEDS = /^need\.workflow\.(?!ortho|points)/;
 
 /** The picker's value for the satellite basemap before it is a saved service. */
 const SATELLITE = "satellite";
@@ -207,7 +205,7 @@ export function MissionForm(props: Props) {
           onChange={(v) => set({ workflow: v === "workflow" ? emptyWorkflow(d.aoiId) : undefined })}
         />
         {d.workflow ? (
-          <Step n={1} title={t("step.workflow")} done={!missing(d).some((k) => OWN_NEEDS.test(k))}>
+          <Step n={1} title={t("step.workflow")} done={!missingWorkflow(d.workflow).length}>
             <WorkflowStep
               draft={d.workflow}
               aois={props.aois}

@@ -66,7 +66,7 @@ NAME_PATTERN: Final = r"^[\w][\w .:@+-]{0,199}$"
 #: An image's name, also its output folder's: no characters Windows refuses in a file name
 #: (``:`` among them), and no space or dot at the end, which Windows drops.
 IMAGE_NAME_PATTERN: Final = r"^[\w](?:[\w .@+-]{0,198}[\w@+-])?$"
-WINDOWS_RESERVED: Final = re.compile(r"(?i)con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]")
+_WINDOWS_RESERVED: Final = re.compile(r"(?i)con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]")
 #: The DEM tiles one mission may name.
 MAX_DEM_TILES: Final = 10_000
 
@@ -86,9 +86,16 @@ Name = Annotated[str, Field(pattern=NAME_PATTERN)]
 
 
 def _not_reserved(name: str) -> str:
-    if WINDOWS_RESERVED.fullmatch(name.split(".", maxsplit=1)[0].rstrip()):
+    if _WINDOWS_RESERVED.fullmatch(name.split(".", maxsplit=1)[0].rstrip()):
         raise ValueError(f"{name}: a name Windows reserves for a device; give another name")
     return name
+
+
+def image_name(stem: str) -> str:
+    """``stem`` as a mission takes it: what Windows or a mission refuses becomes ``_``."""
+    name = re.sub(r"[^\w .@+-]", "_", stem)[:180].rstrip(" .")
+    device = _WINDOWS_RESERVED.fullmatch(name.split(".", maxsplit=1)[0].rstrip())
+    return name if re.match(r"\w", name) and not device else f"_{name}"
 
 
 PositiveM = Annotated[float, Field(gt=0, allow_inf_nan=False)]

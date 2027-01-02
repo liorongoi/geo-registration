@@ -30,7 +30,7 @@ from georeg.geometry.synthetic import open_rpc_image, scene_model
 from georeg.jobs import MemoryOrchestrator
 from georeg.jobs.mission import MissionImage
 from georeg.jobs.storage import StorageRoots
-from georeg.workflow import SETTLE_S, WorkflowIn, WorkflowService, _names, covered
+from georeg.workflow import SETTLE_S, WorkflowIn, WorkflowService, _names, cover_of
 
 ROOT = "https://stac.test/api/"
 NOW = datetime(2026, 6, 30, 12, tzinfo=UTC)
@@ -431,9 +431,9 @@ def test_a_download_forgotten_by_a_restart_is_asked_for_again(parts: Parts) -> N
 
 
 def test_cover_is_a_share_of_the_area() -> None:
-    assert covered(AREA, AREA) == pytest.approx(100)
-    assert covered(AREA, box(34.0, 31.0, 34.025, 31.1)) == pytest.approx(25, abs=0.5)
-    assert covered(AREA, box(10, 10, 11, 11)) == 0
+    assert cover_of(AREA)(AREA) == pytest.approx(100)
+    assert cover_of(AREA)(box(34.0, 31.0, 34.025, 31.1)) == pytest.approx(25, abs=0.5)
+    assert cover_of(AREA)(box(10, 10, 11, 11)) == 0
 
 
 @pytest.mark.parametrize("bad", [
@@ -441,7 +441,7 @@ def test_cover_is_a_share_of_the_area() -> None:
     {"type": "Polygon", "coordinates": [[["a", "b"]]]}, {"type": "Point", "coordinates": []},
 ])  # fmt: skip
 def test_a_footprint_that_is_none_is_unknown(bad: object) -> None:
-    assert covered(AREA, bad) is None
+    assert cover_of(AREA)(bad) is None
 
 
 def test_an_item_with_no_footprint_or_date_is_kept(parts: Parts) -> None:

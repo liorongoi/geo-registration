@@ -492,7 +492,6 @@ export interface FoundImage {
   off_nadir: number | null;
   gsd: number | null;
   sensor: string | null;
-  data?: "eo" | "sar" | null; // optical or radar, when its catalogue says
   preview: boolean;
   downloadable: boolean;
 }
@@ -586,6 +585,7 @@ export interface WorkflowItem {
   job_id: string | null;
   units: string[]; // its job's images
   reason: string | null;
+  retryable: boolean; // it failed, or was listed past the limit
 }
 
 export const workflowApi = {

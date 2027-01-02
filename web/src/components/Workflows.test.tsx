@@ -41,6 +41,7 @@ const item = (over: Partial<WorkflowItem>): WorkflowItem => ({
   job_id: "j1",
   units: ["scene"],
   reason: null,
+  retryable: over.state === "failed",
   ...over,
 });
 

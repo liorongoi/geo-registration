@@ -1383,6 +1383,7 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
         access: object,
         connections: object,
         watch: object = None,
+        workflows: object = None,
         tokens: object = None,
         heights: object = None,
         tls: object = None,

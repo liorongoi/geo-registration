@@ -47,7 +47,7 @@ from pydantic import AfterValidator, AwareDatetime, Field, model_validator
 from georeg.connectors.http import ConnectorError
 from georeg.connectors.image_search import SearchRequest, data_kind, summary
 from georeg.connectors.stac import StacItem
-from georeg.jobs.mission import WINDOWS_RESERVED, Mission, MissionModel
+from georeg.jobs.mission import Mission, MissionModel, image_name
 from georeg.jobs.storage import ROOT_NAME, StorageRoots, join, normalize, split
 from georeg.localfile import LocalFile
 from georeg.watch import Files, check_profile, has_rpc, list_tree, sha256_of
@@ -174,19 +174,16 @@ class Workflow:
     state: State = "active"
     created_at: float = 0.0
     checked_at: float | None = None
-    #: When its last check of a catalogue that did not fail was: the next looks back from it.
+    #: When its last check that did not fail was (None: it has not begun). The next check of
+    #: a catalogue looks back from it.
     looked_at: float | None = None
     #: Why the last check failed, or what it left out.
     error: str | None = None
     note: str | None = None
-    #: Whether its first whole check is done; and whether nothing is left to look for.
-    began: bool = False
+    #: Whether nothing is left to look for.
     searched: bool = False
-    #: The keys of what was there before it began, which it leaves alone.
-    before: tuple[str, ...] = ()
 
     def view(self) -> dict[str, Any]:
-        """What the API shows: everything but ``before``, which may be long."""
         return {"id": self.id, "owner": self.owner, **self.spec.model_dump(mode="json"),
                 "state": self.state, "created_at": self.created_at,
                 "checked_at": self.checked_at, "error": self.error, "note": self.note}  # fmt: skip
@@ -217,8 +214,22 @@ class Item:
     #: Whether its owner has opened the results since it ended.
     seen: bool = False
 
+    @property
+    def takeable(self) -> bool:
+        """Whether georeg could download and register this product now."""
+        return bool(self.info.get("downloadable")) and self.info.get("data") != "sar"
+
+    @property
+    def retryable(self) -> bool:
+        """Whether it may be taken again: it failed, or was listed past the limit."""
+        return self.state == "failed" or (self.state == "listed" and self.takeable)
+
     def view(self) -> dict[str, Any]:
-        return {k: getattr(self, k) for k in self.__slots__}
+        return {k: getattr(self, k) for k in self.__slots__} | {"retryable": self.retryable}
+
+
+def _key(product: StacItem) -> str:
+    return f"{product.collection or ''}/{product.id}"
 
 
 def _hash(key: str) -> str:
@@ -239,6 +250,12 @@ class WorkflowStore(Protocol):
         """Replace a workflow by ``change`` of what it is now, in one step; None: gone."""
         ...
 
+    def leave(self, wid: str, keys: Iterable[str]) -> None:
+        """Keep the (hashed) keys of what was there before the workflow began, which it
+        leaves alone: apart from it, as they may be many."""
+        ...
+
+    def left(self, wid: str) -> set[str]: ...
     def remove(self, wid: str) -> bool:
         """Remove a workflow and its items (their jobs and files stay)."""
         ...
@@ -259,8 +276,9 @@ class WorkflowStore(Protocol):
         ...
 
     def has_sha256(self, wid: str, sha256: str) -> bool: ...
-    def counts(self, wid: str) -> dict[str, int]:
-        """How many items are in each state, and how many results are ``unseen``."""
+    def counts(self, wid: str | None = None) -> dict[str, dict[str, int]]:
+        """For each workflow with items (or ``wid`` alone): how many are in each state, and
+        how many results are ``unseen``."""
         ...
 
     def mark_seen(self, wid: str) -> None: ...
@@ -284,12 +302,14 @@ class MemoryWorkflowStore:
     def __init__(self) -> None:
         self._workflows: dict[str, Workflow] = {}
         self._items: dict[str, dict[str, Item]] = {}  # by workflow, then by id
+        self._left: dict[str, set[str]] = {}
         self._lock = threading.RLock()
 
     # What a store that outlasts a restart writes down, before the memory changes.
 
     def _keep(self, w: Workflow) -> None: ...
     def _keep_items(self, items: Sequence[Item]) -> None: ...
+    def _keep_left(self, wid: str, keys: set[str]) -> None: ...
     def _forget(self, wid: str, items: Iterable[str]) -> None: ...
 
     def add(self, w: Workflow) -> None:
@@ -324,7 +344,18 @@ class MemoryWorkflowStore:
                 return False
             self._forget(wid, self._items[wid])
             del self._workflows[wid], self._items[wid]
+            self._left.pop(wid, None)
             return True
+
+    def leave(self, wid: str, keys: Iterable[str]) -> None:
+        with self._lock:
+            if wid in self._workflows:
+                self._keep_left(wid, new := set(keys))
+                self._left[wid] = new
+
+    def left(self, wid: str) -> set[str]:
+        with self._lock:
+            return self._left.get(wid, set())
 
     def add_items(self, items: Sequence[Item]) -> None:
         with self._lock:
@@ -361,11 +392,17 @@ class MemoryWorkflowStore:
         return sorted((i for i in self._every() if i.state in OPEN), key=lambda i: i.found_at)
 
     def has_sha256(self, wid: str, sha256: str) -> bool:
-        return any(i.sha256 == sha256 for i in self.items(wid))
+        with self._lock:
+            return any(i.sha256 == sha256 for i in self._items.get(wid, {}).values())
 
-    def counts(self, wid: str) -> dict[str, int]:
-        items = self.items(wid)
-        return {**Counter(i.state for i in items), "unseen": sum(map(_unseen, items))}
+    def counts(self, wid: str | None = None) -> dict[str, dict[str, int]]:
+        out: dict[str, dict[str, int]] = {}
+        for i in self._every():
+            if wid in (None, i.workflow_id):
+                n = out.setdefault(i.workflow_id, {"unseen": 0})
+                n[i.state] = n.get(i.state, 0) + 1
+                n["unseen"] += _unseen(i)
+        return out
 
     def mark_seen(self, wid: str) -> None:
         with self._lock:
@@ -389,6 +426,7 @@ class LocalWorkflowStore(MemoryWorkflowStore):
         self._items = {w.id: {} for w in found}
         for i in map(_item_of, file.entries("workflow-item")):
             self._items.get(i.workflow_id, {})[i.id] = i
+        self._left = {d["id"]: set(d["keys"]) for d in file.entries("workflow-left")}
 
     def _keep(self, w: Workflow) -> None:
         self._file.change("workflow", {w.id: _workflow_json(w)})
@@ -397,9 +435,17 @@ class LocalWorkflowStore(MemoryWorkflowStore):
         if items:
             self._file.change("workflow-item", {i.id: asdict(i) for i in items})
 
+    def _keep_left(self, wid: str, keys: set[str]) -> None:
+        self._file.change("workflow-left", {wid: {"id": wid, "keys": sorted(keys)}})
+
     def _forget(self, wid: str, items: Iterable[str]) -> None:
+        self._file.change("workflow-left", {}, [wid])
         self._file.change("workflow-item", {}, items)
         self._file.change("workflow", {}, [wid])
+
+
+def _sql(states: Iterable[str]) -> str:
+    return ", ".join(f"'{s}'" for s in states)  # this module's own words
 
 
 class PostgresWorkflowStore:
@@ -443,6 +489,15 @@ class PostgresWorkflowStore:
                 b=json.dumps(_workflow_json(new)))  # fmt: skip
             return new
 
+    def leave(self, wid: str, keys: Iterable[str]) -> None:
+        self._w.run("UPDATE {t} SET left_alone = CAST(:k AS jsonb) WHERE id = :i", i=wid,
+                    k=json.dumps(sorted(keys)))  # fmt: skip
+
+    def left(self, wid: str) -> set[str]:
+        rows = self._w.run("SELECT left_alone FROM {t} WHERE id = :i", read=True, i=wid)
+        found = rows[0][0] if rows else []
+        return set(json.loads(found) if isinstance(found, str) else found)
+
     def remove(self, wid: str) -> bool:
         gone = bool(self._w.run("DELETE FROM {t} WHERE id = :i RETURNING id", i=wid))
         self._i.run("DELETE FROM {t} WHERE workflow_id = :w", w=wid)
@@ -453,9 +508,9 @@ class PostgresWorkflowStore:
             return
         with self._i.transaction() as run:
             for i in items:
-                run("INSERT INTO {t} (id, workflow_id, key, sha256, state, seen, found_at, body) "
-                    "VALUES (:i, :w, :k, :h, :st, :se, :at, CAST(:b AS jsonb))",
-                    i=i.id, w=i.workflow_id, k=i.key, h=i.sha256, st=i.state, se=i.seen,
+                run("INSERT INTO {t} (id, workflow_id, sha256, state, seen, found_at, body) "
+                    "VALUES (:i, :w, :h, :st, :se, :at, CAST(:b AS jsonb))",
+                    i=i.id, w=i.workflow_id, h=i.sha256, st=i.state, se=i.seen,
                     at=i.found_at, b=json.dumps(asdict(i)))  # fmt: skip
 
     def items(self, wid: str) -> list[Item]:
@@ -482,24 +537,29 @@ class PostgresWorkflowStore:
             return new
 
     def open_items(self) -> list[Item]:
-        rows = self._i.run("SELECT body FROM {t} WHERE state IN ('found', 'downloading', "
-                           "'running') ORDER BY found_at, seq", read=True)  # fmt: skip
+        rows = self._i.run(f"SELECT body FROM {{t}} WHERE state IN ({_sql(OPEN)}) "  # noqa: S608
+                           "ORDER BY found_at, seq", read=True)  # fmt: skip
         return [_item_of(r[0]) for r in rows]
 
     def has_sha256(self, wid: str, sha256: str) -> bool:
         return bool(self._i.run("SELECT 1 FROM {t} WHERE workflow_id = :w AND sha256 = :h LIMIT 1",
                                 read=True, w=wid, h=sha256))  # fmt: skip
 
-    def counts(self, wid: str) -> dict[str, int]:
-        rows = self._i.run("SELECT state, count(*), count(*) FILTER (WHERE NOT seen) FROM {t} "
-                           "WHERE workflow_id = :w GROUP BY state", read=True, w=wid)  # fmt: skip
-        unseen = sum(int(u) for st, _, u in rows if st in RESULTS)
-        return {**{st: int(n) for st, n, _ in rows}, "unseen": unseen}
+    def counts(self, wid: str | None = None) -> dict[str, dict[str, int]]:
+        rows = self._i.run("SELECT workflow_id, state, count(*), count(*) FILTER (WHERE NOT seen) "
+                           "FROM {t} WHERE CAST(:w AS text) IS NULL OR workflow_id = :w "
+                           "GROUP BY workflow_id, state", read=True, w=wid)  # fmt: skip
+        out: dict[str, dict[str, int]] = {}
+        for w, state, n, unseen in rows:
+            mine = out.setdefault(w, {"unseen": 0})
+            mine[state] = int(n)
+            mine["unseen"] += int(unseen) if state in RESULTS else 0
+        return out
 
     def mark_seen(self, wid: str) -> None:
         self._i.run("UPDATE {t} SET seen = true, body = jsonb_set(body, '{seen}', 'true') "
-                    "WHERE workflow_id = :w AND NOT seen "
-                    "AND state IN ('done', 'failed', 'listed')", w=wid)  # fmt: skip
+                    "WHERE workflow_id = :w AND NOT seen AND state = ANY(:s)",
+                    w=wid, s=list(RESULTS))  # fmt: skip
 
     def close(self) -> None:
         self._w.close()
@@ -508,15 +568,15 @@ class PostgresWorkflowStore:
 
 _WORKFLOWS = (
     "CREATE TABLE IF NOT EXISTS {t} (seq bigserial PRIMARY KEY, id text UNIQUE NOT NULL, "
-    "body jsonb NOT NULL)"
+    "body jsonb NOT NULL, left_alone jsonb NOT NULL DEFAULT '[]')"
 )
 _ITEMS = (
     "CREATE TABLE IF NOT EXISTS {t} (seq bigserial PRIMARY KEY, id text UNIQUE NOT NULL, "
-    "workflow_id text NOT NULL, key text NOT NULL, sha256 text, state text NOT NULL, "
+    "workflow_id text NOT NULL, sha256 text, state text NOT NULL, "
     "seen boolean NOT NULL, found_at double precision NOT NULL, body jsonb NOT NULL)",
     "CREATE INDEX IF NOT EXISTS workflow_items_workflow ON {t} (workflow_id, found_at)",
     "CREATE INDEX IF NOT EXISTS workflow_items_open ON {t} (found_at) "
-    "WHERE state IN ('found', 'downloading', 'running')",
+    f"WHERE state IN ({_sql(OPEN)})",
     "CREATE INDEX IF NOT EXISTS workflow_items_job ON {t} ((body->>'job_id'))",
 )
 
@@ -527,8 +587,7 @@ def _workflow_json(w: Workflow) -> dict[str, Any]:
 
 def _workflow_of(body: Any) -> Workflow:
     b = json.loads(body) if isinstance(body, str) else body
-    return Workflow(**{**b, "spec": _spec_of(b["spec"]),
-                       "before": tuple(b["before"])})  # fmt: skip
+    return Workflow(**{**b, "spec": _spec_of(b["spec"])})
 
 
 def _spec_of(b: dict[str, Any]) -> WorkflowIn:
@@ -553,13 +612,13 @@ def new_workflow(spec: WorkflowIn, owner: str, at: float) -> Workflow:
 # ---------------------------------------------------------------- what is taken
 
 
-def covered(area: dict[str, Any], footprint: object) -> float | None:
-    """How much of ``area`` a product's ``footprint`` covers, in percent of its ground, or
-    None when the footprint cannot be read (it is a catalogue's word, never trusted).
-    Measured on a grid of :data:`_GRID` cells a side over the area."""
+def cover_of(area: dict[str, Any]) -> Callable[[object], float | None]:
+    """How much of ``area`` a product's footprint covers, in percent of its ground, or None
+    when the footprint cannot be read (it is a catalogue's word, never trusted). Measured
+    on a grid of :data:`_GRID` cells a side over the area."""
     w, s, e, n = rasterio.features.bounds(area)
     if not (e > w and n > s):
-        return None
+        return lambda _: None
     grid = Affine((e - w) / _GRID, 0, w, 0, (s - n) / _GRID, n)
 
     def burn(shape: object) -> np.ndarray:
@@ -568,15 +627,20 @@ def covered(area: dict[str, Any], footprint: object) -> float | None:
         )
         return out.astype(bool)
 
-    try:
-        if not rasterio.features.is_valid_geom(footprint):
-            return None
-        inside, over = burn(area), burn(footprint)
-    except Exception:  # GDAL's and rasterio's own, for any shape a service may answer
-        return None
     rows = np.cos(np.radians(np.linspace(n, s, _GRID)))[:, None]  # a cell's ground width
-    whole = float((inside * rows).sum())
-    return 100.0 * float(((inside & over) * rows).sum()) / whole if whole else None
+    inside = burn(area) * rows
+    whole = float(inside.sum())
+
+    def covers(footprint: object) -> float | None:
+        try:
+            if not rasterio.features.is_valid_geom(footprint):
+                return None
+            over = burn(footprint)
+        except Exception:  # GDAL's and rasterio's own, for any shape a service may answer
+            return None
+        return 100.0 * float(inside[over].sum()) / whole if whole else None
+
+    return covers
 
 
 def _taken_at(item: StacItem) -> datetime | None:
@@ -601,12 +665,12 @@ def wanted(
     """``items`` within the search's times (to the minute: a catalogue is searched by day)
     and covering enough of its area, each with how much it covers; an item that does not
     state its time or footprint is kept, as everywhere in image search."""
-    out = []
+    out, covers = [], cover_of(s.area)
     for i in items:
         at = _taken_at(i)
         if at is not None and ((start and at < start) or (s.end and at > s.end)):
             continue
-        cover = covered(s.area, _footprint(i))
+        cover = covers(_footprint(i))
         # the edge cells of a full cover may round off: half a percent is the grid's own
         if cover is not None and cover < s.min_cover - 0.5:
             continue
@@ -689,8 +753,10 @@ class WorkflowService:
         done: Callable[[Workflow], Workflow] = lambda now: now  # noqa: E731
         try:
             done = self._check_folder(w) if w.spec.folder else self._check_catalogue(w)
-        except (OSError, ValueError, ConnectorError) as exc:
+        except (ValueError, ConnectorError) as exc:
             error = _first_line(exc)
+        except OSError as exc:  # its own words name this server's folders
+            error = f"the folder cannot be read ({exc.strerror or type(exc).__name__})"
         except Exception:
             _log.exception("workflow %s: check", w.id)
             error = "the check failed: see the server's log"
@@ -702,8 +768,9 @@ class WorkflowService:
             self.record(w.owner, "workflow.found", subject={"workflow": w.id, "item": i.id},
                         detail={"name": i.name, "state": i.state})  # fmt: skip
 
-    def _new(self, w: Workflow, key: str, name: str, **more: Any) -> Item:
-        state: ItemState = more.pop("state", "found")
+    def _new(
+        self, w: Workflow, key: str, name: str, state: ItemState = "found", **more: Any
+    ) -> Item:
         return Item(uuid.uuid4().hex, w.id, key, name, state, self.wall(), **more)
 
     def _listed(self, reason: str) -> dict[str, Any]:
@@ -714,7 +781,7 @@ class WorkflowService:
         folder = w.spec.folder or ""
         base = self.base(folder)
         if not base.is_dir():
-            raise FileNotFoundError(f"{folder} is not a folder")
+            raise ValueError(f"{folder} is not a folder")
         listing = list_tree(base)
         files = [(rel, name, size, mtime) for rel, entries in listing.dirs.items()
                  for name, size, mtime in entries
@@ -725,10 +792,11 @@ class WorkflowService:
 
         last, self._seen[w.id] = self._seen.get(w.id, {}), listing.dirs
         note = "the folder holds too many files: not all were looked at" if listing.cut else None
-        if not w.began and not w.spec.existing:
-            there = tuple(_hash(key(*f)) for f in files)
-            return lambda now: replace(now, began=True, before=there, note=note)
-        known, before = {i.key for i in self.store.items(w.id)}, set(w.before)
+        at = self.wall()
+        if w.looked_at is None and not w.spec.existing:
+            self.store.leave(w.id, (_hash(key(*f)) for f in files))
+            return lambda now: replace(now, looked_at=at, note=note)
+        known, before = {i.key for i in self.store.items(w.id)}, self.store.left(w.id)
         results = self._results(base, listing.dirs)
         left: Counter[str] = Counter()
         for rel, name, size, mtime in files:
@@ -737,17 +805,20 @@ class WorkflowService:
                 continue
             if last.get(rel) != entries:  # new or still changing: looked at again soon
                 self._again[w.id] = self.wall() + SETTLE_S
-            elif self._active(w.id):
+            else:
                 left[self._take(w, k, base / rel / name, rel, entries)] += 1
         del left[""]
         note = note or "; ".join(f"{n} {why}" for why, n in sorted(left.items())) or None
-        return lambda now: replace(now, began=True, note=note)
+        return lambda now: replace(now, looked_at=at, note=note)
 
-    def _take(self, w: Workflow, key: str, path: Path, rel: str, entries: Files) -> str:
+    def _take(  # noqa: PLR0911 (one return for each reason)
+        self, w: Workflow, key: str, path: Path, rel: str, entries: Files
+    ) -> str:
         """Take the whole file at ``path`` (in the folder ``rel``, which holds ``entries``);
         why it was left out, or nothing."""
         root, _, under = (w.spec.folder or "").partition(":")
         name, no_rpc = path.name, self._no_rpc.setdefault(w.id, {})
+        bare = "images left out: no RPC was found for them"
         unread = "files left out: the file, or its name, could not be read"
         try:
             stored = join(root, "/".join(p for p in (under, rel) if p not in ("", ".")), name)
@@ -755,13 +826,17 @@ class WorkflowService:
             return unread
         if not self.may_read(w.owner, stored):
             return ""
+        if no_rpc.get(stored) == entries:
+            return bare
+        if not self._active(w.id):  # paused meanwhile, perhaps in a long check
+            return ""
         if name.lower().endswith(MOVIE_SUFFIXES):
             why = self._listed("movies are not registered yet")
             self._add(w, [self._new(w, key, name, path=stored, **why)])
             return ""
-        if no_rpc.get(stored) == entries or has_rpc(path) is not None:
+        if has_rpc(path) is not None:
             no_rpc[stored] = entries  # a preview, or its RPC is late
-            return "images left out: no RPC was found for them"
+            return bare
         try:
             self._add(w, [self._file(w, key, name, stored, path)])
         except OSError:  # held by another program, or gone: tried at the next check
@@ -784,7 +859,7 @@ class WorkflowService:
     def _file(self, w: Workflow, key: str, name: str, stored: str, path: Path) -> Item:
         digest = sha256_of(path)
         again = self.store.has_sha256(w.id, digest)
-        more = {"state": "duplicate", "ended_at": self.wall()} if again else {}
+        more: dict[str, Any] = {"state": "duplicate", "ended_at": self.wall()} if again else {}
         return self._new(w, key, name, path=stored, sha256=digest, **more)
 
     def _check_catalogue(self, w: Workflow) -> Callable[[Workflow], Workflow]:
@@ -792,7 +867,7 @@ class WorkflowService:
         assert s is not None  # noqa: S101 (WorkflowIn's rule)
         now = datetime.fromtimestamp(self.wall(), UTC)
         start = s.start
-        if w.spec.mode == "online" or (w.spec.mode == "hybrid" and w.began):
+        if w.spec.mode == "online" or (w.spec.mode == "hybrid" and w.looked_at is not None):
             # back from the last check, however long ago it was: nothing falls between two
             since = now if w.looked_at is None else datetime.fromtimestamp(w.looked_at, UTC)
             start = max(since - LOOKBACK, s.start) if s.start else since - LOOKBACK
@@ -800,27 +875,26 @@ class WorkflowService:
         last = min(s.end, now + timedelta(days=1)) if s.end else now + timedelta(days=1)
         # A watch past its end still looks at the days before it, for a late product.
         found, cut, held = self._search(s, min(start, last).date(), last.date())
-        picked = {f"{i.collection or ''}/{i.id}": (i, c) for i, c in wanted(found, s, start)}
+        picked = {_key(i): i for i in found}
         note = "too many products at once: not all were looked at" if cut else None
         over = w.spec.mode == "historic" or (s.end is not None and now >= s.end)
 
-        def finish(wf: Workflow, before: tuple[str, ...] | None = None) -> Workflow:
-            return replace(wf, began=True, searched=over, note=note, looked_at=now.timestamp(),
-                           before=wf.before if before is None else before)  # fmt: skip
+        def finish(wf: Workflow) -> Workflow:
+            return replace(wf, searched=over, note=note, looked_at=now.timestamp())
 
-        if w.spec.mode == "online" and not w.began:
-            there = tuple(_hash(k) for k in picked)
-            return lambda wf: finish(wf, before=there)
-        known, before = {i.key: i for i in self.store.items(w.id)}, set(w.before)
+        if w.spec.mode == "online" and w.looked_at is None:
+            self.store.leave(w.id, map(_hash, picked))
+            return finish
+        known, before = {i.key: i for i in self.store.items(w.id)}, self.store.left(w.id)
         for k in picked.keys() & known.keys():
-            self._offered(known[k], picked[k][0], held=held)
-        new = [(k, i, c) for k, (i, c) in picked.items()
-               if k not in known and _hash(k) not in before]  # fmt: skip
-        new.sort(key=lambda n: n[1].datetime or "", reverse=True)
-        most = len(new) if w.began else s.max_past
+            self._offered(known[k], picked[k], held=held)
+        new = wanted((i for k, i in picked.items() if k not in known and _hash(k) not in before),
+                     s, start)  # fmt: skip
+        new.sort(key=lambda n: n[0].datetime or "", reverse=True)
+        most = s.max_past if w.looked_at is None else len(new)
         items: list[Item] = []
         taken = 0
-        for k, i, cover in new:
+        for i, cover in new:
             info = summary(i, held=held) | {"cover": cover}
             why: dict[str, Any] = {}
             if data_kind(i) == "sar":
@@ -831,8 +905,8 @@ class WorkflowService:
                 why = self._listed(f"past the limit of {most} past products")
             else:
                 taken += 1
-            items.append(self._new(w, k, i.id, collection=i.collection, product=i.id, info=info,
-                                   **why))  # fmt: skip
+            items.append(self._new(w, _key(i), i.id, collection=i.collection, product=i.id,
+                                   info=info, **why))  # fmt: skip
         if items and self._active(w.id):
             self._add(w, items)
         elif items:  # paused or stopped meanwhile: they are new to the next check too
@@ -842,11 +916,11 @@ class WorkflowService:
     def _offered(self, known: Item, now: StacItem, *, held: bool) -> None:
         """Take a product listed because it could not be downloaded, once it can be: an
         order was delivered, or the catalogue may now be downloaded from."""
-        info = summary(now, held=held)
-        if (known.state == "listed" and info["data"] != "sar" and info["downloadable"]
-                and not known.info["downloadable"]):  # fmt: skip
-            self._change(known, state="found", reason=None, ended_at=None,
-                         info=known.info | info)  # fmt: skip
+        if known.state != "listed" or known.takeable:
+            return
+        info = known.info | summary(now, held=held)
+        if replace(known, info=info).takeable:
+            self._change(known, state="found", reason=None, ended_at=None, info=info)
 
     def _search(
         self, s: CatalogueSearch, start: date, end: date
@@ -901,6 +975,8 @@ class WorkflowService:
             except Exception:  # one item never holds the others
                 _log.exception("workflow %s: item %s", w.id, i.id)
                 self._end(w, i, "failed", "something went wrong: see the server's log")
+        if not any(w.searched and w.state == "active" for w in workflows.values()):
+            return
         with self._ending:
             waiting = {i.workflow_id for i in self.store.open_items()}
             for w in self.store.all():
@@ -987,8 +1063,7 @@ class WorkflowService:
         ValueError when it is neither, or its workflow is paused or stopped."""
 
         def again(i: Item) -> Item:
-            past = i.state == "listed" and i.info.get("downloadable") and i.info["data"] != "sar"
-            if i.state != "failed" and not past:
+            if not i.retryable:
                 raise ValueError(f"{i.name} did not fail")
             return replace(i, state="found", reason=None, ended_at=None, job_id=None, units=())
 
@@ -1039,19 +1114,12 @@ def _finished(w: Workflow) -> Workflow:
     return replace(w, state="done") if w.state == "active" else w  # not one paused meanwhile
 
 
-def _image_name(stem: str) -> str:
-    """``stem`` as a mission takes it: what Windows or a mission refuses becomes ``_``."""
-    name = re.sub(r"[^\w .@+-]", "_", stem)[:180].rstrip(" .")
-    device = WINDOWS_RESERVED.fullmatch(name.split(".", maxsplit=1)[0].rstrip())
-    return name if re.match(r"\w", name) and not device else f"_{name}"
-
-
 def _names(paths: list[str]) -> list[str]:
     """Each image's name in its mission: its file's, numbered where two are the same."""
     names: list[str] = []
     taken: set[str] = set()
     for p in paths:
-        stem = name = _image_name(PurePosixPath(split(p)[1]).stem)
+        stem = name = image_name(PurePosixPath(split(p)[1]).stem)
         n = 1
         while name.casefold() in taken:
             n += 1

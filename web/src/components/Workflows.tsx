@@ -149,10 +149,6 @@ function facts(i: WorkflowItem): string {
     .join(" · ");
 }
 
-/** Listed only because the workflow had its fill of past images: it may still be taken. */
-const pastLimit = (i: WorkflowItem) =>
-  i.state === "listed" && i.info.downloadable === true && i.info.data !== "sar";
-
 interface ResultsProps {
   workflow: Workflow;
   mine: boolean; // opened by its owner: the results are then seen
@@ -242,7 +238,7 @@ export function WorkflowResults(props: ResultsProps) {
                     {i.units.length > 1 ? u : t("review.open")}
                   </button>
                 ))}
-              {(i.state === "failed" || pastLimit(i)) && (
+              {i.retryable && (
                 <button type="button" className="btn small" onClick={() => void retry(i)}>
                   {t(i.state === "failed" ? "wf.item.retry" : "wf.item.take")}
                 </button>

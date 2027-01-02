@@ -49,9 +49,12 @@ def test_workflows_are_kept_changed_and_removed(store: WorkflowStore) -> None:
     with pytest.raises(ValueError, match="already have"):
         store.add(new_workflow(spec("A"), "dana", 3.0))
     store.add(new_workflow(spec("A"), "erin", 3.0))  # names are each owner's own
-    changed = store.update(a.id, lambda w: replace(w, state="paused", before=("x",), note="n"))
-    assert changed == store.get(a.id) == replace(a, state="paused", before=("x",), note="n")
+    changed = store.update(a.id, lambda w: replace(w, state="paused", looked_at=3.0, note="n"))
+    assert changed == store.get(a.id) == replace(a, state="paused", looked_at=3.0, note="n")
     assert store.update("missing", lambda w: w) is None
+    store.leave(a.id, ["x", "y"])
+    store.leave("missing", ["x"])
+    assert (store.left(a.id), store.left(b.id)) == ({"x", "y"}, set())
     assert store.remove(b.id)
     assert not store.remove(b.id)
     assert store.get(b.id) is None
@@ -68,13 +71,14 @@ def test_items_are_counted_followed_and_seen(store: WorkflowStore) -> None:
     assert store.open_items() == [found]
     assert store.has_sha256(w.id, "s")
     assert not store.has_sha256(w.id, "t")
-    assert store.counts(w.id) == {"found": 1, "listed": 1, "unseen": 1}
+    assert store.counts() == {w.id: {"found": 1, "listed": 1, "unseen": 1}}
+    assert store.counts("missing") == {}
     store.mark_seen(w.id)
-    assert store.counts(w.id)["unseen"] == 0
+    assert store.counts(w.id)[w.id]["unseen"] == 0
     done = store.update_item(found.id, lambda i: replace(i, state="done", job_id="j"))
     assert done == store.item(found.id) == store.of_job("j")
     assert store.of_job("k") is None
-    assert store.counts(w.id) == {"done": 1, "listed": 1, "unseen": 1}
+    assert store.counts(w.id) == {w.id: {"done": 1, "listed": 1, "unseen": 1}}
     assert store.open_items() == []
     assert store.update_item("missing", lambda i: i) is None
     store.remove(w.id)
@@ -89,10 +93,12 @@ def test_a_file_store_outlasts_a_restart(tmp_path: Path) -> None:
         store.add(x)
         store.add_items([Item(x.spec.name * 32, x.id, "k", "b.mp4", "listed", 1.0)])
     store.mark_seen(w.id)
+    store.leave(w.id, ["x"])
     store.remove(gone.id)
     again = LocalWorkflowStore(LocalFile(tmp_path / "s.sqlite3"))
     assert again.all() == [w]
-    assert again.counts(w.id) == {"listed": 1, "unseen": 0}
+    assert again.counts() == {w.id: {"listed": 1, "unseen": 0}}
+    assert again.left(w.id) == {"x"}
     assert again.item("B" * 32) is None
 
 

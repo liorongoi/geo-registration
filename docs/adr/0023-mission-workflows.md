@@ -19,9 +19,8 @@ Workflows register images only; they detect nothing in them.
 - **One job for each product**, so a result never waits for the others, and a bad product
   fails alone.
 - **New in an archive means not there at an earlier check**, not taken lately: products enter
-  archives days late. Each check looks back to 30 days before the
-  last one, and what the first check finds is left
-  alone (`online`) or taken (`hybrid`).
+  archives days late. Each check looks back to 30 days before the last one, and what the
+  first check finds is left alone (`online`) or taken (`hybrid`).
 - **Only what the account holds is downloaded**, as in image search. Nothing is ordered. A
   product found before it is delivered is listed, and taken once a later check sees it is.
 - **A workflow never takes results**: job folders in any workflow's output are left out, since
