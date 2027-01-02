@@ -24,7 +24,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Final
@@ -40,6 +40,7 @@ from georeg.jobs.model import (
     SPARE_MIN_S,
     WAITING_FOR_JOB,
     Ask,
+    ImageSpec,
     ImageState,
     ImageStatus,
     JobSpec,
@@ -51,7 +52,9 @@ from georeg.jobs.model import (
     QueueStats,
     Resource,
     TaskState,
+    added,
     check_payload,
+    check_size,
     check_worker_resource,
     machine_of,
 )
@@ -84,6 +87,9 @@ CREATE TABLE IF NOT EXISTS {s}.jobs (
     payload text NOT NULL DEFAULT ''
 );
 ALTER TABLE {s}.jobs ADD COLUMN IF NOT EXISTS payload text NOT NULL DEFAULT '';
+-- When an ended job was queued again, if it was, and whether images were added to it.
+ALTER TABLE {s}.jobs ADD COLUMN IF NOT EXISTS queued_at double precision;
+ALTER TABLE {s}.jobs ADD COLUMN IF NOT EXISTS grown boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS jobs_active ON {s}.jobs (seq) WHERE state IN ('queued', 'running',
     'paused');
 CREATE TABLE IF NOT EXISTS {s}.job_events (
@@ -229,12 +235,12 @@ _CPU_TAKES = (
 _CLAIM_CPU = _CLAIM.format(seen="", takes=_CPU_TAKES, admitted=_ADMITTED, first="")
 #: The coordinator's own tasks settle no machine (its ``:m`` is null): a worker's first does.
 #: They need no admission, and a job that has one behind it goes before the others: its
-#: files are here, so the rest of its tasks take no time.
+#: files are here, so the rest of its tasks take no time (not so once images were added).
 _CLAIM_COORDINATOR = _CLAIM.format(
     seen="",
     takes="tk.resource = 'coordinator'",
     admitted="(j.state = 'running' OR (j.state = 'queued' AND NOT j.paused))",
-    first="(NOT EXISTS (SELECT 1 FROM {s}.images d WHERE d.job_id = i.job_id "
+    first="(j.grown OR NOT EXISTS (SELECT 1 FROM {s}.images d WHERE d.job_id = i.job_id "
     "AND d.stage > i.stage)), ",
 )
 
@@ -281,14 +287,18 @@ _RENEW_SPARE = (
 _RENEW_SEEN = "WITH seen AS (UPDATE {s}.workers SET last_seen = :now WHERE name = :w) "
 
 #: Whether queued job ``q`` waits for the coordinator's tasks (its downloads): some are left
-#: to run, or only paused ones are and no other image could use a place.
+#: to run, or only paused ones are and no other image could use a place. One that images
+#: were added to waits for none of theirs once any image is past its own.
 _DOWNLOADS = (
-    "EXISTS (SELECT 1 "
+    "(NOT (q.grown AND EXISTS (SELECT 1 FROM {s}.images r JOIN {s}.tasks rt "
+    "ON rt.job_id = r.job_id AND rt.image_idx = r.idx AND rt.stage = r.stage "
+    "WHERE r.job_id = q.id AND r.state IN ('waiting', 'running') "
+    "AND rt.state = 'ready' AND rt.resource <> 'coordinator')) AND EXISTS (SELECT 1 "
     "FROM {s}.tasks tk JOIN {s}.images i ON i.job_id = tk.job_id AND i.idx = tk.image_idx "
     "WHERE tk.job_id = q.id AND tk.resource = 'coordinator' AND tk.state IN ('ready', 'leased') "
     "AND (i.state IN ('waiting', 'running') OR (i.state = 'paused' AND NOT EXISTS (SELECT 1 "
     "FROM {s}.images d WHERE d.job_id = q.id "
-    "AND d.state IN ('waiting', 'running', 'needs-input')))))"
+    "AND d.state IN ('waiting', 'running', 'needs-input'))))))"
 )
 
 #: The queued jobs to admit, in order, into the slots that admitted jobs leave free; a job
@@ -438,54 +448,58 @@ class PostgresOrchestrator:
                 seq=seq,
                 at=self._wall(),
             )
-            # One statement per table, from arrays: a 50-image job has thousands of tasks.
-            t.run(
-                "INSERT INTO {s}.images (job_id, idx, name, n_stages, state) "
-                "SELECT :j, idx - 1, name, n, 'waiting' "
-                "FROM unnest(CAST(:names AS text[]), CAST(:ns AS int[])) "
-                "WITH ORDINALITY AS u(name, n, idx)",
-                j=job_id,
-                names=[i.name for i in spec.images],
-                ns=[len(i.stages) for i in spec.images],
-            )
-            rows = [
-                (i, s, k, stage.kind, stage.resource.value, stage.whole_job, stage.spare)
-                for i, image in enumerate(spec.images)
-                for s, stage in enumerate(image.stages)
-                for k in range(stage.tasks)
-            ]
-            t.run(
-                "INSERT INTO {s}.tasks (id, job_id, image_idx, stage, idx, kind, resource, "
-                "whole_job, spares, state, ready_seq) "
-                "SELECT :j || '.' || (n - 1), :j, i, st, k, kind, r, wj, sp, "
-                "CASE WHEN st = 0 THEN 'ready' ELSE 'blocked' END, "
-                "CASE WHEN st = 0 THEN base.b + k ELSE 0 END "
-                "FROM unnest(CAST(:i AS int[]), CAST(:st AS int[]), CAST(:k AS int[]), "
-                "CAST(:kind AS text[]), CAST(:r AS text[]), CAST(:wj AS boolean[]), "
-                "CAST(:sp AS boolean[])) WITH ORDINALITY AS u(i, st, k, kind, r, wj, sp, n), "
-                "(SELECT nextval('{s}.ready_seq') * 1000000 AS b) base",
-                j=job_id,
-                i=[r[0] for r in rows],
-                st=[r[1] for r in rows],
-                k=[r[2] for r in rows],
-                kind=[r[3] for r in rows],
-                r=[r[4] for r in rows],
-                wj=[r[5] for r in rows],
-                sp=[r[6] for r in rows],
-            )
-            # Each image starts on its first stage, its tasks ready (above).
-            t.run(
-                "UPDATE {s}.images i SET left_tasks = c.n, stage_tasks = c.n, stage_kind = c.kind, "
-                "total_tasks = c.total FROM (SELECT image_idx, count(*) AS total, "
-                "count(*) FILTER (WHERE stage = 0) AS n, "
-                "min(kind) FILTER (WHERE stage = 0) AS kind "
-                "FROM {s}.tasks WHERE job_id = :j GROUP BY image_idx) c "
-                "WHERE i.job_id = :j AND i.idx = c.image_idx",
-                j=job_id,
-            )
+            _append(t, job_id, spec.images)
             t.event(job_id, spec.submitted())
             self._admit(t)
             return job_id
+
+    def extend(self, job_id: str, more: Callable[[str], JobSpec]) -> None:
+        with self._txn() as t:
+            state = self._job(t, job_id)
+            spec = more(str(t.one("SELECT payload FROM {s}.jobs WHERE id = :id", id=job_id)))
+            spec.check_added()
+            there = {
+                name: (idx, image_state)
+                for idx, name, image_state in t.run(
+                    "SELECT idx, name, state FROM {s}.images WHERE job_id = :j", j=job_id
+                )
+            }
+            fresh = tuple(i for i in spec.images if i.name not in there)
+            again = [
+                there[i.name][0]
+                for i in spec.images
+                if i.name in there and there[i.name][1] in (ImageState.STOPPED, ImageState.FAILED)
+            ]
+            if not fresh and not again:
+                return
+            if fresh:
+                tasks = t.one("SELECT count(*) FROM {s}.tasks WHERE job_id = :j", j=job_id)
+                more_tasks = sum(s.tasks for i in fresh for s in i.stages)
+                check_size(len(there) + len(fresh), tasks + more_tasks)
+                _append(t, job_id, fresh, len(there), tasks)
+            for idx in again:
+                _start_over(t, job_id, idx)
+            # A running job goes behind the others: its new images take no one's turn.
+            t.run(
+                "UPDATE {s}.jobs SET payload = :p, grown = true, seq = CASE WHEN "
+                "state = 'queued' THEN seq ELSE nextval('{s}.job_seq') END WHERE id = :id",
+                p=spec.payload,
+                id=job_id,
+            )
+            t.event(job_id, added(len(fresh), len(again)))
+            if state not in _ACTIVE:
+                self._requeue_job(t, job_id, JobState.QUEUED)
+            self._admit(t)
+
+    def _requeue_job(self, t: _Txn, job_id: str, state: JobState) -> None:
+        """An ended job in ``state`` again, at the end of the queue."""
+        t.run(
+            "UPDATE {s}.jobs SET state = :st, paused = false, queued_at = :at, "
+            "seq = nextval('{s}.job_seq') WHERE id = :id",
+            st=state.value,
+            at=self._wall(),
+            id=job_id,
+        )
 
     def _admit(self, t: _Txn) -> None:
         """See :meth:`MemoryOrchestrator._admit`: a job waiting only on answers holds no slot."""
@@ -1045,25 +1059,8 @@ class PostgresOrchestrator:
                 )
             ]
             for idx in redo:
-                t.run(
-                    "UPDATE {s}.images SET state = 'waiting', message = '', done_tasks = 0, "
-                    "node = NULL WHERE job_id = :j AND idx = :i",
-                    j=job_id,
-                    i=idx,
-                )
-                t.run(
-                    "UPDATE {s}.tasks SET state = 'blocked', attempts = 0, worker = '', "
-                    "progress = 0, spare = '' WHERE job_id = :j AND image_idx = :i",
-                    j=job_id,
-                    i=idx,
-                )
-                _open_stage(t, job_id, idx, 0)
-            t.run(
-                "UPDATE {s}.jobs SET state = :st, paused = false, "
-                "seq = nextval('{s}.job_seq') WHERE id = :id",
-                st="queued" if redo else "done",
-                id=job_id,
-            )
+                _start_over(t, job_id, idx)
+            self._requeue_job(t, job_id, JobState.QUEUED if redo else JobState.DONE)
             t.event(job_id, "queued again (re-run)")
             if not redo:  # every image had succeeded
                 t.event(job_id, "done")
@@ -1089,10 +1086,11 @@ class PostgresOrchestrator:
                 raise UnknownJobError(f"no job {job_id}")
             return str(rows[0][0])
 
-    def set_payload(self, lease: Lease, payload: str) -> None:
-        check_payload(payload)
+    def change_payload(self, lease: Lease, change: Callable[[str], str]) -> None:
         with self._holding(lease) as (t, job_id, _, _, _):
-            t.run("UPDATE {s}.jobs SET payload = :p WHERE id = :id", p=payload, id=job_id)
+            new = change(str(t.one("SELECT payload FROM {s}.jobs WHERE id = :id", id=job_id)))
+            check_payload(new)
+            t.run("UPDATE {s}.jobs SET payload = :p WHERE id = :id", p=new, id=job_id)
 
     def status(self, job_id: str) -> JobStatus:
         with self._txn(write=False) as t:
@@ -1110,7 +1108,8 @@ class PostgresOrchestrator:
     def queue_stats(self) -> QueueStats:
         with self._txn(write=False) as t:
             # The jobs not yet ended, by their partial index (jobs_active).
-            jobs = t.run("SELECT state, count(*), min(submitted_at) FILTER "  # noqa: S608 (constant)
+            jobs = t.run("SELECT state, count(*), "  # noqa: S608 (constant)
+                         "min(COALESCE(queued_at, submitted_at)) FILTER "
                          "(WHERE state = 'queued' AND NOT paused AND NOT " + _DOWNLOADS +
                          ") FROM {s}.jobs q WHERE state IN "
                          "('queued', 'running', 'paused') GROUP BY state")  # fmt: skip
@@ -1216,6 +1215,76 @@ class _Txn:
 
     def event(self, job_id: str, text: str) -> None:
         self.run("INSERT INTO {s}.job_events (job_id, event) VALUES (:j, :e)", j=job_id, e=text)
+
+
+def _append(
+    t: _Txn, job_id: str, images: Sequence[ImageSpec], first: int = 0, first_task: int = 0
+) -> None:
+    """Add ``images`` to the job, numbered from ``first`` (their tasks, from
+    ``first_task``), each on its first stage with its tasks ready."""
+    # One statement per table, from arrays: a 50-image job has thousands of tasks.
+    t.run(
+        "INSERT INTO {s}.images (job_id, idx, name, n_stages, state) "
+        "SELECT :j, CAST(:f AS int) + idx - 1, name, n, 'waiting' "
+        "FROM unnest(CAST(:names AS text[]), CAST(:ns AS int[])) "
+        "WITH ORDINALITY AS u(name, n, idx)",
+        j=job_id,
+        f=first,
+        names=[i.name for i in images],
+        ns=[len(i.stages) for i in images],
+    )
+    rows = [
+        (i, s, k, stage.kind, stage.resource.value, stage.whole_job, stage.spare)
+        for i, image in enumerate(images, first)
+        for s, stage in enumerate(image.stages)
+        for k in range(stage.tasks)
+    ]
+    t.run(
+        "INSERT INTO {s}.tasks (id, job_id, image_idx, stage, idx, kind, resource, "
+        "whole_job, spares, state, ready_seq) "
+        "SELECT :j || '.' || (CAST(:f AS int) + n - 1), :j, i, st, k, kind, r, wj, sp, "
+        "CASE WHEN st = 0 THEN 'ready' ELSE 'blocked' END, "
+        "CASE WHEN st = 0 THEN base.b + k ELSE 0 END "
+        "FROM unnest(CAST(:i AS int[]), CAST(:st AS int[]), CAST(:k AS int[]), "
+        "CAST(:kind AS text[]), CAST(:r AS text[]), CAST(:wj AS boolean[]), "
+        "CAST(:sp AS boolean[])) WITH ORDINALITY AS u(i, st, k, kind, r, wj, sp, n), "
+        "(SELECT nextval('{s}.ready_seq') * 1000000 AS b) base",
+        j=job_id,
+        f=first_task,
+        i=[r[0] for r in rows],
+        st=[r[1] for r in rows],
+        k=[r[2] for r in rows],
+        kind=[r[3] for r in rows],
+        r=[r[4] for r in rows],
+        wj=[r[5] for r in rows],
+        sp=[r[6] for r in rows],
+    )
+    t.run(
+        "UPDATE {s}.images i SET left_tasks = c.n, stage_tasks = c.n, stage_kind = c.kind, "
+        "total_tasks = c.total FROM (SELECT image_idx, count(*) AS total, "
+        "count(*) FILTER (WHERE stage = 0) AS n, "
+        "min(kind) FILTER (WHERE stage = 0) AS kind "
+        "FROM {s}.tasks WHERE job_id = :j AND image_idx >= :f GROUP BY image_idx) c "
+        "WHERE i.job_id = :j AND i.idx = c.image_idx",
+        j=job_id,
+        f=first,
+    )
+
+
+def _start_over(t: _Txn, job_id: str, image: int) -> None:
+    t.run(
+        "UPDATE {s}.images SET state = 'waiting', message = '', done_tasks = 0, "
+        "node = NULL WHERE job_id = :j AND idx = :i",
+        j=job_id,
+        i=image,
+    )
+    t.run(
+        "UPDATE {s}.tasks SET state = 'blocked', attempts = 0, worker = '', "
+        "progress = 0, spare = '' WHERE job_id = :j AND image_idx = :i",
+        j=job_id,
+        i=image,
+    )
+    _open_stage(t, job_id, image, 0)
 
 
 def _next_stage(t: _Txn, job_id: str, image: int, stage: int) -> None:

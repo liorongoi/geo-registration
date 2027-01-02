@@ -172,9 +172,20 @@ class ImageSpec:
             raise ValueError(f"image {self.name}: the first stage cannot wait for the job")
 
 
+class JobFullError(ValueError):
+    """More images, tasks or payload than one job holds."""
+
+
 def check_payload(payload: str) -> None:
     if len(payload.encode()) > MAX_PAYLOAD_BYTES:
-        raise ValueError(f"a job's payload may hold at most {MAX_PAYLOAD_BYTES} bytes")
+        raise JobFullError(f"a job's payload may hold at most {MAX_PAYLOAD_BYTES} bytes")
+
+
+def check_size(images: int, tasks: int) -> None:
+    if images > MAX_IMAGES:
+        raise JobFullError(f"a job may hold at most {MAX_IMAGES} images")
+    if tasks > MAX_TASKS:
+        raise JobFullError(f"a job may hold at most {MAX_TASKS} tasks")
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,19 +205,35 @@ class JobSpec:
             raise ValueError("a job needs an owner")
         if not self.images:
             raise ValueError("a job needs at least one image")
-        if len(self.images) > MAX_IMAGES:
-            raise ValueError(f"a job may hold at most {MAX_IMAGES} images")
-        if sum(s.tasks for i in self.images for s in i.stages) > MAX_TASKS:
-            raise ValueError(f"a job may hold at most {MAX_TASKS} tasks")
+        check_size(len(self.images), self.tasks)
         check_payload(self.payload)
         names = [i.name for i in self.images]
         if len(set(names)) < len(names):
             raise ValueError("image names must be unique within a job")
 
+    @property
+    def tasks(self) -> int:
+        return sum(s.tasks for i in self.images for s in i.stages)
+
     def submitted(self) -> str:
         """The job's first processing-log entry."""
-        n = len(self.images)
-        return f"submitted by {self.owner} with {n} image{'' if n == 1 else 's'}"
+        return f"submitted by {self.owner} with {_images(len(self.images))}"
+
+    def check_added(self) -> None:
+        """Refuse images that cannot join a job whose others may be done."""
+        if any(s.whole_job for i in self.images for s in i.stages):
+            raise ValueError("an image added to a job cannot wait for its other images")
+
+
+def _images(n: int) -> str:
+    return f"{n} image{'' if n == 1 else 's'}"
+
+
+def added(fresh: int, again: int) -> str:
+    """The processing-log entry of images added to a job, or started over in it."""
+    parts = ([f"{_images(fresh)} added"] if fresh else []) + (
+        [f"{_images(again)} started over"] if again else [])  # fmt: skip
+    return ", ".join(parts)
 
 
 #: Bounds on a question, so that one cannot flood the queue or the inbox.

@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from georeg import aoi_library, audit, gcp_library, settings
 from georeg import watch as watch_mod
+from georeg import workflow as workflow_mod
 from georeg.cli import main
 from georeg.connectors import library as library_mod
 from georeg.connectors.vault import Vault
@@ -351,6 +352,12 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch, tmp_
 
     monkeypatch.setattr(watch_mod, "PostgresWatchStore", FakeWatch)
 
+    class FakeWorkflows:
+        def __init__(self, connect: object, schema: str) -> None:
+            made.append(f"workflows in {schema}")
+
+    monkeypatch.setattr(workflow_mod, "PostgresWorkflowStore", FakeWorkflows)
+
     class FakeTokens:
         def __init__(self, connect: object, schema: str) -> None:
             made.append(f"MCP tokens in {schema}")
@@ -389,6 +396,7 @@ def test_the_cli_serves_the_postgres_queue(monkeypatch: pytest.MonkeyPatch, tmp_
         "AOI library in s1",
         "audit log in s1",
         "watch folders in s1",
+        "workflows in s1",
         "MCP tokens in s1",
         "worker tokens in s1",
         "worker machines in s1",

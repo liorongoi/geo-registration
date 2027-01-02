@@ -58,6 +58,7 @@ STORES: Final = (
     "georeg.aoi_library:PostgresAoiLibrary",
     "georeg.audit:PostgresAuditLog",
     "georeg.watch:PostgresWatchStore",
+    "georeg.workflow:PostgresWorkflowStore",
     "georeg.coordinator.tokens:PostgresTokenStore",
     "georeg.coordinator.worker_tokens:PostgresWorkerTokenStore",
     "georeg.jobs.nodes:PostgresNodeStore",
@@ -75,6 +76,8 @@ _PROSE: Final = {
 }
 #: JSON keys of words, not paths, wherever they are.
 _PROSE_KEYS: Final = frozenset({"message", "reason", "error", "note", "text", "comment"})
+#: JSON keys that may hold a whole storage root ("data:"): a workflow's folder.
+_ROOT_KEYS: Final = frozenset({"folder"})
 #: A data: URI ("data:image/png;base64,...") is no path on a root named data.
 #: A table's or sequence's name as the stores make them.
 _SQL_NAME: Final = re.compile(r"[a-z_][a-z0-9_]{0,62}")
@@ -450,6 +453,10 @@ def _stored(text: str) -> tuple[str, str] | None:
     return None if rel[:1].isspace() or _DATA_URI.match(text) else (root, rel)
 
 
+def _whole_root(value: object) -> bool:
+    return isinstance(value, str) and value[-1:] == ":" and bool(ROOT_NAME.fullmatch(value[:-1]))
+
+
 def _prose(table: str) -> frozenset[str] | None:
     """The table's columns of words, not paths; None for a table copied as it is."""
     return None if table.startswith(_AS_THEY_ARE) else _PROSE.get(table, frozenset())
@@ -505,7 +512,9 @@ def _map_paths(value: Any, fn: Callable[[str, str], str]) -> Any:
     """``value`` with ``fn(root, relative)`` in place of each stored path, in JSON values
     and in the JSON text a text value holds (not under keys of words, _PROSE_KEYS)."""
     if isinstance(value, dict):
-        return {k: v if k in _PROSE_KEYS else _map_paths(v, fn) for k, v in value.items()}
+        return {k: v if k in _PROSE_KEYS
+                else fn(v[:-1], "") if k in _ROOT_KEYS and _whole_root(v)
+                else _map_paths(v, fn) for k, v in value.items()}  # fmt: skip
     if isinstance(value, list):
         return [_map_paths(v, fn) for v in value]
     if not isinstance(value, str):

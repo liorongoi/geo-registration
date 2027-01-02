@@ -41,7 +41,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Final, Literal, NamedTuple, Self
 
@@ -56,7 +56,16 @@ from pydantic import (
     model_validator,
 )
 
-from georeg.jobs.model import MAX_IMAGES, MAX_TASKS, ImageSpec, JobSpec, Resource, StageSpec
+from georeg.jobs.model import (
+    MAX_IMAGES,
+    MAX_PAYLOAD_BYTES,
+    MAX_TASKS,
+    ImageSpec,
+    JobFullError,
+    JobSpec,
+    Resource,
+    StageSpec,
+)
 from georeg.jobs.storage import normalize
 from georeg.qa.targets import TARGET_RANGE_M
 from georeg.settings import NoData, OrthoFormat, Outside, Settings
@@ -69,6 +78,13 @@ IMAGE_NAME_PATTERN: Final = r"^[\w](?:[\w .@+-]{0,198}[\w@+-])?$"
 _WINDOWS_RESERVED: Final = re.compile(r"(?i)con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]")
 #: The DEM tiles one mission may name.
 MAX_DEM_TILES: Final = 10_000
+
+#: Room kept in a growing job's payload for the paths each image's fetch will add to it.
+GROUND_BYTES: Final = 2048
+
+#: The most images added to one job (areas counted): each one that joins reads the whole
+#: mission again, in the queue's own step.
+MAX_GROWN: Final = 1000
 
 FETCH: Final = "fetch"
 MATCH: Final = "match"
@@ -89,6 +105,13 @@ def _not_reserved(name: str) -> str:
     if _WINDOWS_RESERVED.fullmatch(name.split(".", maxsplit=1)[0].rstrip()):
         raise ValueError(f"{name}: a name Windows reserves for a device; give another name")
     return name
+
+
+def image_name(stem: str) -> str:
+    """``stem`` as a mission takes it: what Windows or a mission refuses becomes ``_``."""
+    name = re.sub(r"[^\w .@+-]", "_", stem)[:180].rstrip(" .")
+    device = _WINDOWS_RESERVED.fullmatch(name.split(".", maxsplit=1)[0].rstrip())
+    return name if re.match(r"\w", name) and not device else f"_{name}"
 
 
 PositiveM = Annotated[float, Field(gt=0, allow_inf_nan=False)]
@@ -138,6 +161,15 @@ def _licence_text(value: object) -> str | None:
         return None
 
 
+class Ground(MissionModel):
+    """The heights and the orthophoto one image is registered to, where its mission names
+    none: empty until they are found or downloaded."""
+
+    dem: Annotated[tuple[StoredPath, ...], Field(max_length=MAX_DEM_TILES)] = ()
+    geoid: StoredPath | None = None
+    ortho: StoredPath | None = None
+
+
 class MissionImage(MissionModel):
     """One image of the mission."""
 
@@ -153,6 +185,9 @@ class MissionImage(MissionModel):
     eros_c: bool = False
     #: Its licence tag, if any.
     licence: Licence | None = None
+    #: Its own ground, in a mission that takes more images as they come
+    #: (:meth:`Mission.growing`): set by the coordinator, whatever the request says.
+    ground: Ground | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -315,8 +350,18 @@ class Mission(MissionModel):
         if not self.has_ortho and self.gcps is not None:
             raise ValueError("GCPs need an orthophoto for now: give one, or leave the GCPs "
                              "out")  # fmt: skip
+        if any(i.ground is not None for i in self.images):
+            self._check_growing()
         self._by_name = {u.name: u for u in units}
         return self
+
+    def _check_growing(self) -> None:
+        if any(i.ground is None for i in self.images):
+            raise ValueError("every image of a mission that takes more has its own ground")
+        if not self.has_ortho or self.gcps is not None:
+            raise ValueError("a mission that takes more images needs an orthophoto, and no GCPs")
+        if self.aoi is None and self.adjustment != "image":
+            raise ValueError("a mission that takes more images adjusts each on its own")
 
     def _check_aoi(self, aoi: MissionAoi, units: list[Unit]) -> None:
         if (size := sum(a._bytes for a in aoi.areas)) > MAX_AREAS_BYTES:
@@ -333,6 +378,74 @@ class Mission(MissionModel):
             if len(u.name) > 200:
                 raise ValueError(f"{u.name[:60]}...: an image's and an area's names together "
                                  "are over 200 characters")  # fmt: skip
+
+    @property
+    def grows(self) -> bool:
+        """Whether images are added to the mission as they come."""
+        return self.images[0].ground is not None
+
+    def growing(self, ground: Ground | None = None) -> Mission:
+        """This mission as one that takes more images: each on its own ground. ``ground``:
+        heights found for its images alone, which the mission itself then does not name."""
+        own = ground or Ground()
+        images = tuple(i.model_copy(update={"ground": own}) for i in self.images)
+        less = {} if ground is None else {"dem": (), "geoid": None}
+        return self._with(images=images, **less)
+
+    def _with(self, **more: Any) -> Mission:
+        """A copy with these fields, checked as a whole (the parts are not read again)."""
+        return Mission(**{**dict(self), **more})
+
+    def with_more(self, images: Sequence[MissionImage]) -> Mission:
+        """A growing mission with those of ``images`` it has not yet; JobFullError when a
+        job does not hold them all."""
+        there = {i.name: i.path for i in self.images}
+        if taken := [i.name for i in images if there.get(i.name, i.path) != i.path]:
+            raise ValueError(f"the job has another image named {taken[0]}")
+        every = (*self.images, *(i for i in images if i.name not in there))
+        if len(every) * (1 if self.aoi is None else len(self.aoi.areas)) > MAX_GROWN:
+            raise JobFullError(f"a job that grows holds at most {MAX_GROWN} images")
+        return self._with(images=every)
+
+    def joined(self, images: Sequence[MissionImage]) -> JobSpec:
+        """What adds ``images`` to the job of this growing mission: their tasks, and the
+        whole mission. JobFullError when the job does not hold them, and what their fetch
+        will add to the mission."""
+        whole = self.with_more(images)
+        spec = whole.job_spec(fetch=True, only={i.name for i in images})
+        unfetched = sum(map(whole.lacks, whole.images))
+        if len(spec.payload.encode()) + unfetched * GROUND_BYTES > MAX_PAYLOAD_BYTES:
+            raise JobFullError("the job holds no more images")
+        return spec
+
+    def lacks(self, image: MissionImage) -> bool:
+        """Whether an image of a growing mission has ground still to be downloaded."""
+        own = image.ground or Ground()
+        return not (self.dem or own.dem) or (self.lacks_ortho and own.ortho is None)
+
+    def log_of(self, unit: Unit, events: Sequence[str]) -> Sequence[str]:
+        """The job's log as ``unit``'s report gives it: in a mission that grows, the
+        entries of its image alone, so that a report stands when other images join."""
+        if not self.grows:
+            return events
+        return [e for e in events if e.startswith((f"{unit.name}: ", f"{unit.image.name}: "))]
+
+    def with_ground(self, image: str, ground: Ground) -> Mission:
+        return self._with(images=tuple(
+            i.model_copy(update={"ground": ground}) if i.name == image else i
+            for i in self.images))  # fmt: skip
+
+    def alone(self, name: str) -> Mission:
+        """What the queue entry ``name`` is registered with: this mission, or, in one that
+        grows, the image by itself on its own ground. KeyError for no such entry."""
+        image = self.unit(name).image
+        if (own := image.ground) is None:
+            return self
+        heights = {} if self.dem else {"dem": own.dem, "geoid": own.geoid}
+        view = self.model_copy(update={"images": (image,), "ortho": self.ortho or own.ortho,
+                                       **heights})  # fmt: skip
+        view._by_name = {u.name: u for u in view._units()}
+        return view
 
     def units(self) -> list[Unit]:
         """The mission's queue entries: each image, or each image's every area."""
@@ -360,6 +473,8 @@ class Mission(MissionModel):
     def inputs(self) -> list[str]:
         """Every file the mission reads, as stored paths."""
         files = [p for i in self.images for p in (i.path, i.rpc) if p]
+        for g in dict.fromkeys(i.ground for i in self.images if i.ground is not None):
+            files += [p for p in (*g.dem, g.geoid, g.ortho) if p]
         extra = [p for p in (self.geoid, self.gcps.path if self.gcps else None) if p]
         ortho = [self.ortho] if self.ortho else []
         return [*files, *ortho, *self.dem, *extra]
@@ -431,13 +546,31 @@ class Mission(MissionModel):
     def payload(self) -> str:
         """The mission as its job carries it. Every field, defaults included: a worker of a
         later version reads the same mission. But match_batches only when it splits the
-        images: a worker of the version before reads the rest, and at 1 it changes nothing."""
-        return self.model_dump_json(exclude={"match_batches"} if self.match_batches == 1 else None)
+        images: a worker of the version before reads the rest, and at 1 it changes nothing.
+        Nor the images' own ground, when they have none."""
+        less: dict[str, Any] = {}
+        if self.match_batches == 1:
+            less["match_batches"] = True
+        if not self.grows:
+            less["images"] = {"__all__": {"ground"}}
+        return self.model_dump_json(exclude=less)
 
-    def job_spec(self, *, fetch: bool = False) -> JobSpec:
+    def job_spec(self, *, fetch: bool = False, only: Collection[str] | None = None) -> JobSpec:
         """The queue's job for this mission, carrying the mission as its payload. ``fetch``:
         the coordinator downloads the heights and the orthophoto it lacks, as a first
-        stage; without, a mission that lacks them is refused."""
+        stage; without, a mission that lacks them is refused. ``only``: with the tasks of
+        these images alone, to add them to the job that has the others."""
+        units = [u for u in self.units() if only is None or u.image.name in only]
+        if self.grows:
+            plans = [self.alone(u.name)._plan(fetch=fetch) for u in units]
+        else:
+            plans = [self._plan(fetch=fetch)] * len(units)
+        images = tuple(ImageSpec(u.name, p[0]) for u, p in zip(units, plans, strict=True))
+        batches = self.model_copy(update={"match_batches": plans[0][1]})
+        return JobSpec(self.owner, images, batches.payload())
+
+    def _plan(self, *, fetch: bool) -> tuple[tuple[StageSpec, ...], int]:
+        """The stages of each of its images, and the tile batches their matching runs in."""
         if self.to_fetch and not fetch:
             raise ValueError("the mission's orthophoto is not fetched yet" if self.dem
                              else "the mission names no DEM tiles")  # fmt: skip
@@ -449,5 +582,4 @@ class Mission(MissionModel):
             stages = (StageSpec(MATCH, where, tasks=n, spare=True), *stages)
         if self.to_fetch:
             stages = (StageSpec(FETCH, Resource.COORDINATOR), *stages)
-        images = tuple(ImageSpec(u.name, stages) for u in self.units())
-        return JobSpec(self.owner, images, self.model_copy(update={"match_batches": n}).payload())
+        return stages, n

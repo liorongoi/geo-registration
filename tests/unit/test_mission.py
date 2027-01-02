@@ -50,8 +50,17 @@ from georeg.jobs import (
 )
 from georeg.jobs import joint as joint_mod
 from georeg.jobs import mission as mission_mod
-from georeg.jobs.mission import ADJUST, EXPORT, MATCH, REGISTER, Mission
-from georeg.jobs.model import MAX_IMAGES, MAX_TASKS, Lease
+from georeg.jobs.mission import (
+    ADJUST,
+    EXPORT,
+    FETCH,
+    MATCH,
+    REGISTER,
+    Ground,
+    Mission,
+    MissionImage,
+)
+from georeg.jobs.model import MAX_IMAGES, MAX_TASKS, JobFullError, Lease
 from georeg.jobs.registration import MissionTasks, _device, bands_question, native_rpc
 from georeg.jobs.storage import StorageError, StorageRoots, normalize, split
 from georeg.pairs import PairTies
@@ -1383,6 +1392,7 @@ def test_serve_runs_workers_in_process(monkeypatch: pytest.MonkeyPatch, tmp_path
         access: object,
         connections: object,
         watch: object = None,
+        workflows: object = None,
         tokens: object = None,
         heights: object = None,
         tls: object = None,
@@ -1595,3 +1605,100 @@ def test_an_area_off_the_image_fails_that_entry_only(roots: StorageRoots, share:
     assert states["eo@centre"][0] is ImageState.SUCCEEDED
     assert states["eo@away"][0] is ImageState.FAILED
     assert "AOI" in states["eo@away"][1]
+
+
+# -------------------------------------------------------------- a mission that grows
+
+
+def test_a_mission_that_grows_gives_each_image_its_own_ground() -> None:
+    eo, side = ({"path": f"inputs:{n}.tif"} for n in ("eo", "side"))
+    lacks = Mission.model_validate(_mission(images=[eo], adjustment="image", dem=[], geoid=None))
+    first = lacks.growing(Ground(dem=("inputs:one.tif",), geoid="inputs:g.tif"))
+    assert (first.dem, first.alone("eo").dem) == ((), ("inputs:one.tif",))
+    assert not first.alone("eo").to_fetch
+    added = Mission.model_validate(_mission(images=[side], adjustment="image", dem=[], geoid=None))
+    both = first.with_more(added.growing(Ground()).images)
+    assert both.with_more(both.images) == both  # each is there once
+    spec = both.job_spec(fetch=True, only={"side"})
+    assert [(i.name, [s.kind for s in i.stages]) for i in spec.images] == [
+        ("side", [FETCH, REGISTER, EXPORT])]  # fmt: skip
+    read = Mission.model_validate_json(spec.payload)
+    assert [i.name for i in read.images] == ["eo", "side"]
+    got = read.with_ground("side", Ground(dem=("inputs:two.tif",)))
+    assert got.alone("side").dem == ("inputs:two.tif",)
+    assert got.alone("eo").dem == ("inputs:one.tif",)
+    assert {"inputs:one.tif", "inputs:two.tif", "inputs:g.tif"} <= set(got.inputs())
+    assert [u.name for u in got.alone("side").units()] == ["side"]
+    # A mission that does not grow is registered with as it is, and says nothing of ground.
+    assert lacks.alone("eo") is lacks
+    assert "ground" not in lacks.payload()
+
+
+def test_a_mission_that_grows_keeps_to_what_can_be_added_to() -> None:
+    def growing(**over: Any) -> Mission:
+        return Mission.model_validate(_mission(images=EO_ONLY, adjustment="image") | over).growing()
+
+    with pytest.raises(ValueError, match="on its own"):
+        growing(adjustment=None)
+    with pytest.raises(ValueError, match="no GCPs"):
+        growing(gcps={"path": "inputs:g.csv"})
+    m = growing()
+    with pytest.raises(ValueError, match="has its own ground"):
+        m._with(images=(*m.images, MissionImage(path="inputs:b.tif", name="b")))
+    many = tuple(MissionImage(path=f"inputs:{i}.tif", name=f"i{i}", ground=Ground())
+                 for i in range(mission_mod.MAX_GROWN))  # fmt: skip
+    with pytest.raises(JobFullError):
+        growing().with_more(many)
+    with pytest.raises(ValueError, match="another image named eo"):
+        growing().with_more([MissionImage(path="inputs:b/eo.tif", name="eo", ground=Ground())])
+    areas = [_area("a", 35.2, 31.7, 35.3, 31.8), _area("b", 35.2, 31.7, 35.3, 31.8)]
+    clipped = growing(aoi={"areas": areas}, adjustment=None)
+    assert [u.name for u in clipped.alone("eo@b").units()] == ["eo@a", "eo@b"]
+
+
+def test_a_worker_sees_an_image_added_and_its_ground_once_fetched(roots: StorageRoots) -> None:
+    def growing(path: str, ground: Ground | None) -> Mission:
+        m = Mission.model_validate(_mission(images=[{"path": path}], adjustment="image", dem=[],
+                                            geoid=None, route="cpu"))  # fmt: skip
+        return m.growing(ground)
+
+    q = MemoryOrchestrator()
+    here = Ground(dem=("inputs:dem.tif",))
+    job_id = q.submit(growing("inputs:eo.tif", here).job_spec())
+    tasks = MissionTasks(q, roots)
+    lease = q.claim("m/cpu", Resource.CPU)
+    assert lease is not None
+    assert tasks.mission_of(lease).dem == here.dem
+    side = dataclasses.replace(lease, image="side")
+    with pytest.raises(PermanentTaskError, match="side is not in its job"):
+        tasks.mission_of(side)
+    new = growing("inputs:side.tif", Ground()).images
+    q.extend(job_id, lambda now: Mission.model_validate_json(now).with_more(new)
+             .job_spec(fetch=True, only={"side"}))  # fmt: skip
+    with pytest.raises(PermanentTaskError, match="lacks its heights"):
+        tasks.mission_of(side)
+    later = Ground(dem=("inputs:later.tif",))
+    q.change_payload(lease, lambda now: Mission.model_validate_json(now)
+                     .with_ground("side", later).payload())  # fmt: skip
+    assert tasks.mission_of(side).dem == later.dem
+    assert tasks.mission_of(lease).dem == here.dem
+
+
+def test_a_growing_job_keeps_room_for_what_its_fetches_add(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = _mission(images=EO_ONLY, adjustment="image", dem=[], geoid=None)
+    m = Mission.model_validate(body).growing(Ground())
+    new = [MissionImage(path="inputs:b.tif", name="b", ground=Ground())]
+    size = len(m.joined(new).payload)
+    monkeypatch.setattr(mission_mod, "MAX_PAYLOAD_BYTES", size + 2 * mission_mod.GROUND_BYTES)
+    m.joined(new)
+    monkeypatch.setattr(mission_mod, "MAX_PAYLOAD_BYTES", size + mission_mod.GROUND_BYTES)
+    with pytest.raises(JobFullError):
+        m.joined(new)
+
+
+def test_a_report_in_a_growing_job_has_its_own_images_log() -> None:
+    events = ["submitted by ana with 1 image", "eo: graded A", "eo2: graded B", "1 image added"]
+    m = Mission.model_validate(_mission(images=EO_ONLY, adjustment="image"))
+    assert m.log_of(m.unit("eo"), events) == events
+    grows = m.growing()
+    assert grows.log_of(grows.unit("eo"), events) == ["eo: graded A"]

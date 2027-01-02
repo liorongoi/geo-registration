@@ -69,9 +69,9 @@ from georeg.jobs.mission import (
     MATCH,
     REGISTER,
     Mission,
-    MissionArea,
     MissionImage,
     OrthoExport,
+    Unit,
     licence_tag,
 )
 from georeg.jobs.model import MAX_OPTIONS, PROVISIONAL, Ask, Lease, Resource
@@ -261,7 +261,7 @@ class MissionTasks:
         @functools.wraps(handler)
         def run(ctx: TaskContext) -> None:
             lease = ctx.lease
-            m = self.mission(lease.job_id)
+            m = self.mission_of(lease)
             with self.roots.task(lease.job_id, f"{m.output}/{lease.job_id}",
                                  _reads(m, lease.image) if reads else ()):  # fmt: skip
                 handler(ctx)
@@ -291,6 +291,20 @@ class MissionTasks:
                 raise PermanentTaskError(f"the job carries no valid mission: {exc}") from exc
 
         return self._per_job(self._missions, job_id, load)
+
+    def mission_of(self, lease: Lease) -> Mission:
+        """The mission as the lease's image is registered with (:meth:`Mission.alone`); read
+        again when the image was added to the job, or its ground fetched, since."""
+        for _ in range(2):
+            m = self.mission(lease.job_id)
+            with contextlib.suppress(KeyError):
+                found = m.alone(lease.image)
+                if not (m.grows and found.to_fetch):
+                    return found
+            with self._lock:
+                self._missions.pop(lease.job_id, None)
+        raise PermanentTaskError(f"{lease.image} is not in its job's mission, or lacks its "
+                                 "heights or orthophoto")  # fmt: skip
 
     def gcps(self, m: Mission, job_id: str) -> dict[str, Gcps]:
         """The mission's GCPs, by image (none when it has no GCP file); read once per job,
@@ -344,7 +358,7 @@ class MissionTasks:
         """Match one tile batch of the image against the orthophoto and keep its tie
         points for ``register`` (:func:`georeg.pipeline.match_batch`)."""
         lease = ctx.lease
-        m = self.mission(lease.job_id)
+        m = self.mission_of(lease)
         img = m.image(lease.image)
         ties = self._ties(m, lease.job_id, lease.image)
         if (n := m.match_batches_of()) == 1 or ties is None or m.ortho is None:  # not queued
@@ -372,7 +386,7 @@ class MissionTasks:
 
     def register(self, ctx: TaskContext) -> None:
         lease = ctx.lease
-        m = self.mission(lease.job_id)
+        m = self.mission_of(lease)
         unit = m.unit(lease.image)
         img = unit.image
         if m.ortho_export is not None:
@@ -537,7 +551,7 @@ class MissionTasks:
         correction from it, checked and graded as its own fit was. The joint one is kept
         unless it grades worse."""
         lease = ctx.lease
-        m = self.mission(lease.job_id)
+        m = self.mission_of(lease)
         img = m.image(lease.image)
         _, work = self._folders(m, lease.job_id, lease.image)
         log = functools.partial(self.orchestrator.log, lease.job_id)
@@ -665,7 +679,7 @@ class MissionTasks:
 
     def export(self, ctx: TaskContext) -> None:
         lease = ctx.lease
-        m = self.mission(lease.job_id)
+        m = self.mission_of(lease)
         unit = m.unit(lease.image)
         img = unit.image
         folder, work = self._folders(m, lease.job_id, lease.image)
@@ -707,7 +721,7 @@ class MissionTasks:
         ctx.check()
         atomic_write(qa, lambda p: p.write_text(json.dumps(out, indent=2) + "\n"))
         self.roots.send(qa)  # before the last-area check: of two at once, one sees both
-        made_pdf = self._write_report(ctx, qa, img, unit.area)
+        made_pdf = self._write_report(ctx, qa, m, unit)
         self.audit.record(worker_actor(lease.worker), "image.exported",
                           subject={"job_id": lease.job_id, "image": lease.image},
                           detail={"grade": out.get("grade"), "rpc": out["rpc_out"] is not None,
@@ -725,17 +739,15 @@ class MissionTasks:
         with contextlib.suppress(OSError):  # other images' work is still there
             work.parent.rmdir()
 
-    def _write_report(
-        self, ctx: TaskContext, qa: Path, img: MissionImage, area: MissionArea | None
-    ) -> bool:
+    def _write_report(self, ctx: TaskContext, qa: Path, m: Mission, unit: Unit) -> bool:
         """The image's PDF report beside its QA JSON (FR-OUT-007), with the job's log so
         far. A report that cannot be made never fails the export: the coordinator makes it
         again when it is asked for, and the reason is logged here."""
         ctx.report(0.95, "writing the PDF report")
         try:
-            events = self.orchestrator.status(ctx.lease.job_id).events
-            pdf.write_report(qa, self.roots.resolve, supplier_rpc=img.rpc,
-                             area=None if area is None else area.geometry,
+            events = m.log_of(unit, self.orchestrator.status(ctx.lease.job_id).events)
+            pdf.write_report(qa, self.roots.resolve, supplier_rpc=unit.image.rpc,
+                             area=None if unit.area is None else unit.area.geometry,
                              events=events)  # fmt: skip
         except Exception as exc:
             _log.warning("%s: no PDF report (%s: %s)", ctx.lease.image, type(exc).__name__,

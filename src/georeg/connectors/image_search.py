@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Annotated, Any, Final
+from typing import Annotated, Any, Final, Literal
 from urllib.parse import quote, urljoin
 
 from pydantic import Field, model_validator
@@ -49,6 +49,8 @@ _PICTURES: Final = frozenset({"thumbnail", "overview", "visual"})
 _SAFE: Final = re.compile(r"[^A-Za-z0-9._-]+")
 
 Degrees = Annotated[float, Field(allow_inf_nan=False)]
+#: What a product was taken with: an optical camera or a radar.
+DataKind = Literal["eo", "sar"]
 
 
 class SearchRequest(_Model):
@@ -67,6 +69,8 @@ class SearchRequest(_Model):
     sensors: tuple[Annotated[str, Field(min_length=1, max_length=100)], ...] = Field(
         default=(), max_length=20
     )
+    #: Optical or radar products only; None takes both.
+    data: DataKind | None = None
     #: Within the connection's own collections, when it names some.
     collections: tuple[Annotated[str, Field(min_length=1, max_length=200)], ...] = Field(
         default=(), max_length=50
@@ -124,6 +128,17 @@ def _sensor(item: StacItem) -> str | None:
     return str(value) if value else None
 
 
+def data_kind(item: StacItem) -> DataKind | None:
+    """Whether ``item`` is a radar or an optical product, by its STAC fields (``sar:`` or
+    ``eo:`` properties, or an instrument named for SAR); None when it does not say."""
+    p = item.properties
+    instruments = p.get("instruments")
+    named = instruments if isinstance(instruments, list) else []
+    if any(k.startswith("sar:") for k in p) or any("sar" in str(i).lower() for i in named):
+        return "sar"
+    return "eo" if any(k.startswith("eo:") for k in p) else None
+
+
 def _angle(item: StacItem) -> float | None:
     """The off-nadir angle; OneAtlas gives the incidence angle instead (a little larger, so
     a limit on it is, if anything, stricter)."""
@@ -137,6 +152,8 @@ def _matches(item: StacItem, req: SearchRequest, sensors: frozenset[str]) -> boo
         return False
     angle = _angle(item)
     if req.max_off_nadir is not None and angle is not None and abs(angle) > req.max_off_nadir:
+        return False
+    if req.data is not None and data_kind(item) not in (None, req.data):
         return False
     if req.sensors:
         names = {str(item.properties.get(k, "")).lower() for k in ("platform", "constellation")}
@@ -191,6 +208,7 @@ def summary(item: StacItem, *, held: bool) -> dict[str, Any]:
         "off_nadir": _angle(item),
         "gsd": _number(item.properties.get("gsd")),
         "sensor": _sensor(item),
+        "data": data_kind(item),
         "preview": _preview(item) is not None,
         "downloadable": held and bool(product_assets(item)),
     }
@@ -200,6 +218,28 @@ def search(client: ServiceClient, layer: Catalogue, req: SearchRequest) -> Itera
     """The items of ``layer``'s catalogue that match ``req``, at most ``req.limit``; at
     most :data:`MAX_SCANNED` items read. ValueError for a collection the catalogue does
     not offer; ConnectorError when the catalogue fails or answers something else."""
+    return _matching(client, layer, req, itertools.count())
+
+
+def search_whole(
+    client: ServiceClient, layer: Catalogue, req: SearchRequest
+) -> tuple[list[StacItem], bool]:
+    """As :func:`search`, and whether it stopped at a limit, so there may be more; what may
+    be downloaded is read for certain, or ConnectorError."""
+    read = itertools.count()
+    found = list(_matching(client, layer, req, read, whole=True))
+    return found, len(found) >= req.limit or next(read) >= MAX_SCANNED
+
+
+def _matching(
+    client: ServiceClient,
+    layer: Catalogue,
+    req: SearchRequest,
+    read: Iterator[int],
+    *,
+    whole: bool = False,
+) -> Iterator[StacItem]:
+    """:func:`search`, taking a number from ``read`` for each item read."""
 
     def send(method: str, url: str, body: dict[str, Any] | None) -> object:
         return client.post_json(url, body) if body is not None else client.get_json(url)
@@ -208,11 +248,13 @@ def search(client: ServiceClient, layer: Catalogue, req: SearchRequest) -> Itera
     pages: Iterator[StacItem]
     if isinstance(layer, OneAtlasLayer):
         req.within(layer)
-        pages = oneatlas.search(client, layer, req, max_items=MAX_SCANNED)
+        pages = oneatlas.search(client, layer, req, max_items=MAX_SCANNED, whole=whole)
     else:
         pages = search_pages(send, client.base, req.body(layer), max_items=MAX_SCANNED)
+    # pages first: zip takes no number for an item that is not there
+    matching = (i for i, _ in zip(pages, read, strict=False) if _matches(i, req, sensors))
     try:
-        yield from itertools.islice((i for i in pages if _matches(i, req, sensors)), req.limit)
+        yield from itertools.islice(matching, req.limit)
     except (StacError, KeyError, TypeError, ValueError, AttributeError) as e:
         raise ConnectorError(f"{redact(client.connection.url)}: not a STAC search answer "
                              f"({type(e).__name__})") from None  # fmt: skip

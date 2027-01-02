@@ -14,7 +14,7 @@ import {
 } from "../api";
 import { size } from "../format";
 import { t } from "../i18n";
-import { split } from "../mission";
+import { sensorList, split } from "../mission";
 import { WANTS } from "./FolderBrowser";
 
 interface Props {
@@ -84,10 +84,7 @@ export function ImageSearch({ view, aoiBox, onFound, hovered, onHover, onAdd, on
         end: end || undefined,
         max_cloud: num(cloud),
         max_off_nadir: num(angle),
-        sensors: sensors
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean),
+        sensors: sensorList(sensors),
       })
       .then(
         (r) => {

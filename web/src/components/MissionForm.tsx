@@ -1,11 +1,22 @@
 // The submission workflow, every step on screen at once: images, reference, accuracy,
 // output, and what is still missing before it can run.
 import { useRef, useState, type ReactNode } from "react";
-import { api, ApiError, type MapService, type Polygons } from "../api";
+import { api, ApiError, workflowApi, type MapService, type Polygons, type SavedAoi } from "../api";
 import { t } from "../i18n";
-import { base, missing, orthoChosen, parent, toMission, type Draft } from "../mission";
+import {
+  base,
+  emptyWorkflow,
+  missing,
+  missingWorkflow,
+  orthoChosen,
+  parent,
+  toMission,
+  toWorkflow,
+  type Draft,
+} from "../mission";
 import { Seg } from "./Seg";
-import { FolderBrowser, type Purpose } from "./FolderBrowser";
+import { FolderBrowser, WANTS, type Purpose } from "./FolderBrowser";
+import { WorkflowStep } from "./WorkflowStep";
 import { SatelliteWarning } from "./SatelliteWarning";
 
 const CRS = [
@@ -27,7 +38,8 @@ interface Props {
   draft: Draft;
   aoi: { name: string; polygons: Polygons } | undefined; // the picked AOI
   setDraft: (update: (d: Draft) => Draft) => void;
-  onSubmitted: (jobId: string) => void;
+  aois: SavedAoi[]; // the areas a workflow may search
+  onSubmitted: () => void;
   onFind?: () => void; // opens image search
 }
 
@@ -125,12 +137,13 @@ export function MissionForm(props: Props) {
 
   const picked = (paths: string[]) => {
     const first = paths[0];
-    if (browsing && first) keepFolder(browsing, browsing === "output" ? first : parent(first));
+    if (browsing && first) keepFolder(browsing, WANTS[browsing].folder ? first : parent(first));
     if (browsing === "images") set({ images: [...new Set([...d.images, ...paths])] });
     if (browsing === "ortho") set({ ortho: paths[0], orthoService: undefined });
     if (browsing === "dem") set({ dem: [...new Set([...d.dem, ...paths])] });
     if (browsing === "geoid") set({ geoid: paths[0] });
     if (browsing === "output") set({ output: paths[0] });
+    if (browsing === "watch" && d.workflow) set({ workflow: { ...d.workflow, folder: paths[0] } });
   };
   const startAt = (p: Purpose): string | undefined => {
     const nearby: Partial<Record<Purpose, string | null | undefined>> = {
@@ -139,9 +152,10 @@ export function MissionForm(props: Props) {
       dem: d.dem[0],
       geoid: d.geoid,
       output: d.output,
+      watch: d.workflow?.folder,
     };
     const own = nearby[p];
-    if (own) return p === "output" ? own : parent(own);
+    if (own) return WANTS[p].folder ? own : parent(own);
     const near = d.images[0];
     return lastFolder(p) ?? (near ? parent(near) : undefined);
   };
@@ -153,72 +167,104 @@ export function MissionForm(props: Props) {
       return;
     }
     setState({ s: "sending" });
+    if (d.workflow) {
+      const searched = props.aois.find((a) => a.id === d.workflow?.aoiId);
+      try {
+        await workflowApi.add(toWorkflow(d, d.workflow, aoi, searched), d.owner.trim());
+      } catch (e) {
+        setState(e instanceof ApiError ? { s: "refused", why: e.details } : { s: "lost" });
+        return;
+      }
+      setState({ s: "sent" });
+      onSubmitted();
+      return;
+    }
     const mission = toMission(d, aoi);
     const body = JSON.stringify(mission);
     if (sent.current?.body !== body) sent.current = { body, key: newKey() };
-    let job: string;
     try {
-      job = (await api.submit(mission, sent.current.key)).job_id;
+      await api.submit(mission, sent.current.key);
     } catch (e) {
       setState(e instanceof ApiError ? { s: "refused", why: e.details } : { s: "lost" });
       return;
     }
     sent.current = null; // the same mission run again is a new job
     setState({ s: "sent" });
-    onSubmitted(job);
+    onSubmitted();
   };
 
   return (
     <>
       <div className="body">
-        <Step
-          n={1}
-          title={d.images.length ? `${t("step.images")} · ${d.images.length}` : t("step.images")}
-          done={d.images.length > 0}
-          action={
-            <>
-              {d.images.length > 0 && (
-                <button
-                  type="button"
-                  className="btn quiet small"
-                  onClick={() => set({ images: [] })}
-                >
-                  {t("images.clear")}
-                </button>
-              )}
-              {onFind && (
-                <button type="button" className="btn quiet small" onClick={onFind}>
-                  {t("images.find")}
-                </button>
-              )}
-              <button type="button" className="btn small" onClick={() => setBrowsing("images")}>
-                {t("images.add")}
-              </button>
-            </>
-          }
-        >
-          {d.images.length ? (
-            <ul className="list" aria-label={t("images.count", { n: d.images.length })}>
-              {d.images.map((p) => (
-                <li key={p}>
-                  <span title={p}>{base(p)}</span>
+        <Seg
+          name="runs"
+          label={t("runs.label")}
+          options={["once", "workflow"] as const}
+          value={d.workflow ? "workflow" : "once"}
+          text={(v) => t(`runs.${v}`)}
+          onChange={(v) => set({ workflow: v === "workflow" ? emptyWorkflow(d.aoiId) : undefined })}
+        />
+        {d.workflow ? (
+          <Step n={1} title={t("step.workflow")} done={!missingWorkflow(d.workflow).length}>
+            <WorkflowStep
+              draft={d.workflow}
+              aois={props.aois}
+              onChange={(patch) =>
+                setDraft((x) => (x.workflow ? { ...x, workflow: { ...x.workflow, ...patch } } : x))
+              }
+              onFolder={() => setBrowsing("watch")}
+            />
+          </Step>
+        ) : (
+          <Step
+            n={1}
+            title={d.images.length ? `${t("step.images")} · ${d.images.length}` : t("step.images")}
+            done={d.images.length > 0}
+            action={
+              <>
+                {d.images.length > 0 && (
                   <button
                     type="button"
-                    className="btn quiet icon"
-                    aria-label={t("remove", { name: base(p) })}
-                    onClick={() => set({ images: d.images.filter((x) => x !== p) })}
+                    className="btn quiet small"
+                    onClick={() => set({ images: [] })}
                   >
-                    ×
+                    {t("images.clear")}
                   </button>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="unset" style={{ margin: 0 }}>
-              {t("images.none")}
-            </p>
-          )}
-        </Step>
+                )}
+                {onFind && (
+                  <button type="button" className="btn quiet small" onClick={onFind}>
+                    {t("images.find")}
+                  </button>
+                )}
+                <button type="button" className="btn small" onClick={() => setBrowsing("images")}>
+                  {t("images.add")}
+                </button>
+              </>
+            }
+          >
+            {d.images.length ? (
+              <ul className="list" aria-label={t("images.count", { n: d.images.length })}>
+                {d.images.map((p) => (
+                  <li key={p}>
+                    <span title={p}>{base(p)}</span>
+                    <button
+                      type="button"
+                      className="btn quiet icon"
+                      aria-label={t("remove", { name: base(p) })}
+                      onClick={() => set({ images: d.images.filter((x) => x !== p) })}
+                    >
+                      ×
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="unset" style={{ margin: 0 }}>
+                {t("images.none")}
+              </p>
+            )}
+          </Step>
+        )}
 
         <Step
           n={2}
@@ -408,14 +454,18 @@ export function MissionForm(props: Props) {
               {t("vendor.unit")}
             </span>
           </div>
-          <Seg
-            name="adjust"
-            label={t("adjust.label")}
-            options={["auto", "image", "joint"] as const}
-            value={d.adjustment}
-            text={(a) => t(`adjust.${a}`)}
-            onChange={(adjustment) => set({ adjustment })}
-          />
+          {d.workflow ? (
+            <p className="hint">{t("adjust.workflow")}</p>
+          ) : (
+            <Seg
+              name="adjust"
+              label={t("adjust.label")}
+              options={["auto", "image", "joint"] as const}
+              value={d.adjustment}
+              text={(a) => t(`adjust.${a}`)}
+              onChange={(adjustment) => set({ adjustment })}
+            />
+          )}
         </Step>
 
         <Step n={6} title={t("step.output")} done={!!d.output}>
@@ -476,7 +526,7 @@ export function MissionForm(props: Props) {
           disabled={needs.length > 0 || state.s === "sending"}
           onClick={submit}
         >
-          {state.s === "sending" ? t("submitting") : t("submit")}
+          {state.s === "sending" ? t("submitting") : t(d.workflow ? "submit.workflow" : "submit")}
         </button>
         <div aria-live="polite">
           {state.s === "sent" && <p className="msg ok">{t("submitted")}</p>}

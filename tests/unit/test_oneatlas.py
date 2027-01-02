@@ -18,7 +18,14 @@ from fastapi.testclient import TestClient
 
 from georeg.audit import MemoryAuditLog
 from georeg.connectors.http import Connection, ConnectorError, ServiceClient
-from georeg.connectors.image_search import SearchRequest, download, search, summary, unpack
+from georeg.connectors.image_search import (
+    SearchRequest,
+    download,
+    search,
+    search_whole,
+    summary,
+    unpack,
+)
 from georeg.connectors.image_search import item as catalogue_item
 from georeg.connectors.library import (
     HIDDEN,
@@ -281,6 +288,8 @@ def test_a_search_serves_when_the_deliveries_fail() -> None:
     broken = OneAtlasLayer(deliveries_url=f"{DATA}/missing")  # type: ignore[arg-type]
     with client(server) as c:
         found = list(search(c, broken, req()))
+        with pytest.raises(ConnectorError):  # a workflow's: it looks again later instead
+            search_whole(c, broken, req())
         with pytest.raises(ConnectorError, match="collections"):
             catalogue_item(c, LAYER, "sentinel-2-l2a", "pneo-1")
     assert [i.id for i in found] == ["pneo-1"]

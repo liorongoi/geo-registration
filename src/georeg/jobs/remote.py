@@ -302,7 +302,9 @@ class WorkerService:
         inputs = [normalize(i) for i in m.inputs()]
         named = [src for i in inputs if i.lower().endswith(".vrt")
                  for src in transfer.vrt_closure(self.roots, i)]  # fmt: skip
-        return _JobArea.of(f"{normalize(m.output)}/{job_id}", [*inputs, *named])
+        ready = (frozenset(u.name for u in m.units() if not m.lacks(u.image))
+                 if m.grows else None)  # fmt: skip
+        return _JobArea.of(f"{normalize(m.output)}/{job_id}", [*inputs, *named], ready)
 
     def _file(
         self, machine: str, r: Mapping[str, Any], *, write: bool = False
@@ -314,8 +316,11 @@ class WorkerService:
             raise _RefusedError(
                 grpc.StatusCode.FAILED_PRECONDITION, "denied", "this coordinator serves no files"
             )
-        job_id = self._held(machine, r["lease"]).job_id
-        area = self._area(job_id)
+        held = self._held(machine, r["lease"])
+        job_id, area = held.job_id, self._area(held.job_id)
+        if area.images is not None and held.image not in area.images:
+            self._area.cache_clear()  # added to the job since: no other way to drop one
+            area = self._area(job_id)
         stored = normalize(str(r["path"]))
         if not (area.writable(stored) if write else area.readable(stored)):
             raise _RefusedError(grpc.StatusCode.PERMISSION_DENIED, "denied",
@@ -456,11 +461,15 @@ class _JobArea:
     folder: str
     files: frozenset[str]
     folders: frozenset[tuple[str, str]]
+    #: In a job that takes more images, those whose files these are (None: every one).
+    images: frozenset[str] | None = None
 
     @classmethod
-    def of(cls, folder: str, inputs: Iterable[str]) -> _JobArea:
+    def of(
+        cls, folder: str, inputs: Iterable[str], images: frozenset[str] | None = None
+    ) -> _JobArea:
         files = frozenset(inputs)
-        return cls(folder, files, frozenset(parent(f) for f in files))
+        return cls(folder, files, frozenset(parent(f) for f in files), images)
 
     def readable(self, stored: str) -> bool:
         return under(stored, self.folder) or stored in self.files or parent(stored) in self.folders

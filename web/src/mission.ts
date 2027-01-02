@@ -1,11 +1,51 @@
 // The submission form's state, what it still needs, and the mission it sends
 // (georeg.jobs.mission.Mission).
-import type { MissionBody, Polygons } from "./api";
+import type { MissionBody, Polygons, WorkflowBody, WorkflowMode } from "./api";
 import type { Key } from "./i18n";
 
 export type Adjustment = "auto" | "image" | "joint";
 
+export const EVERY = { min: 60, h: 3600, d: 86_400 } as const;
+
+/** How the mission runs by itself, as the form has it: numbers and times as typed. */
+export interface WorkflowDraft {
+  name: string;
+  mode: WorkflowMode;
+  folder: string | undefined;
+  existing: boolean; // also the images already in the folder
+  connection: string; // the image catalogue
+  aoiId: string; // the area searched
+  start: string; // local time, as <input type="datetime-local"> gives it
+  end: string;
+  cloud: string;
+  cover: string; // percent of the area
+  sensors: string;
+  maxPast: string;
+  every: string;
+  unit: keyof typeof EVERY;
+  alert: boolean;
+}
+
+export const emptyWorkflow = (aoiId = ""): WorkflowDraft => ({
+  name: "",
+  mode: "folder",
+  folder: undefined,
+  existing: false,
+  connection: "",
+  aoiId,
+  start: "",
+  end: "",
+  cloud: "",
+  cover: "0",
+  sensors: "",
+  maxPast: "100",
+  every: "1",
+  unit: "h",
+  alert: true,
+});
+
 export interface Draft {
+  workflow: WorkflowDraft | undefined; // undefined: run once, on the images picked
   owner: string;
   images: string[]; // stored paths
   ortho: string | null | undefined; // undefined: not chosen yet; null: run without one
@@ -24,6 +64,7 @@ export interface Draft {
 }
 
 export const emptyDraft = (owner = ""): Draft => ({
+  workflow: undefined,
   owner,
   images: [],
   ortho: undefined,
@@ -54,19 +95,22 @@ export const orthoChosen = (d: Draft) => d.ortho !== undefined || d.orthoService
 export function missing(d: Draft, onlineHeights = false): Key[] {
   const out: Key[] = [];
   if (!OWNER.test(d.owner.trim())) out.push("need.owner");
-  if (!d.images.length) out.push("need.images");
+  if (d.workflow) out.push(...missingWorkflow(d.workflow));
+  else if (!d.images.length) out.push("need.images");
   if (!orthoChosen(d)) out.push("need.ortho");
+  else if (d.ortho === null && d.workflow) out.push("need.workflow.ortho");
   else if (
     d.ortho === null &&
     d.extent !== "aoi" && // an AOI mission needs one outright (need.aoi.ortho below)
     (d.images.length < 2 || d.adjustment === "image")
   )
     out.push("need.ortho.none");
-  if (d.gcps && d.ortho === null) out.push("need.points");
+  if (d.gcps && d.workflow) out.push("need.workflow.points");
+  else if (d.gcps && d.ortho === null) out.push("need.points");
   if (d.extent === "aoi") {
     if (!d.aoiId) out.push("need.aoi");
     if (d.ortho === null) out.push("need.aoi.ortho");
-    if (d.adjustment === "joint") out.push("need.aoi.joint");
+    if (d.adjustment === "joint" && !d.workflow) out.push("need.aoi.joint");
   }
   if (!d.dem.length && !onlineHeights) out.push("need.dem");
   const ce90 = Number(d.vendorCe90);
@@ -74,6 +118,78 @@ export function missing(d: Draft, onlineHeights = false): Key[] {
   if (!d.output) out.push("need.output");
   if (d.exportCrs !== undefined && !/^EPSG:[0-9]{4,6}$/.test(d.exportCrs)) out.push("need.crs");
   return out;
+}
+
+const within = (typed: string, low: number, high: number) =>
+  typed.trim() !== "" && Number(typed) >= low && Number(typed) <= high;
+
+/** Seconds between checks for new data. */
+const interval = (w: WorkflowDraft) => Math.round(Number(w.every) * EVERY[w.unit]);
+
+/** What the workflow step itself still needs. */
+export function missingWorkflow(w: WorkflowDraft): Key[] {
+  const out: Key[] = [];
+  if (!w.name.trim()) out.push("need.workflow.name");
+  if (w.mode === "folder") {
+    if (!w.folder) out.push("need.workflow.folder");
+  } else {
+    if (!w.connection) out.push("need.workflow.catalogue");
+    if (!w.aoiId) out.push("need.workflow.area");
+    const past = w.mode !== "online";
+    if ((past && !w.start) || (w.mode === "historic" && !w.end)) out.push("need.workflow.dates");
+    else if (past && w.end && w.start >= w.end) out.push("need.workflow.order");
+    if (
+      (w.cloud.trim() && !within(w.cloud, 0, 100)) ||
+      !within(w.cover, 0, 100) ||
+      (past && !within(w.maxPast, 1, 1000))
+    )
+      out.push("need.workflow.numbers");
+  }
+  if (!(interval(w) >= 30 && interval(w) <= 30 * EVERY.d)) out.push("need.workflow.every");
+  return out;
+}
+
+/** The sensors typed, with commas between them. */
+export const sensorList = (typed: string) =>
+  typed
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+/** The workflow for a complete draft; ``aoi``, the area its missions register only, if any;
+ *  ``searched``, the one its catalogue is searched over. */
+export function toWorkflow(
+  d: Draft,
+  w: WorkflowDraft,
+  aoi?: { name: string; polygons: Polygons },
+  searched?: { polygons: Polygons },
+): WorkflowBody {
+  const mission = toMission({ ...d, images: [] }, aoi);
+  const profile: Partial<MissionBody> = { ...mission };
+  delete profile.owner; // the workflow's own
+  delete profile.images; // and what it finds
+  profile.adjustment = "image"; // each on its own, as it joins the workflow's job
+  const body: WorkflowBody = {
+    name: w.name.trim(),
+    mode: w.mode,
+    interval_s: interval(w),
+    alert: w.alert,
+    profile,
+  };
+  if (w.mode === "folder") return { ...body, folder: w.folder ?? "", existing: w.existing };
+  const search: NonNullable<WorkflowBody["search"]> = {
+    connection: w.connection,
+    area: { type: "MultiPolygon", coordinates: searched?.polygons ?? [] },
+    min_cover: Number(w.cover),
+    sensors: sensorList(w.sensors),
+  };
+  if (w.mode !== "online") {
+    search.start = new Date(w.start).toISOString();
+    search.max_past = Math.round(Number(w.maxPast));
+  }
+  if (w.end) search.end = new Date(w.end).toISOString();
+  if (w.cloud.trim()) search.max_cloud = Number(w.cloud);
+  return { ...body, search };
 }
 
 // Python's \w as the server's re module has it: str.isalnum() or "_" (no combining marks
